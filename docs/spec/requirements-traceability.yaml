@@ -1,0 +1,721 @@
+# NYXO requirements traceability
+# Maps the master-brief requirements to normative specification sections,
+# delivery phases, and verification methods. Updated at every phase gate.
+
+schema_version: 1
+project: NYXO
+spec_version: "0.1.0-phase0"
+last_updated: "2026-12-07"
+status: draft
+compatibility_anchor: "CPython 3.13.x"
+license: unresolved
+
+# A requirement is only 'specified' until a phase gate supplies evidence.
+# Allowed status values: specified, in_progress, implemented, verified, waived, deferred.
+requirements:
+  - id: REQ-001
+    title: "Accept Python syntax and semantics for core language constructs"
+    source: "Master brief: Python compatibility"
+    priority: must
+    spec:
+      - file: docs/spec/01-lexical-and-grammar.md
+        sections: ["2", "3", "4", "5", "6"]
+      - file: docs/spec/02-python-compatibility.md
+        sections: ["2", "3"]
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["3", "4"]
+    delivery_phases: [1, 2, 5, 6]
+    verification:
+      - method: parse_conformance
+        description: "CPython 3.13 corpus parses with equivalent AST structure and spans."
+      - method: differential_suite
+        description: "Functions, classes, inheritance, loops, conditionals, containers, decorators, generators, exceptions, imports, comprehensions, async/await, context managers, and lambdas match CPython observable behavior."
+    status: specified
+
+  - id: REQ-002
+    title: "Run existing Python files unchanged, long term"
+    source: "Master brief: Python compatibility goal"
+    priority: must
+    spec:
+      - file: docs/spec/02-python-compatibility.md
+        sections: ["1", "2", "8"]
+      - file: docs/spec/10-roadmap.md
+        sections: ["9", "13"]
+    delivery_phases: [6, 10]
+    verification:
+      - method: corpus_execution
+        description: "C0/C1 corpus executes unchanged on the python dialect except documented waivers."
+      - method: package_adoption
+        description: "At least 15 pure-Python packages run from their own tests or documented smoke tests."
+    status: specified
+
+  - id: REQ-003
+    title: "Own the compiler, runtime, standard library, and AI engine"
+    source: "Master brief: not a wrapper or CPython fork"
+    priority: must
+    spec:
+      - file: docs/spec/00-overview.md
+        sections: ["2", "3", "5"]
+      - file: docs/spec/04-runtime-and-memory.md
+        sections: ["1", "2"]
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["1", "2"]
+    delivery_phases: [1, 2, 3, 5, 8]
+    verification:
+      - method: architecture_review
+        description: "No CPython process, bytecode, or runtime is embedded as the execution engine."
+      - method: dependency_audit
+        description: "The AI sidecar is isolated and is not the language runtime."
+    status: specified
+
+  - id: REQ-004
+    title: "Never change Python semantics silently"
+    source: "Master brief: exact semantics; divergence policy"
+    priority: must
+    spec:
+      - file: docs/spec/02-python-compatibility.md
+        sections: ["1", "4", "5"]
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["7", "8", "10"]
+      - file: docs/spec/03-type-system.md
+        sections: ["4", "6", "9"]
+    delivery_phases: [2, 4, 5, 6]
+    verification:
+      - method: differential_suite
+        description: "Optimized and unoptimized execution are compared on exceptions, finalizers, identity, tracing, and mutation."
+      - method: divergence_register
+        description: "Every divergence has an ID, rationale, test, and waiver entry."
+    status: specified
+
+  - id: REQ-005
+    title: "Deliver native performance competitive with C++ on measurable workloads"
+    source: "Master brief: native performance"
+    priority: must
+    spec:
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["5", "6", "7", "8"]
+      - file: docs/spec/09-performance-and-benchmarks.md
+        sections: ["3", "5", "7"]
+    delivery_phases: [3, 4, 6, 10]
+    verification:
+      - method: benchmark
+        description: "Typed kernels are measured against C++ -O3 with medians, confidence intervals, raw samples, and environment manifests."
+      - method: claims_review
+        description: "No universal superiority claim; losses are published."
+    status: specified
+
+  - id: REQ-006
+    title: "Optimize automatically without requiring user annotations"
+    source: "Master brief: automatic optimization"
+    priority: must
+    spec:
+      - file: docs/spec/03-type-system.md
+        sections: ["3", "4", "5"]
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["6", "7"]
+    delivery_phases: [4]
+    verification:
+      - method: optimization_suite
+        description: "Inference, guards, deopt, inlining, unboxing, and escape analysis are exercised on generated programs."
+      - method: benchmark
+        description: "Three typed kernels improve over Tier 0/Tier 1 with published ratios."
+    status: specified
+
+  - id: REQ-007
+    title: "Provide two execution profiles with identical semantics"
+    source: "Master brief: Native and Dynamic profiles"
+    priority: must
+    spec:
+      - file: docs/spec/00-overview.md
+        sections: ["6"]
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["6"]
+    delivery_phases: [4, 6]
+    verification:
+      - method: differential_suite
+        description: "The same program under native and dynamic profiles produces identical observable behavior."
+    status: specified
+
+  - id: REQ-008
+    title: "Use a tiered compiler with interpreter, JIT, AOT, and native code generation"
+    source: "Master brief: compiler architecture"
+    priority: must
+    spec:
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["1", "5", "6", "8"]
+      - file: docs/adr/0003-tiered-execution.md
+        sections: ["Decision"]
+    delivery_phases: [2, 3, 4]
+    verification:
+      - method: integration_test
+        description: "Tier 0, Tier 1, Tier 2, and AOT execution paths agree on the conformance suite."
+      - method: stack_map_test
+        description: "Safepoints are verified under forced collection and deoptimization."
+    status: specified
+
+  - id: REQ-009
+    title: "Provide the @display built-in"
+    source: "Master brief: built-in display"
+    priority: must
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "2"]
+    delivery_phases: [7]
+    verification:
+      - method: integration_test
+        description: "Terminal and window modes, tables, progress, themes, and failure fallback pass the Phase 7 acceptance tests."
+    status: specified
+
+  - id: REQ-010
+    title: "Provide the @web built-in"
+    source: "Master brief: built-in web"
+    priority: must
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "3"]
+    delivery_phases: [7]
+    verification:
+      - method: integration_test
+        description: "Routing, binding, JSON responses, validation, middleware, auth, WebSockets, OpenAPI, and dev/prod modes pass."
+      - method: load_test
+        description: "Throughput and p99 are measured at declared worker counts; production defaults are secure."
+    status: specified
+
+  - id: REQ-011
+    title: "Provide the @database built-in"
+    source: "Master brief: built-in database"
+    priority: must
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "4"]
+    delivery_phases: [7]
+    verification:
+      - method: integration_test
+        description: "SQLite CRUD, parameter binding, transactions, savepoints, migrations, and checksum verification pass."
+      - method: security_test
+        description: "Injection, path traversal, and destructive migration paths are tested."
+    status: specified
+
+  - id: REQ-012
+    title: "Provide the @ui built-in"
+    source: "Master brief: built-in UI"
+    priority: should
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "8"]
+    delivery_phases: [7, 9]
+    verification:
+      - method: integration_test
+        description: "MVP widgets, signal state, single UI thread, and desktop-only failure behavior pass on supported platforms."
+      - method: accessibility_audit
+        description: "No blocking findings for MVP widgets at the Phase 9 gate."
+    status: specified
+
+  - id: REQ-013
+    title: "Provide the @gpu built-in"
+    source: "Master brief: built-in GPU"
+    priority: should
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "9"]
+    delivery_phases: [9]
+    verification:
+      - method: integration_test
+        description: "Elementwise and matmul kernels match the CPU reference within declared tolerances; unsupported constructs fail at compile time."
+    status: specified
+
+  - id: REQ-014
+    title: "Provide the @parallel built-in with checked safety"
+    source: "Master brief: built-in parallel"
+    priority: must
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "6"]
+    delivery_phases: [7, 9]
+    verification:
+      - method: compile_time_test
+        description: "Race-free certification rejects unsafe functions and accepts proven pure functions."
+      - method: integration_test
+        description: "Parallel map/reduce is deterministic, ordered, and reports worker exceptions in an ExceptionGroup."
+    status: specified
+
+  - id: REQ-015
+    title: "Provide the @async built-in"
+    source: "Master brief: built-in async"
+    priority: must
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "5", "7"]
+    delivery_phases: [7]
+    verification:
+      - method: integration_test
+        description: "Lazy offload, context propagation, pool limits, and cancellation semantics pass; forbidden targets are rejected."
+    status: specified
+
+  - id: REQ-016
+    title: "Provide the @test built-in"
+    source: "Master brief: built-in test"
+    priority: must
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "10"]
+    delivery_phases: [7]
+    verification:
+      - method: integration_test
+        description: "Discovery, parametrization, skip, expected exceptions, timeouts, isolation, and assertion rewriting pass, including under -O."
+    status: specified
+
+  - id: REQ-017
+    title: "Provide the @speed optimization hint"
+    source: "Master brief: built-in speed"
+    priority: should
+    spec:
+      - file: docs/spec/06-builtins.md
+        sections: ["1", "11"]
+    delivery_phases: [4, 7]
+    verification:
+      - method: integration_test
+        description: "Remarks explain applied and rejected optimizations; --require-speed fails on unmet requests without changing semantics."
+    status: specified
+
+  - id: REQ-018
+    title: "Deliver the locate, AI.create, train workflow"
+    source: "Master brief: AI UX target"
+    priority: must
+    spec:
+      - file: docs/spec/07-ai-engine.md
+        sections: ["1", "2", "3", "4", "5"]
+      - file: docs/spec/01-lexical-and-grammar.md
+        sections: ["5"]
+    delivery_phases: [8]
+    verification:
+      - method: end_to_end_test
+        description: "A dataset is located, a model is created, and training completes with a report from the documented three-line workflow."
+    status: specified
+
+  - id: REQ-019
+    title: "Automate dataset validation, task inference, architecture, tokenizer, and hardware planning"
+    source: "Master brief: AI engine responsibilities"
+    priority: must
+    spec:
+      - file: docs/spec/07-ai-engine.md
+        sections: ["2", "3", "4", "5", "6"]
+    delivery_phases: [8]
+    verification:
+      - method: unit_test
+        description: "Each planner decision has tests for valid input, ambiguity, insufficient data, and unsupported hardware."
+      - method: report_review
+        description: "The report states the inferred task, chosen architecture, budget, and why alternatives were rejected."
+    status: specified
+
+  - id: REQ-020
+    title: "Support progress, checkpoints, resume, evaluation, and reporting"
+    source: "Master brief: training lifecycle"
+    priority: must
+    spec:
+      - file: docs/spec/07-ai-engine.md
+        sections: ["5", "6", "7", "8"]
+    delivery_phases: [8]
+    verification:
+      - method: end_to_end_test
+        description: "Interrupted training resumes from a checkpoint and produces the same final artifact as an uninterrupted run within declared tolerance."
+      - method: failure_test
+        description: "OOM retry, corrupt checkpoint, and cancellation paths are exercised."
+    status: specified
+
+  - id: REQ-021
+    title: "Use mature ML ecosystem components where justified"
+    source: "Master brief: do not reinvent mature ML without reason"
+    priority: must
+    spec:
+      - file: docs/spec/07-ai-engine.md
+        sections: ["8"]
+      - file: docs/adr/0006-ai-engine-python-sidecar.md
+        sections: ["Decision"]
+    delivery_phases: [8]
+    verification:
+      - method: architecture_review
+        description: "PyTorch/CUDA/ONNX/Hugging Face use is justified by capability or measurement; the sidecar remains isolated."
+    status: specified
+
+  - id: REQ-022
+    title: "Never promise model quality that the data does not support"
+    source: "Master brief: AI honesty"
+    priority: must
+    spec:
+      - file: docs/spec/07-ai-engine.md
+        sections: ["1", "4", "7", "10"]
+    delivery_phases: [8, 10]
+    verification:
+      - method: report_review
+        description: "Every run reports a baseline, confidence intervals, limitations, and dataset provenance."
+    status: specified
+
+  - id: REQ-023
+    title: "Provide nyxo run, build, dev, and train commands"
+    source: "Master brief: CLI vision"
+    priority: must
+    spec:
+      - file: docs/spec/08-cli-and-tooling.md
+        sections: ["2", "3", "4", "5"]
+    delivery_phases: [2, 3, 8, 9]
+    verification:
+      - method: integration_test
+        description: "Each command works from a clean project on Windows, Linux, and macOS with documented exit codes."
+    status: specified
+
+  - id: REQ-024
+    title: "Provide a package manager with reproducible resolution"
+    source: "Master brief: package manager"
+    priority: must
+    spec:
+      - file: docs/spec/08-cli-and-tooling.md
+        sections: ["7", "8"]
+    delivery_phases: [9]
+    verification:
+      - method: integration_test
+        description: "Manifest/lock resolution installs pure-Python wheels reproducibly and works offline from cache."
+      - method: security_test
+        description: "No arbitrary install-time code is executed."
+    status: specified
+
+  - id: REQ-025
+    title: "Provide debugger, formatter, documentation, and IDE integration"
+    source: "Master brief: developer tooling"
+    priority: should
+    spec:
+      - file: docs/spec/08-cli-and-tooling.md
+        sections: ["9", "10", "11", "12"]
+    delivery_phases: [9]
+    verification:
+      - method: integration_test
+        description: "LSP diagnostics/completion/hover/definition work in two clients; DAP stepping and breakpoints work; formatter preserves AST."
+    status: specified
+
+  - id: REQ-026
+    title: "Support Windows, Linux, and macOS"
+    source: "Master brief: platform support"
+    priority: must
+    spec:
+      - file: docs/spec/08-cli-and-tooling.md
+        sections: ["4", "6", "13"]
+      - file: docs/spec/10-roadmap.md
+        sections: ["6", "12", "13"]
+    delivery_phases: [1, 3, 9, 10]
+    verification:
+      - method: platform_ci
+        description: "Build, test, install, and uninstall pass on all three operating systems."
+    status: specified
+
+  - id: REQ-027
+    title: "Keep the language beginner-friendly with excellent diagnostics"
+    source: "Master brief: developer experience"
+    priority: should
+    spec:
+      - file: docs/spec/01-lexical-and-grammar.md
+        sections: ["7", "8"]
+      - file: docs/spec/08-cli-and-tooling.md
+        sections: ["12"]
+    delivery_phases: [1, 5, 9]
+    verification:
+      - method: usability_review
+        description: "Error messages identify the mistake, location, and likely fix; a beginner study is documented."
+    status: specified
+
+  - id: REQ-028
+    title: "Benchmark reproducibly against CPython, PyPy, C++, and Rust"
+    source: "Master brief: benchmark requirements"
+    priority: must
+    spec:
+      - file: docs/spec/09-performance-and-benchmarks.md
+        sections: ["2", "3", "4", "5", "6"]
+    delivery_phases: [3, 4, 6, 10]
+    verification:
+      - method: benchmark
+        description: "Pinned comparators, manifests, raw samples, medians, MAD, and bootstrap confidence intervals are published."
+    status: specified
+
+  - id: REQ-029
+    title: "Measure time, memory, CPU, compile overhead, and ratios"
+    source: "Master brief: benchmark metrics"
+    priority: must
+    spec:
+      - file: docs/spec/09-performance-and-benchmarks.md
+        sections: ["3", "4", "5"]
+    delivery_phases: [2, 3, 4, 10]
+    verification:
+      - method: benchmark
+        description: "The harness records wall time, peak RSS, CPU time, compile latency, and ratios per workload."
+    status: specified
+
+  - id: REQ-030
+    title: "Never manipulate benchmarks or claim universal C++ superiority"
+    source: "Master brief: benchmark integrity"
+    priority: must
+    spec:
+      - file: docs/spec/09-performance-and-benchmarks.md
+        sections: ["6", "8"]
+    delivery_phases: [3, 4, 10]
+    verification:
+      - method: audit
+        description: "Benchmark changes require review; workloads, flags, and raw results are versioned; losses are reported."
+    status: specified
+
+  - id: REQ-031
+    title: "Build incrementally behind phase acceptance gates"
+    source: "Master brief: development rules"
+    priority: must
+    spec:
+      - file: docs/spec/10-roadmap.md
+        sections: ["1", "2"]
+    delivery_phases: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    verification:
+      - method: phase_report
+        description: "No phase starts before the previous gate passes or a written waiver is approved."
+    status: specified
+
+  - id: REQ-032
+    title: "Maintain automated tests and a modular compiler"
+    source: "Master brief: engineering standards"
+    priority: must
+    spec:
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["2", "9", "10"]
+      - file: docs/spec/02-python-compatibility.md
+        sections: ["6"]
+    delivery_phases: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    verification:
+      - method: ci
+        description: "Unit, integration, differential, fuzz, and benchmark-smoke suites run in CI with coverage reports."
+    status: specified
+
+  - id: REQ-033
+    title: "Report each phase with objective, implementation, files, tests, results, limitations, and next phase"
+    source: "Master brief: phase report template"
+    priority: must
+    spec:
+      - file: docs/spec/10-roadmap.md
+        sections: ["1"]
+      - file: docs/phases/phase-0-report.md
+        sections: ["all"]
+    delivery_phases: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    verification:
+      - method: review
+        description: "Each report follows the template and links reproducible evidence."
+    status: specified
+
+  - id: REQ-034
+    title: "Enforce capabilities and secure defaults for integrated services"
+    source: "Master brief: security"
+    priority: must
+    spec:
+      - file: docs/spec/04-runtime-and-memory.md
+        sections: ["12"]
+      - file: docs/spec/06-builtins.md
+        sections: ["1"]
+      - file: docs/spec/07-ai-engine.md
+        sections: ["8"]
+    delivery_phases: [7, 8, 10]
+    verification:
+      - method: security_review
+        description: "Path traversal, injection, request limits, origin checks, artifact trust, and dataset parsing are audited."
+    status: specified
+
+  - id: REQ-035
+    title: "Produce reproducible builds"
+    source: "Master brief: reproducible builds"
+    priority: must
+    spec:
+      - file: docs/spec/05-compiler-pipeline.md
+        sections: ["10"]
+      - file: docs/spec/10-roadmap.md
+        sections: ["6", "13"]
+    delivery_phases: [3, 10]
+    verification:
+      - method: reproducible_build
+        description: "A double-build comparison is byte-identical or the irreproducible input is documented."
+    status: specified
+
+  - id: REQ-036
+    title: "Document architecture decisions and compatibility claims"
+    source: "Master brief: documentation"
+    priority: must
+    spec:
+      - file: README.md
+        sections: ["Specification map", "Key decisions"]
+      - file: docs/spec/10-roadmap.md
+        sections: ["14"]
+    delivery_phases: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    verification:
+      - method: docs_review
+        description: "ADRs exist for every architectural decision; docs are updated with implementation and phase evidence."
+    status: specified
+
+  - id: REQ-037
+    title: "State non-goals and known limitations honestly"
+    source: "Master brief: no false claims"
+    priority: must
+    spec:
+      - file: docs/spec/00-overview.md
+        sections: ["3"]
+      - file: docs/spec/02-python-compatibility.md
+        sections: ["4"]
+      - file: docs/spec/10-roadmap.md
+        sections: ["17"]
+    delivery_phases: [0, 10]
+    verification:
+      - method: docs_review
+        description: "Release notes and compatibility reports list unsupported features and open risks."
+    status: specified
+
+phase0_artifacts:
+  - id: P0-001
+    artifact: README.md
+    purpose: "Project entry point and Phase 0 status"
+    status: drafted
+  - id: P0-002
+    artifact: docs/spec/00-overview.md
+    purpose: "Goals, non-goals, compatibility contract, profiles"
+    status: drafted
+  - id: P0-003
+    artifact: docs/spec/01-lexical-and-grammar.md
+    purpose: "Lexical rules, full grammar coverage, extensions, diagnostics"
+    status: drafted
+  - id: P0-004
+    artifact: docs/spec/grammar-extensions.ebnf
+    purpose: "Formal grammar delta"
+    status: drafted
+  - id: P0-005
+    artifact: docs/spec/02-python-compatibility.md
+    purpose: "Compatibility levels, oracle, divergences, stdlib matrix"
+    status: drafted
+  - id: P0-006
+    artifact: docs/spec/03-type-system.md
+    purpose: "Gradual types, inference, guards, effects, deopt"
+    status: drafted
+  - id: P0-007
+    artifact: docs/spec/04-runtime-and-memory.md
+    purpose: "Value model, RC/cycle GC, objects, exceptions, async, threads"
+    status: drafted
+  - id: P0-008
+    artifact: docs/spec/05-compiler-pipeline.md
+    purpose: "IRs, tiers, optimizer, AOT, diagnostics, reproducibility"
+    status: drafted
+  - id: P0-009
+    artifact: docs/spec/06-builtins.md
+    purpose: "Integrated feature semantics and phase acceptance"
+    status: drafted
+  - id: P0-010
+    artifact: docs/spec/07-ai-engine.md
+    purpose: "Dataset-to-report AI workflow and sidecar architecture"
+    status: drafted
+  - id: P0-011
+    artifact: docs/spec/08-cli-and-tooling.md
+    purpose: "CLI, packages, exit codes, LSP/DAP, distribution"
+    status: drafted
+  - id: P0-012
+    artifact: docs/spec/09-performance-and-benchmarks.md
+    purpose: "Benchmark methodology, metrics, claims policy"
+    status: drafted
+  - id: P0-013
+    artifact: docs/spec/10-roadmap.md
+    purpose: "Phases, gates, risks, release criteria"
+    status: drafted
+  - id: P0-014
+    artifact: docs/adr/
+    purpose: "Eight architecture decision records"
+    status: drafted
+  - id: P0-015
+    artifact: docs/spec/requirements-traceability.yaml
+    purpose: "Requirement-to-evidence map"
+    status: drafted
+  - id: P0-016
+    artifact: docs/phases/phase-0-report.md
+    purpose: "Phase 0 validation and gate report"
+    status: drafted
+
+phase_gates:
+  - phase: 0
+    theme: "Specification"
+    gate: "Docs validate; links, YAML, EBNF, version references, and tables are consistent; scope is reviewable."
+    status: in_progress
+  - phase: 1
+    theme: "Compiler front end"
+    gate: "Python 3.13 parse parity on corpus; extension tests; 24 CPU-hours fuzzing without crashes."
+    status: not_started
+  - phase: 2
+    theme: "Tier 0 interpreter"
+    gate: "Phase 2 differential subset passes; basic GC/RC and CLI work; baselines recorded."
+    status: not_started
+  - phase: 3
+    theme: "AOT"
+    gate: "Self-contained executables on three OSes match interpreter output; debug info and reproducibility pass."
+    status: not_started
+  - phase: 4
+    theme: "Types and JIT"
+    gate: "Zero optimized/unoptimized divergences; measured kernel speedups; guards/deopt/OSR/PGO pass."
+    status: not_started
+  - phase: 5
+    theme: "Full runtime"
+    gate: "L1 core conformance with approved waivers; GC/async/threads/tracing pass; no P0/P1 bugs."
+    status: not_started
+  - phase: 6
+    theme: "Python compatibility"
+    gate: "C0/C1 conformance; stdlib matrix; 15 pure-Python packages; optimized equivalence."
+    status: not_started
+  - phase: 7
+    theme: "Built-ins"
+    gate: "Display/web/database/async/parallel/UI/test acceptance; security and load tests."
+    status: not_started
+  - phase: 8
+    theme: "AI engine"
+    gate: "Tabular and small-LM end-to-end; resume/OOM/offline/no-pickle; honest reports."
+    status: not_started
+  - phase: 9
+    theme: "Ecosystem"
+    gate: "Packages, LSP/DAP, GPU, Postgres, installers, accessibility; clean installs on three OSes."
+    status: not_started
+  - phase: 10
+    theme: "Release"
+    gate: "v1.0 definition of done; audits; benchmarks; compatibility report; signed installers."
+    status: not_started
+
+non_goals:
+  - "CPython bytecode or C-ABI compatibility in v1.0"
+  - "Every stdlib module at full parity"
+  - "Every PyPI package on day one"
+  - "Free-threaded Python semantics"
+  - "Universal C++ superiority"
+  - "Cloud or distributed training"
+  - "Mobile or web UI toolkit"
+  - "Image generation, speech, or autonomous agents"
+
+open_decisions:
+  - decision: "Project license"
+    proposal: "Apache-2.0"
+    blocks: [1, 10]
+    status: open
+  - decision: "Registry governance"
+    proposal: "Self-hosted protocol first; public registry operated separately"
+    blocks: [9]
+    status: open
+  - decision: "Python upgrade cadence"
+    proposal: "Annual review; 3.13 anchor for v1.0"
+    blocks: [6]
+    status: open
+  - decision: "C-extension bridge"
+    proposal: "Separate compatibility lane after v1.0"
+    blocks: [10]
+    status: open
+  - decision: "Telemetry"
+    proposal: "Off by default; opt-in crash reports; never source or data"
+    blocks: [10]
+    status: open
+  - decision: "@ui platform scope"
+    proposal: "Desktop only for v1.0"
+    blocks: [7]
+    status: open
+  - decision: "Default pretrained models"
+    proposal: "None without consent; cached only"
+    blocks: [8]
+    status: open

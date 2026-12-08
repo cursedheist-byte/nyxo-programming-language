@@ -1,0 +1,114 @@
+(* ================================================================
+   NYXO 0.1 - extension grammar (Phase 0 draft)
+   ================================================================
+
+   This file specifies ONLY the productions NYXO adds or replaces.
+   All other productions follow CPython 3.13 Grammar/python.gram
+   (PSF-2.0; see ADR-0008). Terminals are written in single quotes.
+
+   Integration points:
+     * `stmt` accepts `train_stmt` in the nyxo dialect only.
+     * `stmt` accepts `async_directive_def` in the nyxo dialect only.
+     * `decorated` is extended to accept statements other than
+       funcdef/classdef/async_funcdef in the nyxo dialect only.
+     * `capability_expr` is accepted wherever a named_expression is
+       accepted, in the nyxo dialect only.
+
+   A decorated statement following `decorators` MUST consist of exactly
+   one statement. Semicolon-separated small statements are rejected.
+   ================================================================ *)
+
+(* ---- External CPython 3.13 productions used below ----------------- *)
+(* funcdef classdef async_funcdef decorators decorator NEWLINE INDENT
+   DEDENT NAME NUMBER STRING FSTRING_START FSTRING_MIDDLE FSTRING_END
+   if_stmt while_stmt for_stmt try_stmt with_stmt match_stmt
+   assignment expression_stmt expression named_expression call
+   primary atom trailer comment NL ENDMARKER *)
+
+(* ---- Train statement --------------------------------------------- *)
+(*
+   train_stmt:
+       'train' NAME [ 'with' named_expression ] NEWLINE
+
+   Constraints:
+     * recognized only at statement start in the nyxo dialect;
+     * `train` and the model NAME must be on the same logical line;
+     * the optional `with` expression must evaluate to a mapping;
+     * not permitted inside `async def` (semantic rule, NYX6201).
+   The literal words are soft keywords: `train` used as an ordinary
+   name, and any valid Python expression containing it, is unchanged.
+ *)
+train_stmt ::= 'train' NAME [ 'with' named_expression ] NEWLINE
+
+(* ---- Capability call expression ---------------------------------- *)
+(*
+   capability_expr:
+       'call' call
+
+   Recognition rule (preserves valid Python):
+     * applies only in the nyxo dialect;
+     * `call` must be followed on the same logical line by a call
+       whose callee begins with NAME (including dotted attributes);
+     * `call(x)` and `call` followed by NEWLINE remain ordinary
+       Python calls/names;
+     * `foo(call locate(p))` is permitted because capability_expr is
+       a named_expression alternative.
+ *)
+capability_expr ::= 'call' call
+
+(* ---- Async offload directive (keyword decorator) ------------------ *)
+(*
+   `async` is a Python keyword, so `@async` cannot be parsed as a
+   normal decorator name. It is accepted only in the nyxo dialect,
+   only as the sole decorator on a synchronous `funcdef`:
+
+       @async
+       def f(): ...
+
+   Combining `@async` with any other decorator is NYX6402.
+   In the python dialect this remains a SyntaxError.
+ *)
+async_directive_def ::= '@' 'async' NEWLINE funcdef
+
+(* ---- Statement decorators ---------------------------------------- *)
+(*
+   Only the built-in directives listed in document 06 may appear on
+   extended statements. Unknown statement decorators are compile
+   errors (NYX1004). On funcdef/classdef/async_funcdef, decorators
+   retain normal Python semantics unless the object is a NYXO built-in
+   directive whose documented semantics replace it.
+
+   Placement is validated semantically; examples:
+     @database  target = value      (exactly one simple assignment)
+     @display   expression_stmt     (execution wrapper)
+     @display   for_stmt            (execution wrapper)
+     @web       def handler(): ...  (route registration)
+ *)
+decorated ::= decorators ( funcdef
+                          | classdef
+                          | async_funcdef
+                          | extended_decorated_stmt )
+
+extended_decorated_stmt ::= assignment
+                          | expression_stmt
+                          | if_stmt
+                          | while_stmt
+                          | for_stmt
+                          | try_stmt
+                          | with_stmt
+                          | match_stmt
+
+(* ---- Display / directive block alternative (runtime, not grammar) - *)
+(*
+   For multiple statements, NYXO does not add block-decorator syntax.
+   Use the runtime context manager, which is valid Python as well:
+
+       with display.capture():
+           print('first')
+           print('second')
+
+   This keeps the extension grammar small and gives `.py` code an
+   explicit equivalent where one exists.
+ *)
+
+(* ---- End ---------------------------------------------------------- *)

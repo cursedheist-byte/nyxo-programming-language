@@ -1,0 +1,195 @@
+(* ================================================================
+   NYXO 0.1 - corrected extension grammar (PROPOSAL, not adopted)
+   ================================================================
+
+   Status: proposed replacement for docs/spec/grammar-extensions.ebnf.
+   Resolves: GR-01, GR-02, GR-03 and the grammar half of X-03.
+   The original file is NOT modified; this file is a proposal for the
+   project owner to approve, after which it replaces the original.
+
+   This file specifies ONLY the productions NYXO adds or replaces.
+   Everything else follows CPython 3.13 Grammar/python.gram
+   (PSF-2.0; see ADR-0008). Terminals are in single quotes.
+   Nonterminals in CPython's grammar are listed as external.
+   ================================================================ *)
+
+(* ----------------------------------------------------------------
+   What changed from the Phase 0 draft, and why
+   ----------------------------------------------------------------
+   F1. `assignment` was used as the extended-statement target. In
+       CPython that production includes annotated assignment,
+       augmented assignment, chained targets and `yield` targets,
+       with no rule for any of them, and it made the documented
+       NYX1003 unreachable. Replaced by three explicit forms:
+       `plain_assignment` (accepted), `annotated_assignment` and
+       `augmented_assignment` (parsed, then rejected in HIR with
+       NYX1003 for value directives and NYX1006 for execution ones,
+       per the placement matrix in decorator-semantics.md).
+
+   F2. `expression_stmt` was used as the extended-statement target.
+       In CPython that production also covers `return`, `import`,
+       `raise`, `assert`, `pass`, `del` and `yield`, which cannot be
+       meaningfully decorated. Replaced by `expression_only_stmt`.
+
+   F3. `capability_expr` was integrated at `named_expression`, which
+       made `dataset = call locate(...)` unparsable even though doc 01
+       uses that exact example. Integrated at `atom` instead, so it is
+       usable in every expression position, RHS included.
+
+   F4. `decorated ::= decorators ... extended_decorated_stmt` allowed
+       a decorator list before a non-definition statement, so the
+       number of decorators was unconstrained and the `@async`
+       production overlapped `decorators`. Split into `decorated`
+       (definitions only) and `extended_decorated_stmt` (exactly one
+       `statement_decorator`).
+
+   F5. `train` recognition was prose. The grammar now requires NAME
+       after `train`, which is exactly the token sequence that is
+       invalid Python, so recognition is decidable with one token of
+       lookahead and cannot change a valid program.
+
+   F6. `call` recognition was prose ("callee begins with NAME"). The
+       grammar now fixes the callee shape: NAME, zero or more
+       dotted names, exactly one argument list. `call(x)` remains an
+       ordinary call because `(` does not start a callee name.
+   ---------------------------------------------------------------- *)
+
+(* ---- External CPython 3.13 productions used below -----------------
+   funcdef classdef async_funcdef decorators decorator NEWLINE INDENT
+   DEDENT NAME NUMBER STRING FSTRING_START FSTRING_MIDDLE FSTRING_END
+   if_stmt while_stmt for_stmt try_stmt with_stmt match_stmt
+   expression named_expression call arguments star_expressions
+   annotated_rhs augassign yield_expr single_target primary atom
+   trailer comment NL ENDMARKER
+   ------------------------------------------------------------------ *)
+
+(* ---- Integration points (replacements, nyxo dialect only) ---------
+   The parser applies these three edits in the `nyxo` dialect and none
+   in the `python` dialect:
+
+     compound_stmt ::= <all CPython alternatives unchanged>
+                     | 'async_directive_def'
+                     | extended_decorated_stmt
+
+     atom ::= <all CPython alternatives unchanged>
+            | capability_expr
+
+     stmt ::= train_stmt                 (* tried first, nyxo only *)
+            | <all CPython alternatives unchanged>
+
+   `train_stmt` consumes its own NEWLINE, so it cannot appear inside
+   `simple_stmts`: `train model;` is NYX1002, not a two-statement line.
+   It is tried before `simple_stmts` so a NAME `train` is decided once.
+
+   `decorated` is NOT modified: it keeps CPython's shape
+       decorated ::= decorators ( classdef | funcdef | async_funcdef )
+   so a decorator list can only precede a definition, exactly as in
+   Python. This is the fix for F4. `extended_decorated_stmt` is tried
+   only after `decorated` fails, so a decorator list before a
+   definition always takes the Python path and keeps any length.
+   ------------------------------------------------------------------ *)
+
+(* ---- Train statement --------------------------------------------- *)
+(*
+   Recognized at statement start when the current token is NAME with
+   text `train` AND the next token is NAME on the same logical line.
+   `train` followed by anything else (NEWLINE, '=', '.', '(', '[',
+   an operator, a keyword) is an ordinary name, unchanged from Python.
+
+   `train model` is a SyntaxError in CPython (two adjacent names), so
+   no valid Python program changes meaning. `with` is optional and its
+   expression is validated as a mapping at run time, not at parse time.
+*)
+train_stmt ::= 'train' NAME [ 'with' named_expression ] NEWLINE
+
+(* ---- Capability call expression ---------------------------------- *)
+(*
+   Recognized at atom position when the current token is NAME with
+   text `call` AND the next token is NAME on the same logical line.
+
+   `call(x)`        -> `(` follows, so ordinary Python call of `call`
+   `call`           -> NEWLINE follows, so ordinary name
+   `call.attr`      -> '.' follows, so ordinary attribute access
+   `call [i]`       -> '[' follows, so ordinary subscript
+   `call (f)(x)`    -> '(' follows, so ordinary Python, unchanged
+   `call f(x)`      -> NAME follows, so capability call (invalid Python)
+   `call a.b.c(x)`  -> dotted callee, capability call
+
+   Exactly one argument list is accepted. Complex callees must be
+   bound to a name first: `fn = make(); call fn(x)`. This keeps the
+   production LL(2)-decidable and keeps the audit record one call.
+*)
+capability_expr ::= 'call' capability_callee
+
+capability_callee ::= NAME ( '.' NAME )* '(' [ arguments ] ')'
+
+(* ---- Async offload directive (keyword decorator) ------------------ *)
+(*
+   `async` is a keyword, so `@async` is not a `decorator` (which
+   requires `named_expression`). It is a separate compound statement
+   and never overlaps `decorators`. Sole decorator; NYX6402 otherwise.
+   `python` dialect: unchanged SyntaxError.
+*)
+async_directive_def ::= '@' 'async' NEWLINE funcdef
+
+(* ---- Statement decorators ---------------------------------------- *)
+(*
+   Exactly one decorator, and only in the nyxo dialect. The class of
+   the directive (execution or value) is decided after name
+   resolution, in HIR, per docs/resolution/decorator-semantics.md:
+
+     execution -> with <decorator-expression>: <extended_stmt>
+     value     -> <single_target> = <decorator-expression>( <rhs> )
+
+   Placement is validated in HIR, not by the grammar, so diagnostics
+   can name the directive and the target:
+
+     @database  db = connect(...)   (plain_assignment only)
+     @display   print(...)          (expression_only_stmt, compounds)
+     @display   for ...             (compound statements)
+     @web       def handler(): ...  (ordinary `decorated`, not here)
+
+   A second decorator before a non-definition statement is NYX1005.
+*)
+extended_decorated_stmt ::= statement_decorator extended_stmt
+
+statement_decorator ::= '@' named_expression NEWLINE
+
+extended_stmt ::= plain_assignment
+                | annotated_assignment
+                | augmented_assignment
+                | expression_only_stmt
+                | if_stmt
+                | while_stmt
+                | for_stmt
+                | try_stmt
+                | with_stmt
+                | match_stmt
+
+(* F1: one target, plain `=`. Multi-target and tuple targets are
+   excluded here; the parser emits NYX1008 for them before placement
+   is decided. *)
+plain_assignment ::= single_target '=' ( yield_expr | star_expressions ) NEWLINE
+
+(* F1: parsed so the documented NYX1003 is reachable; never lowered. *)
+annotated_assignment ::= single_target ':' expression
+                         [ '=' annotated_rhs ] NEWLINE
+
+(* F1: parsed, rejected as NYX1003 or NYX1006; never lowered. *)
+augmented_assignment ::= single_target augassign
+                         ( yield_expr | star_expressions ) NEWLINE
+
+(* F2: an expression statement, and nothing else. *)
+expression_only_stmt ::= star_expressions NEWLINE
+
+(* ---- End ---------------------------------------------------------- *)
+
+(*
+   Deliberately NOT added:
+     * decorators on async_for_stmt / async_with_stmt (NYX1007; use `with`)
+     * user-defined statement decorators (NYX1004)
+     * block decorators spanning several statements (`with` covers it)
+     * `call` with a non-name callee, method chains after the call,
+       or multiple argument lists (F6)
+     * `train` with an inline expression instead of a NAME
+*)
