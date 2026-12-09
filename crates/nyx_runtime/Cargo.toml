@@ -1,0 +1,9 @@
+[package]
+name = "nyx_runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+nyx_frontend = { path = "../nyx_frontend" }

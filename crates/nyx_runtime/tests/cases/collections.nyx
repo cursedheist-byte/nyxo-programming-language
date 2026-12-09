@@ -1,0 +1,13 @@
+xs = [3, 1, 2]
+xs.append(4)
+xs.sort()
+print(xs, xs.pop(), xs)
+d = {"a": 1, "b": 2}
+d["c"] = 3
+print(d, d.get("z", 0), "a" in d)
+print(sorted(d.keys()), list(d.items()))
+s = {1, 2, 2, 3}
+print(len(s), 2 in s)
+t = (1, "two", 3.0)
+print(t[1], len(t))
+print([i * 2 for i in xs])

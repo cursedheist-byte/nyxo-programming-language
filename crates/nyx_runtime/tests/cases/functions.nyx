@@ -1,0 +1,17 @@
+def greet(name, greeting="Hello", *extra, **opts):
+    line = f"{greeting}, {name}!"
+    return line, len(extra), sorted(opts.keys())
+
+print(greet("Ada"))
+print(greet("Ada", "Hi"))
+print(greet("Ada", "Hi", 1, 2, z=3, a=4))
+
+def fact(n):
+    return 1 if n <= 1 else n * fact(n - 1)
+
+print(fact(6))
+
+def apply(f, x):
+    return f(x)
+
+print(apply(lambda v: v + 1, 41))

@@ -1,0 +1,144 @@
+# Implementation log
+
+This log records what was actually built, what was executed, and what remains
+unverified. It deliberately separates four states that are easy to conflate:
+
+* **Designed** - written down in `docs/spec` or `docs/adr`, no code.
+* **Implemented** - code exists in this repository and compiles.
+* **Tested** - an automated test exercises the code and passes.
+* **Verified** - the behaviour matches the specification on evidence stronger than
+  one hand-run example (a corpus case, a differential check against CPython, or a
+  conformance test).
+
+Nothing in this repository is marked *verified* unless it has a passing test that
+asserts the specified behaviour.
+
+## Session 1 - bootstrap front end and Tier 0 interpreter
+
+Authorisation: build the language from its documentation to a working, tested
+state, without touching the frozen specification, ADRs or phase documents.
+
+### What was built
+
+| Crate | Path | Contents |
+| --- | --- | --- |
+| `nyx_frontend` | `crates/nyx_frontend` | `source` (source files, spans, dialects), `token`, `lexer`, `ast`, `parser`, `diagnostic` |
+| `nyx_runtime` | `crates/nyx_runtime` | `value` (values, scopes, errors), `builtins` (built-in functions, methods, modules), `interp` (tree-walking evaluator) |
+| `nyxo_cli` | `crates/nyxo_cli` | `nyxo run FILE`, `nyxo check FILE`, `nyxo --version` |
+
+Rough size at the end of the session: 7,641 lines across 13 Rust files, plus 36
+corpus fixtures (about 4 KB of `.nyx`, `.expected` and `.error` files).
+
+### Milestone
+
+```text
+> nyxo run examples\hello.nyx
+Hello, World!
+```
+
+Exit status 0. `nyxo run examples\smoke.nyx` exercises imports, recursion, classes
+with inheritance, a `try`/`except` block, comprehensions, sorting with a key,
+f-strings and format specifiers, and exits 0 with the expected output.
+
+### Component status
+
+| Component | Designed | Implemented | Tested | Notes |
+| --- | --- | --- | --- | --- |
+| Source model, spans, dialects | yes | yes | unit | `.py` selects `python`, `.nyx` selects `nyxo` |
+| Lexer (indentation, literals, f-strings) | yes | yes | corpus | newline/indent/dedent, string escapes, f-string parts |
+| Parser (statements, expressions) | yes | yes | corpus | see coverage below |
+| Diagnostics and rendering | yes | yes | manual + corpus | caret rendering, `NYXnnnn` codes |
+| Tree-walking interpreter | partial | yes | corpus | bootstrap tier, not the ADR-0011 VM |
+| Built-in functions | yes | partial | corpus | 30 functions; `input` reads stdin |
+| `math`, `sys`, `time`, `random` | yes | partial | one case | other modules raise `ImportError` |
+| Exceptions | yes | partial | corpus | class-name matching, message strings |
+| Classes and inheritance | yes | yes | corpus | single dispatch via MRO walk, no descriptors |
+| Modules and imports | yes | partial | not tested | module namespace is a tagged `Dict` |
+| `with` statement | yes | partial | not tested | calls `__enter__`/`__exit__`, no built-in context managers |
+| `assert` | yes | yes | not tested | raises `AssertionError` |
+| `train` statement | yes | stub | not tested | raises `NotImplementedError` |
+| Statement decorators | yes | yes | not tested | ordinary callables, no directive compilation |
+| Cranelift / LLVM back ends | yes | no | no | blocked on decisions D5 and D6 |
+| Python interop | yes | no | no | blocked on decisions D1-D4 |
+| AI engine, `@display`, `@web`, `@database`, `@ui`, `@gpu` | yes | no | no | directives are not compiled or dispatched |
+
+### Language coverage actually exercised
+
+Parsed and executed: assignments (plain, augmented, annotated), `if`/`elif`/`else`,
+`while`/`else`, `for`/`else`, `break`, `continue`, `pass`, `def` (positional-only,
+keyword-only, `*args`, `**kwargs`, defaults), `return`, `lambda`, `class` with
+base classes, `del`, `global`, `nonlocal`, `import`, `from ... import`, `raise`,
+`try`/`except ... as`/`else`/`finally`, `with`, `assert`, decorators, and the
+full expression grammar the lexer can produce: literals, names, tuples, lists,
+sets, dicts, slicing, calls with `*`/`**` unpacking, attributes, unary and binary
+operators, boolean operators, comparison chains, conditional expressions, the
+walrus operator, and list/set/dict/generator comprehensions with filters.
+
+Parsed but not executed: `await`/`async` (executed synchronously), starred
+assignment targets in `for`, `bytes` literals (raise `NotImplementedError`),
+`@` matrix multiplication (raises `NotImplementedError`), and `train` (raises
+`NotImplementedError`).
+
+Not parsed: `match`, `type` statements, `except*`, and PEP 695 type parameters.
+
+### Deviations from the frozen design
+
+These are deliberate, recorded here because the specification does not describe
+the bootstrap tier. Each one is a known gap, not an accepted final state.
+
+1. **Tree-walking interpreter, not the ADR-0011 bytecode VM.** The bootstrap
+   tier evaluates the AST directly. The bytecode VM, 16-byte `Value` and
+   generator frames remain the target design.
+2. **`Value` is a Rust enum, not a 16-byte tagged union.** Layout, NaN-boxing
+   and the ABI contract in ADR-0011 do not apply to this tier.
+3. **Integers are `i64` only.** Arbitrary-precision integers are not implemented;
+   overflow raises `OverflowError` (`NYX1207` covers literals that do not fit).
+4. **Dictionaries are a linear-scan vector of pairs.** Lookup is O(n) and
+   insertion order is preserved. The specified hash map is not built yet.
+5. **No cycle collector.** Memory is reference counted, so reference cycles leak.
+6. **`except ... as e` binds the message string,** not an exception instance.
+7. **Modules are dictionaries tagged `__nyx_module__`,** so `import math` yields a
+   value that attribute access understands. Only `math`, `sys`, `time` and
+   `random` exist.
+8. **f-strings are lexed as a single token** and re-parsed at evaluation time.
+   Nested quotes and conversion flags have gaps.
+9. **Identifiers use Unicode `is_alphabetic`/`is_alphanumeric`,** not the exact
+   XID_Start/XID_Continue tables.
+10. **Source offsets are byte offsets with LF-only line starts.** A CRLF file
+    still parses (the lexer normalises it) but column numbers can be off by one
+    inside strings that contain CR.
+
+### Test evidence
+
+`cargo test` runs:
+
+* 2 runtime unit tests (`parses_and_runs_a_function`, `missing_name_is_a_runtime_error`),
+* `tests/corpus.rs`, which walks `crates/nyx_runtime/tests/cases` and compares
+  stdout byte-for-byte against a `.expected` file (11 cases), and walks
+  `tests/cases/errors`, asserting the failure class and message (7 cases).
+
+The corpus covers: hello world, arithmetic and operator precedence, strings and
+formatting, collections, control flow, functions, classes and inheritance,
+exceptions, comprehensions, closures, and the `math` module. The error corpus
+covers `NameError`, `TypeError`, `ZeroDivisionError`, `IndexError`,
+`AttributeError`, `ImportError` and a syntax diagnostic.
+
+Two bugs were found and fixed by writing the corpus, which is the argument for
+having it: class-body assignments leaked into module globals because scope
+assignment walked up to the root instead of binding locally, and conditional
+expressions were constructed with their branches in the wrong order (every
+`a if c else b` evaluated to `c`).
+
+### Blocked
+
+The decisions listed in `docs/resolution/decision-register.md` are still open.
+D1-D4 and D12 block Phase 1 work (Python interop surface, packaging, ownership);
+D5 and D6 block the Cranelift and LLVM tiers. The licence is unresolved, so this
+repository must not be published or distributed.
+
+### Next executable task
+
+Extend the corpus to imports from two modules at once and to `with`, then
+implement `match` parsing behind the dialect check (it is a `SyntaxError` in
+CPython 3.13 only when malformed, so it belongs to both dialects). The
+immediate engineering goal is a stable, tested L1 subset before any JIT work.

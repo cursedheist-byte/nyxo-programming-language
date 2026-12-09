@@ -1,0 +1,1513 @@
+//! Built-in functions and methods for the bootstrap interpreter.
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::io::Write;
+use std::rc::Rc;
+
+use crate::interp::{as_float, as_int, cmp_values, range_len, Interp};
+use crate::value::*;
+
+pub fn builtin(name: &'static str) -> Value {
+    Value::Builtin(Rc::new(Builtin { name }))
+}
+
+pub fn has_method(value: &Value, name: &str) -> bool {
+    match value {
+        Value::Str(_) => matches!(
+            name,
+            "upper"
+                | "lower"
+                | "strip"
+                | "lstrip"
+                | "rstrip"
+                | "split"
+                | "rsplit"
+                | "join"
+                | "replace"
+                | "startswith"
+                | "endswith"
+                | "find"
+                | "rfind"
+                | "count"
+                | "index"
+                | "capitalize"
+                | "title"
+                | "isdigit"
+                | "isalpha"
+                | "isalnum"
+                | "isspace"
+                | "zfill"
+                | "format"
+        ),
+        Value::List(_) => matches!(
+            name,
+            "append"
+                | "extend"
+                | "insert"
+                | "pop"
+                | "remove"
+                | "clear"
+                | "index"
+                | "count"
+                | "sort"
+                | "reverse"
+                | "copy"
+        ),
+        Value::Dict(_) => matches!(
+            name,
+            "get"
+                | "keys"
+                | "values"
+                | "items"
+                | "update"
+                | "pop"
+                | "setdefault"
+                | "clear"
+                | "copy"
+        ),
+        Value::Set(_) => matches!(
+            name,
+            "add"
+                | "remove"
+                | "discard"
+                | "union"
+                | "intersection"
+                | "difference"
+                | "issubset"
+                | "issuperset"
+                | "update"
+                | "clear"
+                | "copy"
+        ),
+        Value::Tuple(_) => matches!(name, "count" | "index"),
+        _ => false,
+    }
+}
+
+fn kwarg(kw: &[(String, Value)], name: &str) -> Option<Value> {
+    kw.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+}
+
+fn bad_kw(name: &str, kwargs: &[(String, Value)]) -> NyxError {
+    NyxError::type_error(format!(
+        "{}() got an unexpected keyword argument '{}'",
+        name,
+        kwargs.first().map(|(n, _)| n.as_str()).unwrap_or("")
+    ))
+}
+
+pub fn call_builtin(
+    name: &str,
+    args: Vec<Value>,
+    kwargs: Vec<(String, Value)>,
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    if let Some(r) = special_builtin(name, &args, interp) {
+        return r;
+    }
+    match name {
+        "print" => {
+            if let Some(v) = kwarg(&kwargs, "file") {
+                let _ = v;
+            }
+            let sep = match kwarg(&kwargs, "sep") {
+                Some(Value::None) | None => " ".to_string(),
+                Some(v) => v.to_display(),
+            };
+            let end = match kwarg(&kwargs, "end") {
+                Some(Value::None) | None => "\n".to_string(),
+                Some(v) => v.to_display(),
+            };
+            let parts: Vec<String> = args.iter().map(|v| v.to_display()).collect();
+            let text = format!("{}{}", parts.join(&sep), end);
+            interp.stdout.extend_from_slice(text.as_bytes());
+            Ok(Value::None)
+        }
+        "len" => {
+            if args.len() != 1 {
+                return Err(arity_error(name, 1, args.len()));
+            }
+            let n = match &args[0] {
+                Value::Str(s) => s.chars().count() as i64,
+                Value::List(items) => items.borrow().len() as i64,
+                Value::Tuple(items) => items.len() as i64,
+                Value::Dict(d) => d.borrow().len() as i64,
+                Value::Set(s) => s.borrow().len() as i64,
+                Value::Range(a, b, step) => range_len(*a, *b, *step),
+                other => {
+                    return Err(NyxError::type_error(format!(
+                        "object of type '{}' has no len()",
+                        other.type_name()
+                    )))
+                }
+            };
+            Ok(Value::Int(n))
+        }
+        "str" => Ok(Value::str(&args.first().map(|v| v.to_display()).unwrap_or_default())),
+        "repr" => Ok(Value::str(&args.first().map(|v| v.repr()).unwrap_or_default())),
+        "int" => {
+            let base = match kwarg(&kwargs, "base") {
+                Some(v) => as_int(&v)?,
+                None => 10,
+            };
+            match args.first() {
+                None => Ok(Value::Int(0)),
+                Some(Value::Int(i)) => Ok(Value::Int(*i)),
+                Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+                Some(Value::Float(f)) => Ok(Value::Int(*f as i64)),
+                Some(Value::Str(s)) => {
+                    let t = s.trim();
+                    let parsed = if base == 10 {
+                        t.parse::<i64>().ok()
+                    } else if base < 2 || base > 36 {
+                        None
+                    } else {
+                        let body = t.trim_start_matches("0x").trim_start_matches("0o");
+                        i64::from_str_radix(body, base as u32).ok()
+                    };
+                    match parsed {
+                        Some(v) => Ok(Value::Int(v)),
+                        None => Err(NyxError::value_error(format!(
+                            "invalid literal for int() with base {}: {}",
+                            base,
+                            Value::str(s).repr()
+                        ))),
+                    }
+                }
+                Some(other) => Err(NyxError::type_error(format!(
+                    "int() argument must be a string or a number, not '{}'",
+                    other.type_name()
+                ))),
+            }
+        }
+        "float" => match args.first() {
+            None => Ok(Value::Float(0.0)),
+            Some(Value::Str(s)) => match s.trim().parse::<f64>() {
+                Ok(v) => Ok(Value::Float(v)),
+                Err(_) => Err(NyxError::value_error(format!(
+                    "could not convert string to float: {}",
+                    Value::str(s).repr()
+                ))),
+            },
+            Some(v) => Ok(Value::Float(as_float(v)?)),
+        },
+        "bool" => Ok(Value::Bool(args.first().map(|v| v.is_truthy()).unwrap_or(false))),
+        "abs" => match args.first() {
+            Some(Value::Int(i)) => Ok(Value::Int(i.wrapping_abs())),
+            Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+            Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
+            Some(other) => Err(NyxError::type_error(format!(
+                "bad operand type for abs(): '{}'",
+                other.type_name()
+            ))),
+            None => Err(arity_error(name, 1, 0)),
+        },
+        "min" | "max" => {
+            let want_min = name == "min";
+            let mut items = args.clone();
+            if items.len() == 1 {
+                items = interp.iter_values(&items[0])?;
+            }
+            if items.is_empty() {
+                return Err(NyxError::value_error(format!(
+                    "{}() arg is an empty sequence",
+                    name
+                )));
+            }
+            let mut best = items[0].clone();
+            for item in items.iter().skip(1) {
+                let ord = cmp_values(item, &best).ok_or_else(|| {
+                    NyxError::type_error(format!(
+                        "'<' not supported between instances of '{}' and '{}'",
+                        item.type_name(),
+                        best.type_name()
+                    ))
+                })?;
+                if (want_min && ord == Ordering::Less) || (!want_min && ord == Ordering::Greater) {
+                    best = item.clone();
+                }
+            }
+            Ok(best)
+        }
+        "sum" => {
+            let items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => return Err(arity_error(name, 1, 0)),
+            };
+            let mut total = args.get(1).cloned().unwrap_or(Value::Int(0));
+            for item in items {
+                total = interp.binop(nyx_frontend::ast::BinOp::Add, &total, &item)?;
+            }
+            Ok(total)
+        }
+        "range" => {
+            let (start, stop, step) = match args.len() {
+                1 => (0, as_int(&args[0])?, 1),
+                2 => (as_int(&args[0])?, as_int(&args[1])?, 1),
+                3 => (
+                    as_int(&args[0])?,
+                    as_int(&args[1])?,
+                    as_int(&args[2])?,
+                ),
+                _ => return Err(arity_error(name, 3, args.len())),
+            };
+            if step == 0 {
+                return Err(NyxError::value_error("range() arg 3 must not be zero"));
+            }
+            Ok(Value::Range(start, stop, step))
+        }
+        "enumerate" => {
+            let items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => return Err(arity_error(name, 1, 0)),
+            };
+            let start = match args.get(1) {
+                Some(v) => as_int(v)?,
+                None => 0,
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                out.push(Value::tuple(vec![Value::Int(start + i as i64), item]));
+            }
+            Ok(Value::list(out))
+        }
+        "zip" => {
+            let mut seqs = Vec::new();
+            for a in &args {
+                seqs.push(interp.iter_values(a)?);
+            }
+            let n = seqs.iter().map(|s| s.len()).min().unwrap_or(0);
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(Value::tuple(seqs.iter().map(|s| s[i].clone()).collect()));
+            }
+            Ok(Value::list(out))
+        }
+        "sorted" => {
+            let items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => return Err(arity_error(name, 1, 0)),
+            };
+            let reverse = matches!(kwarg(&kwargs, "reverse"), Some(v) if v.is_truthy());
+            let key = kwarg(&kwargs, "key");
+            let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
+            for item in items {
+                let k = match &key {
+                    Some(f) if !matches!(f, Value::None) => interp.call_value(f, vec![item.clone()], Vec::new())?,
+                    _ => item.clone(),
+                };
+                keyed.push((k, item));
+            }
+            keyed.sort_by(|a, b| cmp_values(&a.0, &b.0).unwrap_or(Ordering::Equal));
+            if reverse {
+                keyed.reverse();
+            }
+            Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()))
+        }
+        "reversed" => {
+            let mut items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => return Err(arity_error(name, 1, 0)),
+            };
+            items.reverse();
+            Ok(Value::list(items))
+        }
+        "list" => {
+            let items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => Vec::new(),
+            };
+            Ok(Value::list(items))
+        }
+        "tuple" => {
+            let items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => Vec::new(),
+            };
+            Ok(Value::tuple(items))
+        }
+        "dict" => {
+            let mut d = Dict::new();
+            if let Some(v) = args.first() {
+                match v {
+                    Value::Dict(src) => {
+                        for (k, val) in src.borrow().entries.iter() {
+                            d.insert(k.clone(), val.clone());
+                        }
+                    }
+                    other => {
+                        let items = interp.iter_values(other)?;
+                        for item in items {
+                            let pair = interp.iter_values(&item)?;
+                            if pair.len() != 2 {
+                                return Err(NyxError::value_error(
+                                    "dictionary update sequence element has length != 2",
+                                ));
+                            }
+                            d.insert(pair[0].clone(), pair[1].clone());
+                        }
+                    }
+                }
+            }
+            for (k, v) in kwargs {
+                d.insert(Value::str(&k), v);
+            }
+            Ok(Value::Dict(Rc::new(RefCell::new(d))))
+        }
+        "set" => {
+            let items = match args.first() {
+                Some(v) => interp.iter_values(v)?,
+                None => Vec::new(),
+            };
+            let mut out: Vec<Value> = Vec::new();
+            for item in items {
+                if !out.iter().any(|x| x.eq_value(&item)) {
+                    out.push(item);
+                }
+            }
+            Ok(Value::set(out))
+        }
+        "type" => Ok(Value::str(args.first().map(|v| v.type_name()).unwrap_or("NoneType"))),
+        "isinstance" => {
+            let want = match args.get(1) {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => {
+                    return Err(NyxError::type_error(
+                        "isinstance() second argument must be a type name string in this build",
+                    ))
+                }
+            };
+            Ok(Value::Bool(
+                args.first().map(|v| v.type_name() == want).unwrap_or(false),
+            ))
+        }
+        "ord" => match args.first() {
+            Some(Value::Str(s)) => match s.chars().next() {
+                Some(c) => Ok(Value::Int(c as i64)),
+                None => Err(NyxError::type_error("ord() expected a character")),
+            },
+            _ => Err(NyxError::type_error("ord() expected a character")),
+        },
+        "chr" => {
+            let i = as_int(args.first().ok_or_else(|| arity_error(name, 1, 0))?)?;
+            match char::from_u32(i as u32) {
+                Some(c) => Ok(Value::str(&c.to_string())),
+                None => Err(NyxError::value_error("chr() arg not in range")),
+            }
+        }
+        "round" => {
+            let v = as_float(args.first().ok_or_else(|| arity_error(name, 1, 0))?)?;
+            let digits = match args.get(1) {
+                Some(d) => as_int(d)?,
+                None => 0,
+            };
+            if digits == 0 {
+                Ok(Value::Int(v.round() as i64))
+            } else {
+                let factor = 10f64.powi(digits as i32);
+                Ok(Value::Float((v * factor).round() / factor))
+            }
+        }
+        "any" => {
+            let items = interp.iter_values(args.first().ok_or_else(|| arity_error(name, 1, 0))?)?;
+            Ok(Value::Bool(items.iter().any(|v| v.is_truthy())))
+        }
+        "all" => {
+            let items = interp.iter_values(args.first().ok_or_else(|| arity_error(name, 1, 0))?)?;
+            Ok(Value::Bool(items.iter().all(|v| v.is_truthy())))
+        }
+        "map" => {
+            let f = args.first().ok_or_else(|| arity_error(name, 2, 0))?.clone();
+            let items = interp.iter_values(args.get(1).ok_or_else(|| arity_error(name, 2, 1))?)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(interp.call_value(&f, vec![item], Vec::new())?);
+            }
+            Ok(Value::list(out))
+        }
+        "filter" => {
+            let f = args.first().ok_or_else(|| arity_error(name, 2, 0))?.clone();
+            let items = interp.iter_values(args.get(1).ok_or_else(|| arity_error(name, 2, 1))?)?;
+            let mut out = Vec::new();
+            for item in items {
+                let keep = match &f {
+                    Value::None => item.is_truthy(),
+                    _ => interp.call_value(&f, vec![item.clone()], Vec::new())?.is_truthy(),
+                };
+                if keep {
+                    out.push(item);
+                }
+            }
+            Ok(Value::list(out))
+        }
+        "input" => {
+            if let Some(p) = args.first() {
+                print!("{}", p.to_display());
+                let _ = std::io::stdout().flush();
+            }
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(_) => {
+                    while line.ends_with('\n') || line.ends_with('\r') {
+                        line.pop();
+                    }
+                    Ok(Value::str(&line))
+                }
+                Err(_) => Err(NyxError::new("EOFError", "EOF when reading a line")),
+            }
+        }
+        "not_implemented" => Err(NyxError::new(
+            "NotImplementedError",
+            "this built-in is not implemented yet",
+        )),
+        _ => {
+            if is_exception_class(name) {
+                let class = Rc::new(Class {
+                    name: name.to_string(),
+                    bases: Vec::new(),
+                    attrs: RefCell::new(std::collections::HashMap::new()),
+                });
+                let mut attrs = std::collections::HashMap::new();
+                attrs.insert("args".to_string(), Value::tuple(args));
+                let inst = Rc::new(RefCell::new(Instance { class, attrs }));
+                return Ok(Value::Instance(inst));
+            }
+            if !kwargs.is_empty() {
+                return Err(bad_kw(name, &kwargs));
+            }
+            Err(NyxError::name_error(format!(
+                "name '{}' is not defined",
+                name
+            )))
+        }
+    }
+}
+
+pub fn arity_error(name: &str, expected: usize, got: usize) -> NyxError {
+    NyxError::type_error(format!(
+        "{}() takes {} arguments ({} given)",
+        name, expected, got
+    ))
+}
+pub fn call_method(
+    recv: &Value,
+    name: &str,
+    args: Vec<Value>,
+    _kwargs: Vec<(String, Value)>,
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    match recv {
+        Value::Str(s) => str_method(s, name, &args, interp),
+        Value::List(items) => list_method(items, name, &args, &_kwargs, interp),
+        Value::Dict(d) => dict_method(d, name, &args, &_kwargs, interp),
+        Value::Set(items) => set_method(items, name, &args, &_kwargs, interp),
+        Value::Tuple(items) => tuple_method(items, name, &args, &_kwargs, interp),
+        _ => Err(NyxError::attribute_error(format!(
+            "'{}' object has no attribute '{}'",
+            recv.type_name(),
+            name
+        ))),
+    }
+}
+
+fn arg(args: &[Value], i: usize, name: &str) -> Result<Value, NyxError> {
+    args.get(i)
+        .cloned()
+        .ok_or_else(|| arity_error(name, i + 1, args.len()))
+}
+
+fn want_str(v: &Value, what: &str) -> Result<Rc<str>, NyxError> {
+    match v {
+        Value::Str(s) => Ok(Rc::clone(s)),
+        _ => Err(NyxError::type_error(format!(
+            "{} must be str, not {}",
+            what,
+            v.type_name()
+        ))),
+    }
+}
+
+fn char_index(s: &str, byte_index: usize) -> usize {
+    s[..byte_index.min(s.len())].chars().count()
+}
+
+fn str_method(
+    s: &Rc<str>,
+    name: &str,
+    args: &[Value],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    match name {
+        "upper" => Ok(Value::str(&s.to_uppercase())),
+        "lower" => Ok(Value::str(&s.to_lowercase())),
+        "strip" | "lstrip" | "rstrip" => {
+            let filtered = match args.first() {
+                None | Some(Value::None) => match name {
+                    "strip" => s.trim().to_string(),
+                    "lstrip" => s.trim_start().to_string(),
+                    _ => s.trim_end().to_string(),
+                },
+                Some(v) => {
+                    let cut = want_str(v, "strip argument")?;
+                    let set: Vec<char> = cut.chars().collect();
+                    let is_cut = |c: char| set.contains(&c);
+                    match name {
+                        "strip" => s.trim_matches(is_cut).to_string(),
+                        "lstrip" => s.trim_start_matches(is_cut).to_string(),
+                        _ => s.trim_end_matches(is_cut).to_string(),
+                    }
+                }
+            };
+            Ok(Value::str(&filtered))
+        }
+        "split" | "rsplit" => {
+            let maxsplit = match args.get(1) {
+                Some(v) => as_int(v)?,
+                None => -1,
+            };
+            let parts: Vec<String> = match args.first() {
+                None | Some(Value::None) => {
+                    let mut v: Vec<String> = s.split_whitespace().map(|p| p.to_string()).collect();
+                    if maxsplit >= 0 && (v.len() as i64) > maxsplit + 1 {
+                        let tail = v.split_off(maxsplit as usize);
+                        v.push(tail.join(" "));
+                    }
+                    v
+                }
+                Some(v) => {
+                    let sep = want_str(v, "split separator")?;
+                    if sep.is_empty() {
+                        return Err(NyxError::value_error("empty separator"));
+                    }
+                    if maxsplit < 0 {
+                        s.split(&*sep).map(|p| p.to_string()).collect()
+                    } else {
+                        s.splitn(maxsplit as usize + 1, &*sep)
+                            .map(|p| p.to_string())
+                            .collect()
+                    }
+                }
+            };
+            Ok(Value::list(parts.into_iter().map(|p| Value::str(&p)).collect()))
+        }
+        "join" => {
+            let items = interp.iter_values(&arg(args, 0, name)?)?;
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(want_str(&item, "sequence item")?.to_string());
+            }
+            Ok(Value::str(&parts.join(s)))
+        }
+        "replace" => {
+            let old = want_str(&arg(args, 0, name)?, "replace argument")?;
+            let new = want_str(&arg(args, 1, name)?, "replace argument")?;
+            let count = match args.get(2) {
+                Some(v) => as_int(v)?,
+                None => -1,
+            };
+            let out = if count < 0 {
+                s.replace(&*old, &new)
+            } else {
+                s.replacen(&*old, &new, count as usize)
+            };
+            Ok(Value::str(&out))
+        }
+        "startswith" | "endswith" => {
+            let needle = want_str(&arg(args, 0, name)?, "prefix/suffix")?;
+            let ok = if name == "startswith" {
+                s.starts_with(&*needle)
+            } else {
+                s.ends_with(&*needle)
+            };
+            Ok(Value::Bool(ok))
+        }
+        "find" | "rfind" | "index" => {
+            let needle = want_str(&arg(args, 0, name)?, "substring")?;
+            let found = if name == "rfind" {
+                s.rfind(&*needle)
+            } else {
+                s.find(&*needle)
+            };
+            match found {
+                Some(byte) => Ok(Value::Int(char_index(s, byte) as i64)),
+                None => {
+                    if name == "index" {
+                        Err(NyxError::value_error("substring not found"))
+                    } else {
+                        Ok(Value::Int(-1))
+                    }
+                }
+            }
+        }
+        "count" => {
+            let needle = want_str(&arg(args, 0, name)?, "substring")?;
+            let n = if needle.is_empty() {
+                s.chars().count() + 1
+            } else {
+                s.matches(&*needle).count()
+            };
+            Ok(Value::Int(n as i64))
+        }
+        "capitalize" => {
+            let mut out = String::new();
+            for (i, c) in s.chars().enumerate() {
+                if i == 0 {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+            }
+            Ok(Value::str(&out))
+        }
+        "title" => {
+            let mut out = String::new();
+            let mut start = true;
+            for c in s.chars() {
+                if c.is_alphanumeric() {
+                    if start {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.extend(c.to_lowercase());
+                    }
+                    start = false;
+                } else {
+                    out.push(c);
+                    start = true;
+                }
+            }
+            Ok(Value::str(&out))
+        }
+        "isdigit" => Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))),
+        "isalpha" => Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_alphabetic()))),
+        "isalnum" => Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_alphanumeric()))),
+        "isspace" => Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_whitespace()))),
+        "zfill" => {
+            let width = as_int(&arg(args, 0, name)?)?;
+            let len = s.chars().count() as i64;
+            if len >= width {
+                return Ok(Value::str(s));
+            }
+            let pad = (width - len) as usize;
+            let (sign, body) = match s.chars().next() {
+                Some(c) if c == '+' || c == '-' => {
+                    (c.to_string(), s[1..].to_string())
+                }
+                _ => (String::new(), s.to_string()),
+            };
+            Ok(Value::str(&format!(
+                "{}{}{}",
+                sign,
+                "0".repeat(pad),
+                body
+            )))
+        }
+        "format" => {
+            let mut out = String::new();
+            let mut rest = &**s;
+            loop {
+                match rest.find('{') {
+                    None => {
+                        out.push_str(rest);
+                        break;
+                    }
+                    Some(open) => {
+                        out.push_str(&rest[..open]);
+                        let after = &rest[open + 1..];
+                        match after.find('}') {
+                            None => {
+                                out.push('{');
+                                rest = after;
+                            }
+                            Some(close) => {
+                                let field = &after[..close];
+                                if field.is_empty() {
+                                    out.push_str(&arg(args, 0, name)?.to_display());
+                                } else {
+                                    let idx: usize = field.trim().parse().map_err(|_| {
+                                        NyxError::value_error(format!(
+                                            "unsupported replacement field '{}'",
+                                            field
+                                        ))
+                                    })?;
+                                    out.push_str(&arg(args, idx, name)?.to_display());
+                                }
+                                rest = &after[close + 1..];
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Value::str(&out))
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "'str' object has no attribute '{}'",
+            name
+        ))),
+    }
+}
+fn list_method(
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    args: &[Value],
+    kw: &[(String, Value)],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    match name {
+        "append" => {
+            let v = arg(args, 0, name)?;
+            items.borrow_mut().push(v);
+            Ok(Value::None)
+        }
+        "extend" => {
+            let more = interp.iter_values(&arg(args, 0, name)?)?;
+            items.borrow_mut().extend(more);
+            Ok(Value::None)
+        }
+        "insert" => {
+            let idx = as_int(&arg(args, 0, name)?)?;
+            let v = arg(args, 1, name)?;
+            let mut list = items.borrow_mut();
+            let len = list.len() as i64;
+            let at = if idx < 0 { (len + idx).max(0) } else { idx.min(len) };
+            list.insert(at as usize, v);
+            Ok(Value::None)
+        }
+        "pop" => {
+            let mut list = items.borrow_mut();
+            if list.is_empty() {
+                return Err(NyxError::index_error("pop from empty list"));
+            }
+            let idx = match args.first() {
+                None => list.len() as i64 - 1,
+                Some(v) => as_int(v)?,
+            };
+            let len = list.len() as i64;
+            let at = if idx < 0 { idx + len } else { idx };
+            if at < 0 || at >= len {
+                return Err(NyxError::index_error("pop index out of range"));
+            }
+            Ok(list.remove(at as usize))
+        }
+        "remove" => {
+            let v = arg(args, 0, name)?;
+            let mut list = items.borrow_mut();
+            match list.iter().position(|x| x.eq_value(&v)) {
+                Some(i) => {
+                    list.remove(i);
+                    Ok(Value::None)
+                }
+                None => Err(NyxError::value_error("list.remove(x): x not in list")),
+            }
+        }
+        "clear" => {
+            items.borrow_mut().clear();
+            Ok(Value::None)
+        }
+        "index" => {
+            let v = arg(args, 0, name)?;
+            match items.borrow().iter().position(|x| x.eq_value(&v)) {
+                Some(i) => Ok(Value::Int(i as i64)),
+                None => Err(NyxError::value_error(format!(
+                    "{} is not in list",
+                    v.repr()
+                ))),
+            }
+        }
+        "count" => {
+            let v = arg(args, 0, name)?;
+            Ok(Value::Int(
+                items.borrow().iter().filter(|x| x.eq_value(&v)).count() as i64,
+            ))
+        }
+        "reverse" => {
+            items.borrow_mut().reverse();
+            Ok(Value::None)
+        }
+        "copy" => Ok(Value::list(items.borrow().clone())),
+        "sort" => {
+            let reverse = matches!(kw.iter().find(|(n, _)| n == "reverse"), Some((_, v)) if v.is_truthy());
+            let key = kw.iter().find(|(n, _)| n == "key").map(|(_, v)| v.clone());
+            let snapshot = items.borrow().clone();
+            let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(snapshot.len());
+            for item in snapshot {
+                let k = match &key {
+                    Some(f) if !matches!(f, Value::None) => {
+                        interp.call_value(f, vec![item.clone()], Vec::new())?
+                    }
+                    _ => item.clone(),
+                };
+                keyed.push((k, item));
+            }
+            keyed.sort_by(|a, b| cmp_values(&a.0, &b.0).unwrap_or(Ordering::Equal));
+            if reverse {
+                keyed.reverse();
+            }
+            *items.borrow_mut() = keyed.into_iter().map(|(_, v)| v).collect();
+            Ok(Value::None)
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "'list' object has no attribute '{}'",
+            name
+        ))),
+    }
+}
+
+fn dict_method(
+    d: &Rc<RefCell<Dict>>,
+    name: &str,
+    args: &[Value],
+    _kw: &[(String, Value)],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    match name {
+        "get" => {
+            let k = arg(args, 0, name)?;
+            match d.borrow().get(&k) {
+                Some(v) => Ok(v),
+                None => Ok(args.get(1).cloned().unwrap_or(Value::None)),
+            }
+        }
+        "keys" => Ok(Value::list(
+            d.borrow().entries.iter().map(|(k, _)| k.clone()).collect(),
+        )),
+        "values" => Ok(Value::list(
+            d.borrow().entries.iter().map(|(_, v)| v.clone()).collect(),
+        )),
+        "items" => Ok(Value::list(
+            d.borrow()
+                .entries
+                .iter()
+                .map(|(k, v)| Value::tuple(vec![k.clone(), v.clone()]))
+                .collect(),
+        )),
+        "clear" => {
+            d.borrow_mut().entries.clear();
+            Ok(Value::None)
+        }
+        "copy" => {
+            let mut out = Dict::new();
+            for (k, v) in d.borrow().entries.iter() {
+                out.insert(k.clone(), v.clone());
+            }
+            Ok(Value::Dict(Rc::new(RefCell::new(out))))
+        }
+        "update" => {
+            let other = arg(args, 0, name)?;
+            match other {
+                Value::Dict(src) => {
+                    let pairs: Vec<(Value, Value)> = src.borrow().entries.clone();
+                    for (k, v) in pairs {
+                        d.borrow_mut().insert(k, v);
+                    }
+                }
+                _ => {
+                    let items = interp.iter_values(&other)?;
+                    for item in items {
+                        let pair = interp.iter_values(&item)?;
+                        if pair.len() != 2 {
+                            return Err(NyxError::value_error(
+                                "dictionary update sequence element has length != 2",
+                            ));
+                        }
+                        d.borrow_mut().insert(pair[0].clone(), pair[1].clone());
+                    }
+                }
+            }
+            Ok(Value::None)
+        }
+        "pop" => {
+            let k = arg(args, 0, name)?;
+            match d.borrow_mut().remove(&k) {
+                Some(v) => Ok(v),
+                None => match args.get(1) {
+                    Some(default) => Ok(default.clone()),
+                    None => Err(NyxError::key_error(k.repr())),
+                },
+            }
+        }
+        "setdefault" => {
+            let k = arg(args, 0, name)?;
+            let default = args.get(1).cloned().unwrap_or(Value::None);
+            if let Some(v) = d.borrow().get(&k) {
+                return Ok(v);
+            }
+            d.borrow_mut().insert(k, default.clone());
+            Ok(default)
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "'dict' object has no attribute '{}'",
+            name
+        ))),
+    }
+}
+
+fn set_method(
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    args: &[Value],
+    _kw: &[(String, Value)],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    match name {
+        "add" => {
+            let v = arg(args, 0, name)?;
+            let mut set = items.borrow_mut();
+            if !set.iter().any(|x| x.eq_value(&v)) {
+                set.push(v);
+            }
+            Ok(Value::None)
+        }
+        "discard" | "remove" => {
+            let v = arg(args, 0, name)?;
+            let mut set = items.borrow_mut();
+            match set.iter().position(|x| x.eq_value(&v)) {
+                Some(i) => {
+                    set.remove(i);
+                    Ok(Value::None)
+                }
+                None => {
+                    if name == "remove" {
+                        Err(NyxError::key_error(v.repr()))
+                    } else {
+                        Ok(Value::None)
+                    }
+                }
+            }
+        }
+        "clear" => {
+            items.borrow_mut().clear();
+            Ok(Value::None)
+        }
+        "copy" => Ok(Value::set(items.borrow().clone())),
+        "union" | "intersection" | "difference" => {
+            let mut out = items.borrow().clone();
+            for a in args {
+                let other = interp.iter_values(a)?;
+                match name {
+                    "union" => {
+                        for v in other {
+                            if !out.iter().any(|x| x.eq_value(&v)) {
+                                out.push(v);
+                            }
+                        }
+                    }
+                    "intersection" => {
+                        out.retain(|x| other.iter().any(|y| y.eq_value(x)));
+                    }
+                    _ => {
+                        out.retain(|x| !other.iter().any(|y| y.eq_value(x)));
+                    }
+                }
+            }
+            Ok(Value::set(out))
+        }
+        "issubset" | "issuperset" => {
+            let other = interp.iter_values(&arg(args, 0, name)?)?;
+            let mine = items.borrow();
+            let ok = if name == "issubset" {
+                mine.iter().all(|x| other.iter().any(|y| y.eq_value(x)))
+            } else {
+                other.iter().all(|x| mine.iter().any(|y| y.eq_value(x)))
+            };
+            Ok(Value::Bool(ok))
+        }
+        "update" => {
+            let other = interp.iter_values(&arg(args, 0, name)?)?;
+            let mut set = items.borrow_mut();
+            for v in other {
+                if !set.iter().any(|x| x.eq_value(&v)) {
+                    set.push(v);
+                }
+            }
+            Ok(Value::None)
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "'set' object has no attribute '{}'",
+            name
+        ))),
+    }
+}
+
+fn tuple_method(
+    items: &Rc<Vec<Value>>,
+    name: &str,
+    args: &[Value],
+    _kw: &[(String, Value)],
+    _interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    match name {
+        "count" => {
+            let v = arg(args, 0, name)?;
+            Ok(Value::Int(items.iter().filter(|x| x.eq_value(&v)).count() as i64))
+        }
+        "index" => {
+            let v = arg(args, 0, name)?;
+            match items.iter().position(|x| x.eq_value(&v)) {
+                Some(i) => Ok(Value::Int(i as i64)),
+                None => Err(NyxError::value_error("tuple.index(x): x not in tuple")),
+            }
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "'tuple' object has no attribute '{}'",
+            name
+        ))),
+    }
+}
+pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
+    if spec.is_empty() {
+        return Ok(v.to_display());
+    }
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0usize;
+    let mut fill = ' ';
+    let mut align = '\0';
+    let is_align = |c: char| c == '<' || c == '>' || c == '^' || c == '=';
+    if chars.len() >= 2 && is_align(chars[1]) {
+        fill = chars[0];
+        align = chars[1];
+        i = 2;
+    } else if !chars.is_empty() && is_align(chars[0]) {
+        align = chars[0];
+        i = 1;
+    }
+    let mut sign = '\0';
+    if i < chars.len() && (chars[i] == '+' || chars[i] == '-' || chars[i] == ' ') {
+        sign = chars[i];
+        i += 1;
+    }
+    let mut alternate = false;
+    if i < chars.len() && chars[i] == '#' {
+        alternate = true;
+        i += 1;
+    }
+    let mut zero_pad = false;
+    if i < chars.len() && chars[i] == '0' {
+        zero_pad = true;
+        i += 1;
+    }
+    let mut width = 0usize;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        width = width * 10 + (chars[i] as u8 - b'0') as usize;
+        i += 1;
+    }
+    let mut grouping = false;
+    if i < chars.len() && (chars[i] == ',' || chars[i] == '_') {
+        grouping = true;
+        i += 1;
+    }
+    let mut precision: Option<usize> = None;
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let mut p = 0usize;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            p = p * 10 + (chars[i] as u8 - b'0') as usize;
+            i += 1;
+        }
+        precision = Some(p);
+    }
+    let ty = if i < chars.len() { chars[i] } else { '\0' };
+    if i + 1 < chars.len() {
+        return Err(NyxError::value_error(format!(
+            "invalid format specifier '{}'",
+            spec
+        )));
+    }
+    let numeric = matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+    let mut body = String::new();
+    match ty {
+        'd' | '\0' if numeric && (ty == 'd' || !matches!(v, Value::Float(_))) => {
+            let n = as_int(v)?;
+            let mut digits = n.unsigned_abs().to_string();
+            if grouping {
+                digits = group_digits(&digits);
+            }
+            body.push_str(&format_int(n, &digits, sign, alternate, ty));
+        }
+        'b' | 'o' | 'x' | 'X' => {
+            let n = as_int(v)?;
+            let digits = match ty {
+                'b' => format!("{:b}", n.unsigned_abs()),
+                'o' => format!("{:o}", n.unsigned_abs()),
+                'x' => format!("{:x}", n.unsigned_abs()),
+                _ => format!("{:X}", n.unsigned_abs()),
+            };
+            let prefix = if alternate {
+                match ty {
+                    'b' => "0b",
+                    'o' => "0o",
+                    _ => "0x",
+                }
+            } else {
+                ""
+            };
+            let neg = n < 0;
+            body.push_str(if neg { "-" } else { "" });
+            body.push_str(prefix);
+            body.push_str(&digits);
+        }
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' | '%' => {
+            let mut x = as_float(v)?;
+            let p = precision.unwrap_or(6);
+            if ty == '%' {
+                x *= 100.0;
+            }
+            let raw = match ty {
+                'e' => format!("{:.*e}", p, x),
+                'E' => format!("{:.*E}", p, x),
+                'g' | 'G' => format!("{:.*}", p.max(1), x),
+                _ => format!("{:.*}", p, x),
+            };
+            let mut text = raw;
+            if ty == '%' {
+                text.push('%');
+            }
+            if sign == '+' && !text.starts_with('-') {
+                text.insert(0, '+');
+            } else if sign == ' ' && !text.starts_with('-') {
+                text.insert(0, ' ');
+            }
+            body = text;
+        }
+        's' | '\0' => {
+            let mut text = v.to_display();
+            if let Some(p) = precision {
+                text = text.chars().take(p).collect();
+            }
+            body = text;
+        }
+        other => {
+            return Err(NyxError::value_error(format!(
+                "unknown format code '{}' for object of type '{}'",
+                other,
+                v.type_name()
+            )))
+        }
+    }
+    if width <= body.chars().count() {
+        return Ok(body);
+    }
+    let pad = width - body.chars().count();
+    let effective_align = if align == '\0' {
+        if numeric {
+            '>'
+        } else {
+            '<'
+        }
+    } else {
+        align
+    };
+    let pad_char = if zero_pad && align == '\0' { '0' } else { fill };
+    let out = match effective_align {
+        '<' => format!("{}{}", body, pad_char.to_string().repeat(pad)),
+        '^' => {
+            let left = pad / 2;
+            let right = pad - left;
+            format!(
+                "{}{}{}",
+                pad_char.to_string().repeat(left),
+                body,
+                pad_char.to_string().repeat(right)
+            )
+        }
+        '=' => {
+            let (sign_part, rest) = match body.chars().next() {
+                Some(c) if c == '-' || c == '+' || c == ' ' => {
+                    (c.to_string(), body[1..].to_string())
+                }
+                _ => (String::new(), body.clone()),
+            };
+            format!(
+                "{}{}{}",
+                sign_part,
+                pad_char.to_string().repeat(pad),
+                rest
+            )
+        }
+        _ => {
+            if zero_pad && numeric {
+                let (sign_part, rest) = match body.chars().next() {
+                    Some(c) if c == '-' || c == '+' || c == ' ' => {
+                        (c.to_string(), body[1..].to_string())
+                    }
+                    _ => (String::new(), body.clone()),
+                };
+                format!(
+                    "{}{}{}",
+                    sign_part,
+                    pad_char.to_string().repeat(pad),
+                    rest
+                )
+            } else {
+                format!("{}{}", pad_char.to_string().repeat(pad), body)
+            }
+        }
+    };
+    Ok(out)
+}
+
+fn format_int(n: i64, digits: &str, sign: char, alternate: bool, ty: char) -> String {
+    let mut out = String::new();
+    if n < 0 {
+        out.push('-');
+    } else if sign == '+' {
+        out.push('+');
+    } else if sign == ' ' {
+        out.push(' ');
+    }
+    if alternate && ty == 'd' {
+        out.push_str("");
+    }
+    out.push_str(digits);
+    out
+}
+
+fn group_digits(digits: &str) -> String {
+    let mut out = String::new();
+    let len = digits.len();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn import_module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
+    let mut d = Dict::new();
+    d.insert(Value::str("__nyx_module__"), Value::Bool(true));
+    match name {
+        "math" => {
+            d.insert(Value::str("pi"), Value::Float(std::f64::consts::PI));
+            d.insert(Value::str("e"), Value::Float(std::f64::consts::E));
+            d.insert(Value::str("tau"), Value::Float(std::f64::consts::TAU));
+            d.insert(Value::str("inf"), Value::Float(f64::INFINITY));
+            d.insert(Value::str("nan"), Value::Float(f64::NAN));
+            for f in [
+                "sqrt", "floor", "ceil", "fabs", "log", "log2", "log10", "sin",
+                "cos", "tan", "trunc", "exp", "degrees", "radians", "isnan", "isinf",
+                "isfinite", "pow", "gcd", "factorial", "hypot",
+            ] {
+                d.insert(
+                    Value::str(f),
+                    Value::Builtin(Rc::new(Builtin {
+                        name: Box::leak(format!("math.{}", f).into_boxed_str()),
+                    })),
+                );
+            }
+        }
+        "sys" => {
+            d.insert(Value::str("version"), Value::str("0.1.0 (nyxo bootstrap)"));
+            d.insert(
+                Value::str("platform"),
+                Value::str(if cfg!(windows) { "windows" } else { "linux" }),
+            );
+            d.insert(Value::str("maxsize"), Value::Int(i64::MAX));
+            d.insert(Value::str("exit"), builtin("sys_exit"));
+            d.insert(Value::str("argv"), Value::list(Vec::new()));
+        }
+        "time" => {
+            d.insert(Value::str("time"), builtin("time_time"));
+            d.insert(Value::str("perf_counter"), builtin("time_counter"));
+            d.insert(Value::str("sleep"), builtin("time_sleep"));
+        }
+        "random" => {
+            d.insert(Value::str("random"), builtin("random_random"));
+            d.insert(Value::str("randint"), builtin("random_randint"));
+            d.insert(Value::str("choice"), builtin("random_choice"));
+            d.insert(Value::str("shuffle"), builtin("random_shuffle"));
+        }
+        other => {
+            return Err(NyxError::new(
+                "ImportError",
+                format!("no module named '{}'", other),
+            ))
+        }
+    }
+    let _ = interp;
+    Ok(Value::Dict(Rc::new(RefCell::new(d))))
+}
+fn special_builtin(
+    name: &str,
+    args: &[Value],
+    interp: &mut Interp,
+) -> Option<Result<Value, NyxError>> {
+    if let Some(f) = name.strip_prefix("math.") {
+        return Some(math_builtin(f, args));
+    }
+    match name {
+        "sys_exit" => Some(Err(NyxError::new(
+            "SystemExit",
+            match args.first() {
+                Some(v) => v.to_display(),
+                None => "0".to_string(),
+            },
+        ))),
+        "time_time" => Some(Ok(Value::Float(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+        ))),
+        "time_counter" => Some(Ok(Value::Float(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+        ))),
+        "time_sleep" => {
+            let secs = match args.first() {
+                Some(v) => as_float(v).ok()?,
+                None => 0.0,
+            };
+            if secs > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            }
+            Some(Ok(Value::None))
+        }
+        "random_random" => Some(Ok(Value::Float(next_random() as f64 / (u64::MAX as f64)))),
+        "random_randint" => {
+            let a = as_int(args.first()?).ok()?;
+            let b = as_int(args.get(1)?).ok()?;
+            if b < a {
+                return Some(Err(NyxError::value_error("empty range for randint()")));
+            }
+            let span = (b - a) as u64 + 1;
+            Some(Ok(Value::Int(a + (next_random() % span) as i64)))
+        }
+        "random_choice" => {
+            let items = interp.iter_values(args.first()?).ok()?;
+            if items.is_empty() {
+                return Some(Err(NyxError::new(
+                    "IndexError",
+                    "cannot choose from an empty sequence",
+                )));
+            }
+            let i = (next_random() % items.len() as u64) as usize;
+            Some(Ok(items[i].clone()))
+        }
+        "random_shuffle" => {
+            let items = match args.first()? {
+                Value::List(items) => Rc::clone(items),
+                _ => return Some(Err(NyxError::type_error("shuffle() expects a list"))),
+            };
+            let mut v = items.borrow_mut();
+            for i in (1..v.len()).rev() {
+                let j = (next_random() % (i as u64 + 1)) as usize;
+                v.swap(i, j);
+            }
+            Some(Ok(Value::None))
+        }
+        _ => None,
+    }
+}
+
+fn next_random() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let mut x = STATE.load(AtomicOrdering::Relaxed);
+    if x == 0 {
+        x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E3779B97F4A7C15)
+            | 1;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    STATE.store(x, AtomicOrdering::Relaxed);
+    x
+}
+
+fn math_builtin(name: &str, args: &[Value]) -> Result<Value, NyxError> {
+    let f = |i: usize| -> Result<f64, NyxError> {
+        match args.get(i) {
+            Some(v) => as_float(v),
+            None => Err(arity_error(&format!("math.{}", name), i + 1, args.len())),
+        }
+    };
+    match name {
+        "sqrt" => Ok(Value::Float(f(0)?.sqrt())),
+        "fabs" => Ok(Value::Float(f(0)?.abs())),
+        "floor" => Ok(Value::Int(f(0)?.floor() as i64)),
+        "ceil" => Ok(Value::Int(f(0)?.ceil() as i64)),
+        "trunc" => Ok(Value::Int(f(0)?.trunc() as i64)),
+        "log" => {
+            let x = f(0)?;
+            match args.get(1) {
+                Some(base) => Ok(Value::Float(x.log(as_float(base)?))),
+                None => Ok(Value::Float(x.ln())),
+            }
+        }
+        "log2" => Ok(Value::Float(f(0)?.log2())),
+        "log10" => Ok(Value::Float(f(0)?.log10())),
+        "exp" => Ok(Value::Float(f(0)?.exp())),
+        "sin" => Ok(Value::Float(f(0)?.sin())),
+        "cos" => Ok(Value::Float(f(0)?.cos())),
+        "tan" => Ok(Value::Float(f(0)?.tan())),
+        "degrees" => Ok(Value::Float(f(0)?.to_degrees())),
+        "radians" => Ok(Value::Float(f(0)?.to_radians())),
+        "isnan" => Ok(Value::Bool(f(0)?.is_nan())),
+        "isinf" => Ok(Value::Bool(f(0)?.is_infinite())),
+        "isfinite" => Ok(Value::Bool(f(0)?.is_finite())),
+        "pow" => Ok(Value::Float(f(0)?.powf(f(1)?))),
+        "hypot" => Ok(Value::Float(f(0)?.hypot(f(1)?))),
+        "gcd" => {
+            let a = as_int(&args[0])?;
+            let b = as_int(&args[1])?;
+            Ok(Value::Int(gcd_i64(a, b)))
+        }
+        "factorial" => {
+            let n = as_int(&args[0])?;
+            if n < 0 {
+                return Err(NyxError::value_error("factorial() not defined for negative values"));
+            }
+            let mut acc: i64 = 1;
+            for i in 2..=n {
+                acc = acc.checked_mul(i).ok_or_else(|| {
+                    NyxError::new("OverflowError", "factorial() result too large")
+                })?;
+            }
+            Ok(Value::Int(acc))
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "module 'math' has no attribute '{}'",
+            name
+        ))),
+    }
+}
+
+fn gcd_i64(a: i64, b: i64) -> i64 {
+    let mut a = a.wrapping_abs();
+    let mut b = b.wrapping_abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+/// Exception classes are modelled as instances carrying their constructor args.
+pub fn is_exception_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Exception"
+            | "BaseException"
+            | "ValueError"
+            | "TypeError"
+            | "RuntimeError"
+            | "ZeroDivisionError"
+            | "IndexError"
+            | "KeyError"
+            | "AttributeError"
+            | "NameError"
+            | "NotImplementedError"
+            | "OverflowError"
+            | "RecursionError"
+            | "ImportError"
+            | "StopIteration"
+            | "SystemExit"
+    )
+}

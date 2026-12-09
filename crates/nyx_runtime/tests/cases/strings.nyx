@@ -1,0 +1,10 @@
+s = "Hello, NYXO"
+print(s.upper(), s.lower())
+print(s.replace("NYXO", "World"))
+print(s[0], s[-1], s[7:11])
+print(len(s), "  pad  ".strip())
+print("-".join(["a", "b", "c"]))
+print(s.startswith("Hell"), s.find("NYXO"), s.find("zzz"))
+print(f"{3.14159:.2f}|{42:>6}|{255:#x}")
+print("abc" * 2, "abc" + "def")
+print("A,B,C".split(","), " a b ".split())

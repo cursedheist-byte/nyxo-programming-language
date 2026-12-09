@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --workspace
+      - name: Test
+        run: cargo test --workspace
+
+  docs:
+    name: validate documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Validate links, YAML, EBNF and traceability
+        run: python tools/validate_docs.py
+
+# Formatting and lint jobs are intentionally absent: rustfmt and clippy are not
+# installed on the development host (the C: drive is full), so a --check gate here
+# would fail for reasons unrelated to the change under test. Add them once the
+# components are available and the tree has been formatted once.

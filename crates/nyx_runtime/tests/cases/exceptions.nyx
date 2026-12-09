@@ -1,0 +1,20 @@
+def risky(x):
+    if x < 0:
+        raise ValueError("negative")
+    return 10 // x
+
+print(risky(2))
+try:
+    print(risky(0))
+except ZeroDivisionError as e:
+    print("div:", e)
+try:
+    risky(-1)
+except ValueError:
+    print("value handler")
+try:
+    items = []
+    items[1]
+except IndexError as e:
+    print("index:", e)
+print("still running")

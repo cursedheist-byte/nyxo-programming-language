@@ -1,0 +1,10 @@
+UNRESOLVED LICENSE PLACEHOLDER
+
+This file is a placeholder created by the implementation session because
+Cargo requires a license file reference. It grants no rights.
+
+The project license is an OPEN OWNER DECISION. Apache-2.0 is the proposed
+license in docs/spec/requirements-traceability.yaml (open_decisions) and in
+docs/resolution/approval-sheet.md. Until the owner approves a license and this
+file is replaced with the real text, this repository MUST NOT be published,
+distributed, or offered as a service.

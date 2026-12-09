@@ -2,9 +2,23 @@
 
 **A Python-compatible language with a native compiler, an integrated runtime, and built-in application and AI tooling.**
 
-> **Status: Phase 0 — language specification and architecture. Implementation has not started.**
->
-> This repository currently contains the Phase 0 specification and its documentation validator. There is no compiler, runtime, or working `.nyx` implementation yet. Every performance number in these documents is a target, a measurement plan, or a constraint — not a result.
+> **Status: bootstrap implementation.** A Rust front end (lexer, parser, diagnostics) and a tree-walking interpreter live under `crates/`; `nyxo run examples/hello.nyx` prints `Hello, World!` and the test corpus passes. This is the bootstrap tier only: there is no JIT, no LLVM back end, no Python interop and no AI engine, and the licence is still unresolved. Every performance number in these documents is a target or a constraint — not a result.
+
+## Getting started
+
+```powershell
+cargo build
+.\target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\hello.nyx
+.\target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\smoke.nyx
+.\target\x86_64-pc-windows-gnu\debug\nyxo.exe check examples\hello.nyx
+cargo test
+```
+
+Building on Windows needs the GNU target with llvm-mingw on `PATH`; see
+[docs/dev/environment.md](docs/dev/environment.md). What is implemented, tested and
+still missing is tracked in [docs/dev/implementation-log.md](docs/dev/implementation-log.md),
+and the diagnostic codes the front end emits are listed in
+[docs/dev/diagnostics.md](docs/dev/diagnostics.md).
 
 ## The contract in one paragraph
 
@@ -22,7 +36,7 @@ NYXO accepts **CPython 3.13 language semantics** as its compatibility anchor. A 
 
 ## Status and scope
 
-**Phase 0 is complete when this specification passes review.** It defines the language, compatibility contract, type system, runtime model, compiler pipeline, built-in features, AI workflow, CLI, benchmark methodology, and the gates for Phases 1–10. It deliberately contains no compiler code.
+**The Phase 0 package defined the language, compatibility contract, type system, runtime model, compiler pipeline, built-in features, AI workflow, CLI, benchmark methodology, and the gates for Phases 1–10.** It contained no compiler code; the bootstrap implementation that followed it is described in [docs/dev/implementation-log.md](docs/dev/implementation-log.md), which separates what is designed from what is implemented, tested and verified.
 
 What NYXO is not, at this stage or in v1.0:
 
@@ -103,20 +117,23 @@ The dynamic and native execution profiles differ only in how aggressively the co
 
 See [02 — Python compatibility](docs/spec/02-python-compatibility.md) for the divergence list and the testing oracle.
 
-## What Phase 0 does not claim
+## What the bootstrap does not claim
 
-- No syntax has been parsed and no semantics have been executed by NYXO.
-- No performance target has been demonstrated. The targets in the benchmark document are engineering goals with acceptance tests attached.
+- Only the subset recorded in the implementation log has been parsed and executed. `match`, PEP 695 type parameters and `except*` are not parsed; several parsed constructs raise `NotImplementedError`.
+- No performance target has been demonstrated. The targets in the benchmark document are engineering goals with acceptance tests attached, and the bootstrap interpreter is not the tier they will be measured on.
 - The AI engine has not trained a model. Its workflow, safety rules, and integration architecture are specified; implementation begins in Phase 8.
-- The built-in web, database, display, and UI specifications define intended semantics. They do not certify FastAPI/Flask, SQLAlchemy, or GUI-toolkit parity.
+- The built-in web, database, display, and UI specifications define intended semantics. They do not certify FastAPI/Flask, SQLAlchemy, or GUI-toolkit parity, and no directive is compiled or dispatched yet.
+- Python interop does not exist. `.py` files parse under the `python` dialect, but nothing imports a CPython module or shares a C ABI.
 
 ## Repository status
 
-Only documentation and its validation tooling exist at Phase 0. The lone script under `tools/` checks links, YAML, EBNF, and traceability; it is not a compiler or runtime. The planned Rust workspace and its crate boundaries are described in [05 — Compiler pipeline](docs/spec/05-compiler-pipeline.md). Directories are created when their first real module lands, not to make the tree look complete.
+The Rust workspace has three crates: `nyx_frontend` (source model, lexer, parser, diagnostics), `nyx_runtime` (values, built-ins, tree-walking interpreter) and `nyxo_cli` (the `nyxo` binary). A corpus harness under `crates/nyx_runtime/tests` runs every `.nyx` fixture and compares its output byte-for-byte. `tools/validate_docs.py` still checks links, YAML, EBNF and traceability for the documentation set.
 
-## Next gate
+The traceability tables in the specification still describe the design baseline, not the bootstrap: they are updated only when a requirement has a passing test that asserts the specified behaviour, and the mapping from requirement to test is not yet written.
 
-Phase 1 begins only after this specification is reviewed. Its gate is defined in [10 — Roadmap and gates](docs/spec/10-roadmap.md#4-phase-1--lexer-parser-ast-diagnostics): a lexer, parser, AST, and diagnostics that parse the Python 3.13 syntax corpus without crashes, with spans and error recovery, plus passing grammar tests for every NYXO extension.
+## Next milestone
+
+Broaden the tested L1 subset before any JIT work: `match` parsing, `with` against a built-in context manager, multi-module imports, and differential runs of the corpus against CPython 3.13 to catch semantic drift. The Tier 1 Cranelift back end waits on decisions D5 and D6.
 
 ## License
 

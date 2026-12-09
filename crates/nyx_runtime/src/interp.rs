@@ -1,0 +1,1782 @@
+//! Tree-walking evaluator for the bootstrap language (Tier 0 reference).
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use nyx_frontend::ast::*;
+use nyx_frontend::source::{SourceFile, Span};
+
+use crate::builtins;
+use crate::value::*;
+
+/// Names pre-bound in the global scope of every program.
+pub const BUILTIN_NAMES: &[&str] = &[
+    "print",
+    "len",
+    "str",
+    "repr",
+    "int",
+    "float",
+    "bool",
+    "abs",
+    "min",
+    "max",
+    "sum",
+    "range",
+    "enumerate",
+    "zip",
+    "sorted",
+    "reversed",
+    "list",
+    "tuple",
+    "dict",
+    "set",
+    "type",
+    "isinstance",
+    "ord",
+    "chr",
+    "round",
+    "any",
+    "all",
+    "map",
+    "filter",
+    "input",
+    "ValueError",
+    "TypeError",
+    "RuntimeError",
+    "ZeroDivisionError",
+    "IndexError",
+    "KeyError",
+    "AttributeError",
+    "NameError",
+    "NotImplementedError",
+    "OverflowError",
+    "RecursionError",
+    "ImportError",
+    "StopIteration",
+    "SystemExit",
+    "Exception",
+    "BaseException",
+];
+
+pub enum Control {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+pub type Exec = Result<Control, NyxError>;
+
+pub struct Interp {
+    pub globals: Env,
+    pub file: SourceFile,
+    /// Everything the program has written to standard output so far.
+    pub stdout: Vec<u8>,
+    pub call_depth: usize,
+    pub max_depth: usize,
+    pub steps: u64,
+    pub step_limit: u64,
+}
+
+impl Interp {
+    pub fn new(file: SourceFile) -> Interp {
+        let globals = Env::root();
+        for name in BUILTIN_NAMES {
+            globals.define(name, crate::builtins::builtin(name));
+        }
+        Interp {
+            globals: globals.clone(),
+            file,
+            stdout: Vec::new(),
+            call_depth: 0,
+            max_depth: 900,
+            steps: 0,
+            step_limit: 200_000_000,
+        }
+    }
+
+    pub fn line_col(&self, span: Span) -> (u32, u32) {
+        let pos = self.file.position(span.start);
+        (pos.line, pos.column)
+    }
+
+    /// Execute a module body that the caller has already parsed.
+    pub fn run_body(&mut self, body: &[Stmt]) -> Result<(), NyxError> {
+        let env = self.globals.clone();
+        self.exec_block(body, &env)?;
+        Ok(())
+    }
+
+    pub fn exec_block(&mut self, body: &[Stmt], env: &Env) -> Exec {
+        for stmt in body {
+            self.steps += 1;
+            if self.steps > self.step_limit {
+                return Err(NyxError::runtime_error("step limit exceeded; possible infinite loop"));
+            }
+            match self.exec_stmt(stmt, env)? {
+                Control::Normal => continue,
+                other => return Ok(other),
+            }
+        }
+        Ok(Control::Normal)
+    }
+
+    pub fn exec_stmt(&mut self, stmt: &Stmt, env: &Env) -> Exec {
+        match &stmt.kind {
+            StmtKind::Expr(e) => {
+                self.eval(e, env)?;
+                Ok(Control::Normal)
+            }
+            StmtKind::Assign { targets, value } => {
+                let v = self.eval(value, env)?;
+                for t in targets {
+                    self.assign(t, v.clone(), env)?;
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::AugAssign { target, op, value } => {
+                let current = self.eval(target, env)?;
+                let rhs = self.eval(value, env)?;
+                let result = self.binop(*op, &current, &rhs)?;
+                self.assign(target, result, env)?;
+                Ok(Control::Normal)
+            }
+            StmtKind::AnnAssign { target, value, .. } => {
+                if let Some(v) = value {
+                    let v = self.eval(v, env)?;
+                    self.assign(target, v, env)?;
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::If { cond, body, orelse } => {
+                let c = self.eval(cond, env)?;
+                if c.is_truthy() {
+                    self.exec_block(body, env)
+                } else {
+                    self.exec_block(orelse, env)
+                }
+            }
+            StmtKind::While { cond, body, orelse } => {
+                let mut broken = false;
+                loop {
+                    let c = self.eval(cond, env)?;
+                    if !c.is_truthy() {
+                        break;
+                    }
+                    self.steps += 1;
+                    if self.steps > self.step_limit {
+                        return Err(NyxError::runtime_error("step limit exceeded; possible infinite loop"));
+                    }
+                    match self.exec_block(body, env)? {
+                        Control::Normal => {}
+                        Control::Break => {
+                            broken = true;
+                            break;
+                        }
+                        Control::Continue => continue,
+                        Control::Return(v) => return Ok(Control::Return(v)),
+                    }
+                }
+                let _ = broken;
+                self.exec_block(orelse, env)
+            }
+            StmtKind::For { target, iter, body, orelse } => {
+                let it = self.eval(iter, env)?;
+                let items = self.iter_values(&it)?;
+                let mut broke = false;
+                for item in items {
+                    self.assign(target, item, env)?;
+                    self.steps += 1;
+                    if self.steps > self.step_limit {
+                        return Err(NyxError::runtime_error("step limit exceeded; possible infinite loop"));
+                    }
+                    match self.exec_block(body, env)? {
+                        Control::Normal => {}
+                        Control::Break => {
+                            broke = true;
+                            break;
+                        }
+                        Control::Continue => continue,
+                        Control::Return(v) => return Ok(Control::Return(v)),
+                    }
+                }
+                let _ = broke;
+                self.exec_block(orelse, env)
+            }
+            StmtKind::FunctionDef { name, params, body, decorators, returns: _, is_async } => {
+                let mut defaults = Vec::new();
+                for p in params {
+                    let d = match &p.default {
+                        Some(e) => Some(self.eval(e, env)?),
+                        None => None,
+                    };
+                    defaults.push(d);
+                }
+                let doc = extract_docstring(body);
+                let func = Rc::new(Function {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body: body.clone(),
+                    closure: env.clone(),
+                    defaults,
+                    is_async: *is_async,
+                    doc,
+                });
+                let mut value = Value::Function(func);
+                for deco in decorators.iter().rev() {
+                    let dv = self.eval(deco, env)?;
+                    value = self.call_value(&dv, vec![value], Vec::new())?;
+                }
+                env.define(name, value);
+                Ok(Control::Normal)
+            }
+            StmtKind::ClassDef { name, bases, body, decorators } => {
+                let mut base_values = Vec::new();
+                for b in bases {
+                    base_values.push(self.eval(b, env)?);
+                }
+                let class_env = Env::child(env);
+                let class = Rc::new(Class {
+                    name: name.clone(),
+                    bases: base_values,
+                    attrs: RefCell::new(std::collections::HashMap::new()),
+                });
+                class_env.define("__name__", Value::str(name));
+                for s in body {
+                    if let StmtKind::FunctionDef { .. } = &s.kind {
+                        self.exec_stmt(s, &class_env)?;
+                    } else if let StmtKind::Pass = &s.kind {
+                    } else {
+                        self.exec_stmt(s, &class_env)?;
+                    }
+                }
+                for (k, v) in class_env.0.borrow().vars.iter() {
+                    if k == "__name__" {
+                        continue;
+                    }
+                    class.attrs.borrow_mut().insert(k.clone(), v.clone());
+                }
+                let mut value = Value::Class(class);
+                for deco in decorators.iter().rev() {
+                    let dv = self.eval(deco, env)?;
+                    value = self.call_value(&dv, vec![value], Vec::new())?;
+                }
+                env.define(name, value);
+                Ok(Control::Normal)
+            }
+            StmtKind::Return(e) => {
+                let v = match e {
+                    Some(e) => self.eval(e, env)?,
+                    None => Value::None,
+                };
+                Ok(Control::Return(v))
+            }
+            StmtKind::Break => Ok(Control::Break),
+            StmtKind::Continue => Ok(Control::Continue),
+            StmtKind::Pass => Ok(Control::Normal),
+            StmtKind::Global(names) => {
+                for n in names {
+                    env.declare_global(n);
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::Nonlocal(names) => {
+                for n in names {
+                    env.declare_nonlocal(n);
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::Del(targets) => {
+                for t in targets {
+                    match &t.kind {
+                        ExprKind::Name(n) => {
+                            env.0.borrow_mut().vars.remove(n);
+                        }
+                        ExprKind::Subscript(obj, idx) => {
+                            let o = self.eval(obj, env)?;
+                            let i = self.eval(idx, env)?;
+                            self.del_item(&o, &i)?;
+                        }
+                        ExprKind::Attribute(obj, name) => {
+                            let o = self.eval(obj, env)?;
+                            if let Value::Instance(inst) = &o {
+                                inst.borrow_mut().attrs.remove(name);
+                            }
+                        }
+                        _ => {
+                            return Err(NyxError::runtime_error("invalid del target"));
+                        }
+                    }
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::Import(names) => {
+                for (module, alias) in names {
+                    let name = alias.clone().unwrap_or_else(|| module.split('.').next().unwrap_or(module).to_string());
+                    let v = builtins::import_module(module, self)?;
+                    env.define(&name, v);
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::ImportFrom { module, names, level: _ } => {
+                let m = builtins::import_module(module, self)?;
+                for (name, alias) in names {
+                    if name == "*" {
+                        continue;
+                    }
+                    let v = self.get_attr(&m, name)?;
+                    env.define(alias.as_deref().unwrap_or(name), v);
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::Raise { exc, cause: _ } => {
+                match exc {
+                    Some(e) => {
+                        let v = self.eval(e, env)?;
+                        let err = self.value_to_error(&v);
+                        Err(err)
+                    }
+                    None => Err(NyxError::runtime_error("no active exception to re-raise")),
+                }
+            }
+            StmtKind::Try { body, handlers, orelse, finally } => {
+                let first = self.exec_block(body, env);
+                let mut result = match first {
+                    Ok(Control::Normal) => self.exec_block(orelse, env),
+                    Ok(other) => Ok(other),
+                    Err(e) => {
+                        let mut handled = None;
+                        for h in handlers {
+                            if self.handler_matches(h, &e)? {
+                                if let Some(name) = &h.name {
+                                    env.define(name, self.error_to_value(&e));
+                                }
+                                handled = Some(self.exec_block(&h.body, env));
+                                break;
+                            }
+                        }
+                        match handled {
+                            Some(r) => r,
+                            None => Err(e),
+                        }
+                    }
+                };
+                let fin = self.exec_block(finally, env);
+                if let Ok(Control::Return(v)) = fin {
+                    result = Ok(Control::Return(v));
+                } else if let Err(e) = fin {
+                    return Err(e);
+                }
+                result
+            }
+            StmtKind::With { items, body, is_async: _ } => {
+                for item in items {
+                    let ctx = self.eval(&item.context, env)?;
+                    let entered = self.call_method(&ctx, "__enter__", Vec::new())?;
+                    if let Some(t) = &item.target {
+                        self.assign(t, entered, env)?;
+                    }
+                }
+                let r = self.exec_block(body, env);
+                for item in items.iter().rev() {
+                    let ctx = self.eval(&item.context, env)?;
+                    let _ = self.call_method(&ctx, "__exit__", vec![Value::None, Value::None, Value::None]);
+                }
+                r
+            }
+            StmtKind::Assert { test, msg } => {
+                let v = self.eval(test, env)?;
+                if v.is_truthy() {
+                    return Ok(Control::Normal);
+                }
+                let message = match msg {
+                    Some(m) => {
+                        let mv = self.eval(m, env)?;
+                        mv.to_display()
+                    }
+                    None => String::new(),
+                };
+                Err(NyxError::new("AssertionError", message))
+            }
+            StmtKind::Train { model, config } => {
+                let _ = model;
+                if let Some(c) = config {
+                    let _ = self.eval(c, env)?;
+                }
+                Err(NyxError::new(
+                    "NotImplementedError",
+                    "train statements require the AI engine, which is not implemented yet",
+                ))
+            }
+            StmtKind::Decorated(d) => {
+                let deco = self.eval(&d.decorator, env)?;
+                let target = match &d.stmt.kind {
+                    StmtKind::FunctionDef { name, .. } => name.clone(),
+                    StmtKind::ClassDef { name, .. } => name.clone(),
+                    _ => {
+                        self.exec_stmt(&d.stmt, env)?;
+                        return Ok(Control::Normal);
+                    }
+                };
+                self.exec_stmt(&d.stmt, env)?;
+                if let Some(v) = env.get(&target) {
+                    let applied = self.call_value(&deco, vec![v], Vec::new())?;
+                    env.define(&target, applied);
+                }
+                Ok(Control::Normal)
+            }
+            StmtKind::AsyncDirective(inner) => self.exec_stmt(inner, env),
+        }
+    }
+}
+
+pub fn extract_docstring(body: &[Stmt]) -> Option<String> {
+    if let Some(first) = body.first() {
+        if let StmtKind::Expr(Expr { kind: ExprKind::Str(s), .. }) = &first.kind {
+            return Some(s.clone());
+        }
+    }
+    None
+}
+impl Interp {
+    pub fn eval(&mut self, e: &Expr, env: &Env) -> Result<Value, NyxError> {
+        self.steps += 1;
+        if self.steps > self.step_limit {
+            return Err(NyxError::runtime_error("step limit exceeded; possible infinite loop"));
+        }
+        match &e.kind {
+            ExprKind::Name(name) => env.get(name).ok_or_else(|| {
+                NyxError::name_error(format!("name '{}' is not defined", name))
+            }),
+            ExprKind::Int(i) => Ok(Value::Int(*i)),
+            ExprKind::Float(f) => Ok(Value::Float(*f)),
+            ExprKind::Str(s) => Ok(Value::str(s)),
+            ExprKind::Bool(b) => Ok(Value::Bool(*b)),
+            ExprKind::None => Ok(Value::None),
+            ExprKind::Ellipsis => Ok(Value::Ellipsis),
+            ExprKind::Bytes(_) => Err(NyxError::new(
+                "NotImplementedError",
+                "bytes literals are not implemented yet",
+            )),
+            ExprKind::FString(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match (&part.value, &part.text) {
+                        (Some(expr), _) => {
+                            let mut v = self.eval(expr, env)?;
+                            if let Some(conv) = part.conversion {
+                                v = match conv {
+                                    'r' => Value::str(&v.repr()),
+                                    's' => Value::str(&v.to_display()),
+                                    'a' => Value::str(&v.repr()),
+                                    _ => v,
+                                };
+                            }
+                            let spec = part.spec.as_deref().unwrap_or("");
+                            out.push_str(&self.format_spec(&v, spec)?);
+                        }
+                        (None, Some(text)) => out.push_str(text),
+                        (None, None) => {}
+                    }
+                }
+                Ok(Value::str(&out))
+            }
+            ExprKind::Tuple(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    if let ExprKind::Starred(inner) = &item.kind {
+                        let v = self.eval(inner, env)?;
+                        out.extend(self.iter_values(&v)?);
+                    } else {
+                        out.push(self.eval(item, env)?);
+                    }
+                }
+                Ok(Value::tuple(out))
+            }
+            ExprKind::List(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    if let ExprKind::Starred(inner) = &item.kind {
+                        let v = self.eval(inner, env)?;
+                        out.extend(self.iter_values(&v)?);
+                    } else {
+                        out.push(self.eval(item, env)?);
+                    }
+                }
+                Ok(Value::list(out))
+            }
+            ExprKind::Set(items) => {
+                let mut out: Vec<Value> = Vec::new();
+                for item in items {
+                    let v = self.eval(item, env)?;
+                    if !out.iter().any(|x| x.eq_value(&v)) {
+                        out.push(v);
+                    }
+                }
+                Ok(Value::set(out))
+            }
+            ExprKind::Dict(entries) => {
+                let mut d = Dict::new();
+                for (key, value) in entries {
+                    match key {
+                        Some(k) => {
+                            let kv = self.eval(k, env)?;
+                            let vv = self.eval(value, env)?;
+                            d.insert(kv, vv);
+                        }
+                        None => {
+                            let vv = self.eval(value, env)?;
+                            if let Value::Dict(other) = vv {
+                                for (k, v) in other.borrow().entries.iter() {
+                                    d.insert(k.clone(), v.clone());
+                                }
+                            } else {
+                                return Err(NyxError::type_error(
+                                    "a dict unpacking target must be a mapping",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Dict(Rc::new(RefCell::new(d))))
+            }
+            ExprKind::BinOp(op, left, right) => {
+                let l = self.eval(left, env)?;
+                let r = self.eval(right, env)?;
+                self.binop(*op, &l, &r)
+            }
+            ExprKind::UnaryOp(op, inner) => {
+                let v = self.eval(inner, env)?;
+                match op {
+                    UnaryOp::Not => Ok(Value::Bool(!v.is_truthy())),
+                    UnaryOp::Neg => match v {
+                        Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                        Value::Float(f) => Ok(Value::Float(-f)),
+                        Value::Bool(b) => Ok(Value::Int(-(b as i64))),
+                        _ => Err(NyxError::type_error(format!(
+                            "bad operand type for unary -: '{}'",
+                            v.type_name()
+                        ))),
+                    },
+                    UnaryOp::Pos => match v {
+                        Value::Int(_) | Value::Float(_) | Value::Bool(_) => Ok(v),
+                        _ => Err(NyxError::type_error(format!(
+                            "bad operand type for unary +: '{}'",
+                            v.type_name()
+                        ))),
+                    },
+                    UnaryOp::Invert => match v {
+                        Value::Int(i) => Ok(Value::Int(!i)),
+                        Value::Bool(b) => Ok(Value::Int(!(b as i64))),
+                        _ => Err(NyxError::type_error(format!(
+                            "bad operand type for unary ~: '{}'",
+                            v.type_name()
+                        ))),
+                    },
+                }
+            }
+            ExprKind::BoolOp(kind, items) => {
+                let mut last = Value::None;
+                for item in items {
+                    last = self.eval(item, env)?;
+                    match kind {
+                        BoolOpKind::And => {
+                            if !last.is_truthy() {
+                                return Ok(last);
+                            }
+                        }
+                        BoolOpKind::Or => {
+                            if last.is_truthy() {
+                                return Ok(last);
+                            }
+                        }
+                    }
+                }
+                Ok(last)
+            }
+            ExprKind::Compare(left, ops) => {
+                let mut l = self.eval(left, env)?;
+                for (op, right_expr) in ops {
+                    let r = self.eval(right_expr, env)?;
+                    let ok = self.compare(*op, &l, &r)?;
+                    if !ok {
+                        return Ok(Value::Bool(false));
+                    }
+                    l = r;
+                }
+                Ok(Value::Bool(true))
+            }
+            ExprKind::Call { func, args, capability } => {
+                let f = self.eval(func, env)?;
+                let mut pos = Vec::new();
+                let mut kw: Vec<(String, Value)> = Vec::new();
+                let mut star_args: Vec<Value> = Vec::new();
+                let mut star_kw: Vec<(String, Value)> = Vec::new();
+                for arg in args {
+                    if arg.double_starred {
+                        let v = self.eval(&arg.value, env)?;
+                        if let Value::Dict(d) = v {
+                            for (k, val) in d.borrow().entries.iter() {
+                                match k {
+                                    Value::Str(s) => star_kw.push((s.to_string(), val.clone())),
+                                    _ => {
+                                        return Err(NyxError::type_error(
+                                            "keywords must be strings",
+                                        ))
+                                    }
+                                }
+                            }
+                        } else {
+                            return Err(NyxError::type_error(
+                                "argument after ** must be a mapping",
+                            ));
+                        }
+                    } else if arg.starred {
+                        let v = self.eval(&arg.value, env)?;
+                        star_args.extend(self.iter_values(&v)?);
+                    } else {
+                        let v = self.eval(&arg.value, env)?;
+                        match &arg.name {
+                            Some(n) => kw.push((n.clone(), v)),
+                            None => pos.push(v),
+                        }
+                    }
+                }
+                pos.extend(star_args);
+                kw.extend(star_kw);
+                let result = self.call_value(&f, pos, kw);
+                match result {
+                    Ok(v) => Ok(v),
+                    Err(mut err) => {
+                        let (line, column) = self.line_col(e.span);
+                        err.trace.push(Frame {
+                            function: self.describe_callable(&f),
+                            span: e.span,
+                            line,
+                            column,
+                        });
+                        let _ = capability;
+                        Err(err)
+                    }
+                }
+            }
+            ExprKind::Attribute(obj, name) => {
+                let v = self.eval(obj, env)?;
+                self.get_attr(&v, name)
+            }
+            ExprKind::Subscript(obj, index) => {
+                let o = self.eval(obj, env)?;
+                match &index.kind {
+                    ExprKind::Slice { lower, upper, step } => {
+                        let lo = match lower {
+                            Some(e) => Some(self.eval(e, env)?),
+                            None => None,
+                        };
+                        let hi = match upper {
+                            Some(e) => Some(self.eval(e, env)?),
+                            None => None,
+                        };
+                        let st = match step {
+                            Some(e) => Some(self.eval(e, env)?),
+                            None => None,
+                        };
+                        self.slice_value(&o, lo, hi, st)
+                    }
+                    _ => {
+                        let i = self.eval(index, env)?;
+                        self.index_get(&o, &i)
+                    }
+                }
+            }
+            ExprKind::Slice { .. } => Err(NyxError::runtime_error("slice used outside a subscript")),
+            ExprKind::Lambda(params, body) => {
+                let mut defaults = Vec::new();
+                for p in params {
+                    let d = match &p.default {
+                        Some(e) => Some(self.eval(e, env)?),
+                        None => None,
+                    };
+                    defaults.push(d);
+                }
+                Ok(Value::Function(Rc::new(Function {
+                    name: "<lambda>".to_string(),
+                    params: params.clone(),
+                    body: vec![Stmt {
+                        id: 0,
+                        span: body.span,
+                        kind: StmtKind::Return(Some((**body).clone())),
+                    }],
+                    closure: env.clone(),
+                    defaults,
+                    is_async: false,
+                    doc: None,
+                })))
+            }
+            ExprKind::IfExp(cond, then, orelse) => {
+                let c = self.eval(cond, env)?;
+                if c.is_truthy() {
+                    self.eval(then, env)
+                } else {
+                    self.eval(orelse, env)
+                }
+            }
+            ExprKind::ListComp(expr, comps) => {
+                let mut scopes = Vec::new();
+                self.comprehension_envs(comps, 0, env, &mut scopes)?;
+                let mut out = Vec::with_capacity(scopes.len());
+                for scope in scopes {
+                    out.push(self.eval(expr, &scope)?);
+                }
+                Ok(Value::list(out))
+            }
+            ExprKind::SetComp(expr, comps) => {
+                let mut scopes = Vec::new();
+                self.comprehension_envs(comps, 0, env, &mut scopes)?;
+                let mut out: Vec<Value> = Vec::new();
+                for scope in scopes {
+                    let v = self.eval(expr, &scope)?;
+                    if !out.iter().any(|x| x.eq_value(&v)) {
+                        out.push(v);
+                    }
+                }
+                Ok(Value::set(out))
+            }
+            ExprKind::GeneratorExp(expr, comps) => {
+                let mut scopes = Vec::new();
+                self.comprehension_envs(comps, 0, env, &mut scopes)?;
+                let mut out = Vec::with_capacity(scopes.len());
+                for scope in scopes {
+                    out.push(self.eval(expr, &scope)?);
+                }
+                Ok(Value::list(out))
+            }
+            ExprKind::DictComp(key, value, comps) => {
+                let mut scopes = Vec::new();
+                self.comprehension_envs(comps, 0, env, &mut scopes)?;
+                let mut d = Dict::new();
+                for scope in scopes {
+                    let k = self.eval(key, &scope)?;
+                    let v = self.eval(value, &scope)?;
+                    d.insert(k, v);
+                }
+                Ok(Value::Dict(Rc::new(RefCell::new(d))))
+            }
+            ExprKind::Starred(inner) => self.eval(inner, env),
+            ExprKind::NamedExpr(name, value) => {
+                let v = self.eval(value, env)?;
+                env.set_local(name, v.clone());
+                Ok(v)
+            }
+            ExprKind::Await(inner) => {
+                let v = self.eval(inner, env)?;
+                Ok(v)
+            }
+        }
+    }
+
+    fn comprehension_envs(
+        &mut self,
+        comps: &[Comprehension],
+        index: usize,
+        env: &Env,
+        out: &mut Vec<Env>,
+    ) -> Result<(), NyxError> {
+        if index >= comps.len() {
+            out.push(env.snapshot());
+            return Ok(());
+        }
+        let comp = &comps[index];
+        let iterable = self.eval(&comp.iter, env)?;
+        let items = self.iter_values(&iterable)?;
+        let inner = Env::child(env);
+        for item in items {
+            self.assign(&comp.target, item, &inner)?;
+            let mut ok = true;
+            for cond in &comp.conditions {
+                let c = self.eval(cond, &inner)?;
+                if !c.is_truthy() {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            self.comprehension_envs(comps, index + 1, &inner, out)?;
+        }
+        Ok(())
+    }
+
+    pub fn assign(&mut self, target: &Expr, value: Value, env: &Env) -> Result<(), NyxError> {
+        match &target.kind {
+            ExprKind::Name(name) => {
+                env.set(name, value);
+                Ok(())
+            }
+            ExprKind::Attribute(obj, name) => {
+                let o = self.eval(obj, env)?;
+                self.set_attr(&o, name, value)
+            }
+            ExprKind::Subscript(obj, index) => {
+                let o = self.eval(obj, env)?;
+                let i = self.eval(index, env)?;
+                self.index_set(&o, &i, value)
+            }
+            ExprKind::Tuple(items) | ExprKind::List(items) => {
+                let values = self.iter_values(&value)?;
+                let star_pos = items
+                    .iter()
+                    .position(|i| matches!(i.kind, ExprKind::Starred(_)));
+                match star_pos {
+                    Some(pos) => {
+                        let after = items.len() - pos - 1;
+                        if values.len() < items.len() - 1 {
+                            return Err(NyxError::value_error(format!(
+                                "not enough values to unpack (expected at least {}, got {})",
+                                items.len() - 1,
+                                values.len()
+                            )));
+                        }
+                        for i in 0..pos {
+                            self.assign(&items[i], values[i].clone(), env)?;
+                        }
+                        let rest: Vec<Value> = values[pos..values.len() - after].to_vec();
+                        if let ExprKind::Starred(inner) = &items[pos].kind {
+                            self.assign(inner, Value::list(rest), env)?;
+                        }
+                        for k in 0..after {
+                            self.assign(&items[pos + 1 + k], values[values.len() - after + k].clone(), env)?;
+                        }
+                    }
+                    None => {
+                        if values.len() != items.len() {
+                            return Err(NyxError::value_error(format!(
+                                "cannot unpack {} values into {} targets",
+                                values.len(),
+                                items.len()
+                            )));
+                        }
+                        for (t, v) in items.iter().zip(values.into_iter()) {
+                            self.assign(t, v, env)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Starred(inner) => self.assign(inner, value, env),
+            _ => Err(NyxError::runtime_error("cannot assign to this expression")),
+        }
+    }
+
+    pub fn del_item(&mut self, obj: &Value, index: &Value) -> Result<(), NyxError> {
+        match obj {
+            Value::List(items) => {
+                let i = self.normalize_index(index, items.borrow().len())?;
+                items.borrow_mut().remove(i);
+                Ok(())
+            }
+            Value::Dict(d) => {
+                if d.borrow_mut().remove(index).is_some() {
+                    Ok(())
+                } else {
+                    Err(NyxError::key_error(index.repr()))
+                }
+            }
+            _ => Err(NyxError::type_error(format!(
+                "'{}' object does not support item deletion",
+                obj.type_name()
+            ))),
+        }
+    }
+}
+impl Interp {
+    pub fn call_value(
+        &mut self,
+        f: &Value,
+        args: Vec<Value>,
+        kw: Vec<(String, Value)>,
+    ) -> Result<Value, NyxError> {
+        match f {
+            Value::Function(func) => self.call_function(func, args, kw),
+            Value::Builtin(b) => builtins::call_builtin(b.name, args, kw, self),
+            Value::BoundMethod(recv, name) => {
+                if let Value::Instance(inst) = &**recv {
+                    let class = Rc::clone(&inst.borrow().class);
+                    if let Some(Value::Function(func)) = self.class_lookup(&class, name) {
+                        let mut bound = Vec::with_capacity(args.len() + 1);
+                        bound.push((**recv).clone());
+                        bound.extend(args);
+                        return self.call_function(&func, bound, kw);
+                    }
+                }
+                builtins::call_method(recv, name, args, kw, self)
+            }
+            Value::Class(class) => {
+                let inst = Rc::new(RefCell::new(Instance {
+                    class: Rc::clone(class),
+                    attrs: std::collections::HashMap::new(),
+                }));
+                let value = Value::Instance(inst);
+                if self.class_lookup(class, "__init__").is_some() {
+                    let bound = Value::BoundMethod(Box::new(value.clone()), "__init__".to_string());
+                    self.call_value(&bound, args, kw)?;
+                } else if !args.is_empty() {
+                    return Err(NyxError::type_error(format!(
+                        "{}() takes no arguments",
+                        class.name
+                    )));
+                }
+                Ok(value)
+            }
+            Value::Instance(_) => {
+                let callable = self.get_attr(f, "__call__");
+                match callable {
+                    Ok(c) => self.call_value(&c, args, kw),
+                    Err(_) => Err(NyxError::type_error(format!(
+                        "'{}' object is not callable",
+                        f.type_name()
+                    ))),
+                }
+            }
+            _ => Err(NyxError::type_error(format!(
+                "'{}' object is not callable",
+                f.type_name()
+            ))),
+        }
+    }
+
+    fn class_lookup(&self, class: &Rc<Class>, name: &str) -> Option<Value> {
+        if let Some(v) = class.attrs.borrow().get(name) {
+            return Some(v.clone());
+        }
+        for base in class.bases.iter() {
+            if let Value::Class(b) = base {
+                if let Some(v) = self.class_lookup(b, name) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    fn call_function(
+        &mut self,
+        func: &Rc<Function>,
+        args: Vec<Value>,
+        kw: Vec<(String, Value)>,
+    ) -> Result<Value, NyxError> {
+        if self.call_depth >= self.max_depth {
+            return Err(NyxError::new(
+                "RecursionError",
+                "maximum recursion depth exceeded",
+            ));
+        }
+        self.call_depth += 1;
+        let env = Env::child(&func.closure);
+        let result = (|| -> Result<Value, NyxError> {
+            self.bind_params(func, args, kw, &env)?;
+            match self.exec_block(&func.body, &env)? {
+                Control::Return(v) => Ok(v),
+                _ => Ok(Value::None),
+            }
+        })();
+        self.call_depth -= 1;
+        result
+    }
+
+    fn bind_params(
+        &mut self,
+        func: &Rc<Function>,
+        args: Vec<Value>,
+        kw: Vec<(String, Value)>,
+        env: &Env,
+    ) -> Result<(), NyxError> {
+        let mut pos_index = 0usize;
+        let mut kw = kw;
+        let mut varargs: Option<Vec<Value>> = None;
+        let mut kwargs: Option<Vec<(String, Value)>> = None;
+        for (i, p) in func.params.iter().enumerate() {
+            match p.kind {
+                ParamKind::VarArgs => {
+                    varargs = Some(args[pos_index..].to_vec());
+                    pos_index = args.len();
+                }
+                ParamKind::KwArgs => {
+                    kwargs = Some(kw.clone());
+                    kw.clear();
+                }
+                ParamKind::KeywordOnly => {
+                    if let Some(pos) = kw.iter().position(|(n, _)| n == &p.name) {
+                        let (_, v) = kw.remove(pos);
+                        env.set_local(&p.name, v);
+                    } else if let Some(default) = &func.defaults[i] {
+                        env.set_local(&p.name, default.clone());
+                    } else {
+                        return Err(NyxError::type_error(format!(
+                            "{}() missing required keyword-only argument: '{}'",
+                            func.name, p.name
+                        )));
+                    }
+                }
+                ParamKind::Normal | ParamKind::PositionalOnly => {
+                    if pos_index < args.len() {
+                        env.set_local(&p.name, args[pos_index].clone());
+                        pos_index += 1;
+                    } else if let Some(pos) = kw.iter().position(|(n, _)| n == &p.name) {
+                        if p.kind == ParamKind::PositionalOnly {
+                            return Err(NyxError::type_error(format!(
+                                "{}() got some positional-only arguments passed as keyword arguments: '{}'",
+                                func.name, p.name
+                            )));
+                        }
+                        let (_, v) = kw.remove(pos);
+                        env.set_local(&p.name, v);
+                    } else if let Some(default) = &func.defaults[i] {
+                        env.set_local(&p.name, default.clone());
+                    } else {
+                        return Err(NyxError::type_error(format!(
+                            "{}() missing required argument: '{}'",
+                            func.name, p.name
+                        )));
+                    }
+                }
+            }
+        }
+        if pos_index < args.len() && varargs.is_none() {
+            return Err(NyxError::type_error(format!(
+                "{}() takes {} positional arguments but {} were given",
+                func.name,
+                pos_index,
+                args.len()
+            )));
+        }
+        if !kw.is_empty() && kwargs.is_none() {
+            let names: Vec<String> = kw.iter().map(|(n, _)| n.clone()).collect();
+            return Err(NyxError::type_error(format!(
+                "{}() got an unexpected keyword argument '{}'",
+                func.name,
+                names.join("', '")
+            )));
+        }
+        if let Some(rest) = varargs {
+            if let Some(p) = func.params.iter().find(|p| p.kind == ParamKind::VarArgs) {
+                env.set_local(&p.name, Value::tuple(rest));
+            }
+        }
+        if let Some(rest) = kwargs {
+            if let Some(p) = func.params.iter().find(|p| p.kind == ParamKind::KwArgs) {
+                let mut d = Dict::new();
+                for (k, v) in rest {
+                    d.insert(Value::str(&k), v);
+                }
+                env.set_local(&p.name, Value::Dict(Rc::new(RefCell::new(d))));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn describe_callable(&self, f: &Value) -> String {
+        match f {
+            Value::Function(func) => func.name.clone(),
+            Value::Builtin(b) => b.name.to_string(),
+            Value::BoundMethod(_, name) => name.clone(),
+            Value::Class(c) => c.name.clone(),
+            _ => f.type_name().to_string(),
+        }
+    }
+
+    pub fn get_attr(&mut self, value: &Value, name: &str) -> Result<Value, NyxError> {
+        match value {
+            Value::Instance(inst) => {
+                let attr = inst.borrow().attrs.get(name).cloned();
+                if let Some(v) = attr {
+                    return Ok(v);
+                }
+                let class = Rc::clone(&inst.borrow().class);
+                if let Some(v) = self.class_lookup(&class, name) {
+                    if matches!(v, Value::Function(_)) {
+                        return Ok(Value::BoundMethod(Box::new(value.clone()), name.to_string()));
+                    }
+                    return Ok(v);
+                }
+                Err(NyxError::attribute_error(format!(
+                    "'{}' object has no attribute '{}'",
+                    class.name, name
+                )))
+            }
+            Value::Class(class) => {
+                if let Some(v) = self.class_lookup(class, name) {
+                    return Ok(v);
+                }
+                Err(NyxError::attribute_error(format!(
+                    "type object '{}' has no attribute '{}'",
+                    class.name, name
+                )))
+            }
+            Value::Dict(d) if d.borrow().contains(&Value::str("__nyx_module__")) => {
+                let found = d.borrow().get(&Value::str(name));
+                match found {
+                    Some(v) => Ok(v),
+                    None => Err(NyxError::attribute_error(format!(
+                        "module has no attribute '{}'",
+                        name
+                    ))),
+                }
+            }
+            _ => {
+                if builtins::has_method(value, name) {
+                    return Ok(Value::BoundMethod(Box::new(value.clone()), name.to_string()));
+                }
+                Err(NyxError::attribute_error(format!(
+                    "'{}' object has no attribute '{}'",
+                    value.type_name(),
+                    name
+                )))
+            }
+        }
+    }
+
+    pub fn set_attr(&mut self, obj: &Value, name: &str, value: Value) -> Result<(), NyxError> {
+        match obj {
+            Value::Instance(inst) => {
+                inst.borrow_mut().attrs.insert(name.to_string(), value);
+                Ok(())
+            }
+            _ => Err(NyxError::attribute_error(format!(
+                "'{}' object has no attribute '{}'",
+                obj.type_name(),
+                name
+            ))),
+        }
+    }
+
+    pub fn call_method(
+        &mut self,
+        recv: &Value,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, NyxError> {
+        match recv {
+            Value::Instance(_) => {
+                let f = self.get_attr(recv, name)?;
+                self.call_value(&f, args, Vec::new())
+            }
+            _ => builtins::call_method(recv, name, args, Vec::new(), self),
+        }
+    }
+}
+impl Interp {
+    pub fn iter_values(&mut self, v: &Value) -> Result<Vec<Value>, NyxError> {
+        match v {
+            Value::List(items) => Ok(items.borrow().clone()),
+            Value::Tuple(items) => Ok(items.as_ref().clone()),
+            Value::Set(items) => Ok(items.borrow().clone()),
+            Value::Dict(d) => Ok(d.borrow().entries.iter().map(|(k, _)| k.clone()).collect()),
+            Value::Range(start, stop, step) => {
+                let n = range_len(*start, *stop, *step);
+                if n > 50_000_000 {
+                    return Err(NyxError::runtime_error("range is too large to materialise"));
+                }
+                let mut out = Vec::with_capacity(n as usize);
+                let mut cur = *start;
+                if *step > 0 {
+                    while cur < *stop {
+                        out.push(Value::Int(cur));
+                        cur += *step;
+                    }
+                } else if *step < 0 {
+                    while cur > *stop {
+                        out.push(Value::Int(cur));
+                        cur += *step;
+                    }
+                }
+                Ok(out)
+            }
+            Value::Str(s) => Ok(s.chars().map(|c| Value::str(&c.to_string())).collect()),
+            _ => Err(NyxError::type_error(format!(
+                "'{}' object is not iterable",
+                v.type_name()
+            ))),
+        }
+    }
+
+    fn normalize_index(&self, index: &Value, len: usize) -> Result<usize, NyxError> {
+        let raw = match index {
+            Value::Int(i) => *i,
+            Value::Bool(b) => *b as i64,
+            _ => {
+                return Err(NyxError::type_error(format!(
+                    "indices must be integers, not '{}'",
+                    index.type_name()
+                )))
+            }
+        };
+        let n = len as i64;
+        let mut i = raw;
+        if i < 0 {
+            i += n;
+        }
+        if i < 0 || i >= n {
+            return Err(NyxError::index_error("list index out of range"));
+        }
+        Ok(i as usize)
+    }
+
+    pub fn index_get(&mut self, obj: &Value, index: &Value) -> Result<Value, NyxError> {
+        match obj {
+            Value::List(items) => {
+                let items = items.borrow();
+                let i = self.normalize_index(index, items.len())?;
+                Ok(items[i].clone())
+            }
+            Value::Tuple(items) => {
+                let i = self.normalize_index(index, items.len())?;
+                Ok(items[i].clone())
+            }
+            Value::Str(s) => {
+                let chars: Vec<char> = s.chars().collect();
+                let i = self.normalize_index(index, chars.len())?;
+                Ok(Value::str(&chars[i].to_string()))
+            }
+            Value::Dict(d) => {
+                let d = d.borrow();
+                match d.get(index) {
+                    Some(v) => Ok(v),
+                    None => Err(NyxError::key_error(index.repr())),
+                }
+            }
+            _ => Err(NyxError::type_error(format!(
+                "'{}' object is not subscriptable",
+                obj.type_name()
+            ))),
+        }
+    }
+
+    pub fn index_set(&mut self, obj: &Value, index: &Value, value: Value) -> Result<(), NyxError> {
+        match obj {
+            Value::List(items) => {
+                let len = items.borrow().len();
+                let i = self.normalize_index(index, len)?;
+                items.borrow_mut()[i] = value;
+                Ok(())
+            }
+            Value::Dict(d) => {
+                d.borrow_mut().insert(index.clone(), value);
+                Ok(())
+            }
+            _ => Err(NyxError::type_error(format!(
+                "'{}' object does not support item assignment",
+                obj.type_name()
+            ))),
+        }
+    }
+
+    pub fn slice_value(
+        &mut self,
+        obj: &Value,
+        lower: Option<Value>,
+        upper: Option<Value>,
+        step: Option<Value>,
+    ) -> Result<Value, NyxError> {
+        let step = match step {
+            Some(Value::Int(i)) => {
+                if i == 0 {
+                    return Err(NyxError::value_error("slice step cannot be zero"));
+                }
+                i
+            }
+            Some(v) => {
+                return Err(NyxError::type_error(format!(
+                    "slice indices must be integers, not '{}'",
+                    v.type_name()
+                )))
+            }
+            None => 1,
+        };
+        let as_int = |v: &Value| -> Result<i64, NyxError> {
+            match v {
+                Value::Int(i) => Ok(*i),
+                Value::Bool(b) => Ok(*b as i64),
+                _ => Err(NyxError::type_error("slice indices must be integers")),
+            }
+        };
+        let (items, is_str, is_tuple) = match obj {
+            Value::List(items) => (items.borrow().clone(), false, false),
+            Value::Tuple(items) => (items.as_ref().clone(), true, true),
+            Value::Str(s) => {
+                let chars: Vec<Value> = s.chars().map(|c| Value::str(&c.to_string())).collect();
+                (chars, true, false)
+            }
+            _ => {
+                return Err(NyxError::type_error(format!(
+                    "'{}' object is not subscriptable",
+                    obj.type_name()
+                )))
+            }
+        };
+        let seq: Vec<Value> = match obj {
+            Value::Str(s) => s.chars().map(|c| Value::str(&c.to_string())).collect(),
+            _ => items.clone(),
+        };
+        let n = seq.len() as i64;
+        let lo_raw = match &lower {
+            Some(v) => as_int(v)?,
+            None => {
+                if step > 0 {
+                    0
+                } else {
+                    n - 1
+                }
+            }
+        };
+        let hi_raw = match &upper {
+            Some(v) => as_int(v)?,
+            None => {
+                if step > 0 {
+                    n
+                } else {
+                    -n - 1
+                }
+            }
+        };
+        let clamp = |mut i: i64, low: i64, high: i64| -> i64 {
+            if i < 0 {
+                i += n;
+            }
+            if i < low {
+                i = low;
+            }
+            if i > high {
+                i = high;
+            }
+            i
+        };
+        let mut out: Vec<Value> = Vec::new();
+        if step > 0 {
+            let start = clamp(lo_raw, 0, n);
+            let stop = clamp(hi_raw, 0, n);
+            let mut i = start;
+            while i < stop {
+                out.push(seq[i as usize].clone());
+                i += step;
+            }
+        } else {
+            let mut start = if lo_raw < 0 { lo_raw + n } else { lo_raw };
+            if start >= n {
+                start = n - 1;
+            }
+            let mut stop = if hi_raw < 0 { hi_raw + n } else { hi_raw };
+            if stop < -1 {
+                stop = -1;
+            }
+            let mut i = start;
+            while i > stop {
+                if i >= 0 && i < n {
+                    out.push(seq[i as usize].clone());
+                }
+                i += step;
+            }
+        }
+        if is_str {
+            let joined: String = out.iter().map(|v| v.to_display()).collect();
+            return Ok(Value::str(&joined));
+        }
+        if is_tuple {
+            return Ok(Value::tuple(out));
+        }
+        Ok(Value::list(out))
+    }
+    pub fn binop(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
+        match op {
+            BinOp::Add => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                    Some(v) => Ok(Value::Int(v)),
+                    None => Err(NyxError::new("OverflowError", "integer overflow")),
+                },
+                (Value::Str(a), Value::Str(b)) => {
+                    let mut s = String::with_capacity(a.len() + b.len());
+                    s.push_str(a);
+                    s.push_str(b);
+                    Ok(Value::str(&s))
+                }
+                (Value::List(a), Value::List(b)) => {
+                    let mut v = a.borrow().clone();
+                    v.extend(b.borrow().iter().cloned());
+                    Ok(Value::list(v))
+                }
+                (Value::Tuple(a), Value::Tuple(b)) => {
+                    let mut v = a.as_ref().clone();
+                    v.extend(b.iter().cloned());
+                    Ok(Value::tuple(v))
+                }
+                _ => numeric(op, l, r),
+            },
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
+                if let BinOp::Mul = op {
+                    if let (Value::Str(s), Value::Int(n)) = (l, r) {
+                        return Ok(Value::str(&s.repeat((*n).max(0) as usize)));
+                    }
+                    if let (Value::Int(n), Value::Str(s)) = (l, r) {
+                        return Ok(Value::str(&s.repeat((*n).max(0) as usize)));
+                    }
+                    if let (Value::List(items), Value::Int(n)) = (l, r) {
+                        let base = items.borrow().clone();
+                        let mut out = Vec::new();
+                        for _ in 0..(*n).max(0) {
+                            out.extend(base.iter().cloned());
+                        }
+                        return Ok(Value::list(out));
+                    }
+                }
+                numeric(op, l, r)
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::LShift | BinOp::RShift => {
+                let a = as_int(l)?;
+                let b = as_int(r)?;
+                Ok(Value::Int(match op {
+                    BinOp::BitAnd => a & b,
+                    BinOp::BitOr => a | b,
+                    BinOp::BitXor => a ^ b,
+                    BinOp::LShift => {
+                        if b < 0 {
+                            return Err(NyxError::value_error("negative shift count"));
+                        }
+                        if b >= 64 {
+                            0
+                        } else {
+                            a.wrapping_shl(b as u32)
+                        }
+                    }
+                    BinOp::RShift => {
+                        if b < 0 {
+                            return Err(NyxError::value_error("negative shift count"));
+                        }
+                        if b >= 64 {
+                            if a < 0 { -1 } else { 0 }
+                        } else {
+                            a >> b
+                        }
+                    }
+                    _ => unreachable!(),
+                }))
+            }
+            BinOp::MatMul => Err(NyxError::new(
+                "NotImplementedError",
+                "the @ operator requires the numeric stack, which is not implemented yet",
+            )),
+        }
+    }
+
+    pub fn compare(&mut self, op: CmpOp, l: &Value, r: &Value) -> Result<bool, NyxError> {
+        match op {
+            CmpOp::Eq => Ok(l.eq_value(r)),
+            CmpOp::NotEq => Ok(!l.eq_value(r)),
+            CmpOp::Is => Ok(is_identical(l, r)),
+            CmpOp::IsNot => Ok(!is_identical(l, r)),
+            CmpOp::In => self.contains(r, l),
+            CmpOp::NotIn => Ok(!self.contains(r, l)?),
+            CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => {
+                let ord = cmp_values(l, r).ok_or_else(|| {
+                    NyxError::type_error(format!(
+                        "'<' not supported between instances of '{}' and '{}'",
+                        l.type_name(),
+                        r.type_name()
+                    ))
+                })?;
+                Ok(match op {
+                    CmpOp::Lt => ord == Ordering::Less,
+                    CmpOp::LtE => ord != Ordering::Greater,
+                    CmpOp::Gt => ord == Ordering::Greater,
+                    CmpOp::GtE => ord != Ordering::Less,
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+
+    fn contains(&mut self, container: &Value, item: &Value) -> Result<bool, NyxError> {
+        match container {
+            Value::Str(s) => match item {
+                Value::Str(needle) => Ok(s.contains(&**needle)),
+                _ => Err(NyxError::type_error("'in <string>' requires string as left operand")),
+            },
+            Value::List(items) => Ok(items.borrow().iter().any(|v| v.eq_value(item))),
+            Value::Tuple(items) => Ok(items.iter().any(|v| v.eq_value(item))),
+            Value::Set(items) => Ok(items.borrow().iter().any(|v| v.eq_value(item))),
+            Value::Dict(d) => Ok(d.borrow().contains(item)),
+            Value::Range(start, stop, step) => match item {
+                Value::Int(i) => {
+                    if *step > 0 {
+                        Ok(*i >= *start && *i < *stop && (*i - *start) % *step == 0)
+                    } else {
+                        Ok(*i <= *start && *i > *stop && (*start - *i) % (-*step) == 0)
+                    }
+                }
+                _ => Ok(false),
+            },
+            _ => Err(NyxError::type_error(format!(
+                "argument of type '{}' is not iterable",
+                container.type_name()
+            ))),
+        }
+    }
+
+    pub fn format_spec(&mut self, v: &Value, spec: &str) -> Result<String, NyxError> {
+        builtins::format_with_spec(v, spec)
+    }
+
+    fn handler_matches(&mut self, h: &ExceptHandler, err: &NyxError) -> Result<bool, NyxError> {
+        let ty = match &h.ty {
+            None => return Ok(true),
+            Some(t) => t,
+        };
+        let name = match &ty.kind {
+            ExprKind::Name(n) => n.clone(),
+            ExprKind::Attribute(_, n) => n.clone(),
+            ExprKind::Tuple(items) => {
+                for item in items {
+                    if let ExprKind::Name(n) = &item.kind {
+                        if n == &err.class || n == "Exception" || n == "BaseException" {
+                            return Ok(true);
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+            _ => return Ok(true),
+        };
+        Ok(name == err.class || name == "Exception" || name == "BaseException")
+    }
+
+    fn value_to_error(&mut self, v: &Value) -> NyxError {
+        match v {
+            Value::Instance(inst) => {
+                let (class, args) = {
+                    let inst = inst.borrow();
+                    (inst.class.name.clone(), inst.attrs.get("args").cloned())
+                };
+                NyxError::new(&class, exception_message(args))
+            }
+            Value::Str(s) => NyxError::new("RuntimeError", s.to_string()),
+            _ => NyxError::new("RuntimeError", v.to_display()),
+        }
+    }
+
+    fn error_to_value(&mut self, e: &NyxError) -> Value {
+        Value::str(&e.message)
+    }
+}
+
+pub fn as_int(v: &Value) -> Result<i64, NyxError> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        Value::Bool(b) => Ok(*b as i64),
+        _ => Err(NyxError::type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            v.type_name()
+        ))),
+    }
+}
+
+pub fn as_float(v: &Value) -> Result<f64, NyxError> {
+    match v {
+        Value::Int(i) => Ok(*i as f64),
+        Value::Float(f) => Ok(*f),
+        Value::Bool(b) => Ok(*b as i64 as f64),
+        _ => Err(NyxError::type_error(format!(
+            "must be real number, not {}",
+            v.type_name()
+        ))),
+    }
+}
+
+pub fn is_number(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_))
+}
+
+pub fn is_identical(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::None, Value::None) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Range(x1, x2, x3), Value::Range(y1, y2, y3)) => x1 == y1 && x2 == y2 && x3 == y3,
+        (Value::Function(x), Value::Function(y)) => Rc::ptr_eq(x, y),
+        (Value::Builtin(x), Value::Builtin(y)) => x.name == y.name,
+        (Value::Class(x), Value::Class(y)) => Rc::ptr_eq(x, y),
+        (Value::Instance(x), Value::Instance(y)) => Rc::ptr_eq(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) => Rc::ptr_eq(x, y),
+        _ => a.eq_value(b),
+    }
+}
+
+pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        (Value::List(x), Value::List(y)) => {
+            let x = x.borrow();
+            let y = y.borrow();
+            seq_cmp(&x, &y)
+        }
+        (Value::Tuple(x), Value::Tuple(y)) => seq_cmp(x, y),
+        _ => None,
+    }
+}
+
+fn seq_cmp(a: &[Value], b: &[Value]) -> Option<Ordering> {
+    for (x, y) in a.iter().zip(b.iter()) {
+        match cmp_values(x, y)? {
+            Ordering::Equal => continue,
+            other => return Some(other),
+        }
+    }
+    Some(a.len().cmp(&b.len()))
+}
+
+pub fn numeric(op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
+    if !is_number(l) || !is_number(r) {
+        return Err(NyxError::type_error(format!(
+            "unsupported operand type(s) for {}: '{}' and '{}'",
+            op_symbol(op),
+            l.type_name(),
+            r.type_name()
+        )));
+    }
+    let both_int =
+        matches!(l, Value::Int(_) | Value::Bool(_)) && matches!(r, Value::Int(_) | Value::Bool(_));
+    if both_int {
+        let a = as_int(l)?;
+        let b = as_int(r)?;
+        return match op {
+            BinOp::Add => a
+                .checked_add(b)
+                .map(Value::Int)
+                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow")),
+            BinOp::Sub => a
+                .checked_sub(b)
+                .map(Value::Int)
+                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow")),
+            BinOp::Mul => a
+                .checked_mul(b)
+                .map(Value::Int)
+                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow")),
+            BinOp::Div => {
+                if b == 0 {
+                    Err(NyxError::zero_division())
+                } else {
+                    Ok(Value::Float(a as f64 / b as f64))
+                }
+            }
+            BinOp::FloorDiv => {
+                if b == 0 {
+                    Err(NyxError::zero_division())
+                } else {
+                    Ok(Value::Int(a.div_euclid(b)))
+                }
+            }
+            BinOp::Mod => {
+                if b == 0 {
+                    Err(NyxError::zero_division())
+                } else {
+                    Ok(Value::Int(a.rem_euclid(b)))
+                }
+            }
+            BinOp::Pow => {
+                if b < 0 {
+                    Ok(Value::Float((a as f64).powi(b as i32)))
+                } else if b > u32::MAX as i64 {
+                    Err(NyxError::new("OverflowError", "integer overflow"))
+                } else {
+                    a.checked_pow(b as u32)
+                        .map(Value::Int)
+                        .ok_or_else(|| NyxError::new("OverflowError", "integer overflow"))
+                }
+            }
+            _ => Err(NyxError::runtime_error("unsupported integer operator")),
+        };
+    }
+    let a = as_float(l)?;
+    let b = as_float(r)?;
+    match op {
+        BinOp::Add => Ok(Value::Float(a + b)),
+        BinOp::Sub => Ok(Value::Float(a - b)),
+        BinOp::Mul => Ok(Value::Float(a * b)),
+        BinOp::Div => {
+            if b == 0.0 {
+                Err(NyxError::zero_division())
+            } else {
+                Ok(Value::Float(a / b))
+            }
+        }
+        BinOp::FloorDiv => {
+            if b == 0.0 {
+                Err(NyxError::zero_division())
+            } else {
+                Ok(Value::Float((a / b).floor()))
+            }
+        }
+        BinOp::Mod => {
+            if b == 0.0 {
+                Err(NyxError::zero_division())
+            } else {
+                Ok(Value::Float(a - b * (a / b).floor()))
+            }
+        }
+        BinOp::Pow => Ok(Value::Float(a.powf(b))),
+        _ => Err(NyxError::runtime_error("unsupported float operator")),
+    }
+}
+
+pub fn op_symbol(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::FloorDiv => "//",
+        BinOp::Mod => "%",
+        BinOp::Pow => "**",
+        BinOp::MatMul => "@",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::LShift => "<<",
+        BinOp::RShift => ">>",
+    }
+}
+
+pub fn range_len(start: i64, stop: i64, step: i64) -> i64 {
+    if step > 0 {
+        if stop > start {
+            (stop - start + step - 1) / step
+        } else {
+            0
+        }
+    } else if step < 0 {
+        if start > stop {
+            (start - stop - step - 1) / (-step)
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+fn exception_message(args: Option<Value>) -> String {
+    match args {
+        Some(Value::Tuple(items)) => match items.len() {
+            0 => String::new(),
+            1 => items[0].to_display(),
+            _ => items.iter().map(|v| v.to_display()).collect::<Vec<_>>().join(", "),
+        },
+        Some(other) => other.to_display(),
+        None => String::new(),
+    }
+}

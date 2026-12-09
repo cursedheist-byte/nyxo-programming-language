@@ -1,0 +1,15 @@
+[package]
+name = "nyxo_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "The nyxo command line tool"
+
+[[bin]]
+name = "nyxo"
+path = "src/main.rs"
+
+[dependencies]
+nyx_frontend = { path = "../nyx_frontend" }
+nyx_runtime = { path = "../nyx_runtime" }

@@ -1,0 +1,7 @@
+print([x * x for x in range(5)])
+print([x for x in range(10) if x % 3 == 0])
+print({x: x + 1 for x in range(3)})
+print(sorted({c for c in "hello"}))
+pairs = [(a, b) for a in range(2) for b in range(2)]
+print(pairs)
+print(sum([n for n in range(101)]))

@@ -1,0 +1,40 @@
+# smoke.nyx - exercises the bootstrap interpreter
+import math
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+class Counter:
+    def __init__(self, start=0):
+        self.value = start
+
+    def bump(self, by=1):
+        self.value += by
+        return self.value
+
+c = Counter(10)
+c.bump()
+c.bump(5)
+print(f"counter={c.value} sqrt2={math.sqrt(2):.3f}")
+
+squares = [x * x for x in range(6) if x % 2 == 0]
+print("squares", squares)
+table = {k: k * 2 for k in range(3)}
+print("table", table)
+
+words = "the quick brown fox".split()
+words.sort(key=len, reverse=True)
+print("words", words)
+
+try:
+    risky = 1 / 0
+except ZeroDivisionError as err:
+    print("caught:", err)
+
+total = 0
+for i, w in enumerate(words):
+    total += len(w)
+print("fib(10) =", fib(10), "total =", total)
+print("format", f"{1234567:,}", f"{3.14159:.2f}", f"{255:#x}")

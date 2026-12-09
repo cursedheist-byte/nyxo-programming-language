@@ -1,0 +1,270 @@
+//! The NYXO abstract syntax tree (spec `01` §6).
+//!
+//! Every node carries a byte span covering its source text and a stable id.
+//! Node ids are assigned by the parser in construction order.
+
+use crate::source::Span;
+
+pub type NodeId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Mod,
+    Pow,
+    MatMul,
+    LShift,
+    RShift,
+    BitOr,
+    BitXor,
+    BitAnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+    Pos,
+    Invert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtE,
+    Gt,
+    GtE,
+    Is,
+    IsNot,
+    In,
+    NotIn,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Expr>,
+    pub kind: ParamKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    Normal,
+    VarArgs,
+    KwArgs,
+    KeywordOnly,
+    PositionalOnly,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arg {
+    pub value: Expr,
+    /// `None` for a positional argument.
+    pub name: Option<String>,
+    pub starred: bool,
+    pub double_starred: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOpKind {
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone)]
+pub struct Comprehension {
+    pub target: Expr,
+    pub iter: Box<Expr>,
+    pub conditions: Vec<Expr>,
+    pub is_async: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FStrPart {
+    /// Literal text, or `Some(expr)` for a replacement field.
+    pub text: Option<String>,
+    pub value: Option<Box<Expr>>,
+    pub spec: Option<String>,
+    pub conversion: Option<char>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub id: NodeId,
+    pub span: Span,
+    pub kind: ExprKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Name(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Bool(bool),
+    None,
+    Ellipsis,
+    FString(Vec<FStrPart>),
+    Tuple(Vec<Expr>),
+    List(Vec<Expr>),
+    Set(Vec<Expr>),
+    Dict(Vec<(Option<Expr>, Expr)>),
+    BinOp(BinOp, Box<Expr>, Box<Expr>),
+    UnaryOp(UnaryOp, Box<Expr>),
+    BoolOp(BoolOpKind, Vec<Expr>),
+    Compare(Box<Expr>, Vec<(CmpOp, Expr)>),
+    Call {
+        func: Box<Expr>,
+        args: Vec<Arg>,
+        /// True when written as `call f(...)`, the audited capability form.
+        capability: bool,
+    },
+    Attribute(Box<Expr>, String),
+    Subscript(Box<Expr>, Box<Expr>),
+    Slice {
+        lower: Option<Box<Expr>>,
+        upper: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
+    },
+    Lambda(Vec<Param>, Box<Expr>),
+    IfExp(Box<Expr>, Box<Expr>, Box<Expr>),
+    ListComp(Box<Expr>, Vec<Comprehension>),
+    SetComp(Box<Expr>, Vec<Comprehension>),
+    DictComp(Box<Expr>, Box<Expr>, Vec<Comprehension>),
+    GeneratorExp(Box<Expr>, Vec<Comprehension>),
+    Starred(Box<Expr>),
+    NamedExpr(String, Box<Expr>),
+    Await(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub id: NodeId,
+    pub span: Span,
+    pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExceptHandler {
+    pub ty: Option<Expr>,
+    pub name: Option<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct WithItem {
+    pub context: Expr,
+    pub target: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecoratedStmt {
+    /// Exactly one decorator expression (spec: single statement decorator).
+    pub decorator: Expr,
+    pub stmt: Box<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Expr(Expr),
+    Assign {
+        targets: Vec<Expr>,
+        value: Expr,
+    },
+    AugAssign {
+        target: Expr,
+        op: BinOp,
+        value: Expr,
+    },
+    AnnAssign {
+        target: Expr,
+        annotation: Expr,
+        value: Option<Expr>,
+    },
+    If {
+        cond: Expr,
+        body: Vec<Stmt>,
+        orelse: Vec<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        orelse: Vec<Stmt>,
+    },
+    For {
+        target: Expr,
+        iter: Expr,
+        body: Vec<Stmt>,
+        orelse: Vec<Stmt>,
+    },
+    FunctionDef {
+        name: String,
+        params: Vec<Param>,
+        body: Vec<Stmt>,
+        decorators: Vec<Expr>,
+        returns: Option<Expr>,
+        is_async: bool,
+    },
+    ClassDef {
+        name: String,
+        bases: Vec<Expr>,
+        body: Vec<Stmt>,
+        decorators: Vec<Expr>,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Pass,
+    Global(Vec<String>),
+    Nonlocal(Vec<String>),
+    Del(Vec<Expr>),
+    Import(Vec<(String, Option<String>)>),
+    ImportFrom {
+        module: String,
+        names: Vec<(String, Option<String>)>,
+        level: usize,
+    },
+    Raise {
+        exc: Option<Expr>,
+        cause: Option<Expr>,
+    },
+    Try {
+        body: Vec<Stmt>,
+        handlers: Vec<ExceptHandler>,
+        orelse: Vec<Stmt>,
+        finally: Vec<Stmt>,
+    },
+    With {
+        items: Vec<WithItem>,
+        body: Vec<Stmt>,
+        is_async: bool,
+    },
+    Assert {
+        test: Expr,
+        msg: Option<Expr>,
+    },
+    /// `train NAME [with EXPR]` (spec `01` §5.4).
+    Train {
+        model: Expr,
+        config: Option<Expr>,
+    },
+    /// A statement carrying one NYXO statement decorator (spec `01` §5.3).
+    Decorated(Box<DecoratedStmt>),
+    /// `@async` before a synchronous `funcdef` (spec `01` §5.6).
+    AsyncDirective(Box<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}

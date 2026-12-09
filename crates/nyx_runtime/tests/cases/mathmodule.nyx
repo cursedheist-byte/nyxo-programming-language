@@ -1,0 +1,4 @@
+import math
+print(math.sqrt(16), math.floor(3.7), math.ceil(3.2))
+print(round(math.pi, 2))
+print(math.gcd(12, 18), math.factorial(5))

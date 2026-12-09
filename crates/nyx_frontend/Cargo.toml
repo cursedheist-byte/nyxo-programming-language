@@ -1,0 +1,7 @@
+[package]
+name = "nyx_frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "NYXO front end: source loading, lexer, parser, AST and diagnostics"

@@ -1,0 +1,23 @@
+total = 0
+for i in range(10):
+    if i % 2 == 0:
+        continue
+    if i > 7:
+        break
+    total += i
+print(total)
+
+n = 3
+while n > 0:
+    print("tick", n)
+    n -= 1
+else:
+    print("done")
+
+x = 5
+if x > 10:
+    print("big")
+elif x == 5:
+    print("five")
+else:
+    print("other")

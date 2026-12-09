@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/nyx_frontend", "crates/nyx_runtime", "crates/nyxo_cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license-file = "LICENSE"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
