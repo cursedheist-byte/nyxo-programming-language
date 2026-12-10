@@ -483,6 +483,7 @@ impl<'a> Parser<'a> {
         self.advance();
         let subject = self.parse_expression_list()?;
         let mut cases: Vec<MatchCase> = Vec::new();
+        let mut unreachable_from: Option<String> = None;
         if !self.expect_op(":", "after the match subject") {
             self.sync_stmt();
             return None;
@@ -508,7 +509,15 @@ impl<'a> Parser<'a> {
                 self.eat(TokKind::Newline);
                 continue;
             }
+            let case_span = self.span();
             self.advance();
+            if let Some(reason) = &unreachable_from {
+                self.error(
+                    "NYX1214",
+                    format!("this case can never run: {}", reason),
+                    case_span,
+                );
+            }
             let pattern = match self.parse_pattern() {
                 Some(p) => p,
                 None => {
@@ -516,9 +525,17 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             };
+            self.check_pattern(&pattern, case_span);
             let mut guard = None;
             if self.eat_name("if") {
                 guard = self.parse_named_expression();
+            }
+            // A guard can fail, so a guarded case never makes later ones dead.
+            if guard.is_none()
+                && unreachable_from.is_none()
+                && pattern_is_irrefutable(&pattern)
+            {
+                unreachable_from = Some("an earlier case always matches".to_string());
             }
             let body = self.parse_block();
             cases.push(MatchCase { pattern, guard, body });
@@ -529,6 +546,14 @@ impl<'a> Parser<'a> {
         Some(Stmt { id, span, kind: StmtKind::Match { subject, cases } })
     }
 
+    /// Static checks CPython performs on a pattern before it is ever run: the
+    /// names a pattern binds must be unique, and every alternative of an OR
+    /// pattern must bind the same set of names.
+    fn check_pattern(&mut self, pattern: &Pattern, span: Span) {
+        if let Err((code, message)) = pattern_bindings(pattern) {
+            self.error(code, message, span);
+        }
+    }
     fn parse_pattern(&mut self) -> Option<Pattern> {
         let pattern = self.parse_or_pattern()?;
         if self.eat_name("as") {
@@ -2540,4 +2565,103 @@ pub fn decode_escapes(body: &str, raw: bool) -> String {
         i += 1;
     }
     out
+}
+
+/// Collect the names a pattern binds, rejecting a name bound twice.
+///
+/// Alternative patterns are handled by `Pattern::Or`: every alternative must
+/// bind exactly the same names, otherwise the branches would disagree about
+/// which variables exist after the match.
+fn pattern_bindings(pattern: &Pattern) -> Result<Vec<String>, (&'static str, String)> {
+    let mut names: Vec<String> = Vec::new();
+    collect_bindings(pattern, &mut names)?;
+    Ok(names)
+}
+
+fn collect_bindings(
+    pattern: &Pattern,
+    names: &mut Vec<String>,
+) -> Result<(), (&'static str, String)> {
+    match pattern {
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Value(_) => Ok(()),
+        Pattern::Capture(name) => push_binding(names, name),
+        Pattern::As(inner, name) => {
+            collect_bindings(inner, names)?;
+            push_binding(names, name)
+        }
+        Pattern::Or(alternatives) => {
+            let mut reference: Option<Vec<String>> = None;
+            for alternative in alternatives {
+                let mut local = Vec::new();
+                collect_bindings(alternative, &mut local)?;
+                match &reference {
+                    None => reference = Some(local),
+                    Some(expected) => {
+                        if expected.len() != local.len()
+                            || expected.iter().any(|name| !local.iter().any(|l| l == name))
+                        {
+                            return Err((
+                                "NYX1213",
+                                "alternative patterns bind different names".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(found) = reference {
+                for name in found {
+                    push_binding(names, &name)?;
+                }
+            }
+            Ok(())
+        }
+        Pattern::Sequence { items, star, .. } => {
+            for item in items {
+                collect_bindings(item, names)?;
+            }
+            if let Some(star) = star {
+                collect_bindings(star, names)?;
+            }
+            Ok(())
+        }
+        Pattern::Mapping { items, rest } => {
+            for (_, value) in items {
+                collect_bindings(value, names)?;
+            }
+            if let Some(name) = rest {
+                push_binding(names, name)?;
+            }
+            Ok(())
+        }
+        Pattern::Class { positional, keyword, .. } => {
+            for item in positional {
+                collect_bindings(item, names)?;
+            }
+            for (_, value) in keyword {
+                collect_bindings(value, names)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn push_binding(names: &mut Vec<String>, name: &str) -> Result<(), (&'static str, String)> {
+    if names.iter().any(|n| n == name) {
+        return Err((
+            "NYX1212",
+            format!("multiple assignments to name '{}' in pattern", name),
+        ));
+    }
+    names.push(name.to_string());
+    Ok(())
+}
+
+/// A pattern that can never fail makes every case below it dead code.
+fn pattern_is_irrefutable(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Wildcard | Pattern::Capture(_) => true,
+        Pattern::As(inner, _) => pattern_is_irrefutable(inner),
+        Pattern::Or(alternatives) => alternatives.iter().any(pattern_is_irrefutable),
+        _ => false,
+    }
 }

@@ -199,7 +199,7 @@ deviation was already listed in Session 1.
 ```text
 $ cargo test
 test result: ok. 2 passed   (nyx_runtime unit tests)
-test result: ok. 2 passed   (corpus: 14 output cases, 8 error cases)
+test result: ok. 2 passed   (corpus: 14 output cases, 11 error cases)
 ```
 
 ```text
@@ -250,20 +250,29 @@ sub-patterns read `__match_args__` from the class; `str()`, `int()`, `float()`,
 `object()` work as type patterns even though this tier binds built-ins as
 function values rather than type objects.
 
+Static checks, added in the same pass and matching CPython's three `SyntaxError`
+classes:
+
+| Code | Condition |
+| --- | --- |
+| `NYX1212` | one name bound twice inside one pattern |
+| `NYX1213` | alternatives of an OR pattern bind different names |
+| `NYX1214` | a case follows an unguarded pattern that always matches |
+
+A guarded case is never treated as irrefutable, because its guard can fail.
+
 Known gaps, all of them recorded rather than hidden:
 
-* no compile-time check for unreachable cases (a capture or wildcard followed by
-  more cases is a CPython `SyntaxError`; here the later cases are simply dead),
-* no check that every alternative of an OR pattern binds the same names,
-* no duplicate-binding check inside one pattern,
-* class patterns are not supported on built-in containers with attributes, and
-  no `__match_args__` inheritance subtleties are modelled beyond the base walk.
+* the `NYX1214` wording is generic; CPython names the capturing variable,
+* class patterns only read `__match_args__` from the class itself and its bases,
+  and built-in containers expose no attribute patterns beyond their type test.
 
-Evidence: `crates/nyx_runtime/tests/cases/match.nyx` (27 output lines) and
-`tests/cases/errors/match_no_match_args.nyx` (the CPython `TypeError` for a class
-pattern without `__match_args__`). Both were diffed against the CPython sidecar
-before being installed, and `match` is one of the 14 cases the differential
-runner reports as agreeing.
+Evidence: `crates/nyx_runtime/tests/cases/match.nyx` (27 output lines) plus four
+error cases under `tests/cases/errors/`: `match_no_match_args` (the CPython
+`TypeError`), `match_duplicate_binding`, `match_or_binding` and
+`match_unreachable`. The output case was diffed against the CPython sidecar before
+being installed, and `match` is one of the 14 cases the differential runner
+reports as agreeing.
 
 ### Deviation recorded this session
 
@@ -290,7 +299,7 @@ unresolved, so this tree stays private.
 
 ### Next executable task
 
-Add the compile-time checks the `match` implementation still lacks (unreachable
-case detection and OR-pattern binding consistency) as `NYX1nnn` diagnostics, then
-grow the corpus with a `generators` case. Both are language-level work inside
-the bootstrap tier and need no decision from the register.
+Grow the corpus with a `generators` case (`yield`, `yield from`, generator
+expressions, and `send`/`throw` if the interpreter grows them), then close the
+remaining exception gaps (`except*`, exception groups). Both are language-level
+work inside the bootstrap tier and need no decision from the register.

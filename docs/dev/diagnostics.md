@@ -26,6 +26,9 @@ exist in code today.
 | `NYX1207` | Parser | An integer literal does not fit in `i64`. |
 | `NYX1209` | Parser | An annotated assignment has more than one target. |
 | `NYX1211` | Parser | An imaginary (`1j`) literal is recognised but unsupported. |
+| `NYX1212` | Parser | One name is bound twice inside a single pattern. |
+| `NYX1213` | Parser | The alternatives of an OR pattern bind different names. |
+| `NYX1214` | Parser | A case follows a pattern that always matches, so it is unreachable. |
 
 ## Runtime errors
 
