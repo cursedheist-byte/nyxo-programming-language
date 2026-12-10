@@ -79,6 +79,7 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 | "setdefault"
                 | "clear"
                 | "copy"
+                | "popitem"
         ),
         Value::Set(_) => matches!(
             name,
@@ -451,6 +452,25 @@ pub fn call_builtin(
             }
             Ok(Value::set(out))
         }
+        "hex" | "oct" | "bin" => {
+            let n = as_int(&arg(&args, 0, name)?)?;
+            let (prefix, digits) = match name {
+                "hex" => ("0x", format!("{:x}", n.unsigned_abs())),
+                "oct" => ("0o", format!("{:o}", n.unsigned_abs())),
+                _ => ("0b", format!("{:b}", n.unsigned_abs())),
+            };
+            let sign = if n < 0 { "-" } else { "" };
+            Ok(Value::str(&format!("{}{}{}", sign, prefix, digits)))
+        }
+        "format" => {
+            let value = arg(&args, 0, name)?;
+            let spec = match args.get(1) {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(other) => other.to_display(),
+                None => String::new(),
+            };
+            Ok(Value::str(&format_with_spec(&value, &spec)?))
+        }
         "type" => {
             match args.first() {
                 // A user instance knows its class, so `type(x)` returns it and
@@ -463,17 +483,9 @@ pub fn call_builtin(
             }
         }
         "isinstance" => {
-            let want = match args.get(1) {
-                Some(Value::Str(s)) => s.to_string(),
-                _ => {
-                    return Err(NyxError::type_error(
-                        "isinstance() second argument must be a type name string in this build",
-                    ))
-                }
-            };
-            Ok(Value::Bool(
-                args.first().map(|v| v.type_name() == want).unwrap_or(false),
-            ))
+            let value = arg(&args, 0, name)?;
+            let spec = arg(&args, 1, name)?;
+            Ok(Value::Bool(is_instance_of(&value, &spec)?))
         }
         "ord" => match args.first() {
             Some(Value::Str(s)) => match s.chars().next() {
@@ -725,13 +737,25 @@ fn str_method(
             Ok(Value::str(&out))
         }
         "startswith" | "endswith" => {
-            let needle = want_str(&arg(args, 0, name)?, "prefix/suffix")?;
-            let ok = if name == "startswith" {
-                s.starts_with(&*needle)
-            } else {
-                s.ends_with(&*needle)
+            // A tuple of prefixes/suffixes matches when any member does.
+            let target = arg(args, 0, name)?;
+            let candidates: Vec<Value> = match &target {
+                Value::Tuple(items) => items.as_ref().clone(),
+                Value::List(items) => items.borrow().clone(),
+                other => vec![other.clone()],
             };
-            Ok(Value::Bool(ok))
+            for candidate in candidates {
+                let needle = want_str(&candidate, "prefix/suffix")?;
+                let ok = if name == "startswith" {
+                    s.starts_with(&*needle)
+                } else {
+                    s.ends_with(&*needle)
+                };
+                if ok {
+                    return Ok(Value::Bool(true));
+                }
+            }
+            Ok(Value::Bool(false))
         }
         "find" | "rfind" | "index" => {
             let needle = want_str(&arg(args, 0, name)?, "substring")?;
@@ -1179,6 +1203,14 @@ fn dict_method(
                 .map(|(k, v)| Value::tuple(vec![k.clone(), v.clone()]))
                 .collect(),
         )),
+        "popitem" => {
+            // CPython 3.7+ pops the most recently inserted pair.
+            let last = d.borrow_mut().entries.pop();
+            match last {
+                Some((k, v)) => Ok(Value::tuple(vec![k, v])),
+                None => Err(NyxError::key_error("'popitem(): dictionary is empty'")),
+            }
+        }
         "clear" => {
             d.borrow_mut().entries.clear();
             Ok(Value::None)
@@ -1403,9 +1435,9 @@ pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
         width = width * 10 + (chars[i] as u8 - b'0') as usize;
         i += 1;
     }
-    let mut grouping = false;
+    let mut grouping: Option<char> = None;
     if i < chars.len() && (chars[i] == ',' || chars[i] == '_') {
-        grouping = true;
+        grouping = Some(chars[i]);
         i += 1;
     }
     let mut precision: Option<usize> = None;
@@ -1431,8 +1463,8 @@ pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
         'd' | '\0' if numeric && (ty == 'd' || !matches!(v, Value::Float(_))) => {
             let n = as_int(v)?;
             let mut digits = n.unsigned_abs().to_string();
-            if grouping {
-                digits = group_digits(&digits);
+            if let Some(separator) = grouping {
+                digits = group_digits(&digits, separator);
             }
             body.push_str(&format_int(n, &digits, sign, alternate, ty));
         }
@@ -1574,12 +1606,70 @@ fn format_int(n: i64, digits: &str, sign: char, alternate: bool, ty: char) -> St
     out
 }
 
-fn group_digits(digits: &str) -> String {
+/// `isinstance()` accepts a type, a type name (this build binds built-in types
+/// to names), or a tuple/list of either.
+fn is_instance_of(value: &Value, spec: &Value) -> Result<bool, NyxError> {
+    // Built-in type names are bound to built-in functions in this build, so a
+    // `Value::Builtin` second argument is read as the name it carries.
+    let builtin_name = match spec {
+        Value::Str(name) => Some(name.to_string()),
+        Value::Builtin(b) => Some(b.name.to_string()),
+        _ => None,
+    };
+    if let Some(typename) = builtin_name {
+        if typename == "object" {
+            return Ok(true);
+        }
+        let matched = match typename.as_str() {
+            "int" => matches!(value, Value::Int(_) | Value::Bool(_)),
+            "str" => matches!(value, Value::Str(_)),
+            "float" => matches!(value, Value::Float(_)),
+            "bool" => matches!(value, Value::Bool(_)),
+            "list" => matches!(value, Value::List(_)),
+            "tuple" => matches!(value, Value::Tuple(_)),
+            "dict" => matches!(value, Value::Dict(_)),
+            "set" => matches!(value, Value::Set(_)),
+            other => value.type_name() == other,
+        };
+        return Ok(matched);
+    }
+    match spec {
+        Value::Class(class) => match value {
+            Value::Instance(inst) => {
+                let own = Rc::clone(&inst.borrow().class);
+                Ok(crate::interp::class_is_subclass(&own, class))
+            }
+            _ => Ok(false),
+        },
+        Value::Tuple(items) => {
+            for item in items.iter() {
+                if is_instance_of(value, item)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::List(items) => {
+            for item in items.borrow().iter() {
+                if is_instance_of(value, item)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        other => Err(NyxError::type_error(format!(
+            "isinstance() arg 2 must be a type, a tuple of types, or a type name, not '{}'",
+            other.type_name()
+        ))),
+    }
+}
+
+fn group_digits(digits: &str, separator: char) -> String {
     let mut out = String::new();
     let len = digits.len();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (len - i) % 3 == 0 {
-            out.push(',');
+            out.push(separator);
         }
         out.push(c);
     }

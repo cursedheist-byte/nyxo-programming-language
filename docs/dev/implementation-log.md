@@ -199,7 +199,7 @@ deviation was already listed in Session 1.
 ```text
 $ cargo test
 test result: ok. 2 passed   (nyx_runtime unit tests)
-test result: ok. 2 passed   (corpus: 15 output cases, 11 error cases)
+test result: ok. 2 passed   (corpus: 16 output cases, 11 error cases)
 ```
 
 ```text
@@ -299,6 +299,23 @@ linearisation (identical for diamond-free hierarchies); `repr()` of a plain func
 
 Evidence: `crates/nyx_runtime/tests/cases/oop.nyx` (13 output lines, diffed against the
 CPython sidecar before installation).
+### Standard-library conformance pass (built this session)
+
+A 50-line differential probe over formatting, string methods, dict/set methods and
+the built-in functions found seven real gaps, all now fixed:
+
+| Gap | Fix |
+| --- | --- |
+| `format()` was not a global | added, delegating to the same spec engine as f-strings |
+| float `repr` never used exponents | scientific notation below 1e-4 and from 1e16 up, with a signed two-digit exponent |
+| `1_234_567` printed with commas | the grouping separator now follows the spec (`_` or `,`) |
+| `str.endswith(("a", "b"))` raised `TypeError` | tuple/list of prefixes and suffixes accepted |
+| `dict.popitem()` missing | added, LIFO like CPython 3.7+ |
+| `hex`, `oct`, `bin` missing | added, with signs and prefixes |
+| `isinstance(x, (list, tuple))` and class operands rejected | a type, a type name, a built-in type name, or a tuple/list of those |
+
+Evidence: `crates/nyx_runtime/tests/cases/stdlib.nyx` (50 output lines) was diffed
+against the CPython sidecar before installation.
 ### Deviation recorded this session
 
 11. **The method resolution order is depth first with duplicates removed, not C3.**

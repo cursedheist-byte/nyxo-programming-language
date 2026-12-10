@@ -43,6 +43,10 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "filter",
     "input",
     "divmod",
+    "format",
+    "hex",
+    "oct",
+    "bin",
     "property",
     "staticmethod",
     "classmethod",
@@ -2412,7 +2416,7 @@ fn builtin_type_matches(name: &str, subject: &Value) -> Option<bool> {
 }
 
 /// Is `class` equal to, or derived from, `target`?
-fn class_is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
+pub fn class_is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
     if Rc::ptr_eq(class, target) {
         return true;
     }

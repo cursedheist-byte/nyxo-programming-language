@@ -397,6 +397,20 @@ pub fn format_float(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "inf".to_string() } else { "-inf".to_string() };
     }
+    // CPython's reachable repr: plain decimal for 1e-4 <= |x| < 1e16,
+    // scientific notation outside that window, always two exponent digits.
+    let a = f.abs();
+    if a != 0.0 && (a < 1e-4 || a >= 1e16) {
+        let sci = format!("{:e}", f);
+        let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+        let value: i32 = exponent.parse().unwrap_or(0);
+        return format!(
+            "{}e{}{:02}",
+            mantissa,
+            if value < 0 { '-' } else { '+' },
+            value.abs()
+        );
+    }
     let mut s = format!("{}", f);
     if !s.contains('.') && !s.contains('e') && !s.contains('E') {
         s.push_str(".0");
