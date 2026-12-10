@@ -1,0 +1,27 @@
+zero
+pair 1 2
+head 1 rest [2, 3]
+named nyxo extra ['version']
+long string abcdef
+something else
+number
+something else
+origin
+on x axis at 4
+diagonal
+x=1
+not a point
+big 5
+wildcard
+1 2
+[2, 3]
+string literal pattern
+11
+3
+zero then 9
+2 then 9
+no pair
+three
+[5, 6] -> 5
+empty
+other

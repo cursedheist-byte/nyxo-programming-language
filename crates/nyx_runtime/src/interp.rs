@@ -387,6 +387,25 @@ impl Interp {
                 }
                 r
             }
+            StmtKind::Match { subject, cases } => {
+                let value = self.eval(subject, env)?;
+                for case in cases {
+                    let mut binds: Vec<(String, Value)> = Vec::new();
+                    if !self.pattern_matches(&case.pattern, &value, &mut binds, env)? {
+                        continue;
+                    }
+                    for (name, bound) in binds {
+                        env.set(&name, bound);
+                    }
+                    if let Some(guard) = &case.guard {
+                        if !self.eval(guard, env)?.is_truthy() {
+                            continue;
+                        }
+                    }
+                    return self.exec_block(&case.body, env);
+                }
+                Ok(Control::Normal)
+            }
             StmtKind::Assert { test, msg } => {
                 let v = self.eval(test, env)?;
                 if v.is_truthy() {
@@ -1137,6 +1156,196 @@ impl Interp {
             Value::BoundMethod(_, name) => name.clone(),
             Value::Class(c) => c.name.clone(),
             _ => f.type_name().to_string(),
+        }
+    }
+
+    /// Does `subject` match `pattern`? Bindings are collected into `binds` and
+    /// committed by the caller only when the whole pattern (and its guard)
+    /// succeeds, so a failed case never leaves partial bindings behind.
+    fn pattern_matches(
+        &mut self,
+        pattern: &Pattern,
+        subject: &Value,
+        binds: &mut Vec<(String, Value)>,
+        env: &Env,
+    ) -> Result<bool, NyxError> {
+        match pattern {
+            Pattern::Wildcard => Ok(true),
+            Pattern::Capture(name) => {
+                binds.push((name.clone(), subject.clone()));
+                Ok(true)
+            }
+            Pattern::As(inner, name) => {
+                if !self.pattern_matches(inner, subject, binds, env)? {
+                    return Ok(false);
+                }
+                binds.push((name.clone(), subject.clone()));
+                Ok(true)
+            }
+            Pattern::Literal(e) | Pattern::Value(e) => {
+                let expected = self.eval(e, env)?;
+                Ok(values_equal(&expected, subject))
+            }
+            Pattern::Or(alternatives) => {
+                for alternative in alternatives {
+                    let mut trial = Vec::new();
+                    if self.pattern_matches(alternative, subject, &mut trial, env)? {
+                        binds.extend(trial);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Pattern::Sequence { items, star, star_index } => {
+                let elements = match subject {
+                    Value::List(items) => items.borrow().clone(),
+                    Value::Tuple(items) => items.as_ref().clone(),
+                    // CPython matches sequences only against sequences; a
+                    // string or range never matches a sequence pattern.
+                    _ => return Ok(false),
+                };
+                let fixed = items.len();
+                match star {
+                    None => {
+                        if elements.len() != fixed {
+                            return Ok(false);
+                        }
+                        for (pat, value) in items.iter().zip(elements.iter()) {
+                            if !self.pattern_matches(pat, value, binds, env)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    Some(star_pat) => {
+                        if elements.len() < fixed {
+                            return Ok(false);
+                        }
+                        let tail = elements.len() - fixed;
+                        for (index, pat) in items.iter().enumerate() {
+                            let value = if index < *star_index {
+                                &elements[index]
+                            } else {
+                                &elements[index + tail]
+                            };
+                            if !self.pattern_matches(pat, value, binds, env)? {
+                                return Ok(false);
+                            }
+                        }
+                        let middle = elements[*star_index..*star_index + tail].to_vec();
+                        self.pattern_matches(star_pat, &Value::list(middle), binds, env)
+                    }
+                }
+            }
+            Pattern::Mapping { items, rest } => {
+                let dict = match subject {
+                    Value::Dict(d) => d.borrow().clone(),
+                    _ => return Ok(false),
+                };
+                let mut used: Vec<Value> = Vec::new();
+                for (key_expr, pat) in items {
+                    let key = self.eval(key_expr, env)?;
+                    if !dict.contains(&key) {
+                        return Ok(false);
+                    }
+                    let value = dict.get(&key).unwrap_or(Value::None);
+                    if !self.pattern_matches(pat, &value, binds, env)? {
+                        return Ok(false);
+                    }
+                    used.push(key);
+                }
+                if let Some(name) = rest {
+                    let mut remainder = Dict::new();
+                    for (k, v) in dict.entries.iter() {
+                        if !used.iter().any(|u| values_equal(u, k)) {
+                            remainder.insert(k.clone(), v.clone());
+                        }
+                    }
+                    binds.push((name.clone(), Value::Dict(Rc::new(RefCell::new(remainder)))));
+                }
+                Ok(true)
+            }
+            Pattern::Class { cls, positional, keyword } => {
+                // Built-in type names such as `str()` or `int()` are bound to
+                // built-in functions here, not type objects, so they are tested
+                // by value kind before the user-class path.
+                if let ExprKind::Name(name) = &cls.kind {
+                    if let Some(matched) = builtin_type_matches(name, subject) {
+                        if !matched {
+                            return Ok(false);
+                        }
+                        if !positional.is_empty() {
+                            return Err(NyxError::type_error(format!(
+                                "{}() accepts 0 positional sub-patterns ({} given)",
+                                name,
+                                positional.len()
+                            )));
+                        }
+                        for (attr, pat) in keyword {
+                            let value = self.get_attr(subject, attr)?;
+                            if !self.pattern_matches(pat, &value, binds, env)? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                let class_value = self.eval(cls, env)?;
+                let class = match &class_value {
+                    Value::Class(c) => Rc::clone(c),
+                    _ => {
+                        return Err(NyxError::type_error(format!(
+                            "called match pattern must be a type, not '{}'",
+                            class_value.type_name()
+                        )))
+                    }
+                };
+                let instance = match subject {
+                    Value::Instance(inst) => Rc::clone(inst),
+                    _ => return Ok(false),
+                };
+                let subject_class = Rc::clone(&instance.borrow().class);
+                if !class_is_subclass(&subject_class, &class) {
+                    return Ok(false);
+                }
+                let match_args = match self.class_lookup(&class, "__match_args__") {
+                    Some(Value::Tuple(names)) => names.as_ref().clone(),
+                    Some(Value::List(names)) => names.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                if !positional.is_empty() && match_args.is_empty() {
+                    return Err(NyxError::type_error(format!(
+                        "{}() accepts 0 positional sub-patterns ({} given)",
+                        class.name,
+                        positional.len()
+                    )));
+                }
+                if positional.len() > match_args.len() {
+                    return Err(NyxError::type_error(format!(
+                        "{}() accepts {} positional sub-patterns ({} given)",
+                        class.name,
+                        match_args.len(),
+                        positional.len()
+                    )));
+                }
+                for (pat, arg_name) in positional.iter().zip(match_args.iter()) {
+                    let arg_name = match arg_name {
+                        Value::Str(s) => s.to_string(),
+                        _ => continue,
+                    };
+                    let value = self.get_attr(subject, &arg_name)?;
+                    if !self.pattern_matches(pat, &value, binds, env)? {
+                        return Ok(false);
+                    }
+                }
+                for (name, pat) in keyword {
+                    let value = self.get_attr(subject, name)?;
+                    if !self.pattern_matches(pat, &value, binds, env)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -1955,4 +2164,46 @@ fn exception_message(args: Option<Value>) -> String {
         Some(other) => other.to_display(),
         None => String::new(),
     }
+}
+
+/// Equality used by structural patterns: `==` semantics for scalars and
+/// element-wise for containers.
+fn values_equal(a: &Value, b: &Value) -> bool {
+    a.eq_value(b)
+}
+
+/// Match a built-in type pattern such as `str()`, `int()` or `object()`.
+/// Returns `None` when `name` is not a built-in type name.
+fn builtin_type_matches(name: &str, subject: &Value) -> Option<bool> {
+    let matched = match name {
+        "object" => true,
+        "str" => matches!(subject, Value::Str(_)),
+        // `bool` is a subclass of `int` in CPython.
+        "int" => matches!(subject, Value::Int(_) | Value::Bool(_)),
+        "bool" => matches!(subject, Value::Bool(_)),
+        "float" => matches!(subject, Value::Float(_)),
+        "list" => matches!(subject, Value::List(_)),
+        "tuple" => matches!(subject, Value::Tuple(_)),
+        "dict" => matches!(subject, Value::Dict(_)),
+        "set" => matches!(subject, Value::Set(_)),
+        "range" => matches!(subject, Value::Range(..)),
+        "type" => matches!(subject, Value::Class(_)),
+        _ => return None,
+    };
+    Some(matched)
+}
+
+/// Is `class` equal to, or derived from, `target`?
+fn class_is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
+    if Rc::ptr_eq(class, target) {
+        return true;
+    }
+    for base in &class.bases {
+        if let Value::Class(b) = base {
+            if class_is_subclass(b, target) {
+                return true;
+            }
+        }
+    }
+    false
 }

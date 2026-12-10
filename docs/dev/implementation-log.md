@@ -199,7 +199,7 @@ deviation was already listed in Session 1.
 ```text
 $ cargo test
 test result: ok. 2 passed   (nyx_runtime unit tests)
-test result: ok. 2 passed   (corpus: 12 output cases, 7 error cases)
+test result: ok. 2 passed   (corpus: 14 output cases, 8 error cases)
 ```
 
 ```text
@@ -224,6 +224,47 @@ The corpus gained two cases this session:
 All 38 probe lines agreed with the CPython sidecar (3.14.7) before the case was installed, so
 the file is evidence rather than an aspiration.
 
+### `match` statement (built this session)
+
+`match` and `case` are soft keywords, so `match` and `case` remain usable as
+ordinary names. The parser decides a statement is a `match` by scanning ahead
+for a depth-0 `:` that ends the line, which keeps expressions such as
+`match(1)`, `match = 2` and `match.x` working as before.
+
+| Piece | Where |
+| --- | --- |
+| `Pattern`, `MatchCase`, `StmtKind::Match` | `crates/nyx_frontend/src/ast.rs` |
+| `match_statement_ahead`, `parse_match`, pattern parsers | `crates/nyx_frontend/src/parser.rs` |
+| `Interp::pattern_matches`, `builtin_type_matches`, `class_is_subclass` | `crates/nyx_runtime/src/interp.rs` |
+
+Pattern forms implemented: wildcard `_`, capture names, literal patterns
+(numbers, strings, `True`/`False`/`None`, `...`, negative numbers), dotted value
+patterns (`Color.RED`), OR patterns (`a | b`), `as` patterns, sequence patterns
+with one `*rest`, mapping patterns with `**rest`, class patterns with positional
+and keyword sub-patterns, and `if` guards on every case.
+
+Semantics that follow CPython: cases are tried in order and the first match wins;
+bindings are committed only when a pattern (and its guard) succeeds; positional
+sub-patterns read `__match_args__` from the class; `str()`, `int()`, `float()`,
+`bool()`, `list()`, `tuple()`, `dict()`, `set()`, `range()`, `type()` and
+`object()` work as type patterns even though this tier binds built-ins as
+function values rather than type objects.
+
+Known gaps, all of them recorded rather than hidden:
+
+* no compile-time check for unreachable cases (a capture or wildcard followed by
+  more cases is a CPython `SyntaxError`; here the later cases are simply dead),
+* no check that every alternative of an OR pattern binds the same names,
+* no duplicate-binding check inside one pattern,
+* class patterns are not supported on built-in containers with attributes, and
+  no `__match_args__` inheritance subtleties are modelled beyond the base walk.
+
+Evidence: `crates/nyx_runtime/tests/cases/match.nyx` (27 output lines) and
+`tests/cases/errors/match_no_match_args.nyx` (the CPython `TypeError` for a class
+pattern without `__match_args__`). Both were diffed against the CPython sidecar
+before being installed, and `match` is one of the 14 cases the differential
+runner reports as agreeing.
+
 ### Deviation recorded this session
 
 11. **Set iteration and binary set results are deterministic, not hash-random.**
@@ -236,7 +277,7 @@ the file is evidence rather than an aspiration.
 
 `bytes` literals (raise `NotImplementedError`), `@` matrix multiplication
 (raises `NotImplementedError`), `train` (raises `NotImplementedError`),
-`match`, `type` statements, `except*`, PEP 695 type parameters, arbitrary
+`type` statements, `except*`, PEP 695 type parameters, arbitrary
 precision integers, a cycle collector, and every Cranelift/LLVM path. The
 extension modules beyond `math`, `sys`, `time` and `random` raise
 `ImportError`.
@@ -249,8 +290,7 @@ unresolved, so this tree stays private.
 
 ### Next executable task
 
-Grow the differential corpus with a `collections-compat` case (deque-free:
-`dict` views, `Counter`-style counting written by hand, nested comprehension
-targets) and then implement `match` statement parsing behind the dialect check,
-since both dialects share the syntax and CPython 3.13 accepts it. No new
-decision is needed for either step.
+Add the compile-time checks the `match` implementation still lacks (unreachable
+case detection and OR-pattern binding consistency) as `NYX1nnn` diagnostics, then
+grow the corpus with a `generators` case. Both are language-level work inside
+the bootstrap tier and need no decision from the register.

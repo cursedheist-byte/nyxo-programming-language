@@ -173,6 +173,46 @@ pub struct DecoratedStmt {
     pub stmt: Box<Stmt>,
 }
 
+/// A `match` structural pattern (CPython 3.10 `match` statement).
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    /// `_`
+    Wildcard,
+    /// A bare name other than `_`: binds the subject.
+    Capture(String),
+    /// A literal: numbers, strings, `True`, `False`, `None`, `...`.
+    Literal(Expr),
+    /// A dotted value pattern such as `Color.RED`.
+    Value(Expr),
+    /// `p1 | p2 | ...`
+    Or(Vec<Pattern>),
+    /// `pattern as name`
+    As(Box<Pattern>, String),
+    /// `[a, b]`, `(a, b)` or `a, b`, with at most one `*rest`.
+    Sequence {
+        items: Vec<Pattern>,
+        star: Option<Box<Pattern>>,
+        star_index: usize,
+    },
+    /// `{"k": p, ..., **rest}`
+    Mapping {
+        items: Vec<(Expr, Pattern)>,
+        rest: Option<String>,
+    },
+    /// `Point(x, y=0)`: positional sub-patterns use `__match_args__`.
+    Class {
+        cls: Expr,
+        positional: Vec<Pattern>,
+        keyword: Vec<(String, Pattern)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchCase {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Expr(Expr),
@@ -256,6 +296,11 @@ pub enum StmtKind {
     Train {
         model: Expr,
         config: Option<Expr>,
+    },
+    /// `match SUBJECT:` with one or more `case` clauses.
+    Match {
+        subject: Expr,
+        cases: Vec<MatchCase>,
     },
     /// A statement carrying one NYXO statement decorator (spec `01` §5.3).
     Decorated(Box<DecoratedStmt>),

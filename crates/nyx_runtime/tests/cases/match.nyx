@@ -1,0 +1,118 @@
+def describe(value):
+    match value:
+        case 0:
+            return "zero"
+        case [x, y]:
+            return f"pair {x} {y}"
+        case [x, *rest]:
+            return f"head {x} rest {rest}"
+        case {"name": name, **extra}:
+            return f"named {name} extra {sorted(extra)}"
+        case str() as text if len(text) > 3:
+            return f"long string {text}"
+        case int() | float():
+            return "number"
+        case _:
+            return "something else"
+
+print(describe(0))
+print(describe([1, 2]))
+print(describe([1, 2, 3]))
+print(describe({"name": "nyxo", "version": 1}))
+print(describe("abcdef"))
+print(describe("ab"))
+print(describe(3.5))
+print(describe(None))
+
+class Point:
+    __match_args__ = ("x", "y")
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+def classify(p):
+    match p:
+        case Point(0, 0):
+            return "origin"
+        case Point(x, y) if y == 0:
+            return f"on x axis at {x}"
+        case Point(x, y) if x == y:
+            return "diagonal"
+        case Point(x=x):
+            return f"x={x}"
+        case _:
+            return "not a point"
+
+print(classify(Point(0, 0)))
+print(classify(Point(4, 0)))
+print(classify(Point(3, 3)))
+print(classify(Point(1, 7)))
+print(classify("nope"))
+
+match 5:
+    case 1 | 2 | 3:
+        print("small")
+    case x if x > 4:
+        print("big", x)
+    case _:
+        print("other")
+
+match "text":
+    case _:
+        print("wildcard")
+
+match {"k": [1, 2]}:
+    case {"k": [a, b]}:
+        print(a, b)
+
+match (1, 2, 3, 4):
+    case (1, *middle, 4):
+        print(middle)
+
+match "case":
+    case "case":
+        print("string literal pattern")
+
+# soft keywords stay usable as ordinary names
+match = 5
+case = 6
+print(match + case)
+print(len([1, 2, 3]))
+
+# nested match and match inside a class body
+def nested(value):
+    match value:
+        case [x, y]:
+            match x:
+                case 0:
+                    return f"zero then {y}"
+                case _:
+                    return f"{x} then {y}"
+        case _:
+            return "no pair"
+
+print(nested([0, 9]))
+print(nested([2, 9]))
+print(nested(7))
+
+class Holder:
+    kind = "none"
+    match 3:
+        case 3:
+            kind = "three"
+
+print(Holder.kind)
+
+# as-pattern and empty sequence
+def as_demo(v):
+    match v:
+        case [first, *rest] as whole if first > 0:
+            return f"{whole} -> {first}"
+        case []:
+            return "empty"
+        case _:
+            return "other"
+
+print(as_demo([5, 6]))
+print(as_demo([]))
+print(as_demo([-1]))

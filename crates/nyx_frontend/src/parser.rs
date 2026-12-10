@@ -351,6 +351,11 @@ impl<'a> Parser<'a> {
                 return self.parse_train();
             }
         }
+        // `match` is a soft keyword: it starts a statement only when the line
+        // ends in a colon that opens a `case` block.
+        if self.at_name("match") && self.match_statement_ahead() {
+            return self.parse_match();
+        }
         self.parse_simple_statement()
     }
 
@@ -444,6 +449,355 @@ impl<'a> Parser<'a> {
         Some(Stmt { id, span, kind: StmtKind::Train { model, config } })
     }
 
+/// Look ahead past `match SUBJECT :` to decide whether this is a `match`
+    /// statement rather than an expression statement using `match` as a name.
+    fn match_statement_ahead(&self) -> bool {
+        let mut depth = 0i32;
+        let mut i = 1usize;
+        loop {
+            let tok = match self.nth(i) {
+                Some(t) => t,
+                None => return false,
+            };
+            match tok.kind {
+                TokKind::Newline | TokKind::EndMarker => return false,
+                TokKind::Op => match self.text_at(i) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    ":" if depth == 0 => {
+                        return matches!(self.nth(i + 1).map(|t| t.kind), Some(TokKind::Newline));
+                    }
+                    "=" | "." | "," | "+" | "-" | "*" | "/" | "%" if depth == 0 => {
+                        return false;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn parse_match(&mut self) -> Option<Stmt> {
+        let start = self.span();
+        self.advance();
+        let subject = self.parse_expression_list()?;
+        let mut cases: Vec<MatchCase> = Vec::new();
+        if !self.expect_op(":", "after the match subject") {
+            self.sync_stmt();
+            return None;
+        }
+        self.expect_newline();
+        if !self.eat(TokKind::Indent) {
+            let span = self.span();
+            self.error("NYX1202", "expected an indented block", span);
+            return None;
+        }
+        while !self.eof() && !self.at(TokKind::Dedent) && !self.at(TokKind::EndMarker) {
+            if self.eat(TokKind::Newline) {
+                continue;
+            }
+            if !self.at_name("case") {
+                let span = self.span();
+                self.error(
+                    "NYX1001",
+                    "expected a case clause inside a match block",
+                    span,
+                );
+                self.sync_stmt();
+                self.eat(TokKind::Newline);
+                continue;
+            }
+            self.advance();
+            let pattern = match self.parse_pattern() {
+                Some(p) => p,
+                None => {
+                    self.sync_stmt();
+                    continue;
+                }
+            };
+            let mut guard = None;
+            if self.eat_name("if") {
+                guard = self.parse_named_expression();
+            }
+            let body = self.parse_block();
+            cases.push(MatchCase { pattern, guard, body });
+        }
+        self.eat(TokKind::Dedent);
+        let span = start.to(self.prev_end());
+        let id = self.id();
+        Some(Stmt { id, span, kind: StmtKind::Match { subject, cases } })
+    }
+
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        let pattern = self.parse_or_pattern()?;
+        if self.eat_name("as") {
+            let span = self.span();
+            let name = self.cur_text().to_string();
+            if !matches!(self.kind(), Some(TokKind::Name)) || is_keyword(&name) || name == "_" {
+                self.error("NYX1201", "expected a name after 'as'", span);
+                return Some(pattern);
+            }
+            self.advance();
+            return Some(Pattern::As(Box::new(pattern), name));
+        }
+        Some(pattern)
+    }
+
+    fn parse_or_pattern(&mut self) -> Option<Pattern> {
+        let first = self.parse_closed_pattern()?;
+        if !self.at_op("|") {
+            return Some(first);
+        }
+        let mut alternatives = vec![first];
+        while self.eat_op("|") {
+            match self.parse_closed_pattern() {
+                Some(p) => alternatives.push(p),
+                None => break,
+            }
+        }
+        Some(Pattern::Or(alternatives))
+    }
+
+    fn parse_closed_pattern(&mut self) -> Option<Pattern> {
+        if self.at_op("[") {
+            return self.parse_sequence_pattern("[", "]");
+        }
+        if self.at_op("(") {
+            return self.parse_sequence_pattern("(", ")");
+        }
+        if self.at_op("{") {
+            return self.parse_mapping_pattern();
+        }
+        let start = self.span();
+        if self.at_op("-") {
+            self.advance();
+            let inner = self.parse_atom()?;
+            let span = start.to(self.prev_end());
+            let id = self.id();
+            return Some(Pattern::Literal(Expr {
+                id,
+                span,
+                kind: ExprKind::UnaryOp(UnaryOp::Neg, Box::new(inner)),
+            }));
+        }
+        match self.kind() {
+            Some(TokKind::Number) | Some(TokKind::Str { .. }) => {
+                let atom = self.parse_atom()?;
+                return Some(Pattern::Literal(atom));
+            }
+            _ => {}
+        }
+        if self.at_op("...") {
+            let atom = self.parse_atom()?;
+            return Some(Pattern::Literal(atom));
+        }
+        if !matches!(self.kind(), Some(TokKind::Name)) {
+            self.unexpected();
+            return None;
+        }
+        let name = self.cur_text().to_string();
+        self.advance();
+        match name.as_str() {
+            "True" | "False" | "None" => {
+                let kind = match name.as_str() {
+                    "True" => ExprKind::Bool(true),
+                    "False" => ExprKind::Bool(false),
+                    _ => ExprKind::None,
+                };
+                let id = self.id();
+                return Some(Pattern::Literal(Expr { id, span: start, kind }));
+            }
+            "_" => return Some(Pattern::Wildcard),
+            _ => {}
+        }
+        if is_keyword(&name) {
+            self.error(
+                "NYX1201",
+                format!("cannot use the keyword {} as a pattern", name),
+                start,
+            );
+            return None;
+        }
+        // A dotted name is either a value pattern or a class pattern.
+        let mut dotted = Expr {
+            id: self.id(),
+            span: start,
+            kind: ExprKind::Name(name.clone()),
+        };
+        let mut is_dotted = false;
+        while self.at_op(".") && matches!(self.nth(1).map(|t| t.kind), Some(TokKind::Name)) {
+            self.advance();
+            let attr_span = self.span();
+            let attr = self.cur_text().to_string();
+            self.advance();
+            let span = dotted.span.to(attr_span);
+            let id = self.id();
+            dotted = Expr { id, span, kind: ExprKind::Attribute(Box::new(dotted), attr) };
+            is_dotted = true;
+        }
+        if self.at_op("(") {
+            return self.parse_class_pattern(dotted);
+        }
+        if is_dotted {
+            return Some(Pattern::Value(dotted));
+        }
+        Some(Pattern::Capture(name))
+    }
+
+    fn parse_sequence_pattern(&mut self, open: &str, close: &str) -> Option<Pattern> {
+        self.advance();
+        let mut items = Vec::new();
+        let mut star: Option<Box<Pattern>> = None;
+        let mut star_index = 0usize;
+        loop {
+            while self.eat(TokKind::Newline) {}
+            if self.at_op(close) {
+                self.advance();
+                break;
+            }
+            if self.eof() {
+                self.error("NYX1202", format!("expected {}", close), self.span());
+                break;
+            }
+            if self.at_op("*") {
+                self.advance();
+                let inner = self.parse_closed_pattern()?;
+                star_index = items.len();
+                star = Some(Box::new(inner));
+            } else {
+                match self.parse_pattern() {
+                    Some(p) => items.push(p),
+                    None => {
+                        self.sync_stmt();
+                        break;
+                    }
+                }
+            }
+            if !self.eat_op(",") {
+                while self.eat(TokKind::Newline) {}
+                if !self.at_op(close) {
+                    self.error("NYX1202", format!("expected {}", close), self.span());
+                    break;
+                }
+            }
+        }
+        let _ = open;
+        Some(Pattern::Sequence { items, star, star_index })
+    }
+
+    fn parse_mapping_pattern(&mut self) -> Option<Pattern> {
+        self.advance();
+        let mut items: Vec<(Expr, Pattern)> = Vec::new();
+        let mut rest = None;
+        loop {
+            while self.eat(TokKind::Newline) {}
+            if self.eat_op("}") {
+                break;
+            }
+            if self.eof() {
+                self.error("NYX1202", "expected }", self.span());
+                break;
+            }
+            if self.at_op("**") {
+                self.advance();
+                let span = self.span();
+                let name = self.cur_text().to_string();
+                if !matches!(self.kind(), Some(TokKind::Name)) || is_keyword(&name) {
+                    self.error("NYX1201", "expected a name after **", span);
+                    break;
+                }
+                self.advance();
+                if name != "_" {
+                    rest = Some(name);
+                }
+            } else {
+                let key = match self.kind() {
+                    Some(TokKind::Number) | Some(TokKind::Str { .. }) => self.parse_atom()?,
+                    _ => {
+                        let kstart = self.span();
+                        let name = self.cur_text().to_string();
+                        if !matches!(self.kind(), Some(TokKind::Name)) {
+                            self.unexpected();
+                            break;
+                        }
+                        self.advance();
+                        let mut dotted = Expr {
+                            id: self.id(),
+                            span: kstart,
+                            kind: ExprKind::Name(name),
+                        };
+                        while self.at_op(".")
+                            && matches!(self.nth(1).map(|t| t.kind), Some(TokKind::Name))
+                        {
+                            self.advance();
+                            let attr_span = self.span();
+                            let attr = self.cur_text().to_string();
+                            self.advance();
+                            let span = dotted.span.to(attr_span);
+                            let id = self.id();
+                            dotted = Expr {
+                                id,
+                                span,
+                                kind: ExprKind::Attribute(Box::new(dotted), attr),
+                            };
+                        }
+                        dotted
+                    }
+                };
+                if !self.expect_op(":", "after a mapping pattern key") {
+                    break;
+                }
+                let value = self.parse_pattern()?;
+                items.push((key, value));
+            }
+            if !self.eat_op(",") {
+                while self.eat(TokKind::Newline) {}
+                if !self.at_op("}") {
+                    self.error("NYX1202", "expected }", self.span());
+                    break;
+                }
+            }
+        }
+        Some(Pattern::Mapping { items, rest })
+    }
+
+    fn parse_class_pattern(&mut self, cls: Expr) -> Option<Pattern> {
+        self.advance();
+        let mut positional = Vec::new();
+        let mut keyword: Vec<(String, Pattern)> = Vec::new();
+        loop {
+            while self.eat(TokKind::Newline) {}
+            if self.eat_op(")") {
+                break;
+            }
+            if self.eof() {
+                self.error("NYX1202", "expected )", self.span());
+                break;
+            }
+            let is_keyword = matches!(self.kind(), Some(TokKind::Name))
+                && self.text_at(1) == "="
+                && !is_keyword(self.cur_text());
+            if is_keyword && positional.is_empty() {
+                let name = self.cur_text().to_string();
+                self.advance();
+                self.advance();
+                let p = self.parse_pattern()?;
+                keyword.push((name, p));
+            } else {
+                let p = self.parse_pattern()?;
+                positional.push(p);
+            }
+            if !self.eat_op(",") {
+                while self.eat(TokKind::Newline) {}
+                if !self.at_op(")") {
+                    self.error("NYX1202", "expected )", self.span());
+                    break;
+                }
+            }
+        }
+        Some(Pattern::Class { cls, positional, keyword })
+    }
     /// Parse one or more `;`-separated simple statements, returning the first.
     fn parse_simple_statement(&mut self) -> Option<Stmt> {
         let stmt = self.parse_simple_statement_one()?;
