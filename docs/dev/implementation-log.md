@@ -199,7 +199,7 @@ deviation was already listed in Session 1.
 ```text
 $ cargo test
 test result: ok. 2 passed   (nyx_runtime unit tests)
-test result: ok. 2 passed   (corpus: 14 output cases, 11 error cases)
+test result: ok. 2 passed   (corpus: 15 output cases, 11 error cases)
 ```
 
 ```text
@@ -274,9 +274,43 @@ error cases under `tests/cases/errors/`: `match_no_match_args` (the CPython
 being installed, and `match` is one of the 14 cases the differential runner
 reports as agreeing.
 
+### Descriptors, `super()` and class attributes (built this session)
+
+| Feature | Behaviour |
+| --- | --- |
+| `@property`, `.setter`, `.deleter`, `property(fget, fset)` | getter runs on read, setter on assignment, deleter on `del`; a read-only property raises CPython's `AttributeError: property 'x' of 'C' object has no setter` |
+| `@staticmethod` | plain function, not bound to the instance or class |
+| `@classmethod` | binds to the class, and to the subclass when inherited |
+| `super()` | zero arguments inside a method, or `super(Class, obj)`; lookup restarts *after* the defining class in the MRO |
+| class attribute assignment | `C.attr = v` and `C.attr += 1` now mutate the class |
+| `type(x)` | returns the class object for a user instance, so `type(x).__name__` works |
+
+The implementation adds `Value::StaticMethod`, `Value::ClassMethod`, `Value::Property`,
+`Value::Super` and `Value::BoundMethodOf`. The last one exists because a bound method
+taken through `super()` must remember *which* class to restart lookup from; resolving by
+name alone made `super().greet()` call the overriding method again and blew the stack.
+The interpreter keeps a stack of `(defining class, receiver)` pairs so zero-argument
+`super()` knows its context; the owner is matched by function identity, not by name.
+
+Recorded deviations: the MRO is depth-first with duplicates removed, not C3
+linearisation (identical for diamond-free hierarchies); `repr()` of a plain function is
+`<function name>` with no address, so `print(C.method)` cannot be byte-identical;
+`type()` of a built-in value still returns its type name as a string.
+
+Evidence: `crates/nyx_runtime/tests/cases/oop.nyx` (13 output lines, diffed against the
+CPython sidecar before installation).
 ### Deviation recorded this session
 
-11. **Set iteration and binary set results are deterministic, not hash-random.**
+11. **The method resolution order is depth first with duplicates removed, not C3.**
+    For diamond-free hierarchies (every case in the corpus) the two orders agree;
+    a diamond with conflicting bases resolves to the left-most path instead of
+    raising CPython's `TypeError: Cannot create a consistent MRO`.
+
+12. **`type()` of a built-in value returns its type name as a string.**
+    User instances return their real class object, so `type(x).__name__` works.
+    Built-in type objects would be needed for the rest and are not in this tier.
+
+13. **Set iteration and binary set results are deterministic, not hash-random.**
     `{1, 2, 3}` iterates in insertion order and `a | b` returns a stably ordered
     list. CPython's order for the same expression is an implementation detail
     that changes per run, so matching it is neither possible nor meaningful; the

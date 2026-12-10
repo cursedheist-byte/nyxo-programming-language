@@ -80,6 +80,21 @@ pub struct Builtin {
     pub name: &'static str,
 }
 
+/// A `property` descriptor: the accessor pair attached by `@property`.
+pub struct Property {
+    pub fget: Option<Value>,
+    pub fset: Option<Value>,
+    pub fdel: Option<Value>,
+}
+
+/// A `super()` proxy: start attribute lookup after `class` in the MRO of
+/// `instance`. `instance` is an `Instance` for methods and a `Class` for
+/// class methods.
+pub struct SuperObj {
+    pub class: Rc<Class>,
+    pub instance: Value,
+}
+
 impl fmt::Debug for Builtin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<built-in function {}>", self.name)
@@ -101,8 +116,15 @@ pub enum Value {
     Function(Rc<Function>),
     Builtin(Rc<Builtin>),
     BoundMethod(Box<Value>, String),
+    /// A method bound through `super()`, so lookup restarts at a specific
+    /// class instead of the receiver's own class.
+    BoundMethodOf(Box<Value>, String, Rc<Class>),
     Class(Rc<Class>),
     Instance(Rc<RefCell<Instance>>),
+    StaticMethod(Rc<Function>),
+    ClassMethod(Rc<Function>),
+    Property(Rc<Property>),
+    Super(Rc<SuperObj>),
     Ellipsis,
 }
 
@@ -187,9 +209,13 @@ impl Value {
             Value::Range(_, _, _) => "range",
             Value::Function(_) => "function",
             Value::Builtin(_) => "builtin_function_or_method",
-            Value::BoundMethod(_, _) => "method",
+            Value::BoundMethod(_, _) | Value::BoundMethodOf(_, _, _) => "method",
             Value::Class(_) => "type",
             Value::Instance(_) => "object",
+            Value::StaticMethod(_) => "staticmethod",
+            Value::ClassMethod(_) => "classmethod",
+            Value::Property(_) => "property",
+            Value::Super(_) => "super",
             Value::Ellipsis => "ellipsis",
         }
     }
@@ -249,10 +275,17 @@ impl Value {
             }
             (Value::Class(a), Value::Class(b)) => Rc::ptr_eq(a, b),
             (Value::Instance(a), Value::Instance(b)) => Rc::ptr_eq(a, b),
+            (Value::BoundMethodOf(a, an, ac), Value::BoundMethodOf(b, bn, bc)) => {
+                an == bn && Rc::ptr_eq(ac, bc) && a.eq_value(b)
+            }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a.name == b.name,
             (Value::Range(a1, b1, c1), Value::Range(a2, b2, c2)) => a1 == a2 && b1 == b2 && c1 == c2,
             (Value::Ellipsis, Value::Ellipsis) => true,
+            (Value::StaticMethod(a), Value::StaticMethod(b)) => Rc::ptr_eq(a, b),
+            (Value::ClassMethod(a), Value::ClassMethod(b)) => Rc::ptr_eq(a, b),
+            (Value::Property(a), Value::Property(b)) => Rc::ptr_eq(a, b),
+            (Value::Super(a), Value::Super(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -313,7 +346,9 @@ impl Value {
             }
             Value::Function(f) => format!("<function {}>", f.name),
             Value::Builtin(b) => format!("<built-in function {}>", b.name),
-            Value::BoundMethod(_, name) => format!("<bound method {}>", name),
+            Value::BoundMethod(_, name) | Value::BoundMethodOf(_, name, _) => {
+                format!("<bound method {}>", name)
+            }
             Value::Class(c) => format!("<class '{}'>", c.name),
             Value::Instance(i) => {
                 let i = i.borrow();
@@ -322,6 +357,10 @@ impl Value {
                 }
                 format!("<{} object>", i.class.name)
             }
+            Value::StaticMethod(f) => format!("<staticmethod({})>", f.name),
+            Value::ClassMethod(f) => format!("<classmethod({})>", f.name),
+            Value::Property(_) => "<property object>".to_string(),
+            Value::Super(s) => format!("<super: <class '{}'>, <{} object>>", s.class.name, s.class.name),
             Value::Ellipsis => "Ellipsis".to_string(),
         }
     }

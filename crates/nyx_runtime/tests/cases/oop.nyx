@@ -1,0 +1,100 @@
+class Animal:
+    def __init__(self, name):
+        self.name = name
+
+    def speak(self):
+        return f"{self.name} makes a sound"
+
+class Dog(Animal):
+    def __init__(self, name, breed):
+        super().__init__(name)
+        self.breed = breed
+
+    def speak(self):
+        return super().speak() + " woof"
+
+d = Dog("Rex", "lab")
+print(d.speak())
+print(d.breed)
+
+class Box:
+    def __init__(self, value):
+        self.value = value
+
+    def set_value(self, v):
+        self.value = v
+
+    def get_value(self):
+        return self.value
+
+    stored = property(get_value, set_value)
+
+b = Box(3)
+print(b.stored)
+b.stored = 9
+print(b.stored)
+
+class ReadOnly:
+    @property
+    def fixed(self):
+        return 42
+
+r = ReadOnly()
+print(r.fixed)
+try:
+    r.fixed = 1
+except AttributeError as exc:
+    print("AttributeError:", exc)
+
+class Config:
+    items = 0
+
+    def __init__(self):
+        Config.items += 1
+
+    @classmethod
+    def build(cls, n):
+        obj = cls()
+        obj.n = n
+        return obj
+
+    @staticmethod
+    def label():
+        return "config"
+
+print(Config.build(5).n)
+print(Config.label(), Config().label())
+print(Config.items)
+
+class WithDeleter:
+    def __init__(self):
+        self._v = 1
+
+    @property
+    def v(self):
+        return self._v
+
+    @v.deleter
+    def v(self):
+        self._v = None
+
+w = WithDeleter()
+print(w.v)
+del w.v
+print(w.v)
+
+class Named:
+    def __init__(self):
+        self.tag = "tag"
+
+    def show(self):
+        return f"{type(self).__name__}:{self.tag}"
+
+print(Named().show())
+
+class Outer:
+    class Inner:
+        def hello(self):
+            return "inner"
+
+print(Outer.Inner().hello())

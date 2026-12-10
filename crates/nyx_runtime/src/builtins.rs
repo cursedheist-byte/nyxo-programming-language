@@ -99,6 +99,7 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 | "copy"
         ),
         Value::Tuple(_) => matches!(name, "count" | "index"),
+        Value::Property(_) => matches!(name, "getter" | "setter" | "deleter"),
         _ => false,
     }
 }
@@ -309,6 +310,63 @@ pub fn call_builtin(
             }
             Ok(Value::list(out))
         }
+        "staticmethod" => {
+            let target = arg(&args, 0, name)?;
+            match target {
+                Value::Function(f) => Ok(Value::StaticMethod(f)),
+                // A built-in function needs no binding either, so wrapping it
+                // would change nothing observable.
+                Value::Builtin(_) => Ok(target),
+                other => Err(NyxError::type_error(format!(
+                    "staticmethod() argument must be callable, not '{}'",
+                    other.type_name()
+                ))),
+            }
+        }
+        "classmethod" => {
+            let target = arg(&args, 0, name)?;
+            match target {
+                Value::Function(f) => Ok(Value::ClassMethod(f)),
+                Value::Builtin(_) => Ok(target),
+                other => Err(NyxError::type_error(format!(
+                    "classmethod() argument must be callable, not '{}'",
+                    other.type_name()
+                ))),
+            }
+        }
+        "property" => {
+            let fget = args.first().cloned();
+            let fset = args.get(1).cloned().or_else(|| kwarg(&kwargs, "fset"));
+            let fdel = args.get(2).cloned().or_else(|| kwarg(&kwargs, "fdel"));
+            Ok(Value::Property(Rc::new(Property { fget, fset, fdel })))
+        }
+        "super" => {
+            match args.len() {
+                0 => match interp.active_method.last().cloned() {
+                    Some((class, instance)) => Ok(Value::Super(Rc::new(SuperObj { class, instance }))),
+                    None => Err(NyxError::runtime_error(
+                        "super(): no current method to bind to; use super(Class, self)",
+                    )),
+                },
+                1 => Err(NyxError::type_error(
+                    "super() takes at least 1 argument (1 given)",
+                )),
+                2 => {
+                    let class = match &args[0] {
+                        Value::Class(c) => Rc::clone(c),
+                        other => {
+                            return Err(NyxError::type_error(format!(
+                                "super() argument 1 must be a type, not '{}'",
+                                other.type_name()
+                            )))
+                        }
+                    };
+                    let instance = args[1].clone();
+                    Ok(Value::Super(Rc::new(SuperObj { class, instance })))
+                }
+                _ => Err(arity_error(name, 2, args.len())),
+            }
+        }
         "sorted" => {
             let items = match args.first() {
                 Some(v) => interp.iter_values(v)?,
@@ -393,7 +451,17 @@ pub fn call_builtin(
             }
             Ok(Value::set(out))
         }
-        "type" => Ok(Value::str(args.first().map(|v| v.type_name()).unwrap_or("NoneType"))),
+        "type" => {
+            match args.first() {
+                // A user instance knows its class, so `type(x)` returns it and
+                // `type(x).__name__` works as in CPython.
+                Some(Value::Instance(inst)) => Ok(Value::Class(Rc::clone(&inst.borrow().class))),
+                Some(Value::Class(c)) => Ok(Value::Class(Rc::clone(c))),
+                // Built-in values have no type objects in this tier, so their
+                // type is reported as its name; this is a recorded deviation.
+                other => Ok(Value::str(other.map(|v| v.type_name()).unwrap_or("NoneType"))),
+            }
+        }
         "isinstance" => {
             let want = match args.get(1) {
                 Some(Value::Str(s)) => s.to_string(),
@@ -533,6 +601,19 @@ pub fn call_method(
         Value::Dict(d) => dict_method(d, name, &args, &_kwargs, interp),
         Value::Set(items) => set_method(items, name, &args, &_kwargs, interp),
         Value::Tuple(items) => tuple_method(items, name, &args, &_kwargs, interp),
+        Value::Property(p) => {
+            let f = arg(&args, 0, name)?;
+            let mut fget = p.fget.clone();
+            let mut fset = p.fset.clone();
+            let mut fdel = p.fdel.clone();
+            match name {
+                "getter" => fget = Some(f),
+                "setter" => fset = Some(f),
+                "deleter" => fdel = Some(f),
+                _ => {}
+            }
+            Ok(Value::Property(Rc::new(Property { fget, fset, fdel })))
+        }
         _ => Err(NyxError::attribute_error(format!(
             "'{}' object has no attribute '{}'",
             recv.type_name(),

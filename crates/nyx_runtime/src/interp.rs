@@ -43,6 +43,10 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "filter",
     "input",
     "divmod",
+    "property",
+    "staticmethod",
+    "classmethod",
+    "super",
     "ValueError",
     "TypeError",
     "RuntimeError",
@@ -79,6 +83,9 @@ pub struct Interp {
     pub max_depth: usize,
     pub steps: u64,
     pub step_limit: u64,
+    /// The class and receiver of every method call currently on the stack;
+    /// zero-argument `super()` reads the innermost entry.
+    pub active_method: Vec<(Rc<Class>, Value)>,
 }
 
 impl Interp {
@@ -95,6 +102,7 @@ impl Interp {
             max_depth: 900,
             steps: 0,
             step_limit: 200_000_000,
+            active_method: Vec::new(),
         }
     }
 
@@ -302,8 +310,42 @@ impl Interp {
                         }
                         ExprKind::Attribute(obj, name) => {
                             let o = self.eval(obj, env)?;
-                            if let Value::Instance(inst) = &o {
-                                inst.borrow_mut().attrs.remove(name);
+                            match &o {
+                                Value::Instance(inst) => {
+                                    let class = Rc::clone(&inst.borrow().class);
+                                    if let Some(Value::Property(p)) = self.class_lookup(&class, name) {
+                                        match &p.fdel {
+                                            Some(deleter) => {
+                                                self.call_value(
+                                                    deleter,
+                                                    vec![o.clone()],
+                                                    Vec::new(),
+                                                )?;
+                                            }
+                                            None => {
+                                                return Err(NyxError::attribute_error(format!(
+                                                    "property '{}' of '{}' object has no deleter",
+                                                    name, class.name
+                                                )))
+                                            }
+                                        }
+                                    } else if inst.borrow_mut().attrs.remove(name).is_none() {
+                                        return Err(NyxError::attribute_error(format!(
+                                            "'{}' object has no attribute '{}'",
+                                            class.name, name
+                                        )));
+                                    }
+                                }
+                                Value::Class(class) => {
+                                    class.attrs.borrow_mut().remove(name);
+                                }
+                                other => {
+                                    return Err(NyxError::attribute_error(format!(
+                                        "'{}' object has no attribute '{}'",
+                                        other.type_name(),
+                                        name
+                                    )))
+                                }
                             }
                         }
                         _ => {
@@ -973,14 +1015,68 @@ impl Interp {
         match f {
             Value::Function(func) => self.call_function(func, args, kw),
             Value::Builtin(b) => builtins::call_builtin(b.name, args, kw, self),
+            Value::BoundMethodOf(recv, name, start) => {
+                for candidate in self.mro(start) {
+                    let found = candidate.attrs.borrow().get(name).cloned();
+                    let Some(attr) = found else { continue };
+                    match attr {
+                        Value::Function(func) => {
+                            let mut bound = Vec::with_capacity(args.len() + 1);
+                            bound.push((**recv).clone());
+                            bound.extend(args);
+                            self.active_method.push((Rc::clone(&candidate), (**recv).clone()));
+                            let result = self.call_function(&func, bound, kw);
+                            self.active_method.pop();
+                            return result;
+                        }
+                        Value::ClassMethod(f) => {
+                            let mut bound = vec![Value::Class(Rc::clone(&candidate))];
+                            bound.extend(args);
+                            return self.call_function(&f, bound, kw);
+                        }
+                        other => return self.bind_member(&candidate, recv, other, name),
+                    }
+                }
+                Err(NyxError::attribute_error(format!(
+                    "'super' object has no attribute '{}'",
+                    name
+                )))
+            }
             Value::BoundMethod(recv, name) => {
-                if let Value::Instance(inst) = &**recv {
-                    let class = Rc::clone(&inst.borrow().class);
+                let receiver_class = match &**recv {
+                    Value::Instance(inst) => Some(Rc::clone(&inst.borrow().class)),
+                    Value::Class(c) => Some(Rc::clone(c)),
+                    _ => None,
+                };
+                if let Some(class) = receiver_class {
+                    if let Some(Value::ClassMethod(f)) = self.class_lookup(&class, name) {
+                        let mut bound = Vec::with_capacity(args.len() + 1);
+                        bound.push(Value::Class(Rc::clone(&class)));
+                        bound.extend(args);
+                        return self.call_function(&f, bound, kw);
+                    }
                     if let Some(Value::Function(func)) = self.class_lookup(&class, name) {
+                        // The owner is the class that actually defines this
+                        // function, not merely the first class with that name,
+                        // so `super()` inside an inherited method resolves
+                        // from the right place in the MRO.
+                        let owner = self
+                            .mro(&class)
+                            .into_iter()
+                            .find(|c| {
+                                matches!(
+                                    c.attrs.borrow().get(name),
+                                    Some(Value::Function(g)) if Rc::ptr_eq(g, &func)
+                                )
+                            })
+                            .unwrap_or_else(|| Rc::clone(&class));
                         let mut bound = Vec::with_capacity(args.len() + 1);
                         bound.push((**recv).clone());
                         bound.extend(args);
-                        return self.call_function(&func, bound, kw);
+                        self.active_method.push((owner, (**recv).clone()));
+                        let result = self.call_function(&func, bound, kw);
+                        self.active_method.pop();
+                        return result;
                     }
                 }
                 builtins::call_method(recv, name, args, kw, self)
@@ -1020,17 +1116,66 @@ impl Interp {
     }
 
     fn class_lookup(&self, class: &Rc<Class>, name: &str) -> Option<Value> {
-        if let Some(v) = class.attrs.borrow().get(name) {
-            return Some(v.clone());
-        }
-        for base in class.bases.iter() {
-            if let Value::Class(b) = base {
-                if let Some(v) = self.class_lookup(b, name) {
-                    return Some(v);
-                }
+        for owner in self.mro(class) {
+            if let Some(v) = owner.attrs.borrow().get(name) {
+                return Some(v.clone());
             }
         }
         None
+    }
+
+    /// Method resolution order: the class, then its bases depth first with
+    /// duplicates removed. This is not C3 linearisation, which is recorded as
+    /// a deviation; it agrees with CPython for every diamond-free hierarchy.
+    pub fn mro(&self, class: &Rc<Class>) -> Vec<Rc<Class>> {
+        let mut out: Vec<Rc<Class>> = Vec::new();
+        self.collect_mro(class, &mut out);
+        out
+    }
+
+    fn collect_mro(&self, class: &Rc<Class>, out: &mut Vec<Rc<Class>>) {
+        if out.iter().any(|c| Rc::ptr_eq(c, class)) {
+            return;
+        }
+        out.push(Rc::clone(class));
+        for base in class.bases.iter() {
+            if let Value::Class(b) = base {
+                self.collect_mro(b, out);
+            }
+        }
+    }
+
+    /// Turn a class attribute into the value an instance sees: functions bind
+    /// to the instance, `staticmethod` stays plain, `classmethod` binds to the
+    /// class, and `property` runs its getter.
+    fn bind_member(
+        &mut self,
+        owner: &Rc<Class>,
+        receiver: &Value,
+        attr: Value,
+        name: &str,
+    ) -> Result<Value, NyxError> {
+        let _ = owner;
+        match attr {
+            Value::Function(_) => Ok(Value::BoundMethod(Box::new(receiver.clone()), name.to_string())),
+            Value::StaticMethod(f) => Ok(Value::Function(f)),
+            Value::ClassMethod(f) => {
+                let _ = f;
+                let bound = match receiver {
+                    Value::Instance(inst) => Value::Class(Rc::clone(&inst.borrow().class)),
+                    other => other.clone(),
+                };
+                Ok(Value::BoundMethod(Box::new(bound), name.to_string()))
+            }
+            Value::Property(p) => match &p.fget {
+                Some(getter) => self.call_value(getter, vec![receiver.clone()], Vec::new()),
+                None => Err(NyxError::attribute_error(format!(
+                    "unreadable attribute '{}'",
+                    name
+                ))),
+            },
+            other => Ok(other),
+        }
     }
 
     fn call_function(
@@ -1357,11 +1502,16 @@ impl Interp {
                     return Ok(v);
                 }
                 let class = Rc::clone(&inst.borrow().class);
-                if let Some(v) = self.class_lookup(&class, name) {
-                    if matches!(v, Value::Function(_)) {
-                        return Ok(Value::BoundMethod(Box::new(value.clone()), name.to_string()));
+                let mut owner = None;
+                for candidate in self.mro(&class) {
+                    if candidate.attrs.borrow().contains_key(name) {
+                        owner = Some(candidate);
+                        break;
                     }
-                    return Ok(v);
+                }
+                if let Some(owner) = owner {
+                    let attr = self.class_lookup(&class, name).unwrap_or(Value::None);
+                    return self.bind_member(&owner, value, attr, name);
                 }
                 Err(NyxError::attribute_error(format!(
                     "'{}' object has no attribute '{}'",
@@ -1369,15 +1519,63 @@ impl Interp {
                 )))
             }
             Value::Class(class) => {
+                if name == "__name__" {
+                    return Ok(Value::str(&class.name));
+                }
+                if name == "__bases__" {
+                    return Ok(Value::tuple(class.bases.clone()));
+                }
                 if let Some(v) = self.class_lookup(class, name) {
-                    return Ok(v);
+                    // `C.method` returns the plain function; static and class
+                    // methods resolve the same way they do through an instance.
+                    return match v {
+                        Value::StaticMethod(f) => Ok(Value::Function(f)),
+                        Value::ClassMethod(f) => {
+                            let _ = f;
+                            Ok(Value::BoundMethod(Box::new(value.clone()), name.to_string()))
+                        }
+                        other => Ok(other),
+                    };
                 }
                 Err(NyxError::attribute_error(format!(
                     "type object '{}' has no attribute '{}'",
                     class.name, name
                 )))
             }
-            Value::Dict(d) if d.borrow().contains(&Value::str("__nyx_module__")) => {
+            Value::Super(sup) => {
+                let start = match &sup.instance {
+                    Value::Instance(inst) => Rc::clone(&inst.borrow().class),
+                    Value::Class(c) => Rc::clone(c),
+                    _ => Rc::clone(&sup.class),
+                };
+                let order = self.mro(&start);
+                let after = order
+                    .iter()
+                    .position(|c| Rc::ptr_eq(c, &sup.class))
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                for candidate in order.into_iter().skip(after) {
+                    let found = candidate.attrs.borrow().get(name).cloned();
+                    if let Some(attr) = found {
+                        if matches!(attr, Value::Function(_)) {
+                            // Lookup must restart at `candidate`, not at the
+                            // receiver's own class, or `super()` would call the
+                            // overriding method again.
+                            return Ok(Value::BoundMethodOf(
+                                Box::new(sup.instance.clone()),
+                                name.to_string(),
+                                candidate,
+                            ));
+                        }
+                        return self.bind_member(&candidate, &sup.instance, attr, name);
+                    }
+                }
+                Err(NyxError::attribute_error(format!(
+                    "'super' object has no attribute '{}'",
+                    name
+                )))
+            }
+                        Value::Dict(d) if d.borrow().contains(&Value::str("__nyx_module__")) => {
                 let found = d.borrow().get(&Value::str(name));
                 match found {
                     Some(v) => Ok(v),
@@ -1403,7 +1601,27 @@ impl Interp {
     pub fn set_attr(&mut self, obj: &Value, name: &str, value: Value) -> Result<(), NyxError> {
         match obj {
             Value::Instance(inst) => {
+                // A property with a setter takes over assignment; every other
+                // attribute lands in the instance dict.
+                let class = Rc::clone(&inst.borrow().class);
+                if let Some(Value::Property(p)) = self.class_lookup(&class, name) {
+                    return match &p.fset {
+                        Some(setter) => {
+                            self.call_value(setter, vec![obj.clone(), value], Vec::new())?;
+                            Ok(())
+                        }
+                        None => Err(NyxError::attribute_error(format!(
+                            "property '{}' of '{}' object has no setter",
+                            name,
+                            inst.borrow().class.name
+                        ))),
+                    };
+                }
                 inst.borrow_mut().attrs.insert(name.to_string(), value);
+                Ok(())
+            }
+            Value::Class(class) => {
+                class.attrs.borrow_mut().insert(name.to_string(), value);
                 Ok(())
             }
             _ => Err(NyxError::attribute_error(format!(

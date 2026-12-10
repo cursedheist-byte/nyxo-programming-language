@@ -1,0 +1,13 @@
+Rex makes a sound woof
+lab
+3
+9
+42
+AttributeError: property 'fixed' of 'ReadOnly' object has no setter
+5
+config config
+2
+1
+None
+Named:tag
+inner
