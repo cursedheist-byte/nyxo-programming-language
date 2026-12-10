@@ -1,0 +1,4 @@
+# Build output lives on E: because the C: drive of the development host is nearly full.
+# Remove this file (or override CARGO_TARGET_DIR) to build into ./target.
+[build]
+target-dir = "E:/nyxo-target"

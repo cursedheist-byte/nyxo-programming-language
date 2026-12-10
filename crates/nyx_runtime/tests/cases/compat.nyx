@@ -1,0 +1,57 @@
+print("--- strings ---")
+s = "Hello"
+print(s[::-1], s[1:4], s[-3:], s[::2])
+print("a,b,,c".split(","), "  x  ".lstrip(), "  x  ".rstrip())
+print("abc".count("b"), "abcabc".rfind("b"), "abc".index("c"))
+print("hello world".title(), "hi".center(6, "*"), "7".zfill(3))
+print("abc".isalpha(), "123".isdigit(), "  ".isspace())
+print("line1\nline2".splitlines())
+print("a-b-c".partition("-"), "a-b-c".rpartition("-"))
+print(repr("q'uote"), repr("tab\there"))
+print("%s-%d" % ("x", 3))
+print("--- numbers ---")
+print(divmod(7, 2), divmod(-7, 2))
+print(round(2.5), round(3.5), round(-2.5), round(2.675, 2))
+print(int("42"), int("-7"), float("1.5"), int(3.99), int(True))
+print(abs(-3), abs(-3.5), max(1, 2, 3), min([4, 2, 9]))
+print(0.1 + 0.2, 1e3, 1.5e-3)
+print(int("ff", 16), int("0b101", 0))
+print("--- iterators ---")
+print(list(enumerate("ab", start=1)))
+print(list(zip([1, 2, 3], "ab")))
+print(sorted([3, 1, 2]), sorted([3, 1, 2], reverse=True))
+print(sorted(["bb", "a", "ccc"], key=len))
+print(list(reversed([1, 2, 3])), list(reversed("abc")))
+print(any([0, 1]), all([1, 2]), sum([1, 2, 3], 10))
+print(list(map(lambda x: x * 2, [1, 2])), list(filter(lambda x: x > 1, [1, 2, 3])))
+print(min(["bbb", "a"], key=len), max([1, 5, 3]))
+print("--- dicts ---")
+d = dict(a=1, b=2)
+print(d, dict([("x", 1)]))
+d.setdefault("c", 3)
+d.update({"d": 4})
+print(d, d.pop("a"), d.pop("zz", 0))
+print(list(d.keys()), list(d.values()))
+print({k: v for k, v in d.items() if v % 2 == 0})
+print("a" in d, len(d))
+print("--- sets ---")
+a = {1, 2, 3}
+b = {3, 4}
+print(sorted(a | b), sorted(a & b), sorted(a - b), sorted(a ^ b))
+a.add(5)
+a.discard(1)
+print(sorted(a), 2 in a, a.issubset({2, 3, 5}))
+print("--- scoping ---")
+g = 1
+def bump():
+    global g
+    g += 1
+bump()
+bump()
+print(g)
+def outer():
+    x = 10
+    def inner():
+        return x + 1
+    return inner()
+print(outer())

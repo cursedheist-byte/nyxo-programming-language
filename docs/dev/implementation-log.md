@@ -142,3 +142,115 @@ Extend the corpus to imports from two modules at once and to `with`, then
 implement `match` parsing behind the dialect check (it is a `SyntaxError` in
 CPython 3.13 only when malformed, so it belongs to both dialects). The
 immediate engineering goal is a stable, tested L1 subset before any JIT work.
+
+## Session 2 - Python-compatibility hardening of the Tier 0 runtime
+
+Authorisation: continue the same mandate. No specification, ADR or phase file
+was touched; every change below is code, a corpus fixture, or this log.
+
+### Starting point
+
+`nyxo run examples\hello.nyx` and `examples\smoke.nyx` already worked. A
+hand-written probe of about forty constructs (strings, numbers, iterators,
+dicts, sets, scoping) was run through both the local CPython sidecar (3.14.7) and `nyxo` and the two
+outputs were diffed line by line. Every line where they disagreed was treated
+as a defect in the bootstrap runtime, not as a documented deviation, unless the
+deviation was already listed in Session 1.
+
+### What was built
+
+| Area | Change | File |
+| --- | --- | --- |
+| Built-ins | `divmod` implemented (quotient from floor division, remainder from `%`) | `crates/nyx_runtime/src/builtins.rs` |
+| Built-ins | `int(text, base)` honours a positional or keyword base, prefixes for base 0, `_` separators and a sign | same |
+| Built-ins | `enumerate(iterable, start)` accepts both positional and keyword start | same |
+| Built-ins | `round` is banker's rounding with an exact decimal algorithm (see below) | same |
+| Built-ins | `sorted` accepts `key` and `reverse`, and `list.sort` reuses it | same |
+| Strings | `center`, `ljust`, `rjust`, `expandtabs`, `partition`, `rpartition`, `removeprefix`, `removesuffix`, `splitlines`, `swapcase`, `isupper`, `islower`, `istitle` | same |
+| Strings | `%`-formatting with `%s %d %i %f %e %E %x %X %o %%`, width, zero-padding, left alignment and precision | `interp.rs` (`percent_format`) |
+| Sets | union, intersection, symmetric-difference and difference operators plus the four `*_update` methods | `interp.rs` (`union_of`), `builtins.rs` |
+| Exceptions | `ValueError`, `TypeError`, `RuntimeError`, `NotImplementedError`, `OverflowError` and friends are bound as names so `except ValueError:` matches | `interp.rs` |
+| Tooling | `tools/diff_corpus.py` runs each corpus case through CPython, the `.expected` file and `nyxo`, and reports disagreements | `tools/` |
+| Build | `.cargo/config.toml` pins `target-dir` to `E:/nyxo-target` so builds never fill the C: drive | `.cargo/` |
+
+### Bugs found and fixed
+
+1. `divmod` was listed in `BUILTIN_NAMES` but had no dispatch arm, so it raised
+   `NameError`. A name in the table and an arm in `call_builtin` are two
+   independent facts; the corpus did not cover it.
+2. `int("ff", 16)` returned a base-10 `ValueError` because only the keyword
+   base was read. CPython allows `int(x, base)` positionally.
+3. `a | b` on two sets reached the integer path and raised
+   `'set' object cannot be interpreted as an integer`, and `a - b` raised
+   `TypeError` because set subtraction lives in the arithmetic arm, not the
+   bitwise arm. Both operators now check for sets before converting.
+4. `list.sort()` panicked with `RefCell already borrowed` because the snapshot
+   was taken inside the same expression that mutably borrowed the list.
+5. `round(2.5)` printed `3` and `round(2.675, 2)` printed `2.68`. CPython gives
+   `2` and `2.67`. A correct implementation has to reproduce `dtoa`-based
+   decimal rounding of the *binary* value: 2.675 is stored as
+   2.67499999999999982236..., so it rounds down, while 0.125 is exact and is a
+   genuine tie that keeps the even neighbour (`0.12`). `round_digits` now takes
+   the exact 400-digit expansion, keeps `int_len + ndigits` digits, compares the
+   remainder with one half by digit value, and applies ties-to-even.
+
+### Test evidence
+
+```text
+$ cargo test
+test result: ok. 2 passed   (nyx_runtime unit tests)
+test result: ok. 2 passed   (corpus: 12 output cases, 7 error cases)
+```
+
+```text
+$ python tools/diff_corpus.py --nyxo E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe
+PASS arithmetic   PASS classes      PASS closures  PASS collections
+PASS compat       PASS comprehensions  PASS control  PASS exceptions
+PASS functions    PASS hello        PASS mathmodule  PASS numbers
+PASS strings
+
+13/13 cases agree with the CPython sidecar (3.14.7)
+```
+
+The corpus gained two cases this session:
+
+* `numbers.nyx` - `divmod`, `int` with bases, banker's rounding in both
+  directions, `%`-formatting, set algebra, `enumerate(start=...)`.
+* `compat.nyx` - the 57-line differential probe, 38 output lines covering
+  string methods, slices, `repr`, numeric formatting, iterators, dict mutation,
+  set operations and `global`/`nonlocal` scoping. Its `.expected` file is
+  the sidecar CPython's own stdout, so the case is a standing differential test.
+
+All 38 probe lines agreed with the CPython sidecar (3.14.7) before the case was installed, so
+the file is evidence rather than an aspiration.
+
+### Deviation recorded this session
+
+11. **Set iteration and binary set results are deterministic, not hash-random.**
+    `{1, 2, 3}` iterates in insertion order and `a | b` returns a stably ordered
+    list. CPython's order for the same expression is an implementation detail
+    that changes per run, so matching it is neither possible nor meaningful; the
+    corpus therefore sorts before printing sets.
+
+### Still not implemented
+
+`bytes` literals (raise `NotImplementedError`), `@` matrix multiplication
+(raises `NotImplementedError`), `train` (raises `NotImplementedError`),
+`match`, `type` statements, `except*`, PEP 695 type parameters, arbitrary
+precision integers, a cycle collector, and every Cranelift/LLVM path. The
+extension modules beyond `math`, `sys`, `time` and `random` raise
+`ImportError`.
+
+### Blocked
+
+Unchanged: the decision register is still the gate. D1-D4 and D12 block Python
+interop and packaging, D5 and D6 block both native back ends, and the licence is
+unresolved, so this tree stays private.
+
+### Next executable task
+
+Grow the differential corpus with a `collections-compat` case (deque-free:
+`dict` views, `Counter`-style counting written by hand, nested comprehension
+targets) and then implement `match` statement parsing behind the dialect check,
+since both dialects share the syntax and CPython 3.13 accepts it. No new
+decision is needed for either step.

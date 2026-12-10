@@ -1,0 +1,19 @@
+print(divmod(17, 5), divmod(-7, 2), divmod(7.0, 2))
+print(int("ff", 16), int("0b1011", 0), int("  -42  "), int("1_000"))
+print(round(2.675, 2), round(2.5), round(-2.5), round(0.125, 2), round(0.135, 2))
+print(round(1234.5, -1), round(1234, -2), round(15, -1))
+print("%s has %d items (%.1f%%)" % ("cart", 3, 12.5))
+print("%05.2f|%-6s|%x" % (3.14159, "ab", 255))
+a = {1, 2, 3}
+b = {3, 4}
+print(sorted(a | b), sorted(a & b), sorted(a - b), sorted(a ^ b))
+c = set([1, 2])
+c.update([3])
+c.discard(1)
+print(sorted(c), len(c))
+print("|%-8s|%8s|" % ("left", "right"))
+print("AbC".swapcase(), "ab".isupper(), "AB".isupper(), "A Title".istitle())
+print("line1\nline2".splitlines(), "abc".center(9, "-"))
+print(list(enumerate(["a", "b"], start=5)))
+for x in enumerate("hi", 1):
+    print(x)

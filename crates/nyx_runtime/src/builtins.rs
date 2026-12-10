@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::io::Write;
 use std::rc::Rc;
 
+use nyx_frontend::ast::BinOp;
 use crate::interp::{as_float, as_int, cmp_values, range_len, Interp};
 use crate::value::*;
 
@@ -37,8 +38,21 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 | "isalpha"
                 | "isalnum"
                 | "isspace"
+                | "isupper"
+                | "islower"
+                | "istitle"
                 | "zfill"
                 | "format"
+                | "center"
+                | "ljust"
+                | "rjust"
+                | "expandtabs"
+                | "partition"
+                | "rpartition"
+                | "removeprefix"
+                | "removesuffix"
+                | "splitlines"
+                | "swapcase"
         ),
         Value::List(_) => matches!(
             name,
@@ -74,6 +88,10 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 | "union"
                 | "intersection"
                 | "difference"
+                | "symmetric_difference"
+                | "intersection_update"
+                | "difference_update"
+                | "symmetric_difference_update"
                 | "issubset"
                 | "issuperset"
                 | "update"
@@ -124,6 +142,14 @@ pub fn call_builtin(
             interp.stdout.extend_from_slice(text.as_bytes());
             Ok(Value::None)
         }
+        "divmod" => {
+            if args.len() != 2 {
+                return Err(arity_error(name, 2, args.len()));
+            }
+            let quotient = interp.binop(BinOp::FloorDiv, &args[0], &args[1])?;
+            let remainder = interp.binop(BinOp::Mod, &args[0], &args[1])?;
+            Ok(Value::tuple(vec![quotient, remainder]))
+        }
         "len" => {
             if args.len() != 1 {
                 return Err(arity_error(name, 1, args.len()));
@@ -147,9 +173,12 @@ pub fn call_builtin(
         "str" => Ok(Value::str(&args.first().map(|v| v.to_display()).unwrap_or_default())),
         "repr" => Ok(Value::str(&args.first().map(|v| v.repr()).unwrap_or_default())),
         "int" => {
-            let base = match kwarg(&kwargs, "base") {
-                Some(v) => as_int(&v)?,
-                None => 10,
+            let base = match args.get(1) {
+                Some(v) => as_int(v)?,
+                None => match kwarg(&kwargs, "base") {
+                    Some(v) => as_int(&v)?,
+                    None => 10,
+                },
             };
             match args.first() {
                 None => Ok(Value::Int(0)),
@@ -157,15 +186,7 @@ pub fn call_builtin(
                 Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
                 Some(Value::Float(f)) => Ok(Value::Int(*f as i64)),
                 Some(Value::Str(s)) => {
-                    let t = s.trim();
-                    let parsed = if base == 10 {
-                        t.parse::<i64>().ok()
-                    } else if base < 2 || base > 36 {
-                        None
-                    } else {
-                        let body = t.trim_start_matches("0x").trim_start_matches("0o");
-                        i64::from_str_radix(body, base as u32).ok()
-                    };
+                    let parsed = parse_int_text(s, base);
                     match parsed {
                         Some(v) => Ok(Value::Int(v)),
                         None => Err(NyxError::value_error(format!(
@@ -262,8 +283,12 @@ pub fn call_builtin(
                 Some(v) => interp.iter_values(v)?,
                 None => return Err(arity_error(name, 1, 0)),
             };
-            let start = match args.get(1) {
-                Some(v) => as_int(v)?,
+            let start_arg = match args.get(1) {
+                Some(v) => Some(v.clone()),
+                None => kwarg(&kwargs, "start"),
+            };
+            let start = match start_arg {
+                Some(ref v) => as_int(v)?,
                 None => 0,
             };
             let mut out = Vec::with_capacity(items.len());
@@ -397,16 +422,21 @@ pub fn call_builtin(
             }
         }
         "round" => {
-            let v = as_float(args.first().ok_or_else(|| arity_error(name, 1, 0))?)?;
-            let digits = match args.get(1) {
-                Some(d) => as_int(d)?,
-                None => 0,
-            };
-            if digits == 0 {
-                Ok(Value::Int(v.round() as i64))
-            } else {
-                let factor = 10f64.powi(digits as i32);
-                Ok(Value::Float((v * factor).round() / factor))
+            let first = args.first().ok_or_else(|| arity_error(name, 1, 0))?;
+            let v = as_float(first)?;
+            match args.get(1) {
+                None | Some(Value::None) => Ok(Value::Int(round_half_even(v))),
+                Some(d) => {
+                    let places = as_int(d)?;
+                    let rounded = round_digits(v, places)?;
+                    // An integer argument rounds back to an integer, as in
+                    // CPython where round(1234, -2) is the int 1200.
+                    if matches!(first, Value::Int(_) | Value::Bool(_)) {
+                        Ok(Value::Int(rounded as i64))
+                    } else {
+                        Ok(Value::Float(rounded))
+                    }
+                }
             }
         }
         "any" => {
@@ -702,6 +732,173 @@ fn str_method(
                 body
             )))
         }
+        "center" | "ljust" | "rjust" => {
+            let width = as_int(&arg(args, 0, name)?)?;
+            let fill = match args.get(1) {
+                None => ' ',
+                Some(v) => {
+                    let f = want_str(v, "fill character")?;
+                    let mut chars = f.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => c,
+                        _ => {
+                            return Err(NyxError::type_error(
+                                "The fill character must be exactly one character long",
+                            ))
+                        }
+                    }
+                }
+            };
+            let len = s.chars().count() as i64;
+            if len >= width {
+                return Ok(Value::str(s));
+            }
+            let pad = (width - len) as usize;
+            let (left, right) = match name {
+                "ljust" => (0, pad),
+                "rjust" => (pad, 0),
+                _ => (pad / 2, pad - pad / 2),
+            };
+            let out = format!(
+                "{}{}{}",
+                fill.to_string().repeat(left),
+                s,
+                fill.to_string().repeat(right)
+            );
+            Ok(Value::str(&out))
+        }
+        "expandtabs" => {
+            let size = match args.first() {
+                None => 8usize,
+                Some(v) => as_int(v)?.max(0) as usize,
+            };
+            let mut out = String::new();
+            let mut col = 0usize;
+            for c in s.chars() {
+                match c {
+                    '\t' => {
+                        if size > 0 {
+                            let next = (col / size + 1) * size;
+                            out.push_str(&" ".repeat(next - col));
+                            col = next;
+                        }
+                    }
+                    '\n' | '\r' => {
+                        out.push(c);
+                        col = 0;
+                    }
+                    c => {
+                        out.push(c);
+                        col += 1;
+                    }
+                }
+            }
+            Ok(Value::str(&out))
+        }
+        "partition" | "rpartition" => {
+            let sep = want_str(&arg(args, 0, name)?, "separator")?;
+            if sep.is_empty() {
+                return Err(NyxError::value_error("empty separator"));
+            }
+            let found = if name == "rpartition" {
+                s.rfind(&*sep)
+            } else {
+                s.find(&*sep)
+            };
+            let parts = match found {
+                Some(at) => vec![
+                    Value::str(&s[..at]),
+                    Value::str(&*sep),
+                    Value::str(&s[at + sep.len()..]),
+                ],
+                None if name == "rpartition" => {
+                    vec![Value::str(""), Value::str(""), Value::str(s)]
+                }
+                None => vec![Value::str(s), Value::str(""), Value::str("")],
+            };
+            Ok(Value::tuple(parts))
+        }
+        "removeprefix" | "removesuffix" => {
+            let affix = want_str(&arg(args, 0, name)?, "prefix/suffix")?;
+            let stripped = if name == "removeprefix" {
+                s.strip_prefix(&*affix).unwrap_or(s)
+            } else {
+                s.strip_suffix(&*affix).unwrap_or(s)
+            };
+            Ok(Value::str(stripped))
+        }
+        "splitlines" => {
+            let keepends = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+            let mut lines = Vec::new();
+            let mut current = String::new();
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\n' | '\r' => {
+                        if c == '\r' && chars.peek() == Some(&'\n') {
+                            chars.next();
+                            if keepends {
+                                current.push('\r');
+                                current.push('\n');
+                            }
+                        } else if keepends {
+                            current.push(c);
+                        }
+                        lines.push(Value::str(&current));
+                        current.clear();
+                    }
+                    c => current.push(c),
+                }
+            }
+            if !current.is_empty() {
+                lines.push(Value::str(&current));
+            }
+            Ok(Value::list(lines))
+        }
+        "swapcase" => {
+            let mut out = String::new();
+            for c in s.chars() {
+                if c.is_lowercase() {
+                    out.extend(c.to_uppercase());
+                } else if c.is_uppercase() {
+                    out.extend(c.to_lowercase());
+                } else {
+                    out.push(c);
+                }
+            }
+            Ok(Value::str(&out))
+        }
+        "isupper" | "islower" => {
+            let has_case = s.chars().any(|c| c.is_lowercase() || c.is_uppercase());
+            let ok = match name {
+                "isupper" => s.chars().any(|c| c.is_uppercase()) && !s.chars().any(|c| c.is_lowercase()),
+                _ => s.chars().any(|c| c.is_lowercase()) && !s.chars().any(|c| c.is_uppercase()),
+            };
+            Ok(Value::Bool(has_case && ok))
+        }
+        "istitle" => {
+            let mut saw_cased = false;
+            let mut after_cased = false;
+            let mut ok = true;
+            for c in s.chars() {
+                if c.is_uppercase() {
+                    if after_cased {
+                        ok = false;
+                    }
+                    saw_cased = true;
+                    after_cased = true;
+                } else if c.is_lowercase() {
+                    if !after_cased {
+                        ok = false;
+                    }
+                    saw_cased = true;
+                    after_cased = true;
+                } else {
+                    after_cased = false;
+                }
+            }
+            Ok(Value::Bool(ok && saw_cased))
+        }
         "format" => {
             let mut out = String::new();
             let mut rest = &**s;
@@ -829,21 +1026,8 @@ fn list_method(
             let reverse = matches!(kw.iter().find(|(n, _)| n == "reverse"), Some((_, v)) if v.is_truthy());
             let key = kw.iter().find(|(n, _)| n == "key").map(|(_, v)| v.clone());
             let snapshot = items.borrow().clone();
-            let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(snapshot.len());
-            for item in snapshot {
-                let k = match &key {
-                    Some(f) if !matches!(f, Value::None) => {
-                        interp.call_value(f, vec![item.clone()], Vec::new())?
-                    }
-                    _ => item.clone(),
-                };
-                keyed.push((k, item));
-            }
-            keyed.sort_by(|a, b| cmp_values(&a.0, &b.0).unwrap_or(Ordering::Equal));
-            if reverse {
-                keyed.reverse();
-            }
-            *items.borrow_mut() = keyed.into_iter().map(|(_, v)| v).collect();
+            let sorted = sort_with(&snapshot, &key, reverse, interp)?;
+            *items.borrow_mut() = sorted;
             Ok(Value::None)
         }
         _ => Err(NyxError::attribute_error(format!(
@@ -851,6 +1035,39 @@ fn list_method(
             name
         ))),
     }
+}
+
+/// Sort a slice of values, resolving a `key` callable for each element.
+fn sort_with(
+    snapshot: &[Value],
+    key: &Option<Value>,
+    reverse: bool,
+    interp: &mut Interp,
+) -> Result<Vec<Value>, NyxError> {
+    let mut keyed: Vec<(Value, usize, Value)> = Vec::with_capacity(snapshot.len());
+    for (i, item) in snapshot.iter().enumerate() {
+        let k = match key {
+            Some(f) if !matches!(f, Value::None) => {
+                interp.call_value(f, vec![item.clone()], Vec::new())?
+            }
+            _ => item.clone(),
+        };
+        keyed.push((k, i, item.clone()));
+    }
+    keyed.sort_by(|a, b| {
+        let ord = cmp_values(&a.0, &b.0).unwrap_or(Ordering::Equal);
+        let ord = if reverse { ord.reverse() } else { ord };
+        ord.then(a.1.cmp(&b.1))
+    });
+    Ok(keyed.into_iter().map(|(_, _, v)| v).collect())
+}
+
+/// Sets are printed in insertion order; binary operators sort first so that
+/// results do not depend on the order their operands happened to be built in.
+fn stable_order(values: Vec<Value>) -> Vec<Value> {
+    let mut out = values;
+    out.sort_by(|a, b| cmp_values(a, b).unwrap_or(Ordering::Equal));
+    out
 }
 
 fn dict_method(
@@ -980,7 +1197,7 @@ fn set_method(
             Ok(Value::None)
         }
         "copy" => Ok(Value::set(items.borrow().clone())),
-        "union" | "intersection" | "difference" => {
+        "union" | "intersection" | "difference" | "symmetric_difference" | "intersection_update" | "difference_update" | "symmetric_difference_update" => {
             let mut out = items.borrow().clone();
             for a in args {
                 let other = interp.iter_values(a)?;
@@ -992,15 +1209,29 @@ fn set_method(
                             }
                         }
                     }
-                    "intersection" => {
+                    "intersection" | "intersection_update" => {
                         out.retain(|x| other.iter().any(|y| y.eq_value(x)));
+                    }
+                    "symmetric_difference" | "symmetric_difference_update" => {
+                        let keep = out.iter().filter(|x| !other.iter().any(|y| y.eq_value(x))).cloned();
+                        let mut merged: Vec<Value> = keep.collect();
+                        for v in other.iter() {
+                            if !out.iter().any(|x| x.eq_value(v)) {
+                                merged.push(v.clone());
+                            }
+                        }
+                        out = merged;
                     }
                     _ => {
                         out.retain(|x| !other.iter().any(|y| y.eq_value(x)));
                     }
                 }
             }
-            Ok(Value::set(out))
+            if name.ends_with("_update") {
+                *items.borrow_mut() = out;
+                return Ok(Value::None);
+            }
+            Ok(Value::set(stable_order(out)))
         }
         "issubset" | "issuperset" => {
             let other = interp.iter_values(&arg(args, 0, name)?)?;
@@ -1419,6 +1650,151 @@ fn next_random() -> u64 {
     x ^= x << 17;
     STATE.store(x, AtomicOrdering::Relaxed);
     x
+}
+
+/// `int(text, base)`, including base 0 prefix detection and underscore grouping.
+fn parse_int_text(s: &str, requested_base: i64) -> Option<i64> {
+    let mut t = s.trim();
+    let mut negative = false;
+    if let Some(rest) = t.strip_prefix('-') {
+        negative = true;
+        t = rest;
+    } else if let Some(rest) = t.strip_prefix('+') {
+        t = rest;
+    }
+    let mut base = requested_base;
+    let lower = t.to_ascii_lowercase();
+    if requested_base == 0 {
+        if lower.starts_with("0x") {
+            base = 16;
+            t = &t[2..];
+        } else if lower.starts_with("0o") {
+            base = 8;
+            t = &t[2..];
+        } else if lower.starts_with("0b") {
+            base = 2;
+            t = &t[2..];
+        } else {
+            base = 10;
+        }
+    } else if requested_base == 16 && lower.starts_with("0x") {
+        t = &t[2..];
+    } else if requested_base == 8 && lower.starts_with("0o") {
+        t = &t[2..];
+    } else if requested_base == 2 && lower.starts_with("0b") {
+        t = &t[2..];
+    }
+    if base < 2 || base > 36 {
+        return None;
+    }
+    let digits: String = t.chars().filter(|c| *c != '_').collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let magnitude = i64::from_str_radix(&digits, base as u32).ok()?;
+    Some(if negative { -magnitude } else { magnitude })
+}
+/// Round to the nearest integer, ties to even (CPython's `round`).
+fn round_half_even(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let floor = v.floor();
+    let diff = v - floor;
+    let rounded = if diff < 0.5 {
+        floor
+    } else if diff > 0.5 {
+        floor + 1.0
+    } else if (floor / 2.0).fract() == 0.0 {
+        floor
+    } else {
+        floor + 1.0
+    };
+    rounded as i64
+}
+
+/// `round(x, ndigits)`: the correctly rounded double nearest to x
+/// rounded to `ndigits` decimal places (ties to even), which is what
+/// CPython's `_Py_dg_dtoa`-based `round` produces. Each candidate is
+/// generated as exact decimal text, so 2.675 must move up to 2.68.
+fn round_digits(v: f64, ndigits: i64) -> Result<f64, NyxError> {
+    if !v.is_finite() || !(-320..=320).contains(&ndigits) {
+        return Ok(v);
+    }
+    let negative = v.is_sign_negative() && v != 0.0;
+    // Rust prints the exact binary value padded to the requested precision,
+    // which is what David Gay's dtoa gives CPython: round(2.675, 2) is 2.67
+    // because the double is 2.6749999999999998..., while round(0.125, 2) is
+    // a genuine tie and keeps the even neighbour 0.12.
+    let text = format!("{:.400}", v.abs());
+    let int_len = text.find('.').map(|i| i as i64).unwrap_or(text.len() as i64);
+    let digits: Vec<u8> = text.bytes().filter(|c| c.is_ascii_digit()).collect();
+    // Keep `int_len + ndigits` digits counting from the decimal point.
+    let places = int_len + ndigits;
+    let mut kept: Vec<u8> = Vec::new();
+    for (i, digit) in digits.iter().enumerate() {
+        if (i as i64) < places {
+            kept.push(*digit);
+        }
+    }
+    while (kept.len() as i64) < places {
+        kept.push(b'0');
+    }
+    let cut = if places <= 0 { 0 } else { (places as usize).min(digits.len()) };
+    let rest = &digits[cut..];
+    let first = rest.first().copied();
+    let remainder_greater_half = match first {
+        None => false,
+        Some(d) if d > b'5' => true,
+        Some(d) if d < b'5' => false,
+        Some(_) => rest[1..].iter().any(|d| *d != b'0'),
+    };
+    let tie_even = first == Some(b'5')
+        && rest[1..].iter().all(|d| *d == b'0')
+        && kept.last().map(|d| (d - b'0') % 2 == 0).unwrap_or(true);
+    let round_up = remainder_greater_half || (first == Some(b'5') && !tie_even);
+    if round_up {
+        increment(&mut kept);
+    }
+    // A carry can lengthen the digit string; track where the point now sits.
+    let point = int_len + (kept.len() as i64 - places);
+    let digit_text = |s: &[u8]| -> String { s.iter().map(|d| *d as char).collect() };
+    let mut out = String::new();
+    if negative && kept.iter().any(|d| *d != b'0') {
+        out.push('-');
+    }
+    if point > 0 {
+        let split = (point as usize).min(kept.len());
+        out.push_str(&digit_text(&kept[..split]));
+        out.push_str(&"0".repeat((point as usize).saturating_sub(kept.len())));
+        let frac = &kept[split.min(kept.len())..];
+        if !frac.is_empty() {
+            out.push('.');
+            out.push_str(&digit_text(frac));
+        }
+    } else {
+        out.push_str("0.");
+        out.push_str(&"0".repeat((-point) as usize));
+        out.push_str(&digit_text(&kept));
+    }
+    out.parse::<f64>()
+        .map_err(|_| NyxError::value_error("round() produced an unrepresentable value"))
+}
+fn increment(digits: &mut Vec<u8>) {
+    let mut i = digits.len();
+    loop {
+        if i == 0 {
+            digits.insert(0, b'1');
+            return;
+        }
+        i -= 1;
+        if digits[i] == b'9' {
+            digits[i] = b'0';
+        } else {
+            digits[i] += 1;
+            return;
+        }
+    }
 }
 
 fn math_builtin(name: &str, args: &[Value]) -> Result<Value, NyxError> {

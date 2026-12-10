@@ -42,6 +42,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "map",
     "filter",
     "input",
+    "divmod",
     "ValueError",
     "TypeError",
     "RuntimeError",
@@ -892,6 +893,58 @@ impl Interp {
     }
 }
 impl Interp {
+    /// Set algebra for `| & - ^`; results keep a deterministic order.
+    fn union_of(&mut self, op: &BinOp, l: &Value, r: &Value) -> Result<Vec<Value>, NyxError> {
+        let items = |v: &Value| -> Vec<Value> {
+            match v {
+                Value::Set(s) => s.borrow().clone(),
+                _ => Vec::new(),
+            }
+        };
+        let (left, right) = (items(l), items(r));
+        let has = |set: &[Value], v: &Value| set.iter().any(|x| x.eq_value(v));
+        let mut out: Vec<Value> = Vec::new();
+        let push = |v: &Value, out: &mut Vec<Value>| {
+            if !out.iter().any(|x| x.eq_value(v)) {
+                out.push(v.clone());
+            }
+        };
+        match op {
+            BinOp::BitOr => {
+                for v in left.iter().chain(right.iter()) {
+                    push(v, &mut out);
+                }
+            }
+            BinOp::BitAnd => {
+                for v in left.iter() {
+                    if has(&right, v) {
+                        push(v, &mut out);
+                    }
+                }
+            }
+            BinOp::BitXor => {
+                for v in left.iter() {
+                    if !has(&right, v) {
+                        push(v, &mut out);
+                    }
+                }
+                for v in right.iter() {
+                    if !has(&left, v) {
+                        push(v, &mut out);
+                    }
+                }
+            }
+            _ => {
+                for v in left.iter() {
+                    if !has(&right, v) {
+                        push(v, &mut out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn call_value(
         &mut self,
         f: &Value,
@@ -1413,7 +1466,21 @@ impl Interp {
                 }
                 _ => numeric(op, l, r),
             },
-            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
+            BinOp::Mod => {
+                if let (Value::Str(fmt), other) = (l, r) {
+                    let values = match other {
+                        Value::Tuple(items) => items.as_ref().clone(),
+                        single => vec![single.clone()],
+                    };
+                    return Ok(Value::str(&percent_format(fmt, &values)?));
+                }
+                numeric(op, l, r)
+            }
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Pow => {
+                if let (Value::Set(a), Value::Set(b)) = (l, r) {
+                    let _ = (a, b);
+                    return Ok(Value::set(self.union_of(&op, l, r)?));
+                }
                 if let BinOp::Mul = op {
                     if let (Value::Str(s), Value::Int(n)) = (l, r) {
                         return Ok(Value::str(&s.repeat((*n).max(0) as usize)));
@@ -1433,6 +1500,15 @@ impl Interp {
                 numeric(op, l, r)
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::LShift | BinOp::RShift => {
+                if let (Value::Set(_), Value::Set(_)) = (l, r) {
+                    if matches!(op, BinOp::LShift | BinOp::RShift) {
+                        return Err(NyxError::type_error(format!(
+                            "unsupported operand type(s) for {}: 'set' and 'set'",
+                            op_symbol(op)
+                        )));
+                    }
+                    return Ok(Value::set(self.union_of(&op, l, r)?));
+                }
                 let a = as_int(l)?;
                 let b = as_int(r)?;
                 Ok(Value::Int(match op {
@@ -1569,6 +1645,106 @@ impl Interp {
     }
 }
 
+/// `%` formatting for strings: `"%s-%d" % ("x", 3)`. A deliberately small,
+/// well-defined subset; unsupported conversions are an error, not a guess.
+fn percent_format(fmt: &str, values: &[Value]) -> Result<String, NyxError> {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut spec = String::new();
+        loop {
+            match chars.next() {
+                Some(next) => {
+                    spec.push(next);
+                    if next.is_alphabetic() || next == '%' {
+                        break;
+                    }
+                }
+                None => return Err(NyxError::value_error("incomplete format specifier")),
+            }
+        }
+        let conversion = spec.chars().last().unwrap_or('s');
+        if conversion == '%' {
+            out.push('%');
+            continue;
+        }
+        let value = values.get(used).ok_or_else(|| {
+            NyxError::type_error("not enough arguments for format string".to_string())
+        })?;
+        used += 1;
+        let flags = spec.get(..spec.len() - 1).unwrap_or("").to_string();
+        let conversion = if conversion == 'r' || conversion == 'a' { 's' } else { conversion };
+        let body = match conversion {
+            's' => value.to_display(),
+            'd' | 'i' => match value {
+                Value::Int(_) | Value::Bool(_) => as_int(value)?.to_string(),
+                _ => {
+                    return Err(NyxError::type_error(format!(
+                        "%{} format: a real number is required, not {}",
+                        conversion,
+                        value.type_name()
+                    )))
+                }
+            },
+            'f' | 'e' | 'E' => {
+                let number = as_float(value)?;
+                let precision = flags
+                    .split('.')
+                    .nth(1)
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(6);
+                match conversion {
+                    'f' => format!("{:.*}", precision, number),
+                    'E' => format!("{:.*E}", precision, number),
+                    _ => format!("{:.*e}", precision, number),
+                }
+            }
+            'x' | 'X' | 'o' => {
+                let n = as_int(value)?;
+                match conversion {
+                    'x' => format!("{:x}", n),
+                    'X' => format!("{:X}", n),
+                    _ => format!("{:o}", n),
+                }
+            }
+            other => {
+                return Err(NyxError::value_error(format!(
+                    "unsupported format character '{}'",
+                    other
+                )))
+            }
+        };
+        let width = flags
+            .trim_start_matches(['-', '0', '+', ' '])
+            .split('.')
+            .next()
+            .and_then(|w| w.parse::<usize>().ok());
+        let padded = match width {
+            Some(w) if body.chars().count() < w => {
+                let pad = w - body.chars().count();
+                let fill = if flags.contains('0') && !flags.contains('-') { '0' } else { ' ' };
+                if flags.contains('-') {
+                    format!("{}{}", body, fill.to_string().repeat(pad))
+                } else {
+                    format!("{}{}", fill.to_string().repeat(pad), body)
+                }
+            }
+            _ => body,
+        };
+        out.push_str(&padded);
+    }
+    if used < values.len() {
+        return Err(NyxError::type_error(
+            "not all arguments converted during string formatting".to_string(),
+        ));
+    }
+    Ok(out)
+}
 pub fn as_int(v: &Value) -> Result<i64, NyxError> {
     match v {
         Value::Int(i) => Ok(*i),
