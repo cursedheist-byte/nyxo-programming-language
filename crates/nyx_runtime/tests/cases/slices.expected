@@ -1,0 +1,10 @@
+[0, 1, 9, 4, 5]
+[0, 1, 9, 7, 4, 5]
+[0, 1, 2, 3, 9, 7, 4, 5]
+[0, 1, 0, 3, 0, 7, 0, 5]
+ValueError: attempt to assign sequence of size 1 to extended slice of size 4
+[0, 3, 4, 5]
+[3, 5]
+[0, 1, 2, 3]
+[0, 1, 2, 3, 4]
+[]

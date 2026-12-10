@@ -309,8 +309,24 @@ impl Interp {
                         }
                         ExprKind::Subscript(obj, idx) => {
                             let o = self.eval(obj, env)?;
-                            let i = self.eval(idx, env)?;
-                            self.del_item(&o, &i)?;
+                            if let ExprKind::Slice { lower, upper, step } = &idx.kind {
+                                let lo = match lower {
+                                    Some(e) => Some(self.eval(e, env)?),
+                                    None => None,
+                                };
+                                let hi = match upper {
+                                    Some(e) => Some(self.eval(e, env)?),
+                                    None => None,
+                                };
+                                let st = match step {
+                                    Some(e) => Some(self.eval(e, env)?),
+                                    None => None,
+                                };
+                                self.slice_delete(&o, lo, hi, st)?;
+                            } else {
+                                let i = self.eval(idx, env)?;
+                                self.del_item(&o, &i)?;
+                            }
                         }
                         ExprKind::Attribute(obj, name) => {
                             let o = self.eval(obj, env)?;
@@ -887,6 +903,21 @@ impl Interp {
             }
             ExprKind::Subscript(obj, index) => {
                 let o = self.eval(obj, env)?;
+                if let ExprKind::Slice { lower, upper, step } = &index.kind {
+                    let lo = match lower {
+                        Some(e) => Some(self.eval(e, env)?),
+                        None => None,
+                    };
+                    let hi = match upper {
+                        Some(e) => Some(self.eval(e, env)?),
+                        None => None,
+                    };
+                    let st = match step {
+                        Some(e) => Some(self.eval(e, env)?),
+                        None => None,
+                    };
+                    return self.slice_assign(&o, lo, hi, st, value);
+                }
                 let i = self.eval(index, env)?;
                 self.index_set(&o, &i, value)
             }
@@ -1788,7 +1819,7 @@ impl Interp {
         };
         let (items, is_str, is_tuple) = match obj {
             Value::List(items) => (items.borrow().clone(), false, false),
-            Value::Tuple(items) => (items.as_ref().clone(), true, true),
+            Value::Tuple(items) => (items.as_ref().clone(), false, true),
             Value::Str(s) => {
                 let chars: Vec<Value> = s.chars().map(|c| Value::str(&c.to_string())).collect();
                 (chars, true, false)
@@ -1872,6 +1903,171 @@ impl Interp {
         }
         Ok(Value::list(out))
     }
+    /// Normalised `(start, stop, step)` for a slice over a sequence of `n` items.
+    fn slice_bounds(
+        &self,
+        n: i64,
+        lower: &Option<Value>,
+        upper: &Option<Value>,
+        step: &Option<Value>,
+    ) -> Result<(i64, i64, i64), NyxError> {
+        let as_int = |v: &Value| -> Result<i64, NyxError> {
+            match v {
+                Value::Int(i) => Ok(*i),
+                Value::Bool(b) => Ok(*b as i64),
+                _ => Err(NyxError::type_error("slice indices must be integers")),
+            }
+        };
+        let step = match step {
+            Some(v) => {
+                let s = as_int(v)?;
+                if s == 0 {
+                    return Err(NyxError::value_error("slice step cannot be zero"));
+                }
+                s
+            }
+            None => 1,
+        };
+        let clamp = |mut i: i64, low: i64, high: i64| -> i64 {
+            if i < 0 {
+                i += n;
+            }
+            i.max(low).min(high)
+        };
+        let lo_raw = match lower {
+            Some(v) => as_int(v)?,
+            None => {
+                if step > 0 {
+                    0
+                } else {
+                    n - 1
+                }
+            }
+        };
+        let hi_raw = match upper {
+            Some(v) => as_int(v)?,
+            None => {
+                if step > 0 {
+                    n
+                } else {
+                    -n - 1
+                }
+            }
+        };
+        if step > 0 {
+            Ok((clamp(lo_raw, 0, n), clamp(hi_raw, 0, n), step))
+        } else {
+            let mut start = if lo_raw < 0 { lo_raw + n } else { lo_raw };
+            if start >= n {
+                start = n - 1;
+            }
+            let mut stop = if hi_raw < 0 { hi_raw + n } else { hi_raw };
+            if stop < -1 {
+                stop = -1;
+            }
+            Ok((start, stop, step))
+        }
+    }
+
+    /// Indices touched by a slice, in slice order.
+    fn slice_targets(
+        &self,
+        n: usize,
+        lower: &Option<Value>,
+        upper: &Option<Value>,
+        step: &Option<Value>,
+    ) -> Result<Vec<usize>, NyxError> {
+        let (start, stop, step) = self.slice_bounds(n as i64, lower, upper, step)?;
+        let mut out = Vec::new();
+        let mut i = start;
+        if step > 0 {
+            while i < stop {
+                if i >= 0 && (i as usize) < n {
+                    out.push(i as usize);
+                }
+                i += step;
+            }
+        } else {
+            while i > stop {
+                if i >= 0 && (i as usize) < n {
+                    out.push(i as usize);
+                }
+                i += step;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `seq[a:b] = value` and `seq[a:b:c] = value` for lists.
+    pub fn slice_assign(
+        &mut self,
+        obj: &Value,
+        lower: Option<Value>,
+        upper: Option<Value>,
+        step: Option<Value>,
+        value: Value,
+    ) -> Result<(), NyxError> {
+        let items = match obj {
+            Value::List(items) => items,
+            _ => {
+                return Err(NyxError::type_error(format!(
+                    "'{}' object does not support slice assignment",
+                    obj.type_name()
+                )))
+            }
+        };
+        let n = items.borrow().len();
+        let replacement = self.iter_values(&value)?;
+        let (_, _, step_value) = self.slice_bounds(n as i64, &lower, &upper, &step)?;
+        if step_value == 1 {
+            let (start, stop, _) = self.slice_bounds(n as i64, &lower, &upper, &None)?;
+            let start = start as usize;
+            let stop = (stop as usize).max(start);
+            items.borrow_mut().splice(start..stop, replacement);
+            return Ok(());
+        }
+        let targets = self.slice_targets(n, &lower, &upper, &step)?;
+        if targets.len() != replacement.len() {
+            return Err(NyxError::value_error(format!(
+                "attempt to assign sequence of size {} to extended slice of size {}",
+                replacement.len(),
+                targets.len()
+            )));
+        }
+        let mut list = items.borrow_mut();
+        for (index, new_value) in targets.iter().zip(replacement.into_iter()) {
+            list[*index] = new_value;
+        }
+        Ok(())
+    }
+
+    /// `del seq[a:b]` and `del seq[a:b:c]` for lists.
+    pub fn slice_delete(
+        &mut self,
+        obj: &Value,
+        lower: Option<Value>,
+        upper: Option<Value>,
+        step: Option<Value>,
+    ) -> Result<(), NyxError> {
+        let items = match obj {
+            Value::List(items) => items,
+            _ => {
+                return Err(NyxError::type_error(format!(
+                    "'{}' object does not support item deletion",
+                    obj.type_name()
+                )))
+            }
+        };
+        let n = items.borrow().len();
+        let mut targets = self.slice_targets(n, &lower, &upper, &step)?;
+        targets.sort_unstable();
+        let mut list = items.borrow_mut();
+        for index in targets.into_iter().rev() {
+            list.remove(index);
+        }
+        Ok(())
+    }
+
     pub fn binop(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
         match op {
             BinOp::Add => match (l, r) {
@@ -1919,13 +2115,31 @@ impl Interp {
                     if let (Value::Int(n), Value::Str(s)) = (l, r) {
                         return Ok(Value::str(&s.repeat((*n).max(0) as usize)));
                     }
-                    if let (Value::List(items), Value::Int(n)) = (l, r) {
-                        let base = items.borrow().clone();
+                    // Sequence repetition is symmetric: `[1] * 2` and `2 * [1]`.
+                    let repeat = |l: &Value, r: &Value| -> Option<(Vec<Value>, i64, bool)> {
+                        let (seq, n, is_tuple) = match (l, r) {
+                            (Value::List(items), Value::Int(n)) => {
+                                (items.borrow().clone(), *n, false)
+                            }
+                            (Value::Int(n), Value::List(items)) => {
+                                (items.borrow().clone(), *n, false)
+                            }
+                            (Value::Tuple(items), Value::Int(n)) => {
+                                (items.as_ref().clone(), *n, true)
+                            }
+                            (Value::Int(n), Value::Tuple(items)) => {
+                                (items.as_ref().clone(), *n, true)
+                            }
+                            _ => return None,
+                        };
+                        Some((seq, n, is_tuple))
+                    };
+                    if let Some((base, n, is_tuple)) = repeat(l, r) {
                         let mut out = Vec::new();
-                        for _ in 0..(*n).max(0) {
+                        for _ in 0..n.max(0) {
                             out.extend(base.iter().cloned());
                         }
-                        return Ok(Value::list(out));
+                        return Ok(if is_tuple { Value::tuple(out) } else { Value::list(out) });
                     }
                 }
                 numeric(op, l, r)

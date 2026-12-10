@@ -199,17 +199,18 @@ deviation was already listed in Session 1.
 ```text
 $ cargo test
 test result: ok. 2 passed   (nyx_runtime unit tests)
-test result: ok. 2 passed   (corpus: 16 output cases, 11 error cases)
+test result: ok. 2 passed   (corpus: 18 output cases, 11 error cases)
 ```
 
 ```text
 $ python tools/diff_corpus.py --nyxo E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe
 PASS arithmetic   PASS classes      PASS closures  PASS collections
 PASS compat       PASS comprehensions  PASS control  PASS exceptions
-PASS functions    PASS hello        PASS mathmodule  PASS numbers
-PASS strings
+PASS flow         PASS functions    PASS hello     PASS match
+PASS mathmodule   PASS numbers      PASS oop       PASS slices
+PASS stdlib       PASS strings
 
-13/13 cases agree with the CPython sidecar (3.14.7)
+18/18 cases agree with the CPython sidecar (3.14.7)
 ```
 
 The corpus gained two cases this session:
@@ -316,6 +317,22 @@ the built-in functions found seven real gaps, all now fixed:
 
 Evidence: `crates/nyx_runtime/tests/cases/stdlib.nyx` (50 output lines) was diffed
 against the CPython sidecar before installation.
+### Grammar and slicing gaps closed (built this session)
+
+A control-flow probe found four more holes, all now implemented:
+
+| Gap | Fix |
+| --- | --- |
+| `def f(a, *, b=2, c)` was a parse error | a bare `*` now marks every following parameter keyword-only |
+| `sum(x * x for x in r)` was a parse error | a generator expression is accepted as the sole call argument |
+| `l[1:3] = [...]`, `l[::2] = [...]`, `del l[1:3]` raised | contiguous splice assignment, extended-slice assignment with CPython's size check, and slice deletion |
+| `t[1:]` returned a string; `t * 2` was a `TypeError` | tuple slices stay tuples and sequence repetition works for lists and tuples in both operand orders |
+
+`nyxo run` still evaluates generator expressions eagerly into lists and has no `yield`;
+that remains a recorded deviation, not an oversight.
+
+Evidence: `crates/nyx_runtime/tests/cases/flow.nyx` (37 lines) and `slices.nyx` (10 lines),
+both diffed against the CPython sidecar before installation.
 ### Deviation recorded this session
 
 11. **The method resolution order is depth first with duplicates removed, not C3.**

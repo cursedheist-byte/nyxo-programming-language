@@ -1,0 +1,134 @@
+x = 5
+print(1 < x < 10, 1 < x == 5, not x)
+if (n := 10) > 5:
+    print("walrus", n)
+else:
+    print("no")
+
+a, b = 1, 2
+a, b = b, a
+print(a, b)
+
+first, *rest = [1, 2, 3, 4]
+print(first, rest)
+head, *mid, tail = "abcdef"
+print(head, mid, tail)
+
+def varargs(*args, **kwargs):
+    return args, sorted(kwargs.items())
+
+print(varargs(1, 2, k=3))
+
+def kwonly(a, *, b=2, c):
+    return a + b + c
+
+print(kwonly(1, c=3))
+
+def posonly(a, /, b):
+    return a - b
+
+print(posonly(5, 2))
+
+def deco(tag):
+    def wrap(fn):
+        def inner(*args, **kwargs):
+            return tag + fn(*args, **kwargs)
+        return inner
+    return wrap
+
+@deco("[")
+def hello():
+    return "hi"
+
+print(hello())
+
+counter = 0
+def bump():
+    global counter
+    counter += 1
+    return counter
+
+bump()
+bump()
+print(counter)
+
+def outer():
+    n = 0
+    def inner():
+        nonlocal n
+        n += 1
+        return n
+    inner()
+    inner()
+    return n
+
+print(outer())
+
+data = [3, 1, 2]
+print(data[0], data[-1], data[1:], data[:2], data[::2], data[::-1])
+data[0:2] = [9, 8, 7]
+print(data)
+del data[0]
+print(data)
+
+print(list(range(5)), list(range(2, 10, 3)), list(range(5, 0, -2)))
+print(list(range(0)), len(range(3, 10, 2)))
+
+t = (1, 2, 3)
+print(t[1:], t[::-1], t + (4,), t * 2)
+print(1, 2, sep="-", end="!\n")
+
+for i in range(3):
+    if i == 1:
+        continue
+    print("iter", i)
+else:
+    print("loop else")
+
+i = 0
+while i < 3:
+    i += 1
+else:
+    print("while else", i)
+
+try:
+    raise ValueError("boom")
+except ValueError as exc:
+    print("caught", exc)
+except Exception:
+    print("generic")
+else:
+    print("no error")
+finally:
+    print("finally")
+
+def nested_try():
+    try:
+        try:
+            return "inner"
+        finally:
+            print("inner finally")
+    finally:
+        print("outer finally")
+
+print(nested_try())
+
+assert 1 == 1
+print("assert ok")
+try:
+    assert False, "custom message"
+except AssertionError as e:
+    print("AssertionError:", e)
+
+print(sorted({"b": 1, "a": 2}.items()), list({"a": 1}.keys()))
+print([(i, j) for i in range(2) for j in range(2) if i != j])
+print({k: k * 2 for k in range(3)})
+print([x for x in range(5) if x % 2])
+print(sum(x * x for x in range(4)))
+print(any(x > 3 for x in range(5)))
+
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+print([fib(i) for i in range(8)])
+print(list(map(lambda x: x + 1, [1, 2])), list(filter(lambda x: x % 2, range(5))))

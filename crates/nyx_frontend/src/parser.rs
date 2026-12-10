@@ -1415,6 +1415,11 @@ impl<'a> Parser<'a> {
                 if self.at(TokKind::Name) {
                     kind = ParamKind::VarArgs;
                     seen_star = true;
+                } else {
+                    // A bare `*` marks every following parameter keyword-only.
+                    seen_star = true;
+                    self.eat_op(",");
+                    continue;
                 }
             } else if self.at_op("**") {
                 self.advance();
@@ -1893,7 +1898,30 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 match self.parse_expression() {
-                    Some(e) => args.push(Arg { value: e, name: None, starred: false, double_starred: false }),
+                    Some(e) => {
+                        // `f(x for x in y)`: a generator expression is the only
+                        // argument and takes the place of the closing paren.
+                        if self.at_name("for")
+                            || (self.at_name("async") && self.text_at(1) == "for")
+                        {
+                            let comps = self.parse_comprehensions();
+                            let span = e.span.to(self.prev_end());
+                            self.expect_op(")", "to close the generator expression");
+                            let id = self.id();
+                            args.push(Arg {
+                                value: Expr {
+                                    id,
+                                    span,
+                                    kind: ExprKind::GeneratorExp(Box::new(e), comps),
+                                },
+                                name: None,
+                                starred: false,
+                                double_starred: false,
+                            });
+                            return args;
+                        }
+                        args.push(Arg { value: e, name: None, starred: false, double_starred: false })
+                    }
                     None => break,
                 }
             }
