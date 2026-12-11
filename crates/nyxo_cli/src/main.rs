@@ -13,8 +13,33 @@ options:\n\
   -h, --help        show this help\n\
   --version         print the tool version";
 
+/// Stack reserved for the interpreter thread.
+///
+/// The Tier 0 interpreter is a recursive evaluator, so every Nyxo call costs
+/// several Rust frames. The Windows default of 1 MiB is exhausted after about
+/// five nested calls, which is far below the interpreter's own recursion limit
+/// (`max_depth` in `nyx_runtime::interp`). A dedicated thread with a large
+/// stack keeps the language limit in charge of how deep recursion may go.
+const INTERPRETER_STACK_BYTES: usize = 256 * 1024 * 1024;
+
 fn main() {
-    std::process::exit(run(std::env::args().skip(1).collect()));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exit = std::thread::Builder::new()
+        .name("nyxo".to_string())
+        .stack_size(INTERPRETER_STACK_BYTES)
+        .spawn(move || run(args))
+        .map_err(|e| {
+            eprintln!("error[NYX0001]: cannot start the interpreter thread: {}", e);
+            nyx_runtime::EXIT_USAGE
+        })
+        .and_then(|handle| match handle.join() {
+            Ok(code) => Ok(code),
+            Err(_) => {
+                eprintln!("error[NYX0001]: the interpreter thread panicked");
+                Ok(nyx_runtime::EXIT_USAGE)
+            }
+        });
+    std::process::exit(exit.unwrap_or(nyx_runtime::EXIT_USAGE));
 }
 
 fn run(args: Vec<String>) -> i32 {

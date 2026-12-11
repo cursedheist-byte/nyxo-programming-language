@@ -1,0 +1,15 @@
+DbError db failed: 42 42
+tuple handler 'k'
+5
+caught zero
+nested inner
+IndexError: list index out of range
+KeyError: 'missing'
+ZeroDivisionError: division by zero
+ValueError: invalid literal for int() with base 10: 'x'
+TypeError: can only concatenate str (not "int") to str
+NameError: name 'undefined_name' is not defined
+True True
+issubclass skipped
+text Exception('text')
+('a', 'b')

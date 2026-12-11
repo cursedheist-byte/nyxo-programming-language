@@ -462,6 +462,14 @@ pub fn call_builtin(
             let sign = if n < 0 { "-" } else { "" };
             Ok(Value::str(&format!("{}{}{}", sign, prefix, digits)))
         }
+        "__exception_init__" => {
+            let instance = arg(&args, 0, name)?;
+            if let Value::Instance(inst) = &instance {
+                let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
+                inst.borrow_mut().attrs.insert("args".to_string(), Value::tuple(rest));
+            }
+            Ok(Value::None)
+        }
         "format" => {
             let value = arg(&args, 0, name)?;
             let spec = match args.get(1) {
@@ -1621,6 +1629,19 @@ fn is_instance_of(value: &Value, spec: &Value) -> Result<bool, NyxError> {
             return Ok(true);
         }
         let matched = match typename.as_str() {
+            // Exception classes are bound to built-in names, so a user
+            // exception instance must be checked against its own hierarchy.
+            name if crate::value::BUILTIN_EXCEPTIONS.contains(&name) => match value {
+                Value::Instance(inst) => inst.borrow().inherits_exception() && {
+                    let mut chain = Vec::new();
+                    crate::interp::collect_class_names_public(&inst.borrow().class, &mut chain);
+                    name == "Exception"
+                        || name == "BaseException"
+                        || chain.iter().any(|c| c == name)
+                        || inst.borrow().class.name == name
+                },
+                _ => false,
+            },
             "int" => matches!(value, Value::Int(_) | Value::Bool(_)),
             "str" => matches!(value, Value::Str(_)),
             "float" => matches!(value, Value::Float(_)),

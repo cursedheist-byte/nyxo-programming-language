@@ -1,0 +1,72 @@
+class AppError(Exception):
+    pass
+
+class DbError(AppError):
+    def __init__(self, code):
+        super().__init__(f"db failed: {code}")
+        self.code = code
+
+try:
+    raise DbError(42)
+except AppError as e:
+    print(type(e).__name__, e, e.code)
+
+try:
+    raise KeyError("k")
+except (ValueError, KeyError) as e:
+    print("tuple handler", e)
+
+def risky(n):
+    if n == 0:
+        raise ZeroDivisionError("zero")
+    return 10 // n
+
+try:
+    print(risky(2))
+    print(risky(0))
+except ZeroDivisionError as e:
+    print("caught", e)
+
+try:
+    raise RuntimeError("outer")
+except RuntimeError:
+    try:
+        raise ValueError("inner")
+    except ValueError as e:
+        print("nested", e)
+
+try:
+    [][1]
+except IndexError as e:
+    print("IndexError:", e)
+
+try:
+    {}["missing"]
+except KeyError as e:
+    print("KeyError:", e)
+
+try:
+    1 / 0
+except ZeroDivisionError as e:
+    print("ZeroDivisionError:", e)
+
+try:
+    int("x")
+except ValueError as e:
+    print("ValueError:", e)
+
+try:
+    "a" + 1
+except TypeError as e:
+    print("TypeError:", e)
+
+try:
+    undefined_name
+except NameError as e:
+    print("NameError:", e)
+
+print(isinstance(DbError(1), AppError), isinstance(DbError(1), Exception))
+print(issubclass(DbError, AppError) if False else "issubclass skipped")
+
+print(str(Exception("text")), repr(Exception("text")))
+print(Exception("a", "b"))

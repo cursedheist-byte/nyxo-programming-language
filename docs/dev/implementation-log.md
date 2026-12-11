@@ -96,15 +96,24 @@ the bootstrap tier. Each one is a known gap, not an accepted final state.
 4. **Dictionaries are a linear-scan vector of pairs.** Lookup is O(n) and
    insertion order is preserved. The specified hash map is not built yet.
 5. **No cycle collector.** Memory is reference counted, so reference cycles leak.
-6. **`except ... as e` binds the message string,** not an exception instance.
-7. **Modules are dictionaries tagged `__nyx_module__`,** so `import math` yields a
+6. **`except` binds the raised user exception itself, but built-in errors bind a
+   message string.** `raise AppError("x")` keeps its class and attributes, so
+   `type(e).__name__` and `e.code` work; a `ValueError` produced by the runtime has
+   no object in this tier and is bound as its message text.
+7. **Exception classes are not objects.** `Exception`, `ValueError` and friends are
+   bound as built-in names, so `isinstance` and `except` compare names along the
+   class hierarchy instead of using real type objects.
+8. **The interpreter runs on a 256 MiB thread stack.** The Tier 0 evaluator is
+   recursive, so a small thread stack would overflow before the language
+   recursion limit (`max_depth`, 900 frames) is reached.
+9. **Modules are dictionaries tagged `__nyx_module__`,** so `import math` yields a
    value that attribute access understands. Only `math`, `sys`, `time` and
    `random` exist.
-8. **f-strings are lexed as a single token** and re-parsed at evaluation time.
+10. **f-strings are lexed as a single token** and re-parsed at evaluation time.
    Nested quotes and conversion flags have gaps.
-9. **Identifiers use Unicode `is_alphabetic`/`is_alphanumeric`,** not the exact
+11. **Identifiers use Unicode `is_alphabetic`/`is_alphanumeric`,** not the exact
    XID_Start/XID_Continue tables.
-10. **Source offsets are byte offsets with LF-only line starts.** A CRLF file
+12. **Source offsets are byte offsets with LF-only line starts.** A CRLF file
     still parses (the lexer normalises it) but column numbers can be off by one
     inside strings that contain CR.
 
@@ -199,18 +208,19 @@ deviation was already listed in Session 1.
 ```text
 $ cargo test
 test result: ok. 2 passed   (nyx_runtime unit tests)
-test result: ok. 2 passed   (corpus: 18 output cases, 11 error cases)
+test result: ok. 2 passed   (corpus: 19 output cases, 11 error cases)
 ```
 
 ```text
 $ python tools/diff_corpus.py --nyxo E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe
 PASS arithmetic   PASS classes      PASS closures  PASS collections
 PASS compat       PASS comprehensions  PASS control  PASS exceptions
+PASS exceptions2
 PASS flow         PASS functions    PASS hello     PASS match
 PASS mathmodule   PASS numbers      PASS oop       PASS slices
 PASS stdlib       PASS strings
 
-18/18 cases agree with the CPython sidecar (3.14.7)
+19/19 cases agree with the CPython sidecar (3.14.7)
 ```
 
 The corpus gained two cases this session:
@@ -333,6 +343,32 @@ that remains a recorded deviation, not an oversight.
 
 Evidence: `crates/nyx_runtime/tests/cases/flow.nyx` (37 lines) and `slices.nyx` (10 lines),
 both diffed against the CPython sidecar before installation.
+### Exception semantics (built this session)
+
+A differential probe over exception handling found that user-defined exceptions
+behaved like plain objects: `super().__init__` raised, `except AppError` did not
+match a `DbError`, and `except ... as e` bound a string. All of it is now
+implemented:
+
+| Behaviour | Evidence |
+| --- | --- |
+| `class E(Exception)` accepts constructor arguments and stores `args` | `exceptions2.nyx` |
+| `super().__init__(msg)` works even though `Exception` is only a built-in name | `exceptions2.nyx` |
+| `except AppError` catches `DbError`, `isinstance(e, Exception)` is true | `exceptions2.nyx` |
+| `type(e).__name__`, `e.code` and other attributes survive the raise | `exceptions2.nyx` |
+| `str(e)` is the message, `repr(e)` is `DbError('msg')`, `str(KeyError('k'))` is `"'k'"` | `exceptions2.nyx` |
+| `"a" + 1` reports CPython's `can only concatenate str (not "int") to str` | `exceptions2.nyx` |
+
+The runtime now carries the original exception instance and the class chain on
+`NyxError`, so `except` matches ancestors and binds the same object CPython
+would bind.
+
+While testing this, deep recursion turned out to overflow the native stack after
+about five nested calls, because the Windows default thread stack (1 MiB) is
+smaller than what a recursive debug-build evaluator needs. `nyxo` now runs the
+interpreter on a 256 MiB thread, so the language limit is what stops recursion:
+`RecursionError: maximum recursion depth exceeded` at 900 frames.
+
 ### Deviation recorded this session
 
 11. **The method resolution order is depth first with duplicates removed, not C3.**

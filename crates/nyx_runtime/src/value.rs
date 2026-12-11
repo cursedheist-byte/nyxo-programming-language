@@ -76,6 +76,64 @@ pub struct Instance {
     pub attrs: HashMap<String, Value>,
 }
 
+/// The built-in exception names this tier ships. Kept here as well as in the
+/// interpreter so `Value::repr` can format exceptions without a `Class` table.
+pub const BUILTIN_EXCEPTIONS: &[&str] = &[
+    "Exception",
+    "BaseException",
+    "ValueError",
+    "TypeError",
+    "RuntimeError",
+    "ZeroDivisionError",
+    "IndexError",
+    "KeyError",
+    "AttributeError",
+    "NameError",
+    "NotImplementedError",
+    "OverflowError",
+    "RecursionError",
+    "ImportError",
+    "StopIteration",
+    "SystemExit",
+];
+
+impl Instance {
+    /// True when the class descends from a built-in exception class.
+    pub fn inherits_exception(&self) -> bool {
+        fn walk(class: &Rc<Class>) -> bool {
+            if BUILTIN_EXCEPTIONS.iter().any(|e| *e == class.name) {
+                return true;
+            }
+            class.bases.iter().any(|base| match base {
+                Value::Builtin(b) => BUILTIN_EXCEPTIONS.iter().any(|e| *e == b.name),
+                Value::Class(c) => walk(c),
+                _ => false,
+            })
+        }
+        walk(&self.class)
+    }
+
+    /// `str(exception)`: the single argument, or the argument tuple.
+    pub fn exception_message(&self) -> String {
+        let args: Vec<Value> = match self.attrs.get("args") {
+            Some(Value::Tuple(items)) => items.as_ref().clone(),
+            Some(other) => vec![other.clone()],
+            None => Vec::new(),
+        };
+        match args.len() {
+            0 => String::new(),
+            // `str(KeyError('k'))` is the *repr* of the key, unlike every other
+            // single-argument exception.
+            1 if self.class.name == "KeyError" => args[0].repr(),
+            1 => args[0].to_display(),
+            _ => {
+                let parts: Vec<String> = args.iter().map(|v| v.repr()).collect();
+                format!("({})", parts.join(", "))
+            }
+        }
+    }
+}
+
 pub struct Builtin {
     pub name: &'static str,
 }
@@ -119,6 +177,9 @@ pub enum Value {
     /// A method bound through `super()`, so lookup restarts at a specific
     /// class instead of the receiver's own class.
     BoundMethodOf(Box<Value>, String, Rc<Class>),
+    /// A built-in method bound to a receiver (e.g. the `__init__` inherited
+    /// from a built-in exception class).
+    BoundBuiltin(Box<Value>, String),
     Class(Rc<Class>),
     Instance(Rc<RefCell<Instance>>),
     StaticMethod(Rc<Function>),
@@ -138,6 +199,11 @@ impl fmt::Debug for Value {
 pub struct NyxError {
     pub class: String,
     pub message: String,
+    /// Base classes of the raised exception, innermost first, so `except`
+    /// clauses can match an ancestor the way `isinstance` does.
+    pub chain: Vec<String>,
+    /// The raised instance, when the error came from `raise SomeError(...)`.
+    pub instance: Option<Value>,
     pub trace: Vec<Frame>,
 }
 
@@ -151,7 +217,13 @@ pub struct Frame {
 
 impl NyxError {
     pub fn new(class: &str, message: impl Into<String>) -> NyxError {
-        NyxError { class: class.to_string(), message: message.into(), trace: Vec::new() }
+        NyxError {
+            class: class.to_string(),
+            message: message.into(),
+            chain: Vec::new(),
+            instance: None,
+            trace: Vec::new(),
+        }
     }
     pub fn type_error(message: impl Into<String>) -> NyxError {
         NyxError::new("TypeError", message)
@@ -209,7 +281,9 @@ impl Value {
             Value::Range(_, _, _) => "range",
             Value::Function(_) => "function",
             Value::Builtin(_) => "builtin_function_or_method",
-            Value::BoundMethod(_, _) | Value::BoundMethodOf(_, _, _) => "method",
+            Value::BoundMethod(_, _) | Value::BoundMethodOf(_, _, _) | Value::BoundBuiltin(_, _) => {
+                "method"
+            }
             Value::Class(_) => "type",
             Value::Instance(_) => "object",
             Value::StaticMethod(_) => "staticmethod",
@@ -294,6 +368,10 @@ impl Value {
     pub fn to_display(&self) -> String {
         match self {
             Value::Str(s) => s.to_string(),
+            // `str(exception)` is its message, not its repr.
+            Value::Instance(i) if i.borrow().inherits_exception() => {
+                i.borrow().exception_message()
+            }
             _ => self.repr(),
         }
     }
@@ -349,11 +427,20 @@ impl Value {
             Value::BoundMethod(_, name) | Value::BoundMethodOf(_, name, _) => {
                 format!("<bound method {}>", name)
             }
+            Value::BoundBuiltin(_, name) => format!("<built-in method {}>", name),
             Value::Class(c) => format!("<class '{}'>", c.name),
             Value::Instance(i) => {
                 let i = i.borrow();
-                if let Some(m) = i.attrs.get("__repr__") {
-                    return format!("<{} object>", i.class.name).to_string() + &m.repr().replace("<function __repr__>", "");
+                if let Some(Value::Function(f)) = i.attrs.get("__repr__") {
+                    return f.name.clone();
+                }
+                if i.inherits_exception() {
+                    let args: Vec<String> = match i.attrs.get("args") {
+                        Some(Value::Tuple(items)) => items.iter().map(|v| v.repr()).collect(),
+                        Some(other) => vec![other.repr()],
+                        None => Vec::new(),
+                    };
+                    return format!("{}({})", i.class.name, args.join(", "));
                 }
                 format!("<{} object>", i.class.name)
             }

@@ -1050,6 +1050,12 @@ impl Interp {
         match f {
             Value::Function(func) => self.call_function(func, args, kw),
             Value::Builtin(b) => builtins::call_builtin(b.name, args, kw, self),
+            Value::BoundBuiltin(receiver, name) => {
+                let mut bound = Vec::with_capacity(args.len() + 1);
+                bound.push((**receiver).clone());
+                bound.extend(args);
+                builtins::call_builtin(name, bound, kw, self)
+            }
             Value::BoundMethodOf(recv, name, start) => {
                 for candidate in self.mro(start) {
                     let found = candidate.attrs.borrow().get(name).cloned();
@@ -1125,6 +1131,14 @@ impl Interp {
                 if self.class_lookup(class, "__init__").is_some() {
                     let bound = Value::BoundMethod(Box::new(value.clone()), "__init__".to_string());
                     self.call_value(&bound, args, kw)?;
+                } else if inherits_builtin_exception(class) {
+                    // `Exception("why")` keeps its arguments without defining
+                    // `__init__`, exactly like CPython's exception classes.
+                    if let Value::Instance(inst) = &value {
+                        inst.borrow_mut()
+                            .attrs
+                            .insert("args".to_string(), Value::tuple(args));
+                    }
                 } else if !args.is_empty() {
                     return Err(NyxError::type_error(format!(
                         "{}() takes no arguments",
@@ -1589,6 +1603,13 @@ impl Interp {
                     .position(|c| Rc::ptr_eq(c, &sup.class))
                     .map(|i| i + 1)
                     .unwrap_or(0);
+                // Built-in exception classes are bound to `Value::Builtin`, not
+                // to class objects, so they never appear in the MRO; the base
+                // list has to be walked instead.
+                let reaches_builtin_exception = order
+                    .iter()
+                    .skip(after)
+                    .any(|c| is_builtin_exception_name(&c.name) || inherits_builtin_exception(c));
                 for candidate in order.into_iter().skip(after) {
                     let found = candidate.attrs.borrow().get(name).cloned();
                     if let Some(attr) = found {
@@ -1603,6 +1624,21 @@ impl Interp {
                             ));
                         }
                         return self.bind_member(&candidate, &sup.instance, attr, name);
+                    }
+                }
+                // The chain ends at a built-in exception class, which has real
+                // attributes in CPython but no class object here.
+                // The class the `super()` was taken from is itself part of the
+                // check: `class E(Exception)` has no class-level base at all.
+                if is_builtin_exception_name(&sup.class.name)
+                    || inherits_builtin_exception(&sup.class)
+                    || reaches_builtin_exception
+                {
+                    if name == "__init__" {
+                        return Ok(Value::BoundBuiltin(
+                            Box::new(sup.instance.clone()),
+                            "__exception_init__".to_string(),
+                        ));
                     }
                 }
                 Err(NyxError::attribute_error(format!(
@@ -2091,6 +2127,11 @@ impl Interp {
                     v.extend(b.iter().cloned());
                     Ok(Value::tuple(v))
                 }
+                // CPython has a dedicated message for the string case.
+                (Value::Str(_), other) => Err(NyxError::type_error(format!(
+                    "can only concatenate str (not \"{}\") to str",
+                    other.type_name()
+                ))),
                 _ => numeric(op, l, r),
             },
             BinOp::Mod => {
@@ -2253,13 +2294,20 @@ impl Interp {
             None => return Ok(true),
             Some(t) => t,
         };
+        // `except` matches the raised class and all of its ancestors.
+        let matches = |name: &str| -> bool {
+            name == err.class
+                || err.chain.iter().any(|c| c == name)
+                || name == "Exception"
+                || name == "BaseException"
+        };
         let name = match &ty.kind {
             ExprKind::Name(n) => n.clone(),
             ExprKind::Attribute(_, n) => n.clone(),
             ExprKind::Tuple(items) => {
                 for item in items {
                     if let ExprKind::Name(n) = &item.kind {
-                        if n == &err.class || n == "Exception" || n == "BaseException" {
+                        if matches(n) {
                             return Ok(true);
                         }
                     }
@@ -2268,17 +2316,26 @@ impl Interp {
             }
             _ => return Ok(true),
         };
-        Ok(name == err.class || name == "Exception" || name == "BaseException")
+        Ok(matches(&name))
     }
 
     fn value_to_error(&mut self, v: &Value) -> NyxError {
         match v {
             Value::Instance(inst) => {
-                let (class, args) = {
+                let (class, args, chain) = {
                     let inst = inst.borrow();
-                    (inst.class.name.clone(), inst.attrs.get("args").cloned())
+                    let mut chain = Vec::new();
+                    collect_class_names(&inst.class, &mut chain);
+                    (
+                        inst.class.name.clone(),
+                        inst.attrs.get("args").cloned(),
+                        chain,
+                    )
                 };
-                NyxError::new(&class, exception_message(args))
+                let mut err = NyxError::new(&class, exception_message(args));
+                err.chain = chain;
+                err.instance = Some(v.clone());
+                err
             }
             Value::Str(s) => NyxError::new("RuntimeError", s.to_string()),
             _ => NyxError::new("RuntimeError", v.to_display()),
@@ -2286,6 +2343,12 @@ impl Interp {
     }
 
     fn error_to_value(&mut self, e: &NyxError) -> Value {
+        // A raised user exception keeps its identity, so `except E as x` binds
+        // the object CPython would bind (attributes and all). Built-in errors
+        // have no object in this tier and stay bound to their message string.
+        if let Some(value) = &e.instance {
+            return value.clone();
+        }
         Value::str(&e.message)
     }
 }
@@ -2630,6 +2693,67 @@ fn builtin_type_matches(name: &str, subject: &Value) -> Option<bool> {
 }
 
 /// Is `class` equal to, or derived from, `target`?
+/// Names of the built-in exception classes this tier ships.
+fn is_builtin_exception_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Exception"
+            | "BaseException"
+            | "ValueError"
+            | "TypeError"
+            | "RuntimeError"
+            | "ZeroDivisionError"
+            | "IndexError"
+            | "KeyError"
+            | "AttributeError"
+            | "NameError"
+            | "NotImplementedError"
+            | "OverflowError"
+            | "RecursionError"
+            | "ImportError"
+            | "StopIteration"
+            | "SystemExit"
+    )
+}
+
+/// Base-class names of `class`, innermost first, including built-in bases.
+pub fn collect_class_names_public(class: &Rc<Class>, out: &mut Vec<String>) {
+    collect_class_names(class, out)
+}
+
+fn collect_class_names(class: &Rc<Class>, out: &mut Vec<String>) {
+    for base in &class.bases {
+        match base {
+            Value::Class(c) => {
+                out.push(c.name.clone());
+                collect_class_names(c, out);
+            }
+            Value::Builtin(b) => out.push(b.name.to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// True when the class (or one of its bases) inherits a built-in exception.
+fn inherits_builtin_exception(class: &Rc<Class>) -> bool {
+    for base in &class.bases {
+        match base {
+            Value::Builtin(b) => {
+                if is_builtin_exception_name(b.name) {
+                    return true;
+                }
+            }
+            Value::Class(c) => {
+                if is_builtin_exception_name(&c.name) || inherits_builtin_exception(c) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn class_is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
     if Rc::ptr_eq(class, target) {
         return true;
