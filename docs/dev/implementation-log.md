@@ -369,6 +369,49 @@ smaller than what a recursive debug-build evaluator needs. `nyxo` now runs the
 interpreter on a 256 MiB thread, so the language limit is what stops recursion:
 `RecursionError: maximum recursion depth exceeded` at 900 frames.
 
+### Object protocol and numeric exactness (built this session)
+
+A differential probe over the Python data model found that user classes did not
+participate in the protocols at all: `with`, `in`, subscripting, `+`, `<`,
+`len()` and `print()` all ignored the dunders that define them. They work now:
+
+| Behaviour | Evidence |
+| --- | --- |
+| `with` runs `__enter__`, passes the value to `as`, calls `__exit__` on every path, and a truthy return suppresses the exception | `protocols.nyx` |
+| `for`/`in` use `__iter__`/`__next__`, and fall back to `__getitem__` iteration | `protocols.nyx`, `dunders.nyx` |
+| `+ - * / // % ** & \| ^ << >> @` dispatch to `__add__`, `__radd__` and the other reflected dunders | `dunders.nyx` |
+| `< <= > >= == !=` dispatch to `__lt__`, `__eq__` and friends | `dunders.nyx` |
+| `in` uses `__contains__`, else iterates | `dunders.nyx` |
+| `x[k]`, `x[k] = v` and `del x[k]` use `__getitem__`, `__setitem__`, `__delitem__` | `dunders.nyx` |
+| `len(x)` uses `__len__`; `print(x)` uses `__str__`, `repr(x)` uses `__repr__`, including inside lists and dicts | `protocols.nyx` |
+| `for ... else` no longer runs `else` after `break` | `ctrl_probe` check |
+
+Three numeric and container results were simply wrong and are fixed:
+
+| Gap | Before | Now |
+| --- | --- | --- |
+| Integer floor division and modulo with a negative divisor | `-7 // 2` gave `-3`, `7 % -3` gave `1` | `-4` and `-2`, matching CPython's floor rule and divisor-signed remainder |
+| `range(10)[::2]` and `range(10)[1:8:3]` | `range(0, 20, 2)`, `range(1, 10, 3)` | `range(0, 10, 2)`, `range(1, 8, 3)` — the adjusted indices are mapped back through the original range |
+| `range(0) == range(2, 2)` | `False` | `True`; non-empty ranges compare by the sequence they generate |
+
+### Statements, strings and containers (built this session)
+
+| Gap | Detail |
+| --- | --- |
+| `a = 1; b = 2` ran only the first statement | the parser parsed the rest of the line and then discarded them; they are now queued and executed |
+| `"Hello".find("o", 5)` returned `4` | `find`, `rfind`, `index`, `rindex` and `count` now honour the optional character-based start/end bounds |
+| `"abc".rindex("z")` did not raise | `rindex` exists and raises `ValueError: substring not found` like `index` |
+| `"a b c".rsplit(None, 1)` dropped spacing | whitespace `split`/`rsplit` now follow CPython's rule: the untouched prefix or suffix keeps its spacing, and `maxsplit=` is accepted |
+| `{"a": 1} \| {"b": 2}` raised | PEP 584 dict union is implemented |
+| `"abc".__len__()` raised `AttributeError` | built-in containers answer `__len__`, `__str__`, `__repr__`, `__contains__` and `__iter__` |
+| `pow(2, -1, 5)` raised | a negative exponent now returns the modular inverse (`3`), and a negative modulus keeps its sign |
+| `min()` raised `ValueError` | no-argument `min`/`max` raise `TypeError`, while `min([])` keeps the ValueError |
+
+Evidence: `protocols.nyx`, `dunders.nyx`, `range.nyx`, `stdlib2.nyx` and
+`numbers2.nyx`, each with a `.expected` recorded from CPython. The corpus is now
+24 cases and `python tools/diff_corpus.py` reports 24/24 agreeing with CPython
+3.14.7; `cargo test` passes.
+
 ### Deviation recorded this session
 
 11. **The method resolution order is depth first with duplicates removed, not C3.**

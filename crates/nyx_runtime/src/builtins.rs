@@ -685,6 +685,109 @@ pub fn call_builtin(
             };
             Ok(Value::Bool(matched))
         }
+        // Reflection helpers. `hasattr` is `getattr` with the exception
+        // swallowed, exactly as CPython defines it.
+        "hasattr" => {
+            let obj = arg(&args, 0, name)?;
+            let attr = want_str(&arg(&args, 1, name)?, "attribute name")?;
+            Ok(Value::Bool(
+                interp.get_attr(&obj, &attr).is_ok(),
+            ))
+        }
+        "getattr" => {
+            let obj = arg(&args, 0, name)?;
+            let attr = want_str(&arg(&args, 1, name)?, "attribute name")?;
+            match interp.get_attr(&obj, &attr) {
+                Ok(v) => Ok(v),
+                Err(e) => match args.get(2) {
+                    Some(default) => Ok(default.clone()),
+                    None => Err(e),
+                },
+            }
+        }
+        "setattr" => {
+            let obj = arg(&args, 0, name)?;
+            let attr = want_str(&arg(&args, 1, name)?, "attribute name")?;
+            let value = arg(&args, 2, name)?;
+            interp.set_attr(&obj, &attr, value)?;
+            Ok(Value::None)
+        }
+        "delattr" => {
+            let obj = arg(&args, 0, name)?;
+            let attr = want_str(&arg(&args, 1, name)?, "attribute name")?;
+            interp.del_attr(&obj, &attr)?;
+            Ok(Value::None)
+        }
+        "callable" => {
+            let obj = arg(&args, 0, name)?;
+            Ok(Value::Bool(matches!(
+                obj,
+                Value::Function(_)
+                    | Value::Builtin(_)
+                    | Value::BoundMethod(_, _)
+                    | Value::BoundMethodOf(_, _, _)
+                    | Value::BoundBuiltin(_, _)
+                    | Value::Class(_)
+            )))
+        }
+        // Values are reference counted and immovable in this tier, so the
+        // pointer is a stable, unique identity while the value is alive.
+        "id" => {
+            let obj = arg(&args, 0, name)?;
+            let identity = match &obj {
+                Value::List(rc) => Rc::as_ptr(rc) as usize,
+                Value::Dict(rc) => Rc::as_ptr(rc) as usize,
+                Value::Set(rc) => Rc::as_ptr(rc) as usize,
+                Value::Instance(rc) => Rc::as_ptr(rc) as usize,
+                Value::Class(rc) => Rc::as_ptr(rc) as usize,
+                Value::Function(rc) => Rc::as_ptr(rc) as usize,
+                Value::Str(rc) => Rc::as_ptr(rc) as *const u8 as usize,
+                other => other as *const Value as usize,
+            };
+            Ok(Value::Int(identity as i64))
+        }
+        // A real hash needs `__hash__` to agree with `__eq__`; this build only
+        // promises Python's contract for the immutable built-in scalars.
+        "hash" => {
+            let obj = arg(&args, 0, name)?;
+            let h = match &obj {
+                Value::Int(i) => *i,
+                Value::Bool(b) => *b as i64,
+                Value::Float(f) => {
+                    if f.fract() == 0.0 && f.is_finite() {
+                        *f as i64
+                    } else {
+                        f.to_bits() as i64
+                    }
+                }
+                Value::Str(s) => {
+                    // CPython randomises string hashes per run; this build uses
+                    // a stable FNV-1a so results are reproducible.
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for b in s.bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h as i64
+                }
+                Value::None => 0,
+                Value::Tuple(items) => {
+                    let mut h: i64 = 0x345678;
+                    for item in items.iter() {
+                        let part = call_builtin("hash", vec![item.clone()], Vec::new(), interp)?;
+                        h = h.wrapping_mul(1000003) ^ as_int(&part)?;
+                    }
+                    h
+                }
+                other => {
+                    return Err(NyxError::type_error(format!(
+                        "unhashable type: '{}'",
+                        other.type_name()
+                    )))
+                }
+            };
+            Ok(Value::Int(h))
+        }
         "ord" => match args.first() {
             Some(Value::Str(s)) => match s.chars().next() {
                 Some(c) => Ok(Value::Int(c as i64)),

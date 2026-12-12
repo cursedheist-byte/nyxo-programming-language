@@ -1,0 +1,50 @@
+class A:
+    x = 1
+    def __init__(self, v):
+        self.v = v
+    def show(self):
+        return f"A({self.v})"
+    def __repr__(self):
+        return self.show()
+    def __eq__(self, other):
+        return isinstance(other, A) and self.v == other.v
+    def __hash__(self):
+        return hash(self.v)
+class B(A):
+    x = 2
+    def show(self):
+        return "B(" + super().show() + ")"
+b = B(5)
+print(b.show(), b.v, b.x, A.x, isinstance(b, A), isinstance(b, B))
+print(repr(b), b == B(5), b == A(5), A(1) == A(1))
+class C:
+    count = 0
+    def __init__(self):
+        C.count += 1
+C(); C(); print(C.count)
+class D:
+    def __init__(self):
+        self.items = []
+    def add(self, v):
+        self.items.append(v)
+        return self
+d = D().add(1).add(2)
+print(d.items)
+class E:
+    def __call__(self, x):
+        return x * 2
+print(E()(21))
+class F:
+    def __getattr__(self, name):
+        return "missing:" + name
+print(F().anything, hasattr(F(), "z"))
+class G:
+    __slots__ = ("a",)
+    def __init__(self):
+        self.a = 1
+print(G().a)
+print(A(1) != A(2), A(1).__class__.__name__, type(b).__name__)
+class H:
+    def method(self):
+        return 1
+print(H().method(), H.method.__name__, callable(H().method), hasattr(H(), "__class__"))

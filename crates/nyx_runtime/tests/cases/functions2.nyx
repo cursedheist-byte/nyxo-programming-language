@@ -1,0 +1,41 @@
+def f(a, b=2, *args, **kw):
+    return (a, b, args, sorted(kw.items()))
+print(f(1), f(1, 3), f(1, 3, 4, 5), f(1, x=9, y=8))
+print(f(*[1, 2, 3]), f(**{"a": 1}))
+def g(a, /, b, *, c):
+    return a + b + c
+print(g(1, 2, c=3))
+def h(*, x=1):
+    return x
+print(h(), h(x=5))
+def outer():
+    n = 0
+    def inc():
+        nonlocal n
+        n += 1
+        return n
+    return inc
+c1 = outer()
+print(c1(), c1(), c1())
+def counter():
+    fs = []
+    for i in range(3):
+        fs.append(lambda i=i: i * 2)
+    return fs
+print([fn() for fn in counter()])
+def deco(fn):
+    def wrapper(*a, **k):
+        return ("wrapped", fn(*a, **k))
+    return wrapper
+@deco
+def add(a, b):
+    return a + b
+print(add(1, 2), add.__name__)
+def fact(n):
+    return 1 if n <= 1 else n * fact(n - 1)
+print(fact(10))
+print((lambda x, y=10: x + y)(5), (lambda *a: sum(a))(1, 2, 3))
+def defaults(a, b=[]):
+    b.append(a)
+    return b
+print(defaults(1), defaults(2))

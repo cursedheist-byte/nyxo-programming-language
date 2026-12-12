@@ -34,6 +34,13 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "set",
     "type",
     "isinstance",
+    "hasattr",
+    "getattr",
+    "setattr",
+    "delattr",
+    "callable",
+    "id",
+    "hash",
     "ord",
     "chr",
     "round",
@@ -1544,6 +1551,10 @@ impl Interp {
     pub fn get_attr(&mut self, value: &Value, name: &str) -> Result<Value, NyxError> {
         match value {
             Value::Instance(inst) => {
+                // `x.__class__` is the class object itself, not an attribute.
+                if name == "__class__" {
+                    return Ok(Value::Class(Rc::clone(&inst.borrow().class)));
+                }
                 let attr = inst.borrow().attrs.get(name).cloned();
                 if let Some(v) = attr {
                     return Ok(v);
@@ -1560,11 +1571,28 @@ impl Interp {
                     let attr = self.class_lookup(&class, name).unwrap_or(Value::None);
                     return self.bind_member(&owner, value, attr, name);
                 }
+                // `__getattr__` is the last resort, called only when normal
+                // lookup fails; it is looked up on the class, never on the
+                // instance, exactly as CPython does.
+                if let Some(hook) = self.class_lookup(&class, "__getattr__") {
+                    let callable = self.bind_member(&class, value, hook, "__getattr__")?;
+                    return self.call_value(&callable, vec![Value::str(name)], Vec::new());
+                }
                 Err(NyxError::attribute_error(format!(
                     "'{}' object has no attribute '{}'",
                     class.name, name
                 )))
             }
+            // Functions carry the metadata CPython exposes, at least the name
+            // decorators and tracebacks need.
+            Value::Function(f) => match name {
+                "__name__" => Ok(Value::str(&f.name)),
+                "__doc__" => Ok(Value::None),
+                _ => Err(NyxError::attribute_error(format!(
+                    "'function' object has no attribute '{}'",
+                    name
+                ))),
+            },
             Value::Class(class) => {
                 if name == "__name__" {
                     return Ok(Value::str(&class.name));
@@ -1702,6 +1730,50 @@ impl Interp {
             Value::Class(class) => {
                 class.attrs.borrow_mut().insert(name.to_string(), value);
                 Ok(())
+            }
+            _ => Err(NyxError::attribute_error(format!(
+                "'{}' object has no attribute '{}'",
+                obj.type_name(),
+                name
+            ))),
+        }
+    }
+
+    /// Deletes an instance or class attribute, as `delattr` and `del obj.x` do.
+    pub fn del_attr(&mut self, obj: &Value, name: &str) -> Result<(), NyxError> {
+        match obj {
+            Value::Instance(inst) => {
+                let class = Rc::clone(&inst.borrow().class);
+                if let Some(Value::Property(p)) = self.class_lookup(&class, name) {
+                    return match &p.fdel {
+                        Some(deleter) => {
+                            self.call_value(deleter, vec![obj.clone()], Vec::new())?;
+                            Ok(())
+                        }
+                        None => Err(NyxError::attribute_error(format!(
+                            "property '{}' of '{}' object has no deleter",
+                            name, class.name
+                        ))),
+                    };
+                }
+                if inst.borrow_mut().attrs.remove(name).is_some() {
+                    Ok(())
+                } else {
+                    Err(NyxError::attribute_error(format!(
+                        "'{}' object has no attribute '{}'",
+                        class.name, name
+                    )))
+                }
+            }
+            Value::Class(class) => {
+                if class.attrs.borrow_mut().remove(name).is_some() {
+                    Ok(())
+                } else {
+                    Err(NyxError::attribute_error(format!(
+                        "type object '{}' has no attribute '{}'",
+                        class.name, name
+                    )))
+                }
             }
             _ => Err(NyxError::attribute_error(format!(
                 "'{}' object has no attribute '{}'",
