@@ -14,6 +14,14 @@ pub fn builtin(name: &'static str) -> Value {
 }
 
 pub fn has_method(value: &Value, name: &str) -> bool {
+    // The dunder aliases CPython exposes on every built-in container, so
+    // `"abc".__len__()` and `[1].__len__()` work like their slots.
+    if name.starts_with("__") && !matches!(value, Value::Instance(_) | Value::Class(_)) {
+        return matches!(
+            name,
+            "__len__" | "__str__" | "__repr__" | "__contains__" | "__iter__"
+        );
+    }
     match value {
         Value::Str(_) => matches!(
             name,
@@ -32,6 +40,7 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 | "rfind"
                 | "count"
                 | "index"
+                | "rindex"
                 | "capitalize"
                 | "title"
                 | "isdigit"
@@ -105,6 +114,71 @@ pub fn has_method(value: &Value, name: &str) -> bool {
     }
 }
 
+/// Calls a dunder alias (`__len__`, `__str__`, `__repr__`, `__contains__`) on a
+/// built-in value, so every container answers them consistently.
+fn dunder_method(
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+    interp: &mut Interp,
+) -> Option<Result<Value, NyxError>> {
+    let arity = |n: usize| -> Option<Result<Value, NyxError>> {
+        if args.len() == n {
+            None
+        } else {
+            Some(Err(arity_error(name, n, args.len())))
+        }
+    };
+    match name {
+        "__len__" => {
+            if let Some(e) = arity(0) {
+                return Some(e);
+            }
+            let len = match call_builtin("len", vec![recv.clone()], Vec::new(), interp) {
+                Ok(Value::Int(n)) => n,
+                Ok(_) => return None,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(Value::Int(len)))
+        }
+        "__str__" | "__repr__" => {
+            if let Some(e) = arity(0) {
+                return Some(e);
+            }
+            let text = if name == "__str__" {
+                print_str(interp, recv)
+            } else {
+                repr_value(interp, recv)
+            };
+            Some(text.map(|t| Value::Str(t.into())))
+        }
+        "__contains__" => {
+            if let Some(e) = arity(1) {
+                return Some(e);
+            }
+            Some(interp.contains(recv, &args[0]).map(Value::Bool))
+        }
+        "__iter__" => {
+            if let Some(e) = arity(0) {
+                return Some(e);
+            }
+            match recv {
+                // Iterators must answer `__iter__` with themselves.
+                Value::List(_) | Value::Dict(_) | Value::Set(_) | Value::Tuple(_) | Value::Str(_) => {
+                    Some(Ok(Value::List(Rc::new(RefCell::new(
+                        match interp.iter_values(recv) {
+                            Ok(items) => items,
+                            Err(e) => return Some(Err(e)),
+                        },
+                    )))))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn kwarg(kw: &[(String, Value)], name: &str) -> Option<Value> {
     kw.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
 }
@@ -139,11 +213,16 @@ pub fn call_builtin(
                 Some(Value::None) | None => "\n".to_string(),
                 Some(v) => v.to_display(),
             };
-            let parts: Vec<String> = args.iter().map(|v| v.to_display()).collect();
+            let mut parts: Vec<String> = Vec::with_capacity(args.len());
+            for value in args.iter() {
+                parts.push(print_str(interp, value)?);
+            }
             let text = format!("{}{}", parts.join(&sep), end);
             interp.stdout.extend_from_slice(text.as_bytes());
             Ok(Value::None)
         }
+        // `pow(base, exp)` and the three-argument modular form
+        // `pow(base, exp, mod)`, which needs integer arguments.
         "divmod" => {
             if args.len() != 2 {
                 return Err(arity_error(name, 2, args.len()));
@@ -151,6 +230,54 @@ pub fn call_builtin(
             let quotient = interp.binop(BinOp::FloorDiv, &args[0], &args[1])?;
             let remainder = interp.binop(BinOp::Mod, &args[0], &args[1])?;
             Ok(Value::tuple(vec![quotient, remainder]))
+        }
+        "pow" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(arity_error(name, 2, args.len()));
+            }
+            match (args.get(2), &args[0], &args[1]) {
+                (None, _, _) => interp.binop(BinOp::Pow, &args[0], &args[1]),
+                (Some(Value::None), _, _) => interp.binop(BinOp::Pow, &args[0], &args[1]),
+                (Some(m), Value::Int(b), Value::Int(e)) => {
+                    let m = as_int(m)?;
+                    if m == 0 {
+                        return Err(NyxError::value_error("pow() 3rd argument cannot be 0"));
+                    }
+                    // A negative exponent is the modular inverse of the base
+                    // raised to `|e|`, so `pow(2, -1, 5)` is 3 and
+                    // `pow(10, -2, 7)` is 4. `pow(4, -1, 8)` has no inverse.
+                    let base_value = if *e < 0 {
+                        match crate::value::modular_inverse(*b, m) {
+                            Some(inv) => inv,
+                            None => {
+                                return Err(NyxError::value_error(
+                                    "base is not invertible for the given modulus",
+                                ))
+                            }
+                        }
+                    } else {
+                        *b
+                    };
+                    let mut result: i128 = 1;
+                    let mut base = (base_value as i128).rem_euclid(m as i128);
+                    let mut power = (*e).unsigned_abs();
+                    while power > 0 {
+                        if power & 1 == 1 {
+                            result = result * base % (m as i128);
+                        }
+                        base = base * base % (m as i128);
+                        power >>= 1;
+                    }
+                    // CPython returns a result with the sign of the modulus.
+                    if result != 0 && m < 0 {
+                        result += m as i128;
+                    }
+                    Ok(Value::Int(result as i64))
+                }
+                (Some(_), _, _) => Err(NyxError::type_error(
+                    "pow() 3rd argument not allowed unless all arguments are integers",
+                )),
+            }
         }
         "len" => {
             if args.len() != 1 {
@@ -163,6 +290,11 @@ pub fn call_builtin(
                 Value::Dict(d) => d.borrow().len() as i64,
                 Value::Set(s) => s.borrow().len() as i64,
                 Value::Range(a, b, step) => range_len(*a, *b, *step),
+                Value::Instance(_) => {
+                    let method = interp.get_attr(&args[0], "__len__")?;
+                    let v = interp.call_value(&method, Vec::new(), Vec::new())?;
+                    as_int(&v)?
+                }
                 other => {
                     return Err(NyxError::type_error(format!(
                         "object of type '{}' has no len()",
@@ -172,8 +304,26 @@ pub fn call_builtin(
             };
             Ok(Value::Int(n))
         }
-        "str" => Ok(Value::str(&args.first().map(|v| v.to_display()).unwrap_or_default())),
-        "repr" => Ok(Value::str(&args.first().map(|v| v.repr()).unwrap_or_default())),
+        "str" => {
+            let Some(value) = args.first() else {
+                return Ok(Value::str(""));
+            };
+            if let (Value::Instance(_), Ok(method)) = (value, interp.get_attr(value, "__str__")) {
+                let out = interp.call_value(&method, Vec::new(), Vec::new())?;
+                return Ok(Value::str(&out.to_display()));
+            }
+            Ok(Value::str(&value.to_display()))
+        }
+        "repr" => {
+            let Some(value) = args.first() else {
+                return Ok(Value::str(""));
+            };
+            if let (Value::Instance(_), Ok(method)) = (value, interp.get_attr(value, "__repr__")) {
+                let out = interp.call_value(&method, Vec::new(), Vec::new())?;
+                return Ok(Value::str(&out.to_display()));
+            }
+            Ok(Value::str(&repr_value(interp, value)?))
+        }
         "int" => {
             let base = match args.get(1) {
                 Some(v) => as_int(v)?,
@@ -228,6 +378,14 @@ pub fn call_builtin(
         },
         "min" | "max" => {
             let want_min = name == "min";
+            // `min()` with no arguments is a TypeError; `min([])` is a
+            // ValueError because the sequence is empty.
+            if args.is_empty() {
+                return Err(NyxError::type_error(format!(
+                    "{} expected at least 1 argument, got 0",
+                    name
+                )));
+            }
             let mut items = args.clone();
             if items.len() == 1 {
                 items = interp.iter_values(&items[0])?;
@@ -495,6 +653,38 @@ pub fn call_builtin(
             let spec = arg(&args, 1, name)?;
             Ok(Value::Bool(is_instance_of(&value, &spec)?))
         }
+        // `issubclass(E, Exception)` for user classes and built-in names.
+        "issubclass" => {
+            let sub = arg(&args, 0, name)?;
+            let spec = arg(&args, 1, name)?;
+            let target = match &spec {
+                Value::Class(c) => c.name.clone(),
+                Value::Builtin(b) => b.name.to_string(),
+                Value::Str(s) => s.to_string(),
+                other => {
+                    return Err(NyxError::type_error(format!(
+                        "issubclass() arg 2 must be a class, not '{}'",
+                        other.type_name()
+                    )))
+                }
+            };
+            let matched = match &sub {
+                Value::Class(c) => {
+                    c.name == target || crate::interp::class_is_subclass(
+                        c,
+                        &crate::interp::builtin_exception_class(&target),
+                    )
+                }
+                Value::Builtin(b) => crate::interp::builtin_name_is_subclass(b.name, &target),
+                other => {
+                    return Err(NyxError::type_error(format!(
+                        "issubclass() arg 1 must be a class, not '{}'",
+                        other.type_name()
+                    )))
+                }
+            };
+            Ok(Value::Bool(matched))
+        }
         "ord" => match args.first() {
             Some(Value::Str(s)) => match s.chars().next() {
                 Some(c) => Ok(Value::Int(c as i64)),
@@ -615,12 +805,28 @@ pub fn call_method(
     _kwargs: Vec<(String, Value)>,
     interp: &mut Interp,
 ) -> Result<Value, NyxError> {
+    if name.starts_with("__") {
+        if let Some(result) = dunder_method(recv, name, &args, interp) {
+            return result;
+        }
+    }
     match recv {
-        Value::Str(s) => str_method(s, name, &args, interp),
+        Value::Str(s) => str_method(s, name, &args, &_kwargs, interp),
         Value::List(items) => list_method(items, name, &args, &_kwargs, interp),
         Value::Dict(d) => dict_method(d, name, &args, &_kwargs, interp),
         Value::Set(items) => set_method(items, name, &args, &_kwargs, interp),
         Value::Tuple(items) => tuple_method(items, name, &args, &_kwargs, interp),
+        // `range` exposes its bounds as read-only attributes, not methods;
+        // `get_attr` routes them here so `range(10)[1:8:3].stop` is 8.
+        Value::Range(start, stop, step) => match name {
+            "start" => Ok(Value::Int(*start)),
+            "stop" => Ok(Value::Int(*stop)),
+            "step" => Ok(Value::Int(*step)),
+            _ => Err(NyxError::attribute_error(format!(
+                "'range' object has no attribute '{}'",
+                name
+            ))),
+        },
         Value::Property(p) => {
             let f = arg(&args, 0, name)?;
             let mut fget = p.fget.clone();
@@ -659,14 +865,96 @@ fn want_str(v: &Value, what: &str) -> Result<Rc<str>, NyxError> {
     }
 }
 
-fn char_index(s: &str, byte_index: usize) -> usize {
-    s[..byte_index.min(s.len())].chars().count()
+/// Character bounds of `s[start:end]` for the methods that take optional
+/// indices, with CPython's negative-index and clamping rules.
+fn char_bounds(
+    s: &str,
+    start: Option<&Value>,
+    end: Option<&Value>,
+) -> Result<(usize, usize), NyxError> {
+    let n = s.chars().count() as i64;
+    let adjust = |v: Option<&Value>, default: i64| -> Result<i64, NyxError> {
+        match v {
+            None | Some(Value::None) => Ok(default),
+            Some(Value::Int(i)) => Ok(*i),
+            Some(Value::Bool(b)) => Ok(*b as i64),
+            Some(other) => Err(NyxError::type_error(format!(
+                "slice indices must be integers or None, not {}",
+                other.type_name()
+            ))),
+        }
+    };
+    let raw_lo = adjust(start, 0)?;
+    let raw_hi = adjust(end, n)?;
+    let lo = (if raw_lo < 0 { raw_lo + n } else { raw_lo }).clamp(0, n);
+    let hi = (if raw_hi < 0 { raw_hi + n } else { raw_hi }).clamp(0, n);
+    Ok((lo as usize, hi as usize))
+}
+
+/// `str.split(None, n)` and `str.rsplit(None, n)` with CPython's exact
+/// whitespace handling: the untouched prefix (rsplit) or suffix (split) keeps
+/// its spacing, and only the outermost run of whitespace is dropped.
+fn ws_split(s: &str, limit: Option<usize>, right: bool) -> Vec<String> {
+    // Byte ranges of every word, in order.
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in s.char_indices() {
+        if c.is_whitespace() {
+            if let Some(a) = start.take() {
+                words.push((a, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(a) = start {
+        words.push((a, s.len()));
+    }
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let stripped = |out: &mut Vec<String>, (a, b): (usize, usize)| {
+        out.push(s[a..b].to_string());
+    };
+    let n = match limit {
+        None => usize::MAX,
+        Some(n) => n,
+    };
+    let k = words.len();
+    if n >= k {
+        let mut out = Vec::with_capacity(k);
+        for w in &words {
+            stripped(&mut out, *w);
+        }
+        return out;
+    }
+    if !right {
+        // First `n` words, then the raw remainder from the next word's start.
+        let mut out: Vec<String> = words[..n].iter().map(|(a, b)| s[*a..*b].to_string()).collect();
+        out.push(s[words[n].0..].to_string());
+        out
+    } else {
+        // Raw prefix up to the separator run before the first kept word, then
+        // the last `n` words.
+        let first_kept = k - n;
+        let cut = if first_kept == 0 {
+            words[k - 1].1
+        } else {
+            words[first_kept - 1].1
+        };
+        let mut out = vec![s[..cut].to_string()];
+        for w in &words[first_kept..] {
+            stripped(&mut out, *w);
+        }
+        out
+    }
 }
 
 fn str_method(
     s: &Rc<str>,
     name: &str,
     args: &[Value],
+    kw: &[(String, Value)],
     interp: &mut Interp,
 ) -> Result<Value, NyxError> {
     match name {
@@ -693,28 +981,46 @@ fn str_method(
             Ok(Value::str(&filtered))
         }
         "split" | "rsplit" => {
-            let maxsplit = match args.get(1) {
-                Some(v) => as_int(v)?,
-                None => -1,
-            };
+            // `maxsplit` may be positional or `maxsplit=`; a negative value (or
+            // `None`) means "no limit", as in CPython.
+            let limit = match args.get(1) {
+                Some(Value::None) => None,
+                Some(v) => Some(as_int(v)?),
+                None => match kwarg(kw, "maxsplit") {
+                    Some(Value::None) => None,
+                    Some(v) => Some(as_int(&v)?),
+                    None => None,
+                },
+            }
+            .filter(|n| *n >= 0);
             let parts: Vec<String> = match args.first() {
                 None | Some(Value::None) => {
-                    let mut v: Vec<String> = s.split_whitespace().map(|p| p.to_string()).collect();
-                    if maxsplit >= 0 && (v.len() as i64) > maxsplit + 1 {
-                        let tail = v.split_off(maxsplit as usize);
-                        v.push(tail.join(" "));
-                    }
-                    v
+                    let limit = limit.map(|n| n as usize);
+                    return Ok(Value::list(
+                        ws_split(s, limit, name == "rsplit")
+                            .into_iter()
+                            .map(|p| Value::str(&p))
+                            .collect(),
+                    ));
                 }
                 Some(v) => {
                     let sep = want_str(v, "split separator")?;
                     if sep.is_empty() {
                         return Err(NyxError::value_error("empty separator"));
                     }
-                    if maxsplit < 0 {
-                        s.split(&*sep).map(|p| p.to_string()).collect()
+                    let Some(maxsplit) = limit else {
+                        return Ok(Value::list(s.split(&*sep).map(Value::str).collect()));
+                    };
+                    let maxsplit = maxsplit as usize;
+                    if name == "rsplit" {
+                        // `rsplit` splits from the right, so the head keeps the
+                        // remaining separators: "a-b-c".rsplit("-", 1) is
+                        // ["a-b", "c"].
+                        let mut pieces: Vec<&str> = s.rsplitn(maxsplit + 1, &*sep).collect();
+                        pieces.reverse();
+                        pieces.into_iter().map(|p| p.to_string()).collect()
                     } else {
-                        s.splitn(maxsplit as usize + 1, &*sep)
+                        s.splitn(maxsplit + 1, &*sep)
                             .map(|p| p.to_string())
                             .collect()
                     }
@@ -765,17 +1071,23 @@ fn str_method(
             }
             Ok(Value::Bool(false))
         }
-        "find" | "rfind" | "index" => {
+        "find" | "rfind" | "index" | "rindex" => {
             let needle = want_str(&arg(args, 0, name)?, "substring")?;
-            let found = if name == "rfind" {
-                s.rfind(&*needle)
+            // CPython's optional start/end bounds count characters, not bytes,
+            // and are clamped like a slice. They only bound the search window;
+            // the reported index stays relative to the whole string.
+            let (lo, hi) = char_bounds(s, args.get(1), args.get(2))?;
+            let window: String = s.chars().skip(lo).take(hi - lo).collect();
+            let found = if name.starts_with('r') {
+                window.rfind(&*needle)
             } else {
-                s.find(&*needle)
+                window.find(&*needle)
             };
             match found {
-                Some(byte) => Ok(Value::Int(char_index(s, byte) as i64)),
+                Some(offset) => Ok(Value::Int((lo + offset) as i64)),
                 None => {
-                    if name == "index" {
+                    // `index` and `rindex` raise, `find` and `rfind` return -1.
+                    if name.ends_with("index") {
                         Err(NyxError::value_error("substring not found"))
                     } else {
                         Ok(Value::Int(-1))
@@ -785,10 +1097,12 @@ fn str_method(
         }
         "count" => {
             let needle = want_str(&arg(args, 0, name)?, "substring")?;
+            let (lo, hi) = char_bounds(s, args.get(1), args.get(2))?;
+            let window: String = s.chars().skip(lo).take(hi - lo).collect();
             let n = if needle.is_empty() {
-                s.chars().count() + 1
+                window.chars().count() + 1
             } else {
-                s.matches(&*needle).count()
+                window.matches(&*needle).count()
             };
             Ok(Value::Int(n as i64))
         }
@@ -1013,38 +1327,73 @@ fn str_method(
             Ok(Value::Bool(ok && saw_cased))
         }
         "format" => {
+            // Replacement fields: `{}`, `{0}`, with an optional conversion
+            // (`!r`/`!s`) and format spec (`{:.2f}`, `{:>5}`). `{{` and `}}`
+            // stand for literal braces.
+            let chars: Vec<char> = s.chars().collect();
             let mut out = String::new();
-            let mut rest = &**s;
-            loop {
-                match rest.find('{') {
-                    None => {
-                        out.push_str(rest);
-                        break;
+            let mut i = 0usize;
+            let mut next_auto = 0usize;
+            while i < chars.len() {
+                match chars[i] {
+                    '{' if chars.get(i + 1) == Some(&'{') => {
+                        out.push('{');
+                        i += 2;
                     }
-                    Some(open) => {
-                        out.push_str(&rest[..open]);
-                        let after = &rest[open + 1..];
-                        match after.find('}') {
-                            None => {
-                                out.push('{');
-                                rest = after;
+                    '}' if chars.get(i + 1) == Some(&'}') => {
+                        out.push('}');
+                        i += 2;
+                    }
+                    '{' => {
+                        let Some(rel) = chars[i..].iter().position(|c| *c == '}') else {
+                            return Err(NyxError::value_error(
+                                "expected '}' before end of string",
+                            ));
+                        };
+                        let close = i + rel;
+                        let field: String = chars[i + 1..close].iter().collect();
+                        let (head, spec) = match field.split_once(':') {
+                            Some((h, sp)) => (h, Some(sp.to_string())),
+                            None => (field.as_str(), None),
+                        };
+                        let (head, conversion) = match head.split_once('!') {
+                            Some((h, c)) => (h, Some(c.to_string())),
+                            None => (head, None),
+                        };
+                        let value = if head.is_empty() {
+                            let v = arg(args, next_auto, name)?.clone();
+                            next_auto += 1;
+                            v
+                        } else if let Ok(idx) = head.trim().parse::<usize>() {
+                            arg(args, idx, name)?.clone()
+                        } else {
+                            return Err(NyxError::value_error(format!(
+                                "unsupported replacement field '{}'",
+                                field
+                            )));
+                        };
+                        let value = match conversion.as_deref() {
+                            Some("r") => Value::str(&repr_value(interp, &value)?),
+                            Some("s") => Value::str(&value.to_display()),
+                            None => value,
+                            Some(other) => {
+                                return Err(NyxError::value_error(format!(
+                                    "unknown conversion specifier '{}'",
+                                    other
+                                )))
                             }
-                            Some(close) => {
-                                let field = &after[..close];
-                                if field.is_empty() {
-                                    out.push_str(&arg(args, 0, name)?.to_display());
-                                } else {
-                                    let idx: usize = field.trim().parse().map_err(|_| {
-                                        NyxError::value_error(format!(
-                                            "unsupported replacement field '{}'",
-                                            field
-                                        ))
-                                    })?;
-                                    out.push_str(&arg(args, idx, name)?.to_display());
-                                }
-                                rest = &after[close + 1..];
+                        };
+                        match spec {
+                            Some(sp) if !sp.is_empty() => {
+                                out.push_str(&format_with_spec(&value, &sp)?)
                             }
+                            _ => out.push_str(&value.to_display()),
                         }
+                        i = close + 1;
+                    }
+                    other => {
+                        out.push(other);
+                        i += 1;
                     }
                 }
             }
@@ -1120,7 +1469,7 @@ fn list_method(
                 Some(i) => Ok(Value::Int(i as i64)),
                 None => Err(NyxError::value_error(format!(
                     "{} is not in list",
-                    v.repr()
+                    repr_value(interp, &v)?
                 ))),
             }
         }
@@ -1236,7 +1585,7 @@ fn dict_method(
                 Value::Dict(src) => {
                     let pairs: Vec<(Value, Value)> = src.borrow().entries.clone();
                     for (k, v) in pairs {
-                        d.borrow_mut().insert(k, v);
+                        d.borrow_mut().insert_checked(k, v)?;
                     }
                 }
                 _ => {
@@ -1260,7 +1609,7 @@ fn dict_method(
                 Some(v) => Ok(v),
                 None => match args.get(1) {
                     Some(default) => Ok(default.clone()),
-                    None => Err(NyxError::key_error(k.repr())),
+                    None => Err(NyxError::key_error(repr_value(interp, &k)?)),
                 },
             }
         }
@@ -1270,7 +1619,7 @@ fn dict_method(
             if let Some(v) = d.borrow().get(&k) {
                 return Ok(v);
             }
-            d.borrow_mut().insert(k, default.clone());
+            d.borrow_mut().insert_checked(k, default.clone())?;
             Ok(default)
         }
         _ => Err(NyxError::attribute_error(format!(
@@ -1306,7 +1655,7 @@ fn set_method(
                 }
                 None => {
                     if name == "remove" {
-                        Err(NyxError::key_error(v.repr()))
+                        Err(NyxError::key_error(repr_value(interp, &v)?))
                     } else {
                         Ok(Value::None)
                     }
@@ -1406,6 +1755,129 @@ fn tuple_method(
         ))),
     }
 }
+/// Renders a value the way `repr()` would, calling a class's `__repr__` when it
+/// has one.
+///
+/// `Value::repr` is a pure formatter and cannot run Nyxo code, so containers
+/// would print `<Point object>` for their elements. Any user-visible rendering
+/// (top-level `print`, `repr()`, `!r`, `str.join`, error messages) goes through
+/// this function instead.
+pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
+    match v {
+        Value::Instance(inst) => {
+            let inst_ref = inst.borrow();
+            // An exception instance built straight from a built-in class has
+            // `repr` `Name(args)` and `str` equal to the message.
+            let builtin_exception = inst_ref.class.name != "object"
+                && crate::value::BUILTIN_EXCEPTIONS.contains(&inst_ref.class.name.as_str());
+            if builtin_exception {
+                let args: Vec<String> = match inst_ref.attrs.get("args") {
+                    Some(Value::Tuple(items)) => {
+                        let items = items.as_ref().clone();
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in &items {
+                            out.push(repr_value(interp, item)?);
+                        }
+                        out
+                    }
+                    Some(other) => vec![repr_value(interp, other)?],
+                    None => Vec::new(),
+                };
+                return Ok(format!("{}({})", inst_ref.class.name, args.join(", ")));
+            }
+            if inst_ref.inherits_exception() {
+                return Ok(inst_ref.exception_message());
+            }
+            drop(inst_ref);
+            if let Ok(method) = interp.get_attr(v, "__repr__") {
+                let out = interp.call_value(&method, Vec::new(), Vec::new())?;
+                return Ok(out.to_display());
+            }
+            Ok(v.repr())
+        }
+        Value::List(items) => {
+            let snapshot = items.borrow().clone();
+            let mut parts = Vec::with_capacity(snapshot.len());
+            for item in &snapshot {
+                parts.push(repr_value(interp, item)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Tuple(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                parts.push(repr_value(interp, item)?);
+            }
+            if items.len() == 1 {
+                Ok(format!("({},)", parts[0]))
+            } else {
+                Ok(format!("({})", parts.join(", ")))
+            }
+        }
+        Value::Dict(d) => {
+            let snapshot: Vec<(Value, Value)> = d.borrow().entries.clone();
+            let mut parts = Vec::with_capacity(snapshot.len());
+            for (k, val) in &snapshot {
+                parts.push(format!("{}: {}", repr_value(interp, k)?, repr_value(interp, val)?));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+        Value::Set(s) => {
+            let snapshot = s.borrow().clone();
+            if snapshot.is_empty() {
+                return Ok("set()".to_string());
+            }
+            let mut parts = Vec::with_capacity(snapshot.len());
+            for item in &snapshot {
+                parts.push(repr_value(interp, item)?);
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+        _ => Ok(v.repr()),
+    }
+}
+
+/// Renders a value the way `print` and `str()` do.
+///
+/// `print(x)` calls `str(x)`: a user `__str__` wins for instances, and
+/// containers are rendered through `repr_value` so their elements use their
+/// own `__repr__`. Built-in exceptions print their message.
+pub fn print_str(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
+    match v {
+        Value::Instance(_) => {
+            if let Ok(method) = interp.get_attr(v, "__str__") {
+                let out = interp.call_value(&method, Vec::new(), Vec::new())?;
+                return Ok(out.to_display());
+            }
+            if let Value::Instance(inst) = v {
+                let inst_ref = inst.borrow();
+                if inst_ref.inherits_exception() {
+                    return Ok(inst_ref.exception_message());
+                }
+            }
+            repr_value(interp, v)
+        }
+        Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => repr_value(interp, v),
+        other => Ok(other.to_display()),
+    }
+}
+
+/// CPython's exponent spelling and other pure formatting helpers follow.
+/// (`1.234500e+03`), while Rust's formatter writes `1.234500e3`.
+fn normalize_exponent(text: String) -> String {
+    let Some(pos) = text.find(['e', 'E']) else {
+        return text;
+    };
+    let (mantissa, exp) = text.split_at(pos);
+    let marker = &exp[..1];
+    let digits = &exp[1..];
+    let (sign, digits) = match digits.strip_prefix('-') {
+        Some(d) => ("-", d),
+        None => ("+", digits.strip_prefix('+').unwrap_or(digits)),
+    };
+    format!("{}{}{}{:0>2}", mantissa, marker, sign, digits)
+}
+
 pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
     if spec.is_empty() {
         return Ok(v.to_display());
@@ -1505,8 +1977,8 @@ pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
                 x *= 100.0;
             }
             let raw = match ty {
-                'e' => format!("{:.*e}", p, x),
-                'E' => format!("{:.*E}", p, x),
+                'e' => normalize_exponent(format!("{:.*e}", p, x)),
+                'E' => normalize_exponent(format!("{:.*E}", p, x)),
                 'g' | 'G' => format!("{:.*}", p.max(1), x),
                 _ => format!("{:.*}", p, x),
             };
@@ -1632,16 +2104,15 @@ fn is_instance_of(value: &Value, spec: &Value) -> Result<bool, NyxError> {
             // Exception classes are bound to built-in names, so a user
             // exception instance must be checked against its own hierarchy.
             name if crate::value::BUILTIN_EXCEPTIONS.contains(&name) => match value {
-                Value::Instance(inst) => inst.borrow().inherits_exception() && {
-                    let mut chain = Vec::new();
-                    crate::interp::collect_class_names_public(&inst.borrow().class, &mut chain);
-                    name == "Exception"
-                        || name == "BaseException"
-                        || chain.iter().any(|c| c == name)
-                        || inst.borrow().class.name == name
-                },
+                Value::Instance(inst) => {
+                    let class = Rc::clone(&inst.borrow().class);
+                    name == "Exception" || name == "BaseException"
+                        || class.name == name
+                        || crate::interp::class_is_subclass(&class, &crate::interp::builtin_exception_class(name))
+                }
                 _ => false,
             },
+            // `bool` is a subclass of `int` in Python, so True counts as 1.
             "int" => matches!(value, Value::Int(_) | Value::Bool(_)),
             "str" => matches!(value, Value::Str(_)),
             "float" => matches!(value, Value::Float(_)),

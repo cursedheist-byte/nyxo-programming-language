@@ -1,0 +1,21 @@
+# range objects: attributes, indexing, slicing, arithmetic helpers.
+r = range(10)
+print(r.start, r.stop, r.step, len(r))
+print(r[0], r[-1], 4 in r, 40 in r)
+print(r[2:5], r[::2], r[::-1], r[-3:], r[20:])
+print(r[1:8:3], r[::3], r[::-2], r[7:2:-1])
+print(r[2:9:2], r[::4], r[5:5])
+print(list(r[1:8:3]), list(r[::-2]), list(r[8:2]))
+print(range(0, 10, 3) == range(0, 12, 3), range(3) == range(3), range(0) == range(2, 2))
+print(pow(2, 10), pow(2, 10, 1000), pow(3, 0), pow(2.0, -1), pow(2, -1, 5))
+print(pow(3, -1, 7), pow(10, -2, 7), pow(2, -1, -5))
+try:
+    pow(4, -1, 8)
+except ValueError as e:
+    print("ValueError:", e)
+print(sorted(range(5), reverse=True), sum(range(5)), max(range(3)), min(range(4, 9)))
+try:
+    range(10)[10]
+except IndexError as e:
+    print("IndexError:", e)
+print([i * i for i in range(5)], list(enumerate(range(3))))

@@ -1,4 +1,4 @@
-//! Recursive-descent parser with a Pratt expression core (spec `01` §4).
+//! Recursive-descent parser with a Pratt expression core (spec `01` ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§4).
 //!
 //! Recovery follows docs/resolution/parser-recovery-rules.md: after a malformed
 //! construct the parser synchronizes at the next statement boundary and continues,
@@ -61,6 +61,9 @@ pub struct Parser<'a> {
     next_id: u32,
     depth: usize,
     dialect: Dialect,
+    /// Statements after a ; on the same line, returned one at a time by the
+    /// next calls to parse_statement.  = 1; b = 2 is two statements.
+    pending: Vec<Stmt>,
 }
 
 const MAX_DEPTH: usize = 200;
@@ -71,7 +74,16 @@ impl<'a> Parser<'a> {
             .into_iter()
             .filter(|t| t.kind != TokKind::Comment && t.kind != TokKind::Nl)
             .collect();
-        Parser { file, toks: filtered, pos: 0, diagnostics: Vec::new(), next_id: 1, depth: 0, dialect }
+        Parser {
+            file,
+            toks: filtered,
+            pos: 0,
+            diagnostics: Vec::new(),
+            next_id: 1,
+            depth: 0,
+            dialect,
+            pending: Vec::new(),
+        }
     }
 
     fn id(&mut self) -> NodeId {
@@ -287,6 +299,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Option<Stmt> {
+        // Later statements of a  = 1; b = 2 line were queued by the first.
+        if !self.pending.is_empty() {
+            return Some(self.pending.remove(0));
+        }
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
@@ -826,17 +842,25 @@ impl<'a> Parser<'a> {
     /// Parse one or more `;`-separated simple statements, returning the first.
     fn parse_simple_statement(&mut self) -> Option<Stmt> {
         let stmt = self.parse_simple_statement_one()?;
-        let mut first = stmt;
+        let mut stmts = vec![stmt];
         while self.eat_op(";") {
             if self.at(TokKind::Newline) || self.at(TokKind::EndMarker) {
                 break;
             }
-            let _ = self.parse_simple_statement_one();
+            match self.parse_simple_statement_one() {
+                Some(s) => stmts.push(s),
+                None => break,
+            }
         }
         self.expect_newline();
-        let _ = &mut first;
-        Some(first)
+        // The caller receives the first statement; the rest follow on the
+        // next calls, so a semicolon line executes every statement.
+        let mut iter = stmts.into_iter();
+        let first = iter.next();
+        self.pending.extend(iter);
+        first
     }
+
     fn parse_simple_statement_one(&mut self) -> Option<Stmt> {
         let start = self.span();
         if self.at_name("return") {

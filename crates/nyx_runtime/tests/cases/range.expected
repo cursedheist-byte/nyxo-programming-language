@@ -1,0 +1,13 @@
+0 10 1 10
+0 9 True False
+range(2, 5) range(0, 10, 2) range(9, -1, -1) range(7, 10) range(10, 10)
+range(1, 8, 3) range(0, 10, 3) range(9, -1, -2) range(7, 2, -1)
+range(2, 9, 2) range(0, 10, 4) range(5, 5)
+[1, 4, 7] [9, 7, 5, 3, 1] []
+True True True
+1024 24 1 0.5 3
+5 4 -2
+ValueError: base is not invertible for the given modulus
+[4, 3, 2, 1, 0] 10 2 4
+IndexError: range object index out of range
+[0, 1, 4, 9, 16] [(0, 0), (1, 1), (2, 2)]

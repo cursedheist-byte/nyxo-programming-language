@@ -1,0 +1,18 @@
+iter 6
+Vec(4, 6)
+True False
+2
+1 2
+True False
+Vec(x=1, y=2) [Vec(x=1, y=2)] {Vec(x=1, y=2): 1}
+10
+[1, 2]
+enter a
+body a
+exit-ok a
+after break
+1 two 3.14 'q'
+a-b-a
+1.234500e+03 1,234,567
+unhashable: cannot use 'list' as a dict key (unhashable type: 'list')
+[]

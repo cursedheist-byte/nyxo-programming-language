@@ -43,6 +43,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "filter",
     "input",
     "divmod",
+    "pow",
+    "issubclass",
     "format",
     "hex",
     "oct",
@@ -215,8 +217,12 @@ impl Interp {
                         Control::Return(v) => return Ok(Control::Return(v)),
                     }
                 }
-                let _ = broke;
-                self.exec_block(orelse, env)
+                // `else` runs only when the loop was not cut short by `break`.
+                if broke {
+                    Ok(Control::Normal)
+                } else {
+                    self.exec_block(orelse, env)
+                }
             }
             StmtKind::FunctionDef { name, params, body, decorators, returns: _, is_async } => {
                 let mut defaults = Vec::new();
@@ -434,21 +440,7 @@ impl Interp {
                 }
                 result
             }
-            StmtKind::With { items, body, is_async: _ } => {
-                for item in items {
-                    let ctx = self.eval(&item.context, env)?;
-                    let entered = self.call_method(&ctx, "__enter__", Vec::new())?;
-                    if let Some(t) = &item.target {
-                        self.assign(t, entered, env)?;
-                    }
-                }
-                let r = self.exec_block(body, env);
-                for item in items.iter().rev() {
-                    let ctx = self.eval(&item.context, env)?;
-                    let _ = self.call_method(&ctx, "__exit__", vec![Value::None, Value::None, Value::None]);
-                }
-                r
-            }
+            StmtKind::With { items, body, is_async: _ } => self.exec_with(items, body, env),
             StmtKind::Match { subject, cases } => {
                 let value = self.eval(subject, env)?;
                 for case in cases {
@@ -550,9 +542,9 @@ impl Interp {
                             let mut v = self.eval(expr, env)?;
                             if let Some(conv) = part.conversion {
                                 v = match conv {
-                                    'r' => Value::str(&v.repr()),
+                                    'r' => Value::str(&builtins::repr_value(self, &v)?),
                                     's' => Value::str(&v.to_display()),
-                                    'a' => Value::str(&v.repr()),
+                                    'a' => Value::str(&builtins::repr_value(self, &v)?),
                                     _ => v,
                                 };
                             }
@@ -968,6 +960,12 @@ impl Interp {
     }
 
     pub fn del_item(&mut self, obj: &Value, index: &Value) -> Result<(), NyxError> {
+        if let Value::Instance(_) = obj {
+            if let Ok(method) = self.get_attr(obj, "__delitem__") {
+                self.call_value(&method, vec![index.clone()], Vec::new())?;
+                return Ok(());
+            }
+        }
         match obj {
             Value::List(items) => {
                 let i = self.normalize_index(index, items.borrow().len())?;
@@ -978,7 +976,7 @@ impl Interp {
                 if d.borrow_mut().remove(index).is_some() {
                     Ok(())
                 } else {
-                    Err(NyxError::key_error(index.repr()))
+                    Err(NyxError::key_error(builtins::repr_value(self, index)?))
                 }
             }
             _ => Err(NyxError::type_error(format!(
@@ -1656,6 +1654,16 @@ impl Interp {
                     ))),
                 }
             }
+            // `range` bounds are attributes, not methods.
+            Value::Range(start, stop, step) => match name {
+                "start" => Ok(Value::Int(*start)),
+                "stop" => Ok(Value::Int(*stop)),
+                "step" => Ok(Value::Int(*step)),
+                _ => Err(NyxError::attribute_error(format!(
+                    "'range' object has no attribute '{}'",
+                    name
+                ))),
+            },
             _ => {
                 if builtins::has_method(value, name) {
                     return Ok(Value::BoundMethod(Box::new(value.clone()), name.to_string()));
@@ -1719,6 +1727,76 @@ impl Interp {
     }
 }
 impl Interp {
+    /// Executes a `with` statement.
+    ///
+    /// Every manager is entered in order and exited in reverse order. `__exit__`
+    /// receives the exception that escaped the body (or three `None`s), and a
+    /// truthy result suppresses it. Contexts are remembered rather than
+    /// re-evaluated, so `with open(x) as f` registers one manager per item.
+    pub fn exec_with(
+        &mut self,
+        items: &[nyx_frontend::ast::WithItem],
+        body: &[Stmt],
+        env: &Env,
+    ) -> Result<Control, NyxError> {
+        let mut entered: Vec<Value> = Vec::new();
+        let mut failure: Option<NyxError> = None;
+        for item in items {
+            let ctx = match self.eval(&item.context, env) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            };
+            match self.call_method(&ctx, "__enter__", Vec::new()) {
+                Ok(value) => {
+                    entered.push(ctx);
+                    if let Some(t) = &item.target {
+                        if let Err(e) = self.assign(t, value, env) {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        let mut result = match failure {
+            Some(e) => Err(e),
+            None => self.exec_block(body, env),
+        };
+        for ctx in entered.into_iter().rev() {
+            let (ty, value) = match &result {
+                Ok(_) => (Value::None, Value::None),
+                Err(e) => match &e.instance {
+                    Some(Value::Instance(inst)) => {
+                        let class = Value::Class(Rc::clone(&inst.borrow().class));
+                        (class, Value::Instance(Rc::clone(inst)))
+                    }
+                    Some(other) => (Value::str(&e.class), other.clone()),
+                    None => (Value::str(&e.class), Value::str(&e.message)),
+                },
+            };
+            match self.call_method(&ctx, "__exit__", vec![ty, value, Value::None]) {
+                Ok(suppressed) => {
+                    if result.is_err() && suppressed.is_truthy() {
+                        result = Ok(Control::Normal);
+                    }
+                }
+                Err(exit_error) => {
+                    if result.is_err() {
+                        result = Err(exit_error);
+                    }
+                }
+            }
+        }
+        result
+    }
+
     pub fn iter_values(&mut self, v: &Value) -> Result<Vec<Value>, NyxError> {
         match v {
             Value::List(items) => Ok(items.borrow().clone()),
@@ -1746,6 +1824,93 @@ impl Interp {
                 Ok(out)
             }
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(&c.to_string())).collect()),
+            // A class that defines `__iter__` but no `__next__` is not an
+            // iterator itself, so `for`/`list()`/unpacking ask `__iter__` for
+            // the iterator first. This keeps iterables that return a separate
+            // iterator object working.
+            Value::Instance(_)
+                if self.get_attr(v, "__next__").is_err()
+                    && self.get_attr(v, "__iter__").is_ok() =>
+            {
+                let method = self.get_attr(v, "__iter__")?;
+                let iterator = self.call_value(&method, Vec::new(), Vec::new())?;
+                if is_identical(&iterator, v) {
+                    return Err(NyxError::type_error(format!(
+                        "'{}' object is not iterable",
+                        v.type_name()
+                    )));
+                }
+                self.iter_values(&iterator)
+            }
+            // A user object that implements the iterator protocol is drained
+            // here: `__iter__` first (when present) and then `__next__` until
+            // it raises `StopIteration`.
+            Value::Instance(_) => {
+                let mut cursor = v.clone();
+                if self.get_attr(&cursor, "__iter__").is_ok() {
+                    let method = self.get_attr(&cursor, "__iter__")?;
+                    cursor = self.call_value(&method, Vec::new(), Vec::new())?;
+                }
+                if self.get_attr(&cursor, "__next__").is_err() {
+                    // CPython's fallback for objects that only define
+                    // `__getitem__`: call it with 0, 1, 2, ... until it raises
+                    // `IndexError`. This is how `list(v)` works for a class
+                    // that behaves like a sequence.
+                    let Ok(getitem) = self.get_attr(&cursor, "__getitem__") else {
+                        return Err(NyxError::type_error(format!(
+                            "'{}' object is not iterable",
+                            v.type_name()
+                        )));
+                    };
+                    let mut out: Vec<Value> = Vec::new();
+                    let mut index: i64 = 0;
+                    loop {
+                        match self.call_value(&getitem, vec![Value::Int(index)], Vec::new()) {
+                            Ok(item) => {
+                                out.push(item);
+                                if out.len() > 50_000_000 {
+                                    return Err(NyxError::runtime_error(
+                                        "iterator is too large to materialise",
+                                    ));
+                                }
+                            }
+                            Err(e) if e.class == "IndexError" => break,
+                            Err(e) => return Err(e),
+                        }
+                        index += 1;
+                        self.steps += 1;
+                        if self.steps > self.step_limit {
+                            return Err(NyxError::runtime_error(
+                                "step limit exceeded; possible infinite loop",
+                            ));
+                        }
+                    }
+                    return Ok(out);
+                }
+                let mut out: Vec<Value> = Vec::new();
+                loop {
+                    let next = self.get_attr(&cursor, "__next__")?;
+                    match self.call_value(&next, Vec::new(), Vec::new()) {
+                        Ok(item) => {
+                            out.push(item);
+                            if out.len() > 50_000_000 {
+                                return Err(NyxError::runtime_error(
+                                    "iterator is too large to materialise",
+                                ));
+                            }
+                        }
+                        Err(e) if e.class == "StopIteration" => break,
+                        Err(e) => return Err(e),
+                    }
+                    self.steps += 1;
+                    if self.steps > self.step_limit {
+                        return Err(NyxError::runtime_error(
+                            "step limit exceeded; possible infinite loop",
+                        ));
+                    }
+                }
+                Ok(out)
+            }
             _ => Err(NyxError::type_error(format!(
                 "'{}' object is not iterable",
                 v.type_name()
@@ -1776,6 +1941,11 @@ impl Interp {
     }
 
     pub fn index_get(&mut self, obj: &Value, index: &Value) -> Result<Value, NyxError> {
+        if let Value::Instance(_) = obj {
+            if let Ok(method) = self.get_attr(obj, "__getitem__") {
+                return self.call_value(&method, vec![index.clone()], Vec::new());
+            }
+        }
         match obj {
             Value::List(items) => {
                 let items = items.borrow();
@@ -1791,11 +1961,30 @@ impl Interp {
                 let i = self.normalize_index(index, chars.len())?;
                 Ok(Value::str(&chars[i].to_string()))
             }
+            // `range(0, 10, 2)[3]` indexes the sequence without building it.
+            Value::Range(start, stop, step) => {
+                let len = range_len(*start, *stop, *step);
+                let index = match index {
+                    Value::Bool(b) => *b as i64,
+                    Value::Int(i) => *i,
+                    other => {
+                        return Err(NyxError::type_error(format!(
+                            "range indices must be integers, not '{}'",
+                            other.type_name()
+                        )))
+                    }
+                };
+                let idx = if index < 0 { index + len } else { index };
+                if idx < 0 || idx >= len {
+                    return Err(NyxError::index_error("range object index out of range"));
+                }
+                Ok(Value::Int(*start + idx * *step))
+            }
             Value::Dict(d) => {
                 let d = d.borrow();
                 match d.get(index) {
                     Some(v) => Ok(v),
-                    None => Err(NyxError::key_error(index.repr())),
+                    None => Err(NyxError::key_error(builtins::repr_value(self, index)?)),
                 }
             }
             _ => Err(NyxError::type_error(format!(
@@ -1806,6 +1995,12 @@ impl Interp {
     }
 
     pub fn index_set(&mut self, obj: &Value, index: &Value, value: Value) -> Result<(), NyxError> {
+        if let Value::Instance(_) = obj {
+            if let Ok(method) = self.get_attr(obj, "__setitem__") {
+                self.call_value(&method, vec![index.clone(), value], Vec::new())?;
+                return Ok(());
+            }
+        }
         match obj {
             Value::List(items) => {
                 let len = items.borrow().len();
@@ -1814,7 +2009,7 @@ impl Interp {
                 Ok(())
             }
             Value::Dict(d) => {
-                d.borrow_mut().insert(index.clone(), value);
+                d.borrow_mut().insert_checked(index.clone(), value)?;
                 Ok(())
             }
             _ => Err(NyxError::type_error(format!(
@@ -1831,6 +2026,7 @@ impl Interp {
         upper: Option<Value>,
         step: Option<Value>,
     ) -> Result<Value, NyxError> {
+        let step_raw = step.clone();
         let step = match step {
             Some(Value::Int(i)) => {
                 if i == 0 {
@@ -1859,6 +2055,12 @@ impl Interp {
             Value::Str(s) => {
                 let chars: Vec<Value> = s.chars().map(|c| Value::str(&c.to_string())).collect();
                 (chars, true, false)
+            }
+            // The items are only used for the length and the non-range path;
+            // a range slice is rebuilt from its bounds below.
+            Value::Range(a, b, st) => {
+                let len = range_len(*a, *b, *st) as usize;
+                (vec![Value::None; len], false, false)
             }
             _ => {
                 return Err(NyxError::type_error(format!(
@@ -1905,13 +2107,18 @@ impl Interp {
             i
         };
         let mut out: Vec<Value> = Vec::new();
+        if let Some(v) = self.slice_range(obj, &lower, &upper, &step_raw) {
+            return Ok(v);
+        }
         if step > 0 {
             let start = clamp(lo_raw, 0, n);
             let stop = clamp(hi_raw, 0, n);
-            let mut i = start;
-            while i < stop {
-                out.push(seq[i as usize].clone());
-                i += step;
+            {
+                let mut i = start;
+                while i < stop {
+                    out.push(seq[i as usize].clone());
+                    i += step;
+                }
             }
         } else {
             let mut start = if lo_raw < 0 { lo_raw + n } else { lo_raw };
@@ -1922,12 +2129,14 @@ impl Interp {
             if stop < -1 {
                 stop = -1;
             }
-            let mut i = start;
-            while i > stop {
-                if i >= 0 && i < n {
-                    out.push(seq[i as usize].clone());
+            {
+                let mut i = start;
+                while i > stop {
+                    if i >= 0 && i < n {
+                        out.push(seq[i as usize].clone());
+                    }
+                    i += step;
                 }
-                i += step;
             }
         }
         if is_str {
@@ -1939,6 +2148,32 @@ impl Interp {
         }
         Ok(Value::list(out))
     }
+    /// `range(a, b, s)[lo:hi:k]` as the equivalent range, or `None` when `obj`
+    /// is not a range. A range slice never materialises its items.
+    fn slice_range(
+        &self,
+        obj: &Value,
+        lower: &Option<Value>,
+        upper: &Option<Value>,
+        step: &Option<Value>,
+    ) -> Option<Value> {
+        let Value::Range(start, stop, range_step) = obj else {
+            return None;
+        };
+        // Destructure to plain integers; the arithmetic below is signed and
+        // must not mix `i64` with `&i64`.
+        let (range_start, range_step) = (*start, *range_step);
+        let len = range_len(range_start, *stop, range_step);
+        let (lo, hi, stride) = self.slice_bounds(len, lower, upper, step).ok()?;
+        // CPython maps the adjusted indices back through the original range:
+        // `range(a, b, s)[i:j:k]` is `range(a + i*s, a + j*s, s*k)`, so
+        // `range(10)[::2]` is `range(0, 10, 2)` and `range(10)[1:8:3]` is
+        // `range(1, 8, 3)`. Items are never materialised.
+        let new_start = range_start + lo * range_step;
+        let new_stop = range_start + hi * range_step;
+        Some(Value::Range(new_start, new_stop, range_step * stride))
+    }
+
     /// Normalised `(start, stop, step)` for a slice over a sequence of `n` items.
     fn slice_bounds(
         &self,
@@ -2104,7 +2339,52 @@ impl Interp {
         Ok(())
     }
 
+    /// Operator overloading: `__add__` on the left operand, then the reflected
+    /// `__radd__` on the right operand.
+    fn operator_dunder(&mut self, op: &BinOp, l: &Value, r: &Value) -> Option<Result<Value, NyxError>> {
+        if !matches!(l, Value::Instance(_)) && !matches!(r, Value::Instance(_)) {
+            return None;
+        }
+        let (forward, reflected) = match op {
+            BinOp::Add => ("__add__", "__radd__"),
+            BinOp::Sub => ("__sub__", "__rsub__"),
+            BinOp::Mul => ("__mul__", "__rmul__"),
+            BinOp::Div => ("__truediv__", "__rtruediv__"),
+            BinOp::FloorDiv => ("__floordiv__", "__rfloordiv__"),
+            BinOp::Mod => ("__mod__", "__rmod__"),
+            BinOp::Pow => ("__pow__", "__rpow__"),
+            BinOp::BitAnd => ("__and__", "__rand__"),
+            BinOp::BitOr => ("__or__", "__ror__"),
+            BinOp::BitXor => ("__xor__", "__rxor__"),
+            BinOp::LShift => ("__lshift__", "__rlshift__"),
+            BinOp::RShift => ("__rshift__", "__rrshift__"),
+            BinOp::MatMul => ("__matmul__", "__rmatmul__"),
+        };
+        if let Ok(method) = self.get_attr(l, forward) {
+            return Some(self.call_value(&method, vec![r.clone()], Vec::new()));
+        }
+        if let Ok(method) = self.get_attr(r, reflected) {
+            return Some(self.call_value(&method, vec![l.clone()], Vec::new()));
+        }
+        None
+    }
+
     pub fn binop(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
+        // PEP 584 dict union: `a | b | c` never needs the dict dunders on an
+        // instance, so it is handled before operator overloading is consulted.
+        if let (BinOp::BitOr, Value::Dict(a), Value::Dict(b)) = (&op, l, r) {
+            let mut merged = Dict::new();
+            for (k, v) in a.borrow().entries.iter() {
+                merged.insert_checked(k.clone(), v.clone())?;
+            }
+            for (k, v) in b.borrow().entries.iter() {
+                merged.insert_checked(k.clone(), v.clone())?;
+            }
+            return Ok(Value::Dict(Rc::new(RefCell::new(merged))));
+        }
+        if let Some(result) = self.operator_dunder(&op, l, r) {
+            return result;
+        }
         match op {
             BinOp::Add => match (l, r) {
                 (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
@@ -2232,6 +2512,22 @@ impl Interp {
     }
 
     pub fn compare(&mut self, op: CmpOp, l: &Value, r: &Value) -> Result<bool, NyxError> {
+        // Rich comparison methods win over structural equality, as in CPython.
+        let dunder = match op {
+            CmpOp::Eq => Some("__eq__"),
+            CmpOp::NotEq => Some("__ne__"),
+            CmpOp::Lt => Some("__lt__"),
+            CmpOp::LtE => Some("__le__"),
+            CmpOp::Gt => Some("__gt__"),
+            CmpOp::GtE => Some("__ge__"),
+            _ => None,
+        };
+        if let (Some(name), Value::Instance(_)) = (dunder, l) {
+            if let Ok(method) = self.get_attr(l, name) {
+                let result = self.call_value(&method, vec![r.clone()], Vec::new())?;
+                return Ok(result.is_truthy());
+            }
+        }
         match op {
             CmpOp::Eq => Ok(l.eq_value(r)),
             CmpOp::NotEq => Ok(!l.eq_value(r)),
@@ -2258,7 +2554,16 @@ impl Interp {
         }
     }
 
-    fn contains(&mut self, container: &Value, item: &Value) -> Result<bool, NyxError> {
+    pub fn contains(&mut self, container: &Value, item: &Value) -> Result<bool, NyxError> {
+        if let Value::Instance(_) = container {
+            if let Ok(method) = self.get_attr(container, "__contains__") {
+                let result = self.call_value(&method, vec![item.clone()], Vec::new())?;
+                return Ok(result.is_truthy());
+            }
+            // Fall back to iteration, like CPython's `in` without `__contains__`.
+            let items = self.iter_values(container)?;
+            return Ok(items.iter().any(|v| v.eq_value(item)));
+        }
         match container {
             Value::Str(s) => match item {
                 Value::Str(needle) => Ok(s.contains(&**needle)),
@@ -2321,6 +2626,11 @@ impl Interp {
 
     fn value_to_error(&mut self, v: &Value) -> NyxError {
         match v {
+            // `raise ValueError` (the class itself) carries no message.
+            Value::Builtin(b) if crate::value::BUILTIN_EXCEPTIONS.contains(&b.name) => {
+                NyxError::new(b.name, "")
+            }
+            Value::Class(c) if inherits_builtin_exception(c) => NyxError::new(&c.name, ""),
             Value::Instance(inst) => {
                 let (class, args, chain) = {
                     let inst = inst.borrow();
@@ -2558,19 +2868,27 @@ pub fn numeric(op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
                     Ok(Value::Float(a as f64 / b as f64))
                 }
             }
-            BinOp::FloorDiv => {
+            BinOp::FloorDiv | BinOp::Mod => {
                 if b == 0 {
-                    Err(NyxError::zero_division())
-                } else {
-                    Ok(Value::Int(a.div_euclid(b)))
+                    return Err(NyxError::zero_division());
                 }
-            }
-            BinOp::Mod => {
-                if b == 0 {
-                    Err(NyxError::zero_division())
-                } else {
-                    Ok(Value::Int(a.rem_euclid(b)))
+                // Python rounds towards minus infinity and the remainder takes
+                // the sign of the divisor, which is not what `div_euclid` and
+                // `rem_euclid` do for a negative divisor. Widening to i128 also
+                // catches the one overflowing quotient, i64::MIN // -1.
+                let (wide_a, wide_b) = (a as i128, b as i128);
+                let mut rem = wide_a.rem_euclid(wide_b.abs());
+                if wide_b < 0 && rem != 0 {
+                    rem -= wide_b.abs();
                 }
+                let value = if matches!(op, BinOp::Mod) {
+                    rem
+                } else {
+                    (wide_a - rem) / wide_b
+                };
+                i64::try_from(value)
+                    .map(Value::Int)
+                    .map_err(|_| NyxError::new("OverflowError", "integer overflow"))
             }
             BinOp::Pow => {
                 if b < 0 {
@@ -2759,11 +3077,64 @@ pub fn class_is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
         return true;
     }
     for base in &class.bases {
-        if let Value::Class(b) = base {
-            if class_is_subclass(b, target) {
-                return true;
+        match base {
+            Value::Class(b) if class_is_subclass(b, target) => return true,
+            // `class E(ValueError)` stores the base as a built-in name, so a
+            // synthetic class stands in for the built-in hierarchy.
+            Value::Builtin(b) => {
+                if builtin_name_is_subclass(b.name, &target.name) {
+                    return true;
+                }
             }
+            _ => {}
         }
     }
     false
 }
+
+/// Parent of each built-in exception, as in CPython's hierarchy.
+pub fn builtin_exception_base(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "BaseException" => return None,
+        "Exception" => "BaseException",
+        "SystemExit" => "BaseException",
+        "StopIteration" | "ArithmeticError" | "LookupError" | "RuntimeError"
+        | "AttributeError" | "NameError" | "UnicodeError" | "TypeError"
+        | "ValueError" | "AssertionError" | "NotImplementedError" | "ImportError"
+        | "OSError" => "Exception",
+        "ZeroDivisionError" | "OverflowError" | "FloatingPointError" => "ArithmeticError",
+        "IndexError" | "KeyError" => "LookupError",
+        "RecursionError" => "RuntimeError",
+        _ => "Exception",
+    })
+}
+
+/// A stand-in class for a built-in exception name, used so `isinstance` and
+/// `issubclass` can walk the built-in hierarchy. The ancestors are recorded in
+/// `__nyx_builtin_base__` because a built-in class cannot be a `Value::Class`
+/// base.
+pub fn builtin_exception_class(name: &str) -> Rc<Class> {
+    let class = Class {
+        name: name.to_string(),
+        bases: Vec::new(),
+        attrs: RefCell::new(std::collections::HashMap::new()),
+    };
+    let mut bases = Vec::new();
+    let mut current = name;
+    while let Some(parent) = builtin_exception_base(current) {
+        bases.push(Value::str(parent));
+        current = parent;
+    }
+    class
+        .attrs
+        .borrow_mut()
+        .insert("__nyx_builtin_base__".to_string(), Value::list(bases));
+    Rc::new(class)
+}
+
+/// True when `sub` names the same built-in exception as, or a subclass of, `name`.
+pub fn builtin_name_is_subclass(sub: &str, name: &str) -> bool {
+    name == "BaseException"
+        || class_is_subclass(&builtin_exception_class(sub), &builtin_exception_class(name))
+}
+

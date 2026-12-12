@@ -19,6 +19,69 @@ pub fn rcstr(s: &str) -> RcStr {
     Rc::from(s)
 }
 
+/// Modular inverse of `base` modulo `m` (extended Euclid), or `None` when the
+/// two are not coprime. Negative moduli are handled like CPython's `pow`.
+pub fn modular_inverse(base: i64, m: i64) -> Option<i64> {
+    let modulus = (m as i128).abs();
+    if modulus <= 1 {
+        return Some(0);
+    }
+    let (mut old_r, mut r) = ((base as i128).rem_euclid(modulus), modulus);
+    let (mut old_s, mut s) = (1i128, 0i128);
+    while r != 0 {
+        let q = old_r / r;
+        let (nr, ns) = (old_r - q * r, old_s - q * s);
+        old_r = r;
+        r = nr;
+        old_s = s;
+        s = ns;
+    }
+    if old_r != 1 {
+        return None;
+    }
+    Some(old_s.rem_euclid(modulus) as i64)
+}
+
+/// Number of items `range(start, stop, step)` produces.
+pub fn range_length(start: i64, stop: i64, step: i64) -> i64 {
+    if step > 0 {
+        if stop > start {
+            (stop - start + step - 1) / step
+        } else {
+            0
+        }
+    } else if step < 0 {
+        if start > stop {
+            (start - stop + (-step) - 1) / (-step)
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Last item of a range of `len` items, used by range equality.
+fn range_last(start: i64, len: i64, step: i64) -> i64 {
+    start + (len - 1) * step
+}
+
+/// Rejects the built-in types CPython calls unhashable.
+///
+/// Lists, dicts and sets cannot be dictionary keys or set members. User
+/// instances are accepted (CPython hashes by identity unless `__hash__` is
+/// defined), and this tier does not model `__hash__` yet.
+pub fn check_hashable(v: &Value) -> Result<(), NyxError> {
+    match v {
+        Value::List(_) | Value::Dict(_) | Value::Set(_) => Err(NyxError::type_error(format!(
+            "cannot use '{}' as a dict key (unhashable type: '{}')",
+            v.type_name(),
+            v.type_name()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Dict {
     pub entries: Vec<(Value, Value)>,
@@ -42,6 +105,13 @@ impl Dict {
             }
         }
         self.entries.push((key, value));
+    }
+    /// Returns an error for keys CPython refuses as unhashable, so
+    /// `d[[1]] = 2` raises `TypeError` instead of storing the list.
+    pub fn insert_checked(&mut self, key: Value, value: Value) -> Result<(), NyxError> {
+        check_hashable(&key)?;
+        self.insert(key, value);
+        Ok(())
     }
     pub fn remove(&mut self, key: &Value) -> Option<Value> {
         if let Some(pos) = self.entries.iter().position(|(k, _)| k.eq_value(key)) {
@@ -354,7 +424,26 @@ impl Value {
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a.name == b.name,
-            (Value::Range(a1, b1, c1), Value::Range(a2, b2, c2)) => a1 == a2 && b1 == b2 && c1 == c2,
+            // CPython compares the sequences two non-empty ranges generate, so
+            // `range(0) == range(2, 2)`. Empty ranges are all equal.
+            (Value::Range(a1, b1, c1), Value::Range(a2, b2, c2)) => {
+                let n1 = range_length(*a1, *b1, *c1);
+                let n2 = range_length(*a2, *b2, *c2);
+                if n1 == 0 || n2 == 0 {
+                    return n1 == n2;
+                }
+                if n1 != n2 {
+                    return false;
+                }
+                if n1 == 1 {
+                    return a1 == a2;
+                }
+                // Same length, same first and last element, and equally sized
+                // steps in the same direction.
+                c1.abs() == c2.abs()
+                    && c1.signum() == c2.signum()
+                    && range_last(*a1, n1, *c1) == range_last(*a2, n2, *c2)
+            }
             (Value::Ellipsis, Value::Ellipsis) => true,
             (Value::StaticMethod(a), Value::StaticMethod(b)) => Rc::ptr_eq(a, b),
             (Value::ClassMethod(a), Value::ClassMethod(b)) => Rc::ptr_eq(a, b),
@@ -431,9 +520,10 @@ impl Value {
             Value::Class(c) => format!("<class '{}'>", c.name),
             Value::Instance(i) => {
                 let i = i.borrow();
-                if let Some(Value::Function(f)) = i.attrs.get("__repr__") {
-                    return f.name.clone();
-                }
+                // A `__repr__` defined by the class is run by the interpreter
+                // (or by `repr()` / `print`), which can call into Nyxo code.
+                // Here the best a pure formatter can do is report the class.
+                debug_assert!(i.attrs.get("__repr__").is_none());
                 if i.inherits_exception() {
                     let args: Vec<String> = match i.attrs.get("args") {
                         Some(Value::Tuple(items)) => items.iter().map(|v| v.repr()).collect(),

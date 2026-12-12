@@ -1,0 +1,17 @@
+# String search bounds, rsplit, dict union and dunder aliases.
+s = "Hello, World"
+print(s.find("o"), s.find("o", 5), s.rfind("o"), s.index("W"), s.count("l"), s.count("l", 3))
+try:
+    s.rindex("z")
+except ValueError as e:
+    print("ValueError:", e)
+print("a-b-c".rsplit("-", 1), "a-b-c".split("-", 1), " a b ".rsplit(None, 1), "a b c".rsplit(maxsplit=1))
+d = {"a": 1, "b": 2, "c": 3}
+print({1: 2} | {3: 4}, {1: 2} | {1: 9}, d.get("a"), d.get("z", 9), list(d), "a" in d)
+d.update({"e": 5}); print(d, d.popitem(), d.setdefault("q", 7), d)
+print("abc".__len__(), [1, 2].__len__(), {1: 2}.__len__(), (1,).__len__())
+a = 1; b = 2; a = b + 1
+print(a, b)
+print(isinstance(True, int), isinstance(True, bool), isinstance(1, int), isinstance(1.5, (int, float)))
+print(pow(2, -1, 5), pow(10, -2, 7), pow(2, -1, -5))
+print("abc".__contains__("b"), [1, 2].__contains__(2), "ab" < "abd", "Z" < "a", [1, 2] < [1, 3])
