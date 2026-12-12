@@ -1,0 +1,34 @@
+try:
+    raise ValueError("cause")
+except ValueError as first:
+    try:
+        raise TypeError("effect") from first
+    except TypeError as second:
+        print(second, second.__cause__ is first, second.__cause__.__class__.__name__)
+def f():
+    try:
+        raise KeyError("inner")
+    except KeyError:
+        raise
+try:
+    f()
+except KeyError as e:
+    print("reraised", repr(e), e.args)
+try:
+    raise ValueError("x")
+except ValueError as e:
+    print(e.args, len(e.args))
+class Custom(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+try:
+    raise Custom(7, "bad")
+except Custom as e:
+    print(e.code, e.args, str(e))
+try:
+    raise RuntimeError("no cause") from None
+except RuntimeError as e:
+    print(e.__cause__ is None, e.__suppress_context__)
+print(issubclass(ZeroDivisionError, ArithmeticError), issubclass(ArithmeticError, Exception))
+print(isinstance(KeyError("k"), LookupError), isinstance(ValueError("v"), ArithmeticError))

@@ -151,20 +151,27 @@ pub struct Instance {
 pub const BUILTIN_EXCEPTIONS: &[&str] = &[
     "Exception",
     "BaseException",
-    "ValueError",
-    "TypeError",
-    "RuntimeError",
-    "ZeroDivisionError",
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "EOFError",
+    "FloatingPointError",
+    "ImportError",
     "IndexError",
     "KeyError",
-    "AttributeError",
+    "LookupError",
     "NameError",
     "NotImplementedError",
+    "OSError",
     "OverflowError",
     "RecursionError",
-    "ImportError",
+    "RuntimeError",
     "StopIteration",
     "SystemExit",
+    "TypeError",
+    "UnicodeError",
+    "ValueError",
+    "ZeroDivisionError",
 ];
 
 impl Instance {
@@ -274,6 +281,10 @@ pub struct NyxError {
     pub chain: Vec<String>,
     /// The raised instance, when the error came from `raise SomeError(...)`.
     pub instance: Option<Value>,
+    /// The original constructor arguments, when the runtime raised the error
+    /// itself. `args` must keep the value CPython stores, so
+    /// `repr(e)` and `str(e)` can render it the way CPython does.
+    pub args: Option<Value>,
     pub trace: Vec<Frame>,
 }
 
@@ -292,6 +303,7 @@ impl NyxError {
             message: message.into(),
             chain: Vec::new(),
             instance: None,
+            args: None,
             trace: Vec::new(),
         }
     }
@@ -309,6 +321,14 @@ impl NyxError {
     }
     pub fn key_error(message: impl Into<String>) -> NyxError {
         NyxError::new("KeyError", message)
+    }
+    /// A missing-key error that also keeps the original key, so `repr(e)` is
+    /// `KeyError('k')` while `str(e)` still shows the key's repr, as CPython
+    /// does.
+    pub fn key_error_with(key: Value, message: impl Into<String>) -> NyxError {
+        let mut err = NyxError::new("KeyError", message);
+        err.args = Some(Value::tuple(vec![key]));
+        err
     }
     pub fn zero_division() -> NyxError {
         NyxError::new("ZeroDivisionError", "division by zero")

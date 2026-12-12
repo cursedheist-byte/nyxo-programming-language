@@ -412,6 +412,42 @@ Evidence: `protocols.nyx`, `dunders.nyx`, `range.nyx`, `stdlib2.nyx` and
 24 cases and `python tools/diff_corpus.py` reports 24/24 agreeing with CPython
 3.14.7; `cargo test` passes.
 
+### Exception objects and chaining (built this session)
+
+A third differential probe, this time over what `except ... as e` actually
+binds, found that runtime-raised built-in exceptions were still only a message
+string. They are now real exception objects, and `raise` implements CPython's
+chaining rules:
+
+| Behaviour | Evidence |
+| --- | --- |
+| `e.args` is the original constructor tuple, and `repr(e)` is `KeyError('k')` while `str(e)` stays `'k'` | `exceptions3.nyx` |
+| `e.__cause__` is `None` unless `raise ... from other`, which also sets `__suppress_context__` | `exceptions4.nyx` |
+| `raise` inside an `except` block records the handled exception as `e.__context__` | `exceptions3.nyx` |
+| a bare `raise` re-raises the exception the innermost handler is processing | `exceptions4.nyx` |
+| `raise ... from 1` reports `TypeError: exception causes must derive from BaseException` | `exceptions4.nyx` |
+| `AssertionError` is an exception class, so `except AssertionError` matches and `str(e)` is the assert message | `exceptions3.nyx` |
+| `issubclass(ZeroDivisionError, ArithmeticError)` and `isinstance(KeyError('k'), LookupError)` walk the CPython hierarchy | `exceptions4.nyx` |
+| built-in exceptions answer `__class__`, `__cause__`, `__context__`, `__traceback__` and `__suppress_context__`, even when a subclass `__init__` never calls `super().__init__` | `exceptions3.nyx` |
+
+The single name list in `value.rs` (`BUILTIN_EXCEPTIONS`) is now the only table
+of built-in exception names; the interpreter, `isinstance`/`issubclass`, class
+creation and `BUILTIN_NAMES` all read it. `ArithmeticError`, `LookupError`,
+`OSError`, `UnicodeError`, `FloatingPointError`, `EOFError` and
+`AssertionError` were missing from the bindings and are now bound. Missing-key
+errors keep the original key on `NyxError` so `e.args` is not a pre-formatted
+string.
+
+The corpus test harness now executes each case on a thread with the CLI's
+256 MiB stack. The interpreter is a recursive debug-build evaluator, and the
+default 2 MiB test thread was already at the edge; adding one statement arm
+tipped `functions2.nyx` into a stack overflow even though `nyxo run` was fine.
+
+Evidence: `exceptions3.nyx` (19 lines) and `exceptions4.nyx` (7 lines), both
+recorded from CPython. The corpus is now 28 cases and
+`python tools/diff_corpus.py` reports 28/28 agreeing with CPython 3.14.7;
+`cargo test` passes.
+
 ### Deviation recorded this session
 
 11. **The method resolution order is depth first with duplicates removed, not C3.**
@@ -428,6 +464,13 @@ Evidence: `protocols.nyx`, `dunders.nyx`, `range.nyx`, `stdlib2.nyx` and
     list. CPython's order for the same expression is an implementation detail
     that changes per run, so matching it is neither possible nor meaningful; the
     corpus therefore sorts before printing sets.
+
+14. **`e.__traceback__` is always `None`, and an uncaught chained exception
+    prints only the outermost traceback.** Exception chaining (`__cause__`,
+    `__context__`, `__suppress_context__`) is recorded and readable, but this
+    tier does not build a traceback object and the CLI's traceback printer does
+    not render CPython's "During handling ..."/"The above exception was the
+    direct cause ..." sections.
 
 ### Still not implemented
 

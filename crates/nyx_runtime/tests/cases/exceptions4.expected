@@ -1,0 +1,7 @@
+effect True ValueError
+reraised KeyError('inner') ('inner',)
+('x',) 1
+7 ('bad',) bad
+True True
+True True
+True False

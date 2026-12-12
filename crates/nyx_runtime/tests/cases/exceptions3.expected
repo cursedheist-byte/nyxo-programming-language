@@ -1,0 +1,18 @@
+ZeroDivisionError division by zero ('division by zero',)
+KeyError 'k' KeyError('k')
+IndexError list index out of range
+ValueError invalid literal for 
+finally runs
+try
+caught outer True False
+inner finally
+outer caught KeyError('k')
+body 0
+cleanup 0
+cleanup 1
+body 2
+cleanup 2
+right base
+MyErr mine True
+True
+AssertionError: boom

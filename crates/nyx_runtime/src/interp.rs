@@ -76,6 +76,13 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "SystemExit",
     "Exception",
     "BaseException",
+    "ArithmeticError",
+    "AssertionError",
+    "EOFError",
+    "FloatingPointError",
+    "LookupError",
+    "OSError",
+    "UnicodeError",
 ];
 
 pub enum Control {
@@ -99,6 +106,9 @@ pub struct Interp {
     /// The class and receiver of every method call currently on the stack;
     /// zero-argument `super()` reads the innermost entry.
     pub active_method: Vec<(Rc<Class>, Value)>,
+    /// The exception instance each active `except` handler is processing;
+    /// `raise` inside a handler records it as `__context__`.
+    pub handling: Vec<Value>,
 }
 
 impl Interp {
@@ -116,6 +126,7 @@ impl Interp {
             steps: 0,
             step_limit: 200_000_000,
             active_method: Vec::new(),
+            handling: Vec::new(),
         }
     }
 
@@ -407,45 +418,9 @@ impl Interp {
                 }
                 Ok(Control::Normal)
             }
-            StmtKind::Raise { exc, cause: _ } => {
-                match exc {
-                    Some(e) => {
-                        let v = self.eval(e, env)?;
-                        let err = self.value_to_error(&v);
-                        Err(err)
-                    }
-                    None => Err(NyxError::runtime_error("no active exception to re-raise")),
-                }
-            }
+            StmtKind::Raise { exc, cause } => self.exec_raise(exc, cause, env),
             StmtKind::Try { body, handlers, orelse, finally } => {
-                let first = self.exec_block(body, env);
-                let mut result = match first {
-                    Ok(Control::Normal) => self.exec_block(orelse, env),
-                    Ok(other) => Ok(other),
-                    Err(e) => {
-                        let mut handled = None;
-                        for h in handlers {
-                            if self.handler_matches(h, &e)? {
-                                if let Some(name) = &h.name {
-                                    env.define(name, self.error_to_value(&e));
-                                }
-                                handled = Some(self.exec_block(&h.body, env));
-                                break;
-                            }
-                        }
-                        match handled {
-                            Some(r) => r,
-                            None => Err(e),
-                        }
-                    }
-                };
-                let fin = self.exec_block(finally, env);
-                if let Ok(Control::Return(v)) = fin {
-                    result = Ok(Control::Return(v));
-                } else if let Err(e) = fin {
-                    return Err(e);
-                }
-                result
+                self.exec_try(body, handlers, orelse, finally, env)
             }
             StmtKind::With { items, body, is_async: _ } => self.exec_with(items, body, env),
             StmtKind::Match { subject, cases } => {
@@ -983,7 +958,10 @@ impl Interp {
                 if d.borrow_mut().remove(index).is_some() {
                     Ok(())
                 } else {
-                    Err(NyxError::key_error(builtins::repr_value(self, index)?))
+                    Err(NyxError::key_error_with(
+                        index.clone(),
+                        builtins::repr_value(self, index)?,
+                    ))
                 }
             }
             _ => Err(NyxError::type_error(format!(
@@ -1559,6 +1537,15 @@ impl Interp {
                 if let Some(v) = attr {
                     return Ok(v);
                 }
+                // `BaseException` always defines these, even when a subclass
+                // `__init__` never calls `super().__init__()`.
+                if inst.borrow().inherits_exception() {
+                    match name {
+                        "__cause__" | "__context__" | "__traceback__" => return Ok(Value::None),
+                        "__suppress_context__" => return Ok(Value::Bool(false)),
+                        _ => {}
+                    }
+                }
                 let class = Rc::clone(&inst.borrow().class);
                 let mut owner = None;
                 for candidate in self.mro(&class) {
@@ -2056,7 +2043,10 @@ impl Interp {
                 let d = d.borrow();
                 match d.get(index) {
                     Some(v) => Ok(v),
-                    None => Err(NyxError::key_error(builtins::repr_value(self, index)?)),
+                    None => Err(NyxError::key_error_with(
+                        index.clone(),
+                        builtins::repr_value(self, index)?,
+                    )),
                 }
             }
             _ => Err(NyxError::type_error(format!(
@@ -2671,12 +2661,13 @@ impl Interp {
             None => return Ok(true),
             Some(t) => t,
         };
-        // `except` matches the raised class and all of its ancestors.
+        // `except` matches the raised class and all of its ancestors, including
+        // the built-in hierarchy (`except ArithmeticError` catches
+        // ZeroDivisionError) and any user class descended from it.
         let matches = |name: &str| -> bool {
             name == err.class
                 || err.chain.iter().any(|c| c == name)
-                || name == "Exception"
-                || name == "BaseException"
+                || builtin_name_is_subclass(&err.class, name)
         };
         let name = match &ty.kind {
             ExprKind::Name(n) => n.clone(),
@@ -2694,6 +2685,105 @@ impl Interp {
             _ => return Ok(true),
         };
         Ok(matches(&name))
+    }
+
+    /// `raise ...`, kept out of `exec_stmt` so the giant statement match keeps
+    /// a small stack frame: this interpreter is a recursive evaluator, and
+    /// every Python call nests several Rust frames.
+    #[inline(never)]
+    fn exec_raise(&mut self, exc: &Option<Expr>, cause: &Option<Expr>, env: &Env) -> Exec {
+        let cause_value = match cause {
+            Some(c) => {
+                let v = self.eval(c, env)?;
+                if !matches!(&v, Value::None) && !is_exception_value(&v) {
+                    return Err(NyxError::type_error(
+                        "exception causes must derive from BaseException",
+                    ));
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        match exc {
+            Some(e) => {
+                let v = self.eval(e, env)?;
+                self.set_exception_chain(&v, cause_value.as_ref());
+                Err(self.value_to_error(&v))
+            }
+            // A bare `raise` re-raises the exception the innermost `except`
+            // handler is processing.
+            None => match self.handling.last().cloned() {
+                Some(active) => Err(self.value_to_error(&active)),
+                None => Err(NyxError::runtime_error("No active exception to reraise")),
+            },
+        }
+    }
+
+    /// `try`/`except`/`else`/`finally`, kept out of `exec_stmt` for the same
+    /// stack-frame reason as `exec_raise`.
+    #[inline(never)]
+    fn exec_try(
+        &mut self,
+        body: &[Stmt],
+        handlers: &[ExceptHandler],
+        orelse: &[Stmt],
+        finally: &[Stmt],
+        env: &Env,
+    ) -> Exec {
+        let first = self.exec_block(body, env);
+        let mut result = match first {
+            Ok(Control::Normal) => self.exec_block(orelse, env),
+            Ok(other) => Ok(other),
+            Err(e) => {
+                let mut handled = None;
+                for h in handlers {
+                    if self.handler_matches(h, &e)? {
+                        let caught = self.error_to_value(&e);
+                        if let Some(name) = &h.name {
+                            env.define(name, caught.clone());
+                        }
+                        self.handling.push(caught);
+                        handled = Some(self.exec_block(&h.body, env));
+                        self.handling.pop();
+                        break;
+                    }
+                }
+                match handled {
+                    Some(r) => r,
+                    None => Err(e),
+                }
+            }
+        };
+        let fin = self.exec_block(finally, env);
+        if let Ok(Control::Return(v)) = fin {
+            result = Ok(Control::Return(v));
+        } else if let Err(e) = fin {
+            return Err(e);
+        }
+        result
+    }
+
+    /// Record CPython's exception chaining: a `raise` inside an `except` block
+    /// keeps the handled exception as `__context__`, while
+    /// `raise ... from ...` sets `__cause__` (and `from None` suppresses the
+    /// context display).
+    fn set_exception_chain(&self, value: &Value, cause: Option<&Value>) {
+        let Value::Instance(inst) = value else {
+            return;
+        };
+        let mut inst = inst.borrow_mut();
+        match cause {
+            Some(c) => {
+                inst.attrs.insert("__cause__".to_string(), c.clone());
+                inst.attrs
+                    .insert("__suppress_context__".to_string(), Value::Bool(true));
+            }
+            None => {
+                if let Some(ctx) = self.handling.last() {
+                    inst.attrs.insert("__context__".to_string(), ctx.clone());
+                }
+            }
+        }
     }
 
     fn value_to_error(&mut self, v: &Value) -> NyxError {
@@ -2726,12 +2816,28 @@ impl Interp {
 
     fn error_to_value(&mut self, e: &NyxError) -> Value {
         // A raised user exception keeps its identity, so `except E as x` binds
-        // the object CPython would bind (attributes and all). Built-in errors
-        // have no object in this tier and stay bound to their message string.
+        // the object CPython would bind (attributes and all).
         if let Some(value) = &e.instance {
             return value.clone();
         }
-        Value::str(&e.message)
+        // Built-in exceptions become real objects too: `e.args`, `str(e)`,
+        // `repr(e)` and `type(e).__name__` all behave as in CPython, and a
+        // later `raise e` still re-raises the same class.
+        let class = builtin_exception_class(&e.class);
+        let args = if let Some(args) = &e.args {
+            args.clone()
+        } else if e.message.is_empty() {
+            Value::tuple(Vec::new())
+        } else {
+            Value::tuple(vec![Value::str(&e.message)])
+        };
+        class
+            .attrs
+            .borrow_mut()
+            .insert("args".to_string(), args.clone());
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert("args".to_string(), args);
+        Value::Instance(Rc::new(RefCell::new(Instance { class, attrs })))
     }
 }
 
@@ -3085,25 +3191,18 @@ fn builtin_type_matches(name: &str, subject: &Value) -> Option<bool> {
 /// Is `class` equal to, or derived from, `target`?
 /// Names of the built-in exception classes this tier ships.
 fn is_builtin_exception_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Exception"
-            | "BaseException"
-            | "ValueError"
-            | "TypeError"
-            | "RuntimeError"
-            | "ZeroDivisionError"
-            | "IndexError"
-            | "KeyError"
-            | "AttributeError"
-            | "NameError"
-            | "NotImplementedError"
-            | "OverflowError"
-            | "RecursionError"
-            | "ImportError"
-            | "StopIteration"
-            | "SystemExit"
-    )
+    crate::value::BUILTIN_EXCEPTIONS.contains(&name)
+}
+
+/// True when the value can be raised: an exception instance, class or the
+/// built-in exception name.
+fn is_exception_value(v: &Value) -> bool {
+    match v {
+        Value::Instance(i) => i.borrow().inherits_exception(),
+        Value::Builtin(b) => crate::value::BUILTIN_EXCEPTIONS.contains(&b.name),
+        Value::Class(c) => inherits_builtin_exception(c),
+        _ => false,
+    }
 }
 
 /// Base-class names of `class`, innermost first, including built-in bases.
@@ -3145,8 +3244,24 @@ fn inherits_builtin_exception(class: &Rc<Class>) -> bool {
 }
 
 pub fn class_is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
-    if Rc::ptr_eq(class, target) {
+    // Synthetic built-in classes are recreated on demand, so identity alone is
+    // not enough: compare their names, but only for built-in exceptions, so two
+    // unrelated user classes that happen to share a name stay distinct.
+    if Rc::ptr_eq(class, target)
+        || (class.name == target.name && is_builtin_exception_name(&class.name))
+    {
         return true;
+    }
+    // A synthetic built-in exception class keeps its ancestors as names.
+    let builtin_bases = class.attrs.borrow().get("__nyx_builtin_base__").cloned();
+    if let Some(Value::List(names)) = builtin_bases {
+        let hit = names
+            .borrow()
+            .iter()
+            .any(|n| matches!(n, Value::Str(s) if &**s == target.name));
+        if hit {
+            return true;
+        }
     }
     for base in &class.bases {
         match base {

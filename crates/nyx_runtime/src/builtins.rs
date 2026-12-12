@@ -308,11 +308,9 @@ pub fn call_builtin(
             let Some(value) = args.first() else {
                 return Ok(Value::str(""));
             };
-            if let (Value::Instance(_), Ok(method)) = (value, interp.get_attr(value, "__str__")) {
-                let out = interp.call_value(&method, Vec::new(), Vec::new())?;
-                return Ok(Value::str(&out.to_display()));
-            }
-            Ok(Value::str(&value.to_display()))
+            // `print_str` already prefers a user `__str__`, renders exception
+            // objects by their message, and keeps containers' repr spelling.
+            Ok(Value::str(&print_str(interp, value)?))
         }
         "repr" => {
             let Some(value) = args.first() else {
@@ -874,13 +872,13 @@ pub fn call_builtin(
         )),
         _ => {
             if is_exception_class(name) {
-                let class = Rc::new(Class {
-                    name: name.to_string(),
-                    bases: Vec::new(),
-                    attrs: RefCell::new(std::collections::HashMap::new()),
-                });
+                let class = crate::interp::builtin_exception_class(name);
                 let mut attrs = std::collections::HashMap::new();
                 attrs.insert("args".to_string(), Value::tuple(args));
+                attrs.insert("__cause__".to_string(), Value::None);
+                attrs.insert("__context__".to_string(), Value::None);
+                attrs.insert("__traceback__".to_string(), Value::None);
+                attrs.insert("__suppress_context__".to_string(), Value::Bool(false));
                 let inst = Rc::new(RefCell::new(Instance { class, attrs }));
                 return Ok(Value::Instance(inst));
             }
@@ -1668,7 +1666,10 @@ fn dict_method(
             let last = d.borrow_mut().entries.pop();
             match last {
                 Some((k, v)) => Ok(Value::tuple(vec![k, v])),
-                None => Err(NyxError::key_error("'popitem(): dictionary is empty'")),
+                None => Err(NyxError::key_error_with(
+                    Value::str("popitem(): dictionary is empty"),
+                    "'popitem(): dictionary is empty'",
+                )),
             }
         }
         "clear" => {
@@ -1712,7 +1713,10 @@ fn dict_method(
                 Some(v) => Ok(v),
                 None => match args.get(1) {
                     Some(default) => Ok(default.clone()),
-                    None => Err(NyxError::key_error(repr_value(interp, &k)?)),
+                    None => Err(NyxError::key_error_with(
+                        k.clone(),
+                        repr_value(interp, &k)?,
+                    )),
                 },
             }
         }
@@ -1758,7 +1762,10 @@ fn set_method(
                 }
                 None => {
                     if name == "remove" {
-                        Err(NyxError::key_error(repr_value(interp, &v)?))
+                        Err(NyxError::key_error_with(
+                            v.clone(),
+                            repr_value(interp, &v)?,
+                        ))
                     } else {
                         Ok(Value::None)
                     }
@@ -2633,23 +2640,5 @@ fn gcd_i64(a: i64, b: i64) -> i64 {
 }
 /// Exception classes are modelled as instances carrying their constructor args.
 pub fn is_exception_class(name: &str) -> bool {
-    matches!(
-        name,
-        "Exception"
-            | "BaseException"
-            | "ValueError"
-            | "TypeError"
-            | "RuntimeError"
-            | "ZeroDivisionError"
-            | "IndexError"
-            | "KeyError"
-            | "AttributeError"
-            | "NameError"
-            | "NotImplementedError"
-            | "OverflowError"
-            | "RecursionError"
-            | "ImportError"
-            | "StopIteration"
-            | "SystemExit"
-    )
+    crate::value::BUILTIN_EXCEPTIONS.contains(&name)
 }

@@ -1,0 +1,63 @@
+try:
+    1 / 0
+except ZeroDivisionError as e:
+    print(type(e).__name__, str(e), e.args)
+try:
+    {}["k"]
+except KeyError as e:
+    print(type(e).__name__, str(e), repr(e))
+try:
+    [1][5]
+except IndexError as e:
+    print(type(e).__name__, str(e))
+try:
+    int("x")
+except ValueError as e:
+    print(type(e).__name__, str(e)[:20])
+def f():
+    try:
+        return "try"
+    finally:
+        print("finally runs")
+print(f())
+def g():
+    try:
+        raise ValueError("inner")
+    except ValueError:
+        raise RuntimeError("outer")
+try:
+    g()
+except RuntimeError as e:
+    print("caught", e, e.__cause__ is None, e.__context__ is None)
+try:
+    try:
+        raise KeyError("k")
+    finally:
+        print("inner finally")
+except KeyError as e:
+    print("outer caught", repr(e))
+for i in range(3):
+    try:
+        if i == 1:
+            continue
+        print("body", i)
+    finally:
+        print("cleanup", i)
+try:
+    raise Exception("base")
+except ValueError:
+    print("wrong")
+except Exception as e:
+    print("right", e)
+class MyErr(Exception):
+    pass
+try:
+    raise MyErr("mine")
+except Exception as e:
+    print(type(e).__name__, str(e), isinstance(e, MyErr))
+print(issubclass(ZeroDivisionError, ArithmeticError) if False else issubclass(ZeroDivisionError, Exception))
+try:
+    assert 1 == 1
+    assert 1 == 2, "boom"
+except AssertionError as e:
+    print("AssertionError:", e)
