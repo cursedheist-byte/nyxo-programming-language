@@ -275,7 +275,7 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         let start = self.span();
         let mut guard = 0usize;
-        while !self.eof() && !self.at(TokKind::EndMarker) {
+        while !self.pending.is_empty() || (!self.eof() && !self.at(TokKind::EndMarker)) {
             guard += 1;
             if guard > 5_000_000 {
                 self.error("NYX1090", "parser made no progress", self.span());
@@ -839,10 +839,14 @@ impl<'a> Parser<'a> {
         }
         Some(Pattern::Class { cls, positional, keyword })
     }
-    /// Parse one or more `;`-separated simple statements, returning the first.
-    fn parse_simple_statement(&mut self) -> Option<Stmt> {
-        let stmt = self.parse_simple_statement_one()?;
-        let mut stmts = vec![stmt];
+    /// Parse every `;`-separated statement on one logical line. The caller
+    /// owns them all: `parse_simple_statement` queues the extras, and an
+    /// inline suite (`if x: a = 1; b = 2`) keeps them all in its body.
+    fn parse_simple_statements(&mut self) -> Vec<Stmt> {
+        let mut stmts = match self.parse_simple_statement_one() {
+            Some(stmt) => vec![stmt],
+            None => return Vec::new(),
+        };
         while self.eat_op(";") {
             if self.at(TokKind::Newline) || self.at(TokKind::EndMarker) {
                 break;
@@ -853,9 +857,14 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_newline();
+        stmts
+    }
+
+    /// Parse one or more `;`-separated simple statements, returning the first.
+    fn parse_simple_statement(&mut self) -> Option<Stmt> {
+        let mut iter = self.parse_simple_statements().into_iter();
         // The caller receives the first statement; the rest follow on the
         // next calls, so a semicolon line executes every statement.
-        let mut iter = stmts.into_iter();
         let first = iter.next();
         self.pending.extend(iter);
         first
@@ -1183,7 +1192,9 @@ impl<'a> Parser<'a> {
                 );
                 return body;
             }
-            while !self.eof() && !self.at(TokKind::Dedent) && !self.at(TokKind::EndMarker) {
+            while !self.pending.is_empty()
+                || (!self.eof() && !self.at(TokKind::Dedent) && !self.at(TokKind::EndMarker))
+            {
                 if self.eat(TokKind::Newline) {
                     continue;
                 }
@@ -1196,10 +1207,7 @@ impl<'a> Parser<'a> {
             }
             self.eat(TokKind::Dedent);
         } else {
-            if let Some(s) = self.parse_simple_statement_one() {
-                body.push(s);
-            }
-            self.expect_newline();
+            body.extend(self.parse_simple_statements());
         }
         body
     }

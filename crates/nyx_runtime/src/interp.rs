@@ -2598,6 +2598,20 @@ impl Interp {
             CmpOp::In => self.contains(r, l),
             CmpOp::NotIn => Ok(!self.contains(r, l)?),
             CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => {
+                // Sets compare by subset/superset, not by element order.
+                if let (Value::Set(a), Value::Set(b)) = (l, r) {
+                    let a = a.borrow();
+                    let b = b.borrow();
+                    let subset = a.iter().all(|x| b.iter().any(|y| x.eq_value(y)));
+                    let superset = b.iter().all(|y| a.iter().any(|x| x.eq_value(y)));
+                    return Ok(match op {
+                        CmpOp::Lt => a.len() < b.len() && subset,
+                        CmpOp::LtE => subset,
+                        CmpOp::Gt => a.len() > b.len() && superset,
+                        CmpOp::GtE => superset,
+                        _ => unreachable!(),
+                    });
+                }
                 let ord = cmp_values(l, r).ok_or_else(|| {
                     NyxError::type_error(format!(
                         "'<' not supported between instances of '{}' and '{}'",
@@ -2875,7 +2889,8 @@ fn percent_format(fmt: &str, values: &[Value]) -> Result<String, NyxError> {
         used += 1;
         let flags = spec.get(..spec.len() - 1).unwrap_or("").to_string();
         let conversion = if conversion == 'r' || conversion == 'a' { 's' } else { conversion };
-        let body = match conversion {
+        let numeric = !matches!(conversion, 's');
+        let mut body = match conversion {
             's' => value.to_display(),
             'd' | 'i' => match value {
                 Value::Int(_) | Value::Bool(_) => as_int(value)?.to_string(),
@@ -2915,6 +2930,14 @@ fn percent_format(fmt: &str, values: &[Value]) -> Result<String, NyxError> {
                 )))
             }
         };
+        // `%+d` and `% d` force a sign on a non-negative number.
+        if numeric && !body.starts_with('-') {
+            if flags.contains('+') {
+                body.insert(0, '+');
+            } else if flags.contains(' ') {
+                body.insert(0, ' ');
+            }
+        }
         let width = flags
             .trim_start_matches(['-', '0', '+', ' '])
             .split('.')
@@ -2926,6 +2949,15 @@ fn percent_format(fmt: &str, values: &[Value]) -> Result<String, NyxError> {
                 let fill = if flags.contains('0') && !flags.contains('-') { '0' } else { ' ' };
                 if flags.contains('-') {
                     format!("{}{}", body, fill.to_string().repeat(pad))
+                } else if fill == '0' {
+                    // Zero padding follows the sign: `%+05d` is `+0005`.
+                    let (sign, rest) = match body.chars().next() {
+                        Some(c @ ('+' | '-' | ' ')) => {
+                            (c.to_string(), body[c.len_utf8()..].to_string())
+                        }
+                        _ => (String::new(), body.clone()),
+                    };
+                    format!("{}{}{}", sign, fill.to_string().repeat(pad), rest)
                 } else {
                     format!("{}{}", fill.to_string().repeat(pad), body)
                 }

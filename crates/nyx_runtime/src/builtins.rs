@@ -989,7 +989,8 @@ fn char_bounds(
     let raw_hi = adjust(end, n)?;
     let lo = (if raw_lo < 0 { raw_lo + n } else { raw_lo }).clamp(0, n);
     let hi = (if raw_hi < 0 { raw_hi + n } else { raw_hi }).clamp(0, n);
-    Ok((lo as usize, hi as usize))
+    // A start past the end yields an empty window, as in a slice.
+    Ok((lo as usize, hi.max(lo) as usize))
 }
 
 /// `str.split(None, n)` and `str.rsplit(None, n)` with CPython's exact
@@ -1159,12 +1160,16 @@ fn str_method(
                 Value::List(items) => items.borrow().clone(),
                 other => vec![other.clone()],
             };
+            // The optional start/end bounds restrict the compared slice, so
+            // `"abc".endswith("b", 0, 2)` is true.
+            let (lo, hi) = char_bounds(s, args.get(1), args.get(2))?;
+            let window: String = s.chars().skip(lo).take(hi - lo).collect();
             for candidate in candidates {
                 let needle = want_str(&candidate, "prefix/suffix")?;
                 let ok = if name == "startswith" {
-                    s.starts_with(&*needle)
+                    window.starts_with(&*needle)
                 } else {
-                    s.ends_with(&*needle)
+                    window.ends_with(&*needle)
                 };
                 if ok {
                     return Ok(Value::Bool(true));

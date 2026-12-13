@@ -1,0 +1,15 @@
+x = 1; y = 2; print("a", x + y)
+if True:
+    p = 1; q = 2
+    print("b", p + q)
+if False:
+    print("no")
+else:
+    r = 3; print("c", r)
+def f():
+    a = 1; b = 2; return a + b
+print("d", f())
+if True: m = 9; n = 10; print("e", m * n)
+for i in range(2):
+    s = i; t = i * 2; print("f", s + t)
+print("g", "done")
