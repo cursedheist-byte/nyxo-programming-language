@@ -1,0 +1,32 @@
+# `tempfile.mkdtemp` must hand back a *fresh* directory every call. The first
+# implementation derived the name from the process id plus a counter and used
+# `create_dir_all`, which happily succeeds on an existing directory, so a reused
+# process id returned a stale directory that already held files.
+import os
+import tempfile
+
+seen = []
+for i in range(4):
+    d = tempfile.mkdtemp()
+    assert d not in seen, "reused directory: " + d
+    seen.append(d)
+    # A fresh directory is empty, so creating a name inside it must work. This
+    # is the assertion that failed when the directory was reused, because the
+    # leftover `s1` from an earlier run was already there.
+    os.mkdir(os.path.join(d, "child"))
+    os.rmdir(os.path.join(d, "child"))
+    os.rmdir(d)
+
+print("unique directories:", len(set(seen)))
+
+# `mkstemp` also reserves a *new* name. CPython returns an open descriptor, so
+# the fixture closes it before removing the file; this tier models no descriptor
+# and answers `0`, which `os.close` accepts.
+fd, path = tempfile.mkstemp()
+print("mkstemp fd is int:", isinstance(fd, int))
+print("mkstemp file created:", os.path.exists(path))
+os.close(fd)
+os.remove(path)
+print("mkstemp file removed:", not os.path.exists(path))
+
+print("temp dir is absolute:", os.path.isabs(tempfile.gettempdir()))

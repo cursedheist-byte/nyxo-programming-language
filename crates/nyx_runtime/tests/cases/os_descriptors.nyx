@@ -1,0 +1,32 @@
+# `os.close` on a descriptor this tier does not know is an OSError, as CPython
+# reports it, rather than a silent success.
+#
+# The message is not compared: § deviation 6 binds a runtime-raised error as its
+# message text, so `e.errno` does not exist here and CPython prints the bare
+# number. Both agree on the class and the fact that the call fails.
+import os
+
+try:
+    os.close(9999)
+    print("close succeeded (wrong)")
+except OSError:
+    print("close rejected an unknown descriptor")
+
+try:
+    os.dup(9999)
+    print("dup succeeded (wrong)")
+except OSError:
+    print("dup rejected an unknown descriptor")
+
+# A real file still closes normally.
+import tempfile
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, "f.txt")
+f = open(p, "w")
+f.write("hello")
+f.close()
+print("file written and closed")
+os.remove(p)
+os.rmdir(d)
+print("cleaned up")

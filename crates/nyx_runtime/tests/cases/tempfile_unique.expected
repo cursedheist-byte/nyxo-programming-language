@@ -1,0 +1,5 @@
+unique directories: 4
+mkstemp fd is int: True
+mkstemp file created: True
+mkstemp file removed: True
+temp dir is absolute: True
