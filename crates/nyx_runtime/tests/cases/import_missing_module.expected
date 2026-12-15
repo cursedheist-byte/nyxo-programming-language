@@ -1,0 +1,12 @@
+type: ModuleNotFoundError
+is ImportError: True
+is ModuleNotFoundError: True
+str: No module named 'definitely_not_a_module'
+args: ("No module named 'definitely_not_a_module'",)
+name: definitely_not_a_module
+msg: No module named 'definitely_not_a_module'
+path: None
+from-import type: ImportError
+from-import starts: True
+caught by the subclass
+not caught by ValueError

@@ -1,0 +1,61 @@
+# Exception chaining, notes, and traceback frames: the parts of `raise` that
+# are observable from a program rather than from a printed traceback.
+def inner():
+    raise ValueError("inner")
+
+# A plain `raise` inside `except` records the active exception as `__context__`
+# and does not suppress it.
+try:
+    try:
+        inner()
+    except ValueError:
+        raise TypeError("outer")
+except TypeError as e:
+    print("implicit context:", type(e.__context__).__name__, e.__context__.args)
+    print("implicit suppress:", e.__suppress_context__)
+    print("implicit cause:", e.__cause__)
+
+# `from None` suppresses the *display* of the context, not the context itself:
+# CPython keeps `__context__` and sets `__suppress_context__`.
+try:
+    try:
+        inner()
+    except ValueError:
+        raise TypeError("outer") from None
+except TypeError as e:
+    print("from None context:", type(e.__context__).__name__, e.__context__.args)
+    print("from None suppress:", e.__suppress_context__)
+    print("from None cause:", e.__cause__)
+
+# An explicit cause is stored and also suppresses the context display.
+try:
+    try:
+        inner()
+    except ValueError:
+        raise TypeError("outer") from KeyError("cause")
+except TypeError as e:
+    print("explicit cause:", type(e.__cause__).__name__, e.__cause__.args)
+    print("explicit suppress:", e.__suppress_context__)
+
+# A `raise` outside any handler has no context at all.
+try:
+    raise TypeError("alone")
+except TypeError as e:
+    print("no context:", e.__context__)
+
+# `add_note` is a `BaseException` method, so every exception has it. The notes
+# list is created on first use.
+e = ValueError("x")
+e.add_note("first")
+e.add_note("second")
+print("notes:", e.__notes__)
+
+# `__notes__` does not exist until a note is added.
+try:
+    ValueError("y").__notes__
+except AttributeError:
+    print("no notes before add_note")
+
+# Exception identity is by name and class, and `args` round-trips.
+for exc in (ValueError(), ValueError("msg"), ValueError(1, 2)):
+    print(repr(exc), "|", str(exc), "|", exc.args)

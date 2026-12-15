@@ -1,0 +1,14 @@
+implicit context: ValueError ('inner',)
+implicit suppress: False
+implicit cause: None
+from None context: ValueError ('inner',)
+from None suppress: True
+from None cause: None
+explicit cause: KeyError ('cause',)
+explicit suppress: True
+no context: None
+notes: ['first', 'second']
+no notes before add_note
+ValueError() |  | ()
+ValueError('msg') | msg | ('msg',)
+ValueError(1, 2) | (1, 2) | (1, 2)

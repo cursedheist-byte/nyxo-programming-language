@@ -1,0 +1,17 @@
+write newline=None -> b'a\r\nb\r\r\nc'
+write newline=empty -> b'a\nb\r\nc'
+write newline=LF -> b'a\nb\r\nc'
+write newline=CRLF -> b'a\r\nb\r\r\nc'
+write newline=CR -> b'a\rb\r\rc'
+read newline=None -> 'a\nb\nc\nd'
+read newline=empty -> 'a\r\nb\rc\nd'
+read newline=LF -> 'a\r\nb\rc\nd'
+read newline=CRLF -> 'a\r\nb\rc\nd'
+read newline=CR -> 'a\r\nb\rc\nd'
+lines newline=None -> ['a\n', 'b\n', 'c\n', 'd']
+lines newline=empty -> ['a\r\n', 'b\r', 'c\n', 'd']
+lines newline=LF -> ['a\r\n', 'b\rc\n', 'd']
+lines newline=CRLF -> ['a\r\n', 'b\rc\nd']
+lines newline=CR -> ['a\r', '\nb\r', 'c\nd']
+round trip preserved: True
+cleaned up

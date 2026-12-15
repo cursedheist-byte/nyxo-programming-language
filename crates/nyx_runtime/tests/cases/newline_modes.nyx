@@ -1,0 +1,40 @@
+# `newline=` on a text file: every mode CPython accepts, on both the read and
+# the write side, checked by re-reading the raw bytes from disk.
+import os
+import tempfile
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, "nl.txt")
+
+# Writing: `None` uses the platform separator, "" and "\n" write the text
+# unchanged, and an explicit separator replaces each line feed.
+for label, nl in (("None", None), ("empty", ""), ("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")):
+    with open(p, "w", newline=nl) as f:
+        f.write("a\nb\r\nc")
+    with open(p, "rb") as f:
+        print("write newline=%s -> %r" % (label, f.read()))
+
+# Reading: `None` normalises every separator to a line feed; the other modes
+# hand back the separators the file really contains.
+with open(p, "wb") as f:
+    f.write(b"a\r\nb\rc\nd")
+for label, nl in (("None", None), ("empty", ""), ("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")):
+    with open(p, "r", newline=nl) as f:
+        print("read newline=%s -> %r" % (label, f.read()))
+
+# `readlines` splits on the same separators, and keeps whichever it found.
+for label, nl in (("None", None), ("empty", ""), ("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")):
+    with open(p, "r", newline=nl) as f:
+        print("lines newline=%s -> %r" % (label, f.readlines()))
+
+# Reading and writing round-trips byte for byte when nothing is translated.
+with open(p, "r", newline="") as f:
+    text = f.read()
+with open(p, "w", newline="") as f:
+    f.write(text)
+with open(p, "rb") as f:
+    print("round trip preserved:", f.read() == b"a\r\nb\rc\nd")
+
+os.remove(p)
+os.rmdir(d)
+print("cleaned up")

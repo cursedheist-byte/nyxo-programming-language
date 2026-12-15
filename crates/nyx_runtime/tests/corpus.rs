@@ -119,3 +119,97 @@ fn error_cases_fail_with_the_documented_message() {
     }
     assert!(checked >= 7, "only {} error cases ran", checked);
 }
+
+/// Run a program that is expected to fail, returning the rendered traceback.
+fn traceback_of(text: &str) -> String {
+    let text = text.to_string();
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            let file = nyx_frontend::source::SourceFile::new(
+                "frames.nyx".to_string(),
+                text,
+                nyx_frontend::Dialect::Nyxo,
+            );
+            let output = nyx_frontend::parse(&file);
+            assert!(
+                output.diagnostics.is_empty(),
+                "source should parse: {:?}",
+                output.diagnostics
+            );
+            let mut interp = nyx_runtime::Interp::new(file.clone());
+            match interp.run_body(&output.module.body) {
+                Ok(()) => panic!("program was expected to fail"),
+                Err(err) => nyx_runtime::render_error(&file, &err),
+            }
+        })
+        .expect("interpreter thread starts")
+        .join()
+        .expect("interpreter thread finishes")
+}
+
+/// The frames a traceback prints, outermost first.
+fn frames_in(traceback: &str) -> Vec<String> {
+    traceback
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("File ")?;
+            let (_, function) = rest.split_once(", in ")?;
+            Some(function.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn traceback_records_every_frame_of_a_call_chain() {
+    // A `raise` records its own frame and each call site adds the caller's.
+    let trace = traceback_of(
+        "def a():\n    return b()\ndef b():\n    return c()\ndef c():\n    raise ValueError('x')\na()\n",
+    );
+    assert_eq!(
+        frames_in(&trace),
+        vec!["<module>", "a", "b", "c"],
+        "raised traceback was:\n{}",
+        trace
+    );
+}
+
+#[test]
+fn traceback_keeps_the_callee_frame_for_operator_errors() {
+    // An error the runtime raises rather than one a `raise` statement names
+    // still has to report the function it happened in. Before this was fixed
+    // the callee frame was missing entirely and the caller was named twice.
+    let trace = traceback_of("def f():\n    return 1/0\ndef g():\n    return f()\ng()\n");
+    assert_eq!(
+        frames_in(&trace),
+        vec!["<module>", "g", "f"],
+        "operator-error traceback was:\n{}",
+        trace
+    );
+    assert!(
+        trace.contains("ZeroDivisionError: division by zero"),
+        "traceback was:\n{}",
+        trace
+    );
+    // The innermost frame points at the failing line, not at the call.
+    assert!(
+        trace.contains("--> frames.nyx:2:"),
+        "traceback should point at line 2:\n{}",
+        trace
+    );
+}
+
+#[test]
+fn traceback_records_a_builtin_failure_inside_a_method() {
+    // The same rule holds when the failure comes from a builtin rather than
+    // an operator: the method's own frame must be present.
+    let trace = traceback_of(
+        "class C:\n    def m(self):\n        return [1][9]\n\ndef outer():\n    return C().m()\n\nouter()\n",
+    );
+    assert_eq!(
+        frames_in(&trace),
+        vec!["<module>", "outer", "m"],
+        "builtin-error traceback was:\n{}",
+        trace
+    );
+}

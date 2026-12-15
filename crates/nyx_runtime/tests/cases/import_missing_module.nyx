@@ -1,0 +1,34 @@
+# `import x` for an unknown module raises `ModuleNotFoundError`, a subclass of
+# `ImportError` that names the module it could not find.
+try:
+    import definitely_not_a_module
+except ImportError as e:
+    print("type:", type(e).__name__)
+    print("is ImportError:", isinstance(e, ImportError))
+    print("is ModuleNotFoundError:", isinstance(e, ModuleNotFoundError))
+    print("str:", str(e))
+    print("args:", e.args)
+    print("name:", e.name)
+    print("msg:", e.msg)
+    print("path:", e.path)
+
+# The subclass is what a `from ... import ...` of a missing submodule is not:
+# that stays a plain `ImportError` naming the name, not the module.
+try:
+    from os import definitely_not_a_name
+except ImportError as e:
+    print("from-import type:", type(e).__name__)
+    print("from-import starts:", str(e).startswith("cannot import name"))
+
+# `except ImportError` catches the subclass, but not the other way round.
+try:
+    import another_missing_module
+except ModuleNotFoundError:
+    print("caught by the subclass")
+
+try:
+    import another_missing_module
+except ValueError:
+    print("wrongly caught by ValueError")
+except ModuleNotFoundError:
+    print("not caught by ValueError")
