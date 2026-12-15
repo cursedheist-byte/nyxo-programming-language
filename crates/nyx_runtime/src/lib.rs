@@ -5,17 +5,40 @@
 //! open decisions D1-D6. It is not the reference value representation: values
 //! here are Rust enums, not 16-byte tagged words.
 
+pub mod astbridge;
+pub mod binary;
 pub mod builtins;
+pub mod crypto;
+pub mod dataclasses;
+pub mod directives;
+pub mod datetime_mod;
+pub mod files;
 pub mod interp;
+pub mod json;
+pub mod modules;
+pub mod pysource;
+pub mod re;
+pub mod stdlib;
 pub mod value;
 
-use std::io::Write;
 use std::path::Path;
 
 use nyx_frontend::source::SourceFile;
 
 pub use interp::Interp;
 pub use value::{Env, NyxError, Value};
+
+/// Whether a module name can be imported.
+///
+/// One list answers this question for `importlib.util.find_spec`, for a dotted
+/// `import a.b`, and for `__import__`, so a name cannot be importable through one
+/// path and invisible through another.
+pub fn module_exists(name: &str) -> bool {
+    crate::crypto::import(name).is_some()
+        || crate::binary::import(name).is_some()
+        || crate::pysource::source(name).is_some()
+        || crate::builtins::is_native_module(name)
+}
 
 /// Exit codes shared by the CLI and the tests.
 pub const EXIT_OK: i32 = 0;
@@ -26,7 +49,10 @@ pub const EXIT_USAGE: i32 = 2;
 pub fn load(path: &Path) -> Result<SourceFile, String> {
     let shown = path.display().to_string();
     let dialect = nyx_frontend::Dialect::from_path(&shown).ok_or_else(|| {
-        format!("{} is not a NYXO source file (expected a .nyx or .py extension)", shown)
+        format!(
+            "{} is not a NYXO source file (expected a .nyx or .py extension)",
+            shown
+        )
     })?;
     match std::fs::read(path) {
         Ok(bytes) => {
@@ -65,6 +91,7 @@ pub struct Execution {
     pub diagnostics: Vec<nyx_frontend::Diagnostic>,
     pub error: Option<NyxError>,
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 impl Execution {
@@ -78,22 +105,38 @@ impl Execution {
     }
 }
 
-/// Parse and execute an already-loaded source file.
+/// Parse and execute an already-loaded source file, keeping the output.
 pub fn execute(file: &SourceFile) -> Execution {
+    run(file, false)
+}
+
+/// Parse and execute a file, writing each stream as the program produces it.
+///
+/// The command-line driver uses this so a program that writes to both standard
+/// output and standard error is read back in the order it wrote them, which is
+/// what an interactive reader expects from an unbuffered terminal.
+pub fn execute_streaming(file: &SourceFile) -> Execution {
+    run(file, true)
+}
+
+fn run(file: &SourceFile, live: bool) -> Execution {
     let parsed = nyx_frontend::parse(file);
     if !parsed.diagnostics.is_empty() {
         return Execution {
             diagnostics: parsed.diagnostics,
             error: None,
             stdout: Vec::new(),
+            stderr: Vec::new(),
         };
     }
     let mut interp = Interp::new(file.clone());
+    interp.flush_output = live;
     let error = interp.run_body(&parsed.module.body).err();
     Execution {
         diagnostics: Vec::new(),
         error,
         stdout: interp.stdout,
+        stderr: interp.stderr,
     }
 }
 
@@ -106,12 +149,8 @@ pub fn run_file(path: &Path) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let result = execute(&file);
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    let _ = lock.write_all(&result.stdout);
-    let _ = lock.flush();
-    drop(lock);
+    // Both streams were already written as the program produced them.
+    let result = execute_streaming(&file);
     if !result.diagnostics.is_empty() {
         for d in &result.diagnostics {
             eprint!("{}", d.render(&file));
@@ -128,23 +167,20 @@ pub fn run_file(path: &Path) -> i32 {
 }
 /// Render a runtime error as a Python-style traceback with NYXO framing.
 pub fn render_error(file: &SourceFile, err: &NyxError) -> String {
+    let _ = file;
     let mut out = String::new();
     out.push_str("Traceback (most recent call last):\n");
     for frame in err.trace.iter().rev() {
         out.push_str(&format!(
             "  File {}, line {}, in {}\n",
-            file.path,
-            frame.line,
-            frame.function
+            frame.path, frame.line, frame.function
         ));
     }
     out.push_str(&format!("{}: {}\n", err.class, err.message));
     if let Some(frame) = err.trace.first() {
         out.push_str(&format!(
             "  --> {}:{}:{}\n",
-            file.path,
-            frame.line,
-            frame.column
+            frame.path, frame.line, frame.column
         ));
     }
     out
@@ -155,7 +191,11 @@ mod tests {
     use super::*;
 
     fn run_source(text: &str) -> (i32, String) {
-        let file = SourceFile::new("test.nyx".to_string(), text.to_string(), nyx_frontend::Dialect::Nyxo);
+        let file = SourceFile::new(
+            "test.nyx".to_string(),
+            text.to_string(),
+            nyx_frontend::Dialect::Nyxo,
+        );
         let output = nyx_frontend::parse(&file);
         if !output.diagnostics.is_empty() {
             return (EXIT_DIAGNOSTICS, String::new());
@@ -169,9 +209,7 @@ mod tests {
 
     #[test]
     fn parses_and_runs_a_function() {
-        let (code, err) = run_source(
-            "def add(a, b):\n    return a + b\n\nprint(add(2, 3))\n",
-        );
+        let (code, err) = run_source("def add(a, b):\n    return a + b\n\nprint(add(2, 3))\n");
         assert_eq!(code, EXIT_OK, "{}", err);
     }
 

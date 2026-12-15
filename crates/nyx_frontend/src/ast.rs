@@ -49,6 +49,9 @@ pub enum CmpOp {
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
+    /// The `: T` annotation, if any. Evaluated where the `def` runs, as PEP 563
+    /// is not in force here.
+    pub annotation: Option<Expr>,
     pub default: Option<Expr>,
     pub kind: ParamKind,
     pub span: Span,
@@ -91,8 +94,14 @@ pub struct FStrPart {
     /// Literal text, or `Some(expr)` for a replacement field.
     pub text: Option<String>,
     pub value: Option<Box<Expr>>,
-    pub spec: Option<String>,
+    /// The format spec is itself an f-string body, so `f"{x:>{w}}"` keeps the
+    /// nested `{w}` as its own part instead of a literal `{w}`.
+    pub spec: Option<Vec<FStrPart>>,
     pub conversion: Option<char>,
+    /// The `f"{expr=}"` self-documenting form: the source text of the
+    /// expression, with its surrounding whitespace, is emitted before the
+    /// value and `repr` is used unless an explicit conversion says otherwise.
+    pub debug: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +116,8 @@ pub enum ExprKind {
     Name(String),
     Int(i64),
     Float(f64),
+    /// An imaginary literal such as `3j` or `1.5j`; the real part is zero.
+    Complex(f64, f64),
     Str(String),
     Bytes(Vec<u8>),
     Bool(bool),
@@ -143,6 +154,15 @@ pub enum ExprKind {
     Starred(Box<Expr>),
     NamedExpr(String, Box<Expr>),
     Await(Box<Expr>),
+    /// `yield [value]` or `yield from value` (CPython's `yield_expr`).
+    ///
+    /// `from` distinguishes `yield from value` from `yield (value)`. A floating
+    /// `yield` with no operand yields `None`; a bare `yield v` takes a single
+    /// item, so `yield 1, 2` parses as `Yield(Some(Tuple([1, 2])))`.
+    Yield {
+        value: Option<Box<Expr>>,
+        from: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +178,7 @@ pub struct ExceptHandler {
     pub name: Option<String>,
     pub body: Vec<Stmt>,
     pub span: Span,
+    pub is_star: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +234,27 @@ pub struct MatchCase {
     pub guard: Option<Expr>,
     pub body: Vec<Stmt>,
 }
+
+/// One entry of a PEP 695 type parameter list (`[T, *Ts, **P]`).
+#[derive(Debug, Clone)]
+pub struct TypeParam {
+    pub name: String,
+    pub kind: TypeParamKind,
+    /// `T: bound`; a bound expression stays unevaluated, like the alias value.
+    pub bound: Option<Expr>,
+    /// `T = default`; kept unevaluated for the same reason.
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeParamKind {
+    /// `T`: a plain `TypeVar`.
+    TypeVar,
+    /// `*Ts`: a `TypeVarTuple`.
+    TypeVarTuple,
+    /// `**P`: a `ParamSpec`.
+    ParamSpec,
+}
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Expr(Expr),
@@ -245,9 +287,14 @@ pub enum StmtKind {
         iter: Expr,
         body: Vec<Stmt>,
         orelse: Vec<Stmt>,
+        /// `async for` runs against an asynchronous iterator; the tree records
+        /// which form was written so `ast` can report `AsyncFor`.
+        is_async: bool,
     },
     FunctionDef {
         name: String,
+        /// PEP 695 type parameters: the `[T]` in `def f[T]()`.
+        type_params: Vec<TypeParam>,
         params: Vec<Param>,
         body: Vec<Stmt>,
         decorators: Vec<Expr>,
@@ -256,7 +303,11 @@ pub enum StmtKind {
     },
     ClassDef {
         name: String,
+        /// PEP 695 type parameters: the `[T]` in `class C[T]`.
+        type_params: Vec<TypeParam>,
         bases: Vec<Expr>,
+        /// Keyword arguments in the header, such as `metaclass=M`.
+        kwargs: Vec<(String, Expr)>,
         body: Vec<Stmt>,
         decorators: Vec<Expr>,
     },
@@ -301,6 +352,16 @@ pub enum StmtKind {
     Match {
         subject: Expr,
         cases: Vec<MatchCase>,
+    },
+    /// `type NAME[PARAMS] = VALUE` (PEP 695).
+    ///
+    /// The right-hand side is kept unevaluated: a type alias value is lazy, so
+    /// a forward reference such as `type R = R` only fails when `__value__` is
+    /// read, never at the `type` statement itself.
+    TypeAlias {
+        name: String,
+        type_params: Vec<TypeParam>,
+        value: Expr,
     },
     /// A statement carrying one NYXO statement decorator (spec `01` §5.3).
     Decorated(Box<DecoratedStmt>),

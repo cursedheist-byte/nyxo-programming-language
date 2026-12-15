@@ -11,7 +11,10 @@ pub struct Span {
 
 impl Span {
     pub fn new(start: usize, end: usize) -> Span {
-        Span { start: start as u32, end: end as u32 }
+        Span {
+            start: start as u32,
+            end: end as u32,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -28,7 +31,10 @@ impl Span {
 
     /// Smallest span covering both inputs.
     pub fn to(self, other: Span) -> Span {
-        Span { start: self.start.min(other.start), end: self.end.max(other.end) }
+        Span {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
     }
 }
 
@@ -75,6 +81,30 @@ pub struct SourceFile {
     line_starts: Vec<u32>,
 }
 
+/// Rewrite every line terminator as a single newline.
+///
+/// A carriage return that is part of a terminator has no meaning to the
+/// language, so it is dropped; the common already-normalised case is returned
+/// without copying.
+fn normalize_newlines(text: String) -> String {
+    if !text.as_bytes().contains(&b'\r') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     /// 1-based line.
@@ -85,18 +115,34 @@ pub struct Position {
 
 impl SourceFile {
     pub fn new(path: impl Into<String>, text: String, dialect: Dialect) -> SourceFile {
+        // Terminators are normalised to a bare newline before anything else
+        // looks at the text. CPython accepts a CRLF pair and a lone carriage
+        // return as line endings, and a file written on Windows has the former;
+        // leaving the carriage returns in place would hand the lexer a
+        // character it has no rule for, so every line of such a file would be
+        // rejected.
+        let text = normalize_newlines(text);
         let mut line_starts = vec![0u32];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push((i + 1) as u32);
             }
         }
-        SourceFile { path: path.into(), text, dialect, line_starts }
+        SourceFile {
+            path: path.into(),
+            text,
+            dialect,
+            line_starts,
+        }
     }
 
     /// Decode bytes as UTF-8, stripping a leading byte-order mark.
     pub fn decode(_path: &str, bytes: &[u8]) -> Result<String, String> {
-        let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { bytes };
+        let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &bytes[3..]
+        } else {
+            bytes
+        };
         String::from_utf8(body.to_vec()).map_err(|e| {
             let at = e.utf8_error().valid_up_to();
             format!("invalid UTF-8 at byte {}", at)
@@ -131,7 +177,10 @@ impl SourceFile {
             col += 1;
             let _ = ch;
         }
-        Position { line: idx as u32 + 1, column: col }
+        Position {
+            line: idx as u32 + 1,
+            column: col,
+        }
     }
 
     /// The 1-based line's text, without its trailing newline.

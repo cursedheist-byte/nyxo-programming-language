@@ -20,7 +20,10 @@ pub fn parse_file(file: &SourceFile) -> ParseOutput {
     let mut p = Parser::new(file, out.tokens, file.dialect);
     p.diagnostics.extend(out.diagnostics);
     let module = p.parse_module();
-    ParseOutput { module, diagnostics: p.diagnostics }
+    ParseOutput {
+        module,
+        diagnostics: p.diagnostics,
+    }
 }
 
 /// Parse a single expression from text that starts at `base` in `original`.
@@ -64,6 +67,18 @@ pub struct Parser<'a> {
     /// Statements after a ; on the same line, returned one at a time by the
     /// next calls to parse_statement.  = 1; b = 2 is two statements.
     pending: Vec<Stmt>,
+    /// One entry per open suite: whether it is inline (`if x: a = 1`) or an
+    /// indented block. Only matters for `type` aliases, whose value expression
+    /// must not consume the `else` that belongs to the suite around them.
+    open_suites: Vec<SuiteKind>,
+    /// Set by `parse_block` while it parses an inline suite.
+    inline_suite: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuiteKind {
+    Block,
+    Inline,
 }
 
 const MAX_DEPTH: usize = 200;
@@ -83,6 +98,8 @@ impl<'a> Parser<'a> {
             depth: 0,
             dialect,
             pending: Vec::new(),
+            open_suites: Vec::new(),
+            inline_suite: false,
         }
     }
 
@@ -126,7 +143,7 @@ impl<'a> Parser<'a> {
     fn at_op(&self, op: &str) -> bool {
         matches!(self.kind(), Some(TokKind::Op)) && self.cur_text() == op
     }
-    
+
     fn at_name(&self, name: &str) -> bool {
         matches!(self.kind(), Some(TokKind::Name)) && self.cur_text() == name
     }
@@ -270,7 +287,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-
     pub fn parse_module(&mut self) -> Module {
         let mut body = Vec::new();
         let start = self.span();
@@ -295,7 +311,10 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
         }
-        Module { body, span: Span::new(start.start as usize, self.file.text.len()) }
+        Module {
+            body,
+            span: Span::new(start.start as usize, self.file.text.len()),
+        }
     }
 
     fn parse_statement(&mut self) -> Option<Stmt> {
@@ -341,7 +360,7 @@ impl<'a> Parser<'a> {
             return self.parse_while();
         }
         if self.at_name("for") {
-            return self.parse_for();
+            return self.parse_for(false);
         }
         if self.at_name("try") {
             return self.parse_try();
@@ -353,7 +372,7 @@ impl<'a> Parser<'a> {
             let n1 = self.text_at(1);
             if n1 == "for" {
                 self.advance();
-                return self.parse_for();
+                return self.parse_for(true);
             }
             if n1 == "with" {
                 self.advance();
@@ -372,7 +391,191 @@ impl<'a> Parser<'a> {
         if self.at_name("match") && self.match_statement_ahead() {
             return self.parse_match();
         }
+        // `type` is a soft keyword too: `type Alias = ...` and
+        // `type Alias[T] = ...` are statements, `type(x)` is still a call.
+        if self.at_name("type") && self.type_alias_ahead() {
+            return self.parse_type_alias();
+        }
         self.parse_simple_statement()
+    }
+
+    /// Is `type` here the PEP 695 statement keyword rather than a name?
+    ///
+    /// The statement form is `type NAME` followed by `[` or `=`.
+    fn type_alias_ahead(&self) -> bool {
+        if !matches!(self.nth(1).map(|t| t.kind), Some(TokKind::Name)) {
+            return false;
+        }
+        let name = self.text_at(1);
+        if is_keyword(name) || name == "_" {
+            return false;
+        }
+        match self.nth(2) {
+            Some(t) => match t.kind {
+                TokKind::Op => matches!(self.text_at(2), "[" | "="),
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    fn parse_type_alias(&mut self) -> Option<Stmt> {
+        let start = self.span();
+        self.advance();
+        let name = self.cur_text().to_string();
+        self.advance();
+        let type_params = if self.at_op("[") {
+            self.parse_type_param_list()?
+        } else {
+            Vec::new()
+        };
+        if !self.expect_op("=", "after the type alias name") {
+            self.sync_stmt();
+            return None;
+        }
+        self.open_suites.push(SuiteKind::Inline);
+        let value = match self.parse_expression() {
+            Some(e) => e,
+            None => {
+                self.open_suites.pop();
+                let span = self.span();
+                self.error("NYX1216", "expected a type alias value", span);
+                self.sync_stmt();
+                return None;
+            }
+        };
+        self.open_suites.pop();
+        if self.at_op("=") {
+            let span = self.span();
+            self.error(
+                "NYX1217",
+                "type alias value cannot be a chained assignment",
+                span,
+            );
+        }
+        let span = start.to(self.prev_end());
+        let id = self.id();
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::TypeAlias {
+                name,
+                type_params,
+                value,
+            },
+        })
+    }
+
+    /// `[ T, *Ts, **P ]`, the PEP 695 type parameter list.
+    fn parse_type_param_list(&mut self) -> Option<Vec<TypeParam>> {
+        let open = self.prev_end();
+        self.advance();
+        let mut params: Vec<TypeParam> = Vec::new();
+        let mut saw_any = false;
+        loop {
+            while self.eat(TokKind::Newline) {}
+            if self.at_op("]") {
+                let close = self.prev_end();
+                if !saw_any {
+                    self.error(
+                        "NYX1215",
+                        "type parameter list cannot be empty",
+                        Span::new(open.start as usize, close.end as usize),
+                    );
+                }
+                self.advance();
+                break;
+            }
+            if self.eof() {
+                self.error("NYX1202", "expected ]", self.span());
+                self.sync_stmt();
+                return None;
+            }
+            let kind = if self.eat_op("**") {
+                TypeParamKind::ParamSpec
+            } else if self.eat_op("*") {
+                TypeParamKind::TypeVarTuple
+            } else {
+                TypeParamKind::TypeVar
+            };
+            saw_any = true;
+            // CPython also accepts a bare expression here (`type A[int] = int`),
+            // binding it as the parameter's name; accept it without the check.
+            if !matches!(self.kind(), Some(TokKind::Name)) {
+                if kind != TypeParamKind::TypeVar {
+                    let span = self.span();
+                    self.error("NYX1215", "expected a type parameter name", span);
+                    self.sync_stmt();
+                    return None;
+                }
+                self.parse_expression();
+                if !self.eat_op(",") {
+                    while self.eat(TokKind::Newline) {}
+                    if !self.at_op("]") {
+                        self.error("NYX1202", "expected ]", self.span());
+                        self.sync_stmt();
+                        return None;
+                    }
+                }
+                continue;
+            }
+            let name_span = self.span();
+            let pname = self.cur_text().to_string();
+            self.advance();
+            let duplicate = params.iter().any(|p| p.name == pname);
+            if duplicate {
+                self.error(
+                    "NYX1215",
+                    format!("duplicate type parameter '{}'", pname),
+                    name_span,
+                );
+            }
+            let bound = if self.eat_op(":") {
+                self.parse_bound_expr()
+            } else {
+                None
+            };
+            let default = if self.eat_op("=") {
+                self.parse_bound_expr()
+            } else {
+                None
+            };
+            // `_` cannot name a type variable; CPython accepts it and builds an
+            // unnamed parameter, so it is dropped the way it is for a class.
+            if pname != "_" {
+                params.push(TypeParam {
+                    name: pname,
+                    kind,
+                    bound,
+                    default,
+                });
+            }
+            if !self.eat_op(",") {
+                while self.eat(TokKind::Newline) {}
+                if !self.at_op("]") {
+                    self.error("NYX1202", "expected ]", self.span());
+                    self.sync_stmt();
+                    return None;
+                }
+            }
+        }
+        Some(params)
+    }
+
+    /// A type parameter bound or default (`T: int | str`), which stops at the
+    /// `,` that separates parameters and at the `]` that closes the list.
+    fn parse_bound_expr(&mut self) -> Option<Expr> {
+        if self.at_yield() {
+            let span = self.span();
+            self.error(
+                "NYX1219",
+                "invalid syntax: a yield expression cannot be a type bound",
+                span,
+            );
+            self.advance();
+            return None;
+        }
+        self.parse_expression()
     }
 
     fn parse_decorator_list(&mut self) -> (Vec<Expr>, Span) {
@@ -387,7 +590,10 @@ impl<'a> Parser<'a> {
             decos.push(e);
             self.expect_newline();
         }
-        (decos, Span::new(start.start as usize, self.prev_end().end as usize))
+        (
+            decos,
+            Span::new(start.start as usize, self.prev_end().end as usize),
+        )
     }
 
     fn parse_decorated(&mut self) -> Option<Stmt> {
@@ -403,7 +609,11 @@ impl<'a> Parser<'a> {
             let inner = self.parse_funcdef(false, Vec::new())?;
             let span = deco_span.to(inner.span);
             let id = self.id();
-            return Some(Stmt { id, span, kind: StmtKind::AsyncDirective(Box::new(inner)) });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::AsyncDirective(Box::new(inner)),
+            });
         }
         if self.at_name("def") {
             return self.parse_funcdef(false, decos);
@@ -446,7 +656,10 @@ impl<'a> Parser<'a> {
         Some(Stmt {
             id,
             span,
-            kind: StmtKind::Decorated(Box::new(DecoratedStmt { decorator, stmt: Box::new(inner) })),
+            kind: StmtKind::Decorated(Box::new(DecoratedStmt {
+                decorator,
+                stmt: Box::new(inner),
+            })),
         })
     }
 
@@ -462,10 +675,14 @@ impl<'a> Parser<'a> {
         self.expect_newline();
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Stmt { id, span, kind: StmtKind::Train { model, config } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::Train { model, config },
+        })
     }
 
-/// Look ahead past `match SUBJECT :` to decide whether this is a `match`
+    /// Look ahead past `match SUBJECT :` to decide whether this is a `match`
     /// statement rather than an expression statement using `match` as a name.
     fn match_statement_ahead(&self) -> bool {
         let mut depth = 0i32;
@@ -547,19 +764,24 @@ impl<'a> Parser<'a> {
                 guard = self.parse_named_expression();
             }
             // A guard can fail, so a guarded case never makes later ones dead.
-            if guard.is_none()
-                && unreachable_from.is_none()
-                && pattern_is_irrefutable(&pattern)
-            {
+            if guard.is_none() && unreachable_from.is_none() && pattern_is_irrefutable(&pattern) {
                 unreachable_from = Some("an earlier case always matches".to_string());
             }
             let body = self.parse_block();
-            cases.push(MatchCase { pattern, guard, body });
+            cases.push(MatchCase {
+                pattern,
+                guard,
+                body,
+            });
         }
         self.eat(TokKind::Dedent);
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Stmt { id, span, kind: StmtKind::Match { subject, cases } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::Match { subject, cases },
+        })
     }
 
     /// Static checks CPython performs on a pattern before it is ever run: the
@@ -647,7 +869,11 @@ impl<'a> Parser<'a> {
                     _ => ExprKind::None,
                 };
                 let id = self.id();
-                return Some(Pattern::Literal(Expr { id, span: start, kind }));
+                return Some(Pattern::Literal(Expr {
+                    id,
+                    span: start,
+                    kind,
+                }));
             }
             "_" => return Some(Pattern::Wildcard),
             _ => {}
@@ -674,7 +900,11 @@ impl<'a> Parser<'a> {
             self.advance();
             let span = dotted.span.to(attr_span);
             let id = self.id();
-            dotted = Expr { id, span, kind: ExprKind::Attribute(Box::new(dotted), attr) };
+            dotted = Expr {
+                id,
+                span,
+                kind: ExprKind::Attribute(Box::new(dotted), attr),
+            };
             is_dotted = true;
         }
         if self.at_op("(") {
@@ -724,7 +954,11 @@ impl<'a> Parser<'a> {
             }
         }
         let _ = open;
-        Some(Pattern::Sequence { items, star, star_index })
+        Some(Pattern::Sequence {
+            items,
+            star,
+            star_index,
+        })
     }
 
     fn parse_mapping_pattern(&mut self) -> Option<Pattern> {
@@ -816,16 +1050,27 @@ impl<'a> Parser<'a> {
                 self.error("NYX1202", "expected )", self.span());
                 break;
             }
+            // `name=pattern` is a keyword sub-pattern wherever it appears, but
+            // CPython requires every positional one to come first, because a
+            // class's `__match_args__` addresses them by position.
             let is_keyword = matches!(self.kind(), Some(TokKind::Name))
                 && self.text_at(1) == "="
                 && !is_keyword(self.cur_text());
-            if is_keyword && positional.is_empty() {
+            if is_keyword {
                 let name = self.cur_text().to_string();
                 self.advance();
                 self.advance();
                 let p = self.parse_pattern()?;
                 keyword.push((name, p));
             } else {
+                if !keyword.is_empty() {
+                    self.error(
+                        "NYX1202",
+                        "positional patterns follow keyword patterns",
+                        self.span(),
+                    );
+                    return None;
+                }
                 let p = self.parse_pattern()?;
                 positional.push(p);
             }
@@ -837,7 +1082,11 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Some(Pattern::Class { cls, positional, keyword })
+        Some(Pattern::Class {
+            cls,
+            positional,
+            keyword,
+        })
     }
     /// Parse every `;`-separated statement on one logical line. The caller
     /// owns them all: `parse_simple_statement` queues the extras, and an
@@ -874,32 +1123,49 @@ impl<'a> Parser<'a> {
         let start = self.span();
         if self.at_name("return") {
             self.advance();
-            let value = if self.at(TokKind::Newline) || self.at(TokKind::EndMarker) || self.at_op(";") {
-                None
-            } else {
-                self.parse_expression_list()
-            };
+            let value =
+                if self.at(TokKind::Newline) || self.at(TokKind::EndMarker) || self.at_op(";") {
+                    None
+                } else {
+                    self.parse_expression_list()
+                };
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Return(value) });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Return(value),
+            });
         }
         if self.at_name("break") {
             self.advance();
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Break });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Break,
+            });
         }
         if self.at_name("continue") {
             self.advance();
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Continue });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Continue,
+            });
         }
         if self.at_name("pass") {
             self.advance();
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Pass });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Pass,
+            });
         }
         if self.at_name("global") || self.at_name("nonlocal") {
             let is_global = self.cur_text() == "global";
@@ -918,7 +1184,11 @@ impl<'a> Parser<'a> {
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            let kind = if is_global { StmtKind::Global(names) } else { StmtKind::Nonlocal(names) };
+            let kind = if is_global {
+                StmtKind::Global(names)
+            } else {
+                StmtKind::Nonlocal(names)
+            };
             return Some(Stmt { id, span, kind });
         }
         if self.at_name("del") {
@@ -935,7 +1205,11 @@ impl<'a> Parser<'a> {
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Del(targets) });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Del(targets),
+            });
         }
         if self.at_name("import") {
             self.advance();
@@ -974,7 +1248,11 @@ impl<'a> Parser<'a> {
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Import(names) });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Import(names),
+            });
         }
         if self.at_name("from") {
             self.advance();
@@ -984,7 +1262,9 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             let mut module = String::new();
-            while self.at(TokKind::Name) {
+            // A bare `from . import x` has no module name, and `import` is a
+            // name token, so it must not be taken for one.
+            while self.at(TokKind::Name) && !self.at_name("import") {
                 module.push_str(self.cur_text());
                 self.advance();
                 if self.at_op(".") {
@@ -1053,7 +1333,15 @@ impl<'a> Parser<'a> {
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::ImportFrom { module, names, level } });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::ImportFrom {
+                    module,
+                    names,
+                    level,
+                },
+            });
         }
         if self.at_name("raise") {
             self.advance();
@@ -1068,7 +1356,11 @@ impl<'a> Parser<'a> {
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Raise { exc, cause } });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Raise { exc, cause },
+            });
         }
         if self.at_name("assert") {
             self.advance();
@@ -1079,27 +1371,44 @@ impl<'a> Parser<'a> {
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::Assert { test, msg } });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Assert { test, msg },
+            });
         }
         self.parse_expr_statement()
     }
 
     fn parse_expr_statement(&mut self) -> Option<Stmt> {
         let start = self.span();
+        if self.at_yield() {
+            if let Some(stmt) = self.parse_yield_statement(start) {
+                return Some(stmt);
+            }
+        }
         let first = self.parse_expression_list()?;
         if self.at_op(":") {
             self.advance();
-            let annotation = self.parse_expression()?;
+            let annotation = self.parse_single_expression()?;
             let mut value = None;
             if self.eat_op("=") {
-                value = self.parse_expression_list();
+                value = self.parse_assign_rhs();
             } else if self.at_op(",") {
                 let span = self.span();
                 self.error("NYX1209", "annotated assignment takes one target", span);
             }
             let id = self.id();
             let span = start.to(self.prev_end());
-            return Some(Stmt { id, span, kind: StmtKind::AnnAssign { target: first, annotation, value } });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::AnnAssign {
+                    target: first,
+                    annotation,
+                    value,
+                },
+            });
         }
         if let Some((op, op_span)) = self.peek_augassign() {
             self.advance();
@@ -1108,13 +1417,21 @@ impl<'a> Parser<'a> {
             let id = self.id();
             let span = start.to(self.prev_end());
             let _ = op_span;
-            return Some(Stmt { id, span, kind: StmtKind::AugAssign { target: first, op, value } });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::AugAssign {
+                    target: first,
+                    op,
+                    value,
+                },
+            });
         }
         if self.at_op("=") {
             let mut targets = vec![first];
             while self.at_op("=") {
                 self.advance();
-                let e = self.parse_expression_list()?;
+                let e = self.parse_assign_rhs()?;
                 targets.push(e);
             }
             for t in targets.iter().take(targets.len().saturating_sub(1)) {
@@ -1123,11 +1440,52 @@ impl<'a> Parser<'a> {
             let value = targets.pop()?;
             let id = self.id();
             let span = start.to(value.span);
-            return Some(Stmt { id, span, kind: StmtKind::Assign { targets, value } });
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Assign { targets, value },
+            });
         }
         let id = self.id();
         let span = start.to(first.span);
-        Some(Stmt { id, span, kind: StmtKind::Expr(first) })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::Expr(first),
+        })
+    }
+
+    /// A statement that starts with `yield`: `yield`, `yield v`, `yield a, b`,
+    /// `yield from it`, or `yield v = target` (the value sent into the
+    /// generator). Returns `None` when the line is not a valid yield statement,
+    /// leaving the ordinary expression path to report the syntax error.
+    fn parse_yield_statement(&mut self, start: Span) -> Option<Stmt> {
+        let first = self.parse_yield_expr(true)?;
+        if self.at_op("=") {
+            let mut targets = vec![first];
+            while self.at_op("=") {
+                self.advance();
+                targets.push(self.parse_assign_rhs()?);
+            }
+            for t in targets.iter().take(targets.len().saturating_sub(1)) {
+                self.check_target(t);
+            }
+            let value = targets.pop()?;
+            let id = self.id();
+            let span = start.to(value.span);
+            return Some(Stmt {
+                id,
+                span,
+                kind: StmtKind::Assign { targets, value },
+            });
+        }
+        let id = self.id();
+        let span = start.to(first.span);
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::Expr(first),
+        })
     }
 
     fn check_target(&mut self, e: &Expr) {
@@ -1141,11 +1499,7 @@ impl<'a> Parser<'a> {
                 | ExprKind::Starred(_)
         );
         if !ok {
-            self.error(
-                "NYX1206",
-                "cannot assign to this expression",
-                e.span,
-            );
+            self.error("NYX1206", "cannot assign to this expression", e.span);
         }
     }
 
@@ -1183,13 +1537,10 @@ impl<'a> Parser<'a> {
             return body;
         }
         if self.eat(TokKind::Newline) {
+            self.open_suites.push(SuiteKind::Block);
             if !self.eat(TokKind::Indent) {
                 let span = self.span();
-                self.error(
-                    "NYX1202",
-                    "expected an indented block",
-                    span,
-                );
+                self.error("NYX1202", "expected an indented block", span);
                 return body;
             }
             while !self.pending.is_empty()
@@ -1206,8 +1557,19 @@ impl<'a> Parser<'a> {
                 }
             }
             self.eat(TokKind::Dedent);
+            self.open_suites.pop();
         } else {
+            // An inline suite ends with its line, so the `SuiteKind::Inline`
+            // marker has to be withdrawn before anything else is parsed;
+            // otherwise a following `else:`/`elif` on its own line still sees
+            // an inline suite and is rejected.
+            let depth = self.open_suites.len();
+            self.open_suites.push(SuiteKind::Inline);
+            let saved = self.inline_suite;
+            self.inline_suite = true;
             body.extend(self.parse_simple_statements());
+            self.inline_suite = saved;
+            self.open_suites.truncate(depth);
         }
         body
     }
@@ -1221,13 +1583,29 @@ impl<'a> Parser<'a> {
         if self.at_name("elif") {
             let s = self.parse_if()?;
             orelse.push(s);
-        } else if self.at_name("else") {
+        } else if self.clause_keyword("else") {
             self.advance();
             orelse = self.parse_block();
         }
         let id = self.id();
         let span = start.to(self.prev_end());
-        Some(Stmt { id, span, kind: StmtKind::If { cond, body, orelse } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::If { cond, body, orelse },
+        })
+    }
+
+    /// Is `name` here a clause keyword (`else`, `elif`) of the enclosing suite
+    /// rather than a bare name in a nested inline type-alias body?
+    fn clause_keyword(&self, name: &str) -> bool {
+        if !self.at_name(name) {
+            return false;
+        }
+        matches!(
+            *self.open_suites.last().unwrap_or(&SuiteKind::Block),
+            SuiteKind::Block
+        )
     }
 
     fn parse_while(&mut self) -> Option<Stmt> {
@@ -1236,16 +1614,20 @@ impl<'a> Parser<'a> {
         let cond = self.parse_named_expression()?;
         let body = self.parse_block();
         let mut orelse = Vec::new();
-        if self.at_name("else") {
+        if self.clause_keyword("else") {
             self.advance();
             orelse = self.parse_block();
         }
         let id = self.id();
         let span = start.to(self.prev_end());
-        Some(Stmt { id, span, kind: StmtKind::While { cond, body, orelse } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::While { cond, body, orelse },
+        })
     }
 
-    fn parse_for(&mut self) -> Option<Stmt> {
+    fn parse_for(&mut self, is_async: bool) -> Option<Stmt> {
         let start = self.span();
         self.advance();
         let target = self.parse_target_list()?;
@@ -1262,7 +1644,17 @@ impl<'a> Parser<'a> {
         }
         let id = self.id();
         let span = start.to(self.prev_end());
-        Some(Stmt { id, span, kind: StmtKind::For { target, iter, body, orelse } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::For {
+                target,
+                iter,
+                body,
+                orelse,
+                is_async,
+            },
+        })
     }
 
     fn parse_target_list(&mut self) -> Option<Expr> {
@@ -1283,7 +1675,11 @@ impl<'a> Parser<'a> {
         }
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::Tuple(items) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Tuple(items),
+        })
     }
 
     fn parse_unary_target(&mut self) -> Option<Expr> {
@@ -1293,7 +1689,11 @@ impl<'a> Parser<'a> {
             let inner = self.parse_unary_target()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Starred(Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Starred(Box::new(inner)),
+            });
         }
         if self.at_op("(") || self.at_op("[") {
             let close = if self.at_op("(") { ")" } else { "]" };
@@ -1311,7 +1711,11 @@ impl<'a> Parser<'a> {
             self.expect_op(close, "to close the target");
             let span = start.to(self.prev_end());
             let id = self.id();
-            let kind = if close == ")" { ExprKind::Tuple(items) } else { ExprKind::List(items) };
+            let kind = if close == ")" {
+                ExprKind::Tuple(items)
+            } else {
+                ExprKind::List(items)
+            };
             return Some(Expr { id, span, kind });
         }
         let e = self.parse_postfix()?;
@@ -1328,6 +1732,7 @@ impl<'a> Parser<'a> {
         while self.at_name("except") {
             let hstart = self.span();
             self.advance();
+            let is_star = self.eat_op("*");
             let mut ty = None;
             let mut name = None;
             if !self.at_op(":") {
@@ -1342,7 +1747,13 @@ impl<'a> Parser<'a> {
             }
             let hbody = self.parse_block();
             let hspan = hstart.to(self.prev_end());
-            handlers.push(ExceptHandler { ty, name, body: hbody, span: hspan });
+            handlers.push(ExceptHandler {
+                ty,
+                name,
+                body: hbody,
+                span: hspan,
+                is_star,
+            });
         }
         if self.at_name("else") {
             self.advance();
@@ -1362,7 +1773,16 @@ impl<'a> Parser<'a> {
         }
         let id = self.id();
         let span = start.to(self.prev_end());
-        Some(Stmt { id, span, kind: StmtKind::Try { body, handlers, orelse, finally } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            },
+        })
     }
 
     fn parse_with(&mut self, is_async: bool) -> Option<Stmt> {
@@ -1384,7 +1804,15 @@ impl<'a> Parser<'a> {
         let body = self.parse_block();
         let id = self.id();
         let span = start.to(self.prev_end());
-        Some(Stmt { id, span, kind: StmtKind::With { items, body, is_async } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::With {
+                items,
+                body,
+                is_async,
+            },
+        })
     }
 
     fn parse_funcdef(&mut self, is_async: bool, decorators: Vec<Expr>) -> Option<Stmt> {
@@ -1399,6 +1827,11 @@ impl<'a> Parser<'a> {
             self.error("NYX1201", "expected a function name after def", span);
             return None;
         };
+        let type_params = if self.at_op("[") {
+            self.parse_type_param_list()?
+        } else {
+            Vec::new()
+        };
         let params = if self.at_op("(") {
             self.parse_params()
         } else {
@@ -1407,8 +1840,8 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let mut returns = None;
-        if self.at_op("-") && self.text_at(1) == ">" {
-            self.advance();
+        // `->` lexes as one operator, so the return annotation is a single token.
+        if self.at_op("->") {
             self.advance();
             returns = self.parse_expression();
         }
@@ -1418,7 +1851,15 @@ impl<'a> Parser<'a> {
         Some(Stmt {
             id,
             span,
-            kind: StmtKind::FunctionDef { name, params, body, decorators, returns, is_async },
+            kind: StmtKind::FunctionDef {
+                name,
+                type_params,
+                params,
+                body,
+                decorators,
+                returns,
+                is_async,
+            },
         })
     }
 
@@ -1441,7 +1882,11 @@ impl<'a> Parser<'a> {
                 self.eat_op(",");
                 continue;
             }
-            let mut kind = if seen_star { ParamKind::KeywordOnly } else { ParamKind::Normal };
+            let mut kind = if seen_star {
+                ParamKind::KeywordOnly
+            } else {
+                ParamKind::Normal
+            };
             if self.at_op("*") {
                 self.advance();
                 if self.at(TokKind::Name) {
@@ -1465,12 +1910,26 @@ impl<'a> Parser<'a> {
             }
             let name = self.cur_text().to_string();
             self.advance();
+            // `x: T` — the annotation is parsed and dropped; this tier does not
+            // check types, and PEP 649 deferred annotations are not in force, so
+            // nothing later needs the expression.
+            let annotation = if self.eat_op(":") {
+                self.parse_single_expression()
+            } else {
+                None
+            };
             let mut default = None;
             if self.eat_op("=") {
-                default = self.parse_expression();
+                default = self.parse_single_expression();
             }
             let span = pstart.to(self.prev_end());
-            params.push(Param { name, default, kind, span });
+            params.push(Param {
+                name,
+                annotation,
+                default,
+                kind,
+                span,
+            });
             if kwargs_seen {
                 if !self.eat_op(",") {
                     break;
@@ -1497,12 +1956,41 @@ impl<'a> Parser<'a> {
             self.error("NYX1201", "expected a class name", span);
             return None;
         };
+        let type_params = if self.at_op("[") {
+            self.parse_type_param_list()?
+        } else {
+            Vec::new()
+        };
         let mut bases = Vec::new();
+        let mut kwargs = Vec::new();
         if self.at_op("(") {
             self.advance();
             while !self.at_op(")") && !self.eof() {
-                if let Some(e) = self.parse_expression() {
-                    bases.push(e);
+                // `class C(Base, metaclass=M, **kw)` — a bare name followed by
+                // `=` is a keyword argument, everything else is a base.
+                let name_start = self.span();
+                let keyword = if self.at(TokKind::Name)
+                    && matches!(self.nth(1).map(|t| t.kind), Some(TokKind::Op))
+                    && self.text_at(1) == "="
+                {
+                    let n = self.cur_text().to_string();
+                    self.advance();
+                    self.advance();
+                    match self.parse_expression() {
+                        Some(e) => Some((n, e)),
+                        None => None,
+                    }
+                } else {
+                    let _ = name_start;
+                    None
+                };
+                match keyword {
+                    Some((n, e)) => kwargs.push((n, e)),
+                    None => {
+                        if let Some(e) = self.parse_expression() {
+                            bases.push(e);
+                        }
+                    }
                 }
                 if !self.eat_op(",") {
                     break;
@@ -1513,9 +2001,113 @@ impl<'a> Parser<'a> {
         let body = self.parse_block();
         let id = self.id();
         let span = start.to(self.prev_end());
-        Some(Stmt { id, span, kind: StmtKind::ClassDef { name, bases, body, decorators } })
+        Some(Stmt {
+            id,
+            span,
+            kind: StmtKind::ClassDef {
+                name,
+                type_params,
+                bases,
+                kwargs,
+                body,
+                decorators,
+            },
+        })
     }
     // ---- expressions -------------------------------------------------
+
+    /// The right-hand side of `=`: `a = yield v` is legal Python, while
+    /// `a = yield v, w` is not (`yield` swallows the whole item list).
+    fn parse_assign_rhs(&mut self) -> Option<Expr> {
+        self.parse_expression_list()
+    }
+
+    pub fn at_yield(&self) -> bool {
+        self.at_name("yield")
+    }
+
+    /// Is the token at offset `n` a name that would turn `yield` into a binary
+    /// operand (Python 2's `yield x`, or the operator keywords)? When it is,
+    /// CPython parses `yield` as a floating generator expression and reports a
+    /// `SyntaxError` at the name: `print(yield)` and `f(yield + 1)`.
+    fn yield_followed_by_operand(&self, n: usize) -> bool {
+        if !matches!(self.nth(n).map(|t| t.kind), Some(TokKind::Name)) {
+            return false;
+        }
+        matches!(
+            self.text_at(n),
+            "and" | "or" | "not" | "in" | "is" | "if" | "else" | "for"
+        ) || (self.text_at(n) == "async" && self.text_at(n + 1) == "for")
+    }
+
+    /// If a floating `yield` here would be followed by an unexpected operand,
+    /// emit CPython's diagnostic and consume the name. Returns true when it did.
+    fn report_yield_operand(&mut self) -> bool {
+        if !self.yield_followed_by_operand(1) {
+            return false;
+        }
+        let span = self.nth(1).map(|t| t.span).unwrap_or_else(|| self.span());
+        let name = self.text_at(1).to_string();
+        self.error(
+            "NYX1219",
+            format!("invalid syntax: '{}' after a yield expression", name),
+            span,
+        );
+        self.advance();
+        true
+    }
+
+    /// `'yield' [yield_arg]` with `yield_arg: 'from' test | testlist`.
+    ///
+    /// `item_list` is true in statement position, where `yield 1, 2` yields the
+    /// tuple `(1, 2)`; the `yield from` operand is always a single `test`.
+    fn parse_yield_expr(&mut self, item_list: bool) -> Option<Expr> {
+        let start = self.span();
+        self.advance();
+        if self.at_name("from") {
+            self.advance();
+            let value = self.parse_expression()?;
+            let span = start.to(value.span);
+            let id = self.id();
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Yield {
+                    value: Some(Box::new(value)),
+                    from: true,
+                },
+            });
+        }
+        let value = if self.at(TokKind::Newline)
+            || self.at(TokKind::EndMarker)
+            || self.at_op(";")
+            || self.at_op(")")
+            || self.at_op("]")
+            || self.at_op("}")
+            || self.at_op(",")
+            || self.at_op(":")
+            || self.at_op("=")
+        {
+            None
+        } else if item_list {
+            self.parse_expression_list()
+        } else {
+            self.parse_expression()
+        };
+        let end = match &value {
+            Some(v) => start.to(v.span),
+            None => start,
+        };
+        let id = self.id();
+        Some(Expr {
+            id,
+            span: end,
+            kind: ExprKind::Yield {
+                value: value.map(Box::new),
+                from: false,
+            },
+        })
+    }
 
     pub fn parse_expression_list(&mut self) -> Option<Expr> {
         let first = self.parse_expression()?;
@@ -1525,7 +2117,14 @@ impl<'a> Parser<'a> {
         let start = first.span;
         let mut items = vec![first];
         while self.eat_op(",") {
-            if self.at(TokKind::Newline) || self.at(TokKind::EndMarker) || self.at_op(")") || self.at_op("]") || self.at_op("}") || self.at_op(":") || self.at_op("=") {
+            if self.at(TokKind::Newline)
+                || self.at(TokKind::EndMarker)
+                || self.at_op(")")
+                || self.at_op("]")
+                || self.at_op("}")
+                || self.at_op(":")
+                || self.at_op("=")
+            {
                 break;
             }
             if self.at_op("*") {
@@ -1534,7 +2133,11 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_expression()?;
                 let span = s.to(inner.span);
                 let id = self.id();
-                items.push(Expr { id, span, kind: ExprKind::Starred(Box::new(inner)) });
+                items.push(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Starred(Box::new(inner)),
+                });
                 continue;
             }
             match self.parse_expression() {
@@ -1544,7 +2147,11 @@ impl<'a> Parser<'a> {
         }
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::Tuple(items) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Tuple(items),
+        })
     }
 
     pub fn parse_named_expression(&mut self) -> Option<Expr> {
@@ -1553,10 +2160,28 @@ impl<'a> Parser<'a> {
             let name = self.cur_text().to_string();
             self.advance();
             self.advance();
-            let value = self.parse_expression()?;
+            let value = self.parse_single_expression()?;
             let span = start.to(value.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::NamedExpr(name, Box::new(value)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::NamedExpr(name, Box::new(value)),
+            });
+        }
+        self.parse_expression()
+    }
+
+    /// A single `test`, where `yield` must be parenthesised: annotations,
+    /// parameter defaults and the right-hand side of `:=`.
+    fn parse_single_expression(&mut self) -> Option<Expr> {
+        if self.at_yield() {
+            let span = self.span();
+            self.error(
+                "NYX1219",
+                "invalid syntax: a yield expression must be parenthesized here",
+                span,
+            );
         }
         self.parse_expression()
     }
@@ -1564,6 +2189,14 @@ impl<'a> Parser<'a> {
     pub fn parse_expression(&mut self) -> Option<Expr> {
         if self.at_name("lambda") {
             return self.parse_lambda();
+        }
+        // `yield` as an expression operand (`v = yield`, `v = yield x`,
+        // `[yield]`). Its operand is a single `test` here, so `x = yield a, b`
+        // stays a syntax error exactly as in CPython; the trailing comma is
+        // handled by `parse_expression_list`, which is how `x = yield a, b`
+        // reports an error and how `(yield a, b)` works.
+        if self.at_yield() {
+            return self.parse_yield_expr(false);
         }
         let e = self.parse_or()?;
         if self.at_name("if") {
@@ -1577,7 +2210,11 @@ impl<'a> Parser<'a> {
             let orelse = self.parse_expression()?;
             let span = e.span.to(orelse.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::IfExp(Box::new(cond), Box::new(e), Box::new(orelse)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::IfExp(Box::new(cond), Box::new(e), Box::new(orelse)),
+            });
         }
         Some(e)
     }
@@ -1601,12 +2238,19 @@ impl<'a> Parser<'a> {
             }
             let name = self.cur_text().to_string();
             self.advance();
+            // A lambda parameter takes no annotation in Python.
             let mut default = None;
             if self.eat_op("=") {
-                default = self.parse_expression();
+                default = self.parse_single_expression();
             }
             let span = pstart.to(self.prev_end());
-            params.push(Param { name, default, kind, span });
+            params.push(Param {
+                name,
+                annotation: None,
+                default,
+                kind,
+                span,
+            });
             if !self.eat_op(",") {
                 break;
             }
@@ -1615,7 +2259,11 @@ impl<'a> Parser<'a> {
         let body = self.parse_expression()?;
         let span = start.to(body.span);
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::Lambda(params, Box::new(body)) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Lambda(params, Box::new(body)),
+        })
     }
 
     fn parse_or(&mut self) -> Option<Expr> {
@@ -1633,7 +2281,11 @@ impl<'a> Parser<'a> {
         }
         let span = items.first()?.span.to(items.last()?.span);
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::BoolOp(BoolOpKind::Or, items) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::BoolOp(BoolOpKind::Or, items),
+        })
     }
 
     fn parse_and(&mut self) -> Option<Expr> {
@@ -1648,7 +2300,11 @@ impl<'a> Parser<'a> {
         }
         let span = items.first()?.span.to(items.last()?.span);
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::BoolOp(BoolOpKind::And, items) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::BoolOp(BoolOpKind::And, items),
+        })
     }
 
     fn parse_not(&mut self) -> Option<Expr> {
@@ -1658,7 +2314,11 @@ impl<'a> Parser<'a> {
             let inner = self.parse_not()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::UnaryOp(UnaryOp::Not, Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::UnaryOp(UnaryOp::Not, Box::new(inner)),
+            });
         }
         self.parse_comparison()
     }
@@ -1713,7 +2373,11 @@ impl<'a> Parser<'a> {
         }
         let span = first.span.to(ops.last()?.1.span);
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::Compare(Box::new(first), ops) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Compare(Box::new(first), ops),
+        })
     }
 
     fn binop_level(
@@ -1744,7 +2408,11 @@ impl<'a> Parser<'a> {
             };
             let span = left.span.to(right.span);
             let id = self.id();
-            left = Expr { id, span, kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)) };
+            left = Expr {
+                id,
+                span,
+                kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
+            };
         }
         Some(left)
     }
@@ -1762,7 +2430,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_shift(&mut self) -> Option<Expr> {
-        self.binop_level(&[("<<", BinOp::LShift), (">>", BinOp::RShift)], |p| p.parse_arith())
+        self.binop_level(&[("<<", BinOp::LShift), (">>", BinOp::RShift)], |p| {
+            p.parse_arith()
+        })
     }
 
     fn parse_arith(&mut self) -> Option<Expr> {
@@ -1789,28 +2459,44 @@ impl<'a> Parser<'a> {
             let inner = self.parse_factor()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::UnaryOp(UnaryOp::Pos, Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::UnaryOp(UnaryOp::Pos, Box::new(inner)),
+            });
         }
         if self.at_op("-") {
             self.advance();
             let inner = self.parse_factor()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::UnaryOp(UnaryOp::Neg, Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::UnaryOp(UnaryOp::Neg, Box::new(inner)),
+            });
         }
         if self.at_op("~") {
             self.advance();
             let inner = self.parse_factor()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::UnaryOp(UnaryOp::Invert, Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::UnaryOp(UnaryOp::Invert, Box::new(inner)),
+            });
         }
         if self.at_name("await") {
             self.advance();
             let inner = self.parse_factor()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Await(Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Await(Box::new(inner)),
+            });
         }
         self.parse_power()
     }
@@ -1822,7 +2508,11 @@ impl<'a> Parser<'a> {
             let exp = self.parse_factor()?;
             let span = base.span.to(exp.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::BinOp(BinOp::Pow, Box::new(base), Box::new(exp)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::BinOp(BinOp::Pow, Box::new(base), Box::new(exp)),
+            });
         }
         Some(base)
     }
@@ -1837,7 +2527,11 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let span = e.span.to(end);
                     let id = self.id();
-                    e = Expr { id, span, kind: ExprKind::Attribute(Box::new(e), name) };
+                    e = Expr {
+                        id,
+                        span,
+                        kind: ExprKind::Attribute(Box::new(e), name),
+                    };
                 } else {
                     let span = self.span();
                     self.error("NYX1201", "expected an attribute name after .", span);
@@ -1847,7 +2541,15 @@ impl<'a> Parser<'a> {
                 let args = self.parse_call_args();
                 let span = e.span.to(self.prev_end());
                 let id = self.id();
-                e = Expr { id, span, kind: ExprKind::Call { func: Box::new(e), args, capability: false } };
+                e = Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Call {
+                        func: Box::new(e),
+                        args,
+                        capability: false,
+                    },
+                };
             } else if self.at_op("[") {
                 self.advance();
                 let index = self.parse_subscript_index();
@@ -1856,7 +2558,11 @@ impl<'a> Parser<'a> {
                 let id = self.id();
                 match index {
                     Some(i) => {
-                        e = Expr { id, span, kind: ExprKind::Subscript(Box::new(e), Box::new(i)) };
+                        e = Expr {
+                            id,
+                            span,
+                            kind: ExprKind::Subscript(Box::new(e), Box::new(i)),
+                        };
                     }
                     None => return Some(e),
                 }
@@ -1869,6 +2575,38 @@ impl<'a> Parser<'a> {
 
     fn parse_subscript_index(&mut self) -> Option<Expr> {
         let start = self.span();
+        let first = self.parse_index_item();
+        // `a[i, j]` is a single subscript with a tuple index, which is how
+        // `dict[str, int]` and `Alias[int, str]` are spelled. An item may be a
+        // slice, so `a[1:2, :]` is a tuple of two slices.
+        if !self.at_op(",") {
+            return first;
+        }
+        let mut items: Vec<Expr> = Vec::new();
+        if let Some(f) = first {
+            items.push(f);
+        }
+        while self.eat_op(",") {
+            if self.at_op("]") {
+                break;
+            }
+            match self.parse_index_item() {
+                Some(e) => items.push(e),
+                None => break,
+            }
+        }
+        let span = start.to(self.prev_end());
+        let id = self.id();
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Tuple(items),
+        })
+    }
+
+    /// One element of a subscript: either a bare expression or a slice.
+    fn parse_index_item(&mut self) -> Option<Expr> {
+        let start = self.span();
         let mut lower = None;
         let mut upper = None;
         let mut step = None;
@@ -1879,30 +2617,30 @@ impl<'a> Parser<'a> {
         if self.at_op(":") {
             is_slice = true;
             self.advance();
-            if !self.at_op(":") && !self.at_op("]") {
+            if !self.at_op(":") && !self.at_op("]") && !self.at_op(",") {
                 upper = self.parse_expression();
             }
             if self.at_op(":") {
                 self.advance();
-                if !self.at_op("]") {
+                if !self.at_op("]") && !self.at_op(",") {
                     step = self.parse_expression();
                 }
             }
         }
-        if is_slice {
-            let span = start.to(self.prev_end());
-            let id = self.id();
-            return Some(Expr {
-                id,
-                span,
-                kind: ExprKind::Slice {
-                    lower: lower.map(Box::new),
-                    upper: upper.map(Box::new),
-                    step: step.map(Box::new),
-                },
-            });
+        if !is_slice {
+            return lower;
         }
-        lower
+        let span = start.to(self.prev_end());
+        let id = self.id();
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Slice {
+                lower: lower.map(Box::new),
+                upper: upper.map(Box::new),
+                step: step.map(Box::new),
+            },
+        })
     }
 
     fn parse_call_args(&mut self) -> Vec<Arg> {
@@ -1914,47 +2652,89 @@ impl<'a> Parser<'a> {
             if self.at_op("**") {
                 self.advance();
                 if let Some(e) = self.parse_expression() {
-                    args.push(Arg { value: e, name: None, starred: false, double_starred: true });
+                    args.push(Arg {
+                        value: e,
+                        name: None,
+                        starred: false,
+                        double_starred: true,
+                    });
                 }
             } else if self.at_op("*") {
                 self.advance();
                 if let Some(e) = self.parse_expression() {
-                    args.push(Arg { value: e, name: None, starred: true, double_starred: false });
+                    args.push(Arg {
+                        value: e,
+                        name: None,
+                        starred: true,
+                        double_starred: false,
+                    });
                 }
             } else if self.at(TokKind::Name) && self.text_at(1) == "=" {
                 let name = self.cur_text().to_string();
                 self.advance();
                 self.advance();
+                if self.at_yield() {
+                    let span = self.span();
+                    self.error(
+                        "NYX1219",
+                        "invalid syntax: a yield expression must be parenthesized here",
+                        span,
+                    );
+                }
                 if let Some(e) = self.parse_expression() {
-                    args.push(Arg { value: e, name: Some(name), starred: false, double_starred: false });
+                    args.push(Arg {
+                        value: e,
+                        name: Some(name),
+                        starred: false,
+                        double_starred: false,
+                    });
                 }
             } else {
-                match self.parse_expression() {
-                    Some(e) => {
-                        // `f(x for x in y)`: a generator expression is the only
-                        // argument and takes the place of the closing paren.
-                        if self.at_name("for")
-                            || (self.at_name("async") && self.text_at(1) == "for")
-                        {
-                            let comps = self.parse_comprehensions();
-                            let span = e.span.to(self.prev_end());
-                            self.expect_op(")", "to close the generator expression");
-                            let id = self.id();
+                if self.at_yield() && self.yield_followed_by_operand(1) {
+                    self.report_yield_operand();
+                    args.push(Arg {
+                        value: Expr {
+                            id: self.id(),
+                            span: self.prev_end(),
+                            kind: ExprKind::None,
+                        },
+                        name: None,
+                        starred: false,
+                        double_starred: false,
+                    });
+                } else {
+                    match self.parse_expression() {
+                        Some(e) => {
+                            // `f(x for x in y)`: a generator expression is the only
+                            // argument and takes the place of the closing paren.
+                            if self.at_name("for")
+                                || (self.at_name("async") && self.text_at(1) == "for")
+                            {
+                                let comps = self.parse_comprehensions();
+                                let span = e.span.to(self.prev_end());
+                                self.expect_op(")", "to close the generator expression");
+                                let id = self.id();
+                                args.push(Arg {
+                                    value: Expr {
+                                        id,
+                                        span,
+                                        kind: ExprKind::GeneratorExp(Box::new(e), comps),
+                                    },
+                                    name: None,
+                                    starred: false,
+                                    double_starred: false,
+                                });
+                                return args;
+                            }
                             args.push(Arg {
-                                value: Expr {
-                                    id,
-                                    span,
-                                    kind: ExprKind::GeneratorExp(Box::new(e), comps),
-                                },
+                                value: e,
                                 name: None,
                                 starred: false,
                                 double_starred: false,
-                            });
-                            return args;
+                            })
                         }
-                        args.push(Arg { value: e, name: None, starred: false, double_starred: false })
+                        None => break,
                     }
-                    None => break,
                 }
             }
             if !self.eat_op(",") {
@@ -1984,19 +2764,41 @@ impl<'a> Parser<'a> {
                 match name.as_str() {
                     "True" => {
                         let id = self.id();
-                        return Some(Expr { id, span: start, kind: ExprKind::Bool(true) });
+                        return Some(Expr {
+                            id,
+                            span: start,
+                            kind: ExprKind::Bool(true),
+                        });
                     }
                     "False" => {
                         let id = self.id();
-                        return Some(Expr { id, span: start, kind: ExprKind::Bool(false) });
+                        return Some(Expr {
+                            id,
+                            span: start,
+                            kind: ExprKind::Bool(false),
+                        });
                     }
                     "None" => {
                         let id = self.id();
-                        return Some(Expr { id, span: start, kind: ExprKind::None });
+                        return Some(Expr {
+                            id,
+                            span: start,
+                            kind: ExprKind::None,
+                        });
                     }
                     _ => {}
                 }
-                if is_keyword(&name) {
+                if name == "yield" {
+                    // This is CPython's "cannot use assignment expressions
+                    // with a yield expression" case: `(x := yield)`.
+                    self.error(
+                        "NYX1219",
+                        "invalid syntax: 'yield' is only allowed as a standalone \
+                         yield expression or on the right of an assignment, or \
+                         parenthesized",
+                        start,
+                    );
+                } else if is_keyword(&name) {
                     self.error(
                         "NYX1201",
                         format!("cannot use the keyword {} as an expression", name),
@@ -2004,7 +2806,11 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let id = self.id();
-                Some(Expr { id, span: start, kind: ExprKind::Name(name) })
+                Some(Expr {
+                    id,
+                    span: start,
+                    kind: ExprKind::Name(name),
+                })
             }
             TokKind::Number => {
                 let text = self.cur_text().to_string();
@@ -2025,7 +2831,11 @@ impl<'a> Parser<'a> {
                 if self.at_op("...") {
                     self.advance();
                     let id = self.id();
-                    return Some(Expr { id, span: start, kind: ExprKind::Ellipsis });
+                    return Some(Expr {
+                        id,
+                        span: start,
+                        kind: ExprKind::Ellipsis,
+                    });
                 }
                 self.unexpected();
                 None
@@ -2048,7 +2858,11 @@ impl<'a> Parser<'a> {
             let n = self.cur_text().to_string();
             self.advance();
             let id = self.id();
-            Expr { id, span: s, kind: ExprKind::Name(n) }
+            Expr {
+                id,
+                span: s,
+                kind: ExprKind::Name(n),
+            }
         };
         while self.at_op(".") && matches!(self.nth(1).map(|t| t.kind), Some(TokKind::Name)) {
             self.advance();
@@ -2057,7 +2871,11 @@ impl<'a> Parser<'a> {
             self.advance();
             let span = func.span.to(s);
             let id = self.id();
-            func = Expr { id, span, kind: ExprKind::Attribute(Box::new(func), n) };
+            func = Expr {
+                id,
+                span,
+                kind: ExprKind::Attribute(Box::new(func), n),
+            };
         }
         if !self.at_op("(") {
             return None;
@@ -2065,7 +2883,15 @@ impl<'a> Parser<'a> {
         let args = self.parse_call_args();
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::Call { func: Box::new(func), args, capability: true } })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Call {
+                func: Box::new(func),
+                args,
+                capability: true,
+            },
+        })
     }
     fn parse_paren(&mut self) -> Option<Expr> {
         let start = self.span();
@@ -2073,15 +2899,29 @@ impl<'a> Parser<'a> {
         if self.eat_op(")") {
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Tuple(Vec::new()) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Tuple(Vec::new()),
+            });
         }
-        let first = self.parse_star_or_expr()?;
+        // `(yield)` and `(yield v)` are parenthesised atoms; `(yield 1, 2)`
+        // yields a tuple, while `(yield from it)` delegates.
+        let first = if self.at_yield() {
+            self.parse_yield_expr(true)?
+        } else {
+            self.parse_star_or_expr()?
+        };
         if self.at_name("for") || (self.at_name("async") && self.text_at(1) == "for") {
             let comps = self.parse_comprehensions();
             self.expect_op(")", "to close the generator expression");
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::GeneratorExp(Box::new(first), comps) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::GeneratorExp(Box::new(first), comps),
+            });
         }
         if self.at_op(",") {
             let mut items = vec![first];
@@ -2089,7 +2929,12 @@ impl<'a> Parser<'a> {
                 if self.at_op(")") {
                     break;
                 }
-                match self.parse_star_or_expr() {
+                let next = if self.at_yield() {
+                    self.parse_yield_expr(true)
+                } else {
+                    self.parse_star_or_expr()
+                };
+                match next {
                     Some(e) => items.push(e),
                     None => break,
                 }
@@ -2097,7 +2942,11 @@ impl<'a> Parser<'a> {
             self.expect_op(")", "to close the tuple");
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Tuple(items) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Tuple(items),
+            });
         }
         self.expect_op(")", "to close the parenthesised expression");
         Some(first)
@@ -2110,7 +2959,11 @@ impl<'a> Parser<'a> {
             let inner = self.parse_expression()?;
             let span = start.to(inner.span);
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Starred(Box::new(inner)) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Starred(Box::new(inner)),
+            });
         }
         self.parse_named_expression()
     }
@@ -2121,7 +2974,11 @@ impl<'a> Parser<'a> {
         if self.eat_op("]") {
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::List(Vec::new()) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::List(Vec::new()),
+            });
         }
         let first = self.parse_star_or_expr()?;
         if self.at_name("for") || (self.at_name("async") && self.text_at(1) == "for") {
@@ -2129,7 +2986,11 @@ impl<'a> Parser<'a> {
             self.expect_op("]", "to close the list comprehension");
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::ListComp(Box::new(first), comps) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::ListComp(Box::new(first), comps),
+            });
         }
         let mut items = vec![first];
         while self.eat_op(",") {
@@ -2144,7 +3005,11 @@ impl<'a> Parser<'a> {
         self.expect_op("]", "to close the list");
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::List(items) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::List(items),
+        })
     }
 
     fn parse_brace_display(&mut self) -> Option<Expr> {
@@ -2153,7 +3018,11 @@ impl<'a> Parser<'a> {
         if self.eat_op("}") {
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Dict(Vec::new()) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Dict(Vec::new()),
+            });
         }
         if self.at_op("**") {
             self.advance();
@@ -2178,7 +3047,11 @@ impl<'a> Parser<'a> {
             self.expect_op("}", "to close the dict");
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Dict(entries) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Dict(entries),
+            });
         }
         let key = self.parse_star_or_expr()?;
         if self.at_op(":") {
@@ -2189,7 +3062,11 @@ impl<'a> Parser<'a> {
                 self.expect_op("}", "to close the dict comprehension");
                 let span = start.to(self.prev_end());
                 let id = self.id();
-                return Some(Expr { id, span, kind: ExprKind::DictComp(Box::new(key), Box::new(value), comps) });
+                return Some(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::DictComp(Box::new(key), Box::new(value), comps),
+                });
             }
             let mut entries = vec![(Some(key), value)];
             while self.eat_op(",") {
@@ -2215,14 +3092,22 @@ impl<'a> Parser<'a> {
             self.expect_op("}", "to close the dict");
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::Dict(entries) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Dict(entries),
+            });
         }
         if self.at_name("for") || (self.at_name("async") && self.text_at(1) == "for") {
             let comps = self.parse_comprehensions();
             self.expect_op("}", "to close the set comprehension");
             let span = start.to(self.prev_end());
             let id = self.id();
-            return Some(Expr { id, span, kind: ExprKind::SetComp(Box::new(key), comps) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::SetComp(Box::new(key), comps),
+            });
         }
         let mut items = vec![key];
         while self.eat_op(",") {
@@ -2237,7 +3122,11 @@ impl<'a> Parser<'a> {
         self.expect_op("}", "to close the set");
         let span = start.to(self.prev_end());
         let id = self.id();
-        Some(Expr { id, span, kind: ExprKind::Set(items) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::Set(items),
+        })
     }
 
     fn parse_comprehensions(&mut self) -> Vec<Comprehension> {
@@ -2272,7 +3161,12 @@ impl<'a> Parser<'a> {
                     conditions.push(c);
                 }
             }
-            comps.push(Comprehension { target, iter: Box::new(iter), conditions, is_async });
+            comps.push(Comprehension {
+                target,
+                iter: Box::new(iter),
+                conditions,
+                is_async,
+            });
         }
         comps
     }
@@ -2290,41 +3184,78 @@ impl<'a> Parser<'a> {
             if let Some(radix) = radix {
                 let digits = &cleaned[2..];
                 return match i64::from_str_radix(digits, radix) {
-                    Ok(v) => Some(Expr { id, span, kind: ExprKind::Int(v) }),
+                    Ok(v) => Some(Expr {
+                        id,
+                        span,
+                        kind: ExprKind::Int(v),
+                    }),
                     Err(_) => {
                         self.error("NYX1205", format!("invalid base-{} literal", radix), span);
-                        Some(Expr { id, span, kind: ExprKind::Int(0) })
+                        Some(Expr {
+                            id,
+                            span,
+                            kind: ExprKind::Int(0),
+                        })
                     }
                 };
             }
         }
         if cleaned.ends_with('j') || cleaned.ends_with('J') {
-            self.error(
-                "NYX1211",
-                "complex literals are not implemented yet",
-                span,
-            );
-            return Some(Expr { id, span, kind: ExprKind::Float(0.0) });
+            // An imaginary literal is a `complex` whose real part is zero, so
+            // the imaginary component parses exactly like a float.
+            let digits = &cleaned[..cleaned.len() - 1];
+            let body = if digits.is_empty() { "1" } else { digits };
+            return match body.parse::<f64>() {
+                Ok(v) => Some(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Complex(0.0, v),
+                }),
+                Err(_) => {
+                    self.error("NYX1211", "invalid imaginary literal", span);
+                    Some(Expr {
+                        id,
+                        span,
+                        kind: ExprKind::Complex(0.0, 0.0),
+                    })
+                }
+            };
         }
         let is_float = cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E');
         if is_float {
             return match cleaned.parse::<f64>() {
-                Ok(v) => Some(Expr { id, span, kind: ExprKind::Float(v) }),
+                Ok(v) => Some(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Float(v),
+                }),
                 Err(_) => {
                     self.error("NYX1205", "malformed floating point literal", span);
-                    Some(Expr { id, span, kind: ExprKind::Float(0.0) })
+                    Some(Expr {
+                        id,
+                        span,
+                        kind: ExprKind::Float(0.0),
+                    })
                 }
             };
         }
         match cleaned.parse::<i64>() {
-            Ok(v) => Some(Expr { id, span, kind: ExprKind::Int(v) }),
+            Ok(v) => Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Int(v),
+            }),
             Err(_) => {
                 self.error(
                     "NYX1207",
                     "integer literal is outside the supported range",
                     span,
                 );
-                Some(Expr { id, span, kind: ExprKind::Int(0) })
+                Some(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Int(0),
+                })
             }
         }
     }
@@ -2349,26 +3280,38 @@ impl<'a> Parser<'a> {
         if !any_f {
             let mut text = String::new();
             let mut bytes: Vec<u8> = Vec::new();
-            let mut is_bytes = false;
+            let mut decoded_parts: Vec<(bool, bool, String)> = Vec::new();
             for (t, f) in toks.iter() {
                 let (bs, be) = self.literal_body(t.span, *f);
                 let body = self.file.text.get(bs..be).unwrap_or("").to_string();
-                let decoded = decode_escapes(&body, f.raw);
-                if f.bytes {
-                    is_bytes = true;
-                    for ch in decoded.chars() {
-                        let mut buf = [0u8; 4];
-                        for b in ch.encode_utf8(&mut buf).as_bytes() {
-                            bytes.push(*b);
-                        }
+                decoded_parts.push((f.bytes, f.raw, body));
+            }
+            let is_bytes = decoded_parts.iter().any(|(b, _, _)| *b);
+            if is_bytes {
+                for (is_b, raw, body) in &decoded_parts {
+                    if *is_b {
+                        bytes.extend_from_slice(&decode_bytes_escapes(body, *raw));
+                    } else {
+                        // A mixed bytes/str group is a syntax error in CPython;
+                        // keep the non-bytes part as UTF-8 so the parser stays
+                        // permissive rather than dropping it.
+                        bytes.extend_from_slice(decode_escapes(body, *raw).as_bytes());
                     }
                 }
-                text.push_str(&decoded);
+                return Some(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Bytes(bytes),
+                });
             }
-            if is_bytes {
-                return Some(Expr { id, span, kind: ExprKind::Bytes(bytes) });
+            for (_, raw, body) in &decoded_parts {
+                text.push_str(&decode_escapes(body, *raw));
             }
-            return Some(Expr { id, span, kind: ExprKind::Str(text) });
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Str(text),
+            });
         }
         let mut parts: Vec<FStrPart> = Vec::new();
         for (t, f) in toks.iter() {
@@ -2380,13 +3323,18 @@ impl<'a> Parser<'a> {
                     value: None,
                     spec: None,
                     conversion: None,
+                    debug: None,
                 });
             } else {
                 let mut sub = self.parse_fstring_parts(bs, be, f.raw);
                 parts.append(&mut sub);
             }
         }
-        Some(Expr { id, span, kind: ExprKind::FString(parts) })
+        Some(Expr {
+            id,
+            span,
+            kind: ExprKind::FString(parts),
+        })
     }
 
     fn literal_body(&self, span: Span, _flags: StrFlags) -> (usize, usize) {
@@ -2400,13 +3348,22 @@ impl<'a> Parser<'a> {
             return (span.start as usize, span.end as usize);
         }
         let q = b[i];
-        let qlen = if i + 2 < b.len() && b[i + 1] == q && b[i + 2] == q { 3 } else { 1 };
+        let qlen = if i + 2 < b.len() && b[i + 1] == q && b[i + 2] == q {
+            3
+        } else {
+            1
+        };
         let start = span.start as usize + i + qlen;
         let end = (span.end as usize).saturating_sub(qlen);
         (start, end)
     }
 
-    fn parse_fstring_parts(&mut self, body_start: usize, body_end: usize, raw: bool) -> Vec<FStrPart> {
+    fn parse_fstring_parts(
+        &mut self,
+        body_start: usize,
+        body_end: usize,
+        raw: bool,
+    ) -> Vec<FStrPart> {
         let text = self.file.text.as_bytes();
         let mut parts = Vec::new();
         let mut lit_start = body_start;
@@ -2422,7 +3379,13 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 if !literal.is_empty() {
-                    parts.push(FStrPart { text: Some(std::mem::take(&mut literal)), value: None, spec: None, conversion: None });
+                    parts.push(FStrPart {
+                        text: Some(std::mem::take(&mut literal)),
+                        value: None,
+                        spec: None,
+                        conversion: None,
+                        debug: None,
+                    });
                 }
                 let _ = lit_start;
                 let field_start = i + 1;
@@ -2482,22 +3445,62 @@ impl<'a> Parser<'a> {
                 if expr_end == field_start {
                     expr_end = j;
                 }
+                // `f"{expr=}"` is the self-documenting form, and the `=` may
+                // have whitespace around it. It is the trailing `=` that is
+                // not part of `==`, `!=`, `<=` or `>=`, which stays inside the
+                // expression.
+                let trailing_eq = {
+                    let raw = &text[field_start..expr_end];
+                    let trimmed = raw
+                        .iter()
+                        .rposition(|c| !c.is_ascii_whitespace())
+                        .map(|p| &raw[..=p]);
+                    match trimmed {
+                        Some(t) if t.last() == Some(&b'=') => {
+                            let before = t.len().checked_sub(2).map(|i| t[i]);
+                            match before {
+                                Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>') => None,
+                                _ => Some(field_start + t.len() - 1),
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                // A format spec is an f-string body in its own right: it may
+                // hold nested replacement fields such as `{w}` in
+                // `f"{x:>{w}}"`, so it is parsed by the same routine instead of
+                // being kept as flat text.
                 let spec = spec_start.map(|s| {
                     let end = j.min(body_end);
-                    let raw_spec = String::from_utf8_lossy(&text[s..end]).to_string();
-                    raw_spec
+                    self.parse_fstring_parts(s, end, raw)
                 });
-                let (expr, diags) = parse_expression_fragment(self.file, field_start, expr_end);
+                // In `f"{expr=}"` the `=` ends the expression and everything
+                // from the left brace to it is the printed prefix, so the
+                // expression is re-parsed with a shorter span.
+                // The printed prefix is the whole raw field text: the
+                // expression source, the `=` and any whitespace after it, so
+                // `f"{x = }"` renders `x = 42` and `f"{x =}"` renders `x =42`.
+                let debug_prefix = trailing_eq
+                    .map(|_| String::from_utf8_lossy(&text[field_start..expr_end]).to_string());
+                let parse_end = trailing_eq.map(|eq_at| eq_at).unwrap_or(expr_end);
+                let (expr, diags) = parse_expression_fragment(self.file, field_start, parse_end);
                 for d in diags {
                     if self.diagnostics.len() < 100 {
                         self.diagnostics.push(d);
                     }
                 }
+                let debug = debug_prefix;
+                let conversion = if debug.is_some() && conversion.is_none() {
+                    Some('r')
+                } else {
+                    conversion
+                };
                 parts.push(FStrPart {
                     text: None,
                     value: expr.map(Box::new),
                     spec,
                     conversion,
+                    debug,
                 });
                 i = if j < body_end { j + 1 } else { j };
                 lit_start = i;
@@ -2516,7 +3519,13 @@ impl<'a> Parser<'a> {
         }
         let _ = raw;
         if !literal.is_empty() {
-            parts.push(FStrPart { text: Some(literal), value: None, spec: None, conversion: None });
+            parts.push(FStrPart {
+                text: Some(literal),
+                value: None,
+                spec: None,
+                conversion: None,
+                debug: None,
+            });
         }
         parts
     }
@@ -2627,6 +3636,85 @@ pub fn decode_escapes(body: &str, raw: bool) -> String {
     out
 }
 
+/// Decode Python byte-string escapes to raw bytes. `\xNN` and octal escapes
+/// yield exactly one byte (unlike `str`, where they yield a code point that is
+/// then UTF-8 encoded), while ordinary non-ASCII source characters keep their
+/// UTF-8 bytes.
+pub fn decode_bytes_escapes(body: &str, raw: bool) -> Vec<u8> {
+    if raw {
+        return body.as_bytes().to_vec();
+    }
+    let b = body.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c != BS {
+            let ch = body[i..].chars().next().unwrap_or(' ');
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= b.len() {
+            out.push(BS);
+            break;
+        }
+        let e = b[i];
+        let mapped: Option<u8> = match e {
+            b'n' => Some(NL),
+            b't' => Some(TAB),
+            b'r' => Some(13),
+            b'a' => Some(7),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'v' => Some(11),
+            b'\\' => Some(92),
+            b'\'' => Some(SQUOTE),
+            b'"' => Some(DQUOTE),
+            b'x' => {
+                if i + 2 < b.len() {
+                    match u8::from_str_radix(&body[i + 1..i + 3], 16) {
+                        Ok(v) => {
+                            i += 2;
+                            Some(v)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            b'0'..=b'7' => {
+                let mut val = 0u32;
+                let mut k = 0;
+                while k < 3 && i + k < b.len() && (b'0'..=b'7').contains(&b[i + k]) {
+                    val = val * 8 + (b[i + k] - b'0') as u32;
+                    k += 1;
+                }
+                i += k - 1;
+                Some((val & 0xff) as u8)
+            }
+            _ => None,
+        };
+        match mapped {
+            Some(byte) => out.push(byte),
+            None => {
+                out.push(BS);
+                let ch = body[i..].chars().next().unwrap_or(' ');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                if ch.len_utf8() > 1 {
+                    i += ch.len_utf8() - 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Collect the names a pattern binds, rejecting a name bound twice.
 ///
 /// Alternative patterns are handled by `Pattern::Or`: every alternative must
@@ -2693,7 +3781,11 @@ fn collect_bindings(
             }
             Ok(())
         }
-        Pattern::Class { positional, keyword, .. } => {
+        Pattern::Class {
+            positional,
+            keyword,
+            ..
+        } => {
             for item in positional {
                 collect_bindings(item, names)?;
             }

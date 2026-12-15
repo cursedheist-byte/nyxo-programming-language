@@ -5,12 +5,13 @@
 //! bootstrap stage; the 16-byte `Value` layout of ADR-0011 is a later tier and
 //! is deliberately not used here.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use nyx_frontend::ast::{Param, Stmt};
+use nyx_frontend::ast::{Expr, NodeId, Param, Stmt, TypeParam, TypeParamKind};
 use nyx_frontend::source::Span;
 
 pub type RcStr = Rc<str>;
@@ -66,20 +67,209 @@ fn range_last(start: i64, len: i64, step: i64) -> i64 {
     start + (len - 1) * step
 }
 
+/// Where an unhashable value was used, because CPython words the two cases
+/// differently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HashUse {
+    DictKey,
+    SetElement,
+    /// A bare `hash(x)` call, which has no container to name.
+    Plain,
+}
+
+impl HashUse {
+    /// The message CPython raises for an unhashable value in this position.
+    pub fn message(self, type_name: &str) -> String {
+        self.message_with(type_name, &format!("unhashable type: '{}'", type_name))
+    }
+
+    /// The same message with a specific reason in the parenthesised slot, so a
+    /// non-integer `__hash__` reads `cannot use 'Bad' as a dict key (__hash__
+    /// method should return an integer)`.
+    pub fn message_with(self, type_name: &str, detail: &str) -> String {
+        match self {
+            HashUse::DictKey => {
+                format!("cannot use '{}' as a dict key ({})", type_name, detail)
+            }
+            HashUse::SetElement => {
+                format!("cannot use '{}' as a set element ({})", type_name, detail)
+            }
+            HashUse::Plain => detail.to_string(),
+        }
+    }
+}
+
 /// Rejects the built-in types CPython calls unhashable.
 ///
-/// Lists, dicts and sets cannot be dictionary keys or set members. User
-/// instances are accepted (CPython hashes by identity unless `__hash__` is
-/// defined), and this tier does not model `__hash__` yet.
-pub fn check_hashable(v: &Value) -> Result<(), NyxError> {
+/// Lists, dicts and sets cannot be dictionary keys or set members; a
+/// `frozenset` can, but only when all of its own members can. A user
+/// instance is handled by `Interp::hash_value`, which knows whether the class
+/// defines `__hash__`; this function only answers for the built-in types.
+pub fn check_hashable(v: &Value, usage: HashUse) -> Result<(), NyxError> {
     match v {
-        Value::List(_) | Value::Dict(_) | Value::Set(_) => Err(NyxError::type_error(format!(
-            "cannot use '{}' as a dict key (unhashable type: '{}')",
-            v.type_name(),
-            v.type_name()
-        ))),
+        Value::List(_) | Value::Dict(_) | Value::Set(_) => {
+            Err(NyxError::type_error(usage.message(&v.type_name())))
+        }
+        // A frozen set is hashable only when each member is.
+        Value::FrozenSet(items) => {
+            for item in items.iter() {
+                check_hashable(item, usage)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// Compares dictionary keys and set members.
+///
+/// A plain `Dict` in the runtime (a module's globals, a class attribute map)
+/// is keyed by strings the interpreter created, so structural comparison is
+/// correct and needs no interpreter. A `dict` or `set` the program can reach is
+/// compared through `Interp::keys_equal`, which runs a user `__eq__` the way
+/// CPython's collision resolution does.
+pub trait KeyEq {
+    fn keys_equal(&self, a: &Value, b: &Value) -> bool;
+}
+
+/// The structural comparison used by every container the program cannot see.
+pub struct StructuralKeys;
+
+impl KeyEq for StructuralKeys {
+    fn keys_equal(&self, a: &Value, b: &Value) -> bool {
+        a.eq_value(b)
+    }
+}
+
+/// The hash CPython would compute for `v`, for the built-in types.
+///
+/// A user instance is not handled here: its hash may be a `__hash__` the
+/// interpreter has to call, so `Interp::hash_value` dispatches that case first.
+/// `Ok(None)` means "the interpreter must decide", and an error means the value
+/// is unhashable.
+/// The linearisation of a built-in type, as `str.__mro__` reports it. Only the
+/// chain a handler lookup needs is modelled: the type itself, the abstract
+/// base classes CPython gives it, and `object`.
+pub fn builtin_type_mro(name: &str) -> Vec<Value> {
+    let chain: &[&str] = match name {
+        "bool" => &["bool", "int", "object"],
+        "int" => &["int", "object"],
+        "float" => &["float", "object"],
+        "complex" => &["complex", "object"],
+        "str" => &["str", "object"],
+        "bytes" => &["bytes", "object"],
+        "list" => &["list", "object"],
+        "tuple" => &["tuple", "object"],
+        "dict" => &["dict", "object"],
+        "set" => &["set", "object"],
+        "frozenset" => &["frozenset", "object"],
+        "type" => &["type", "object"],
+        _ => &["object"],
+    };
+    chain
+        .iter()
+        .map(|n| Value::BuiltinType(Rc::from(*n)))
+        .collect()
+}
+
+pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> {
+    // CPython's integers hash to themselves and its floats to a value chosen so
+    // `hash(1) == hash(1.0)`. Strings use a stable FNV-1a here rather than
+    // CPython's per-run randomised hash, which is a recorded deviation.
+    fn fnv1a(bytes: impl Iterator<Item = u8>) -> i64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h as i64
+    }
+    let h = match v {
+        Value::None => 0,
+        Value::Bool(b) => *b as i64,
+        Value::Int(i) => *i,
+        Value::Float(f) => {
+            if f.fract() == 0.0 && f.is_finite() {
+                // `hash(1.0) == hash(1)`
+                *f as i64
+            } else {
+                f.to_bits() as i64
+            }
+        }
+        // CPython hashes a complex as `hash(real) + 1000003 * hash(imag)`, so
+        // `hash(3+0j) == hash(3)` and equal complexes hash alike.
+        Value::Complex(re, im) => {
+            let part = |x: f64| -> i64 {
+                if x.fract() == 0.0 && x.is_finite() {
+                    x as i64
+                } else {
+                    x.to_bits() as i64
+                }
+            };
+            part(*re).wrapping_add(1_000_003i64.wrapping_mul(part(*im)))
+        }
+        Value::Str(s) => fnv1a(s.bytes()),
+        Value::Bytes(b) => fnv1a(b.iter().copied()),
+        Value::Tuple(items) => {
+            let mut h: i64 = 0x345678;
+            for item in items.iter() {
+                let part = match builtin_hash(item, usage)? {
+                    Some(h) => h,
+                    // A tuple holding an instance needs the interpreter.
+                    None => return Ok(None),
+                };
+                h = h.wrapping_mul(1000003) ^ part;
+            }
+            h
+        }
+        // A frozen set hashes like a tuple of its members, but with the members
+        // summed so the order they were inserted in cannot change the hash.
+        Value::FrozenSet(items) => {
+            let mut h: i64 = 0x345678;
+            for item in items.iter() {
+                let part = match builtin_hash(item, usage)? {
+                    Some(h) => h,
+                    None => return Ok(None),
+                };
+                h = h.wrapping_add(part);
+            }
+            h
+        }
+        // A built-in type object such as `str` is hashable, and the handlers
+        // that `email.contentmanager` registers are keyed by it. `type` itself
+        // stands in for the metaclass when a class object is used as a key.
+        Value::Builtin(b) if crate::interp::is_builtin_type_name(b.name) || b.name == "type" => {
+            fnv1a(b.name.bytes())
+        }
+        // A bare built-in type name is the same key as the type object it
+        // stands for, so `str in {"...": h}` must find a handler registered
+        // under `str`.
+        Value::BuiltinType(b) => fnv1a(b.bytes()),
+        Value::Class(c) => Rc::as_ptr(c) as *const u8 as i64,
+        Value::Instance(i) => {
+            // A subclass of a hashable built-in hashes as the value it holds,
+            // which is what makes a `str`-derived token usable as a dict key.
+            // Any other instance's own class decides, so defer to the
+            // interpreter.
+            match &i.borrow().builtin {
+                Some(inner) => match inner {
+                    Value::Instance(_) => return Ok(None),
+                    other => return builtin_hash(other, usage),
+                },
+                None => return Ok(None),
+            }
+        }
+        other => {
+            return match check_hashable(other, usage) {
+                Err(err) => Err(err),
+                Ok(_) => Err(NyxError::type_error(format!(
+                    "unhashable type: '{}'",
+                    other.type_name()
+                ))),
+            }
+        }
+    };
+    Ok(Some(h))
 }
 
 #[derive(Clone, Default)]
@@ -89,32 +279,79 @@ pub struct Dict {
 
 impl Dict {
     pub fn new() -> Dict {
-        Dict { entries: Vec::new() }
+        Dict {
+            entries: Vec::new(),
+        }
     }
     pub fn get(&self, key: &Value) -> Option<Value> {
-        self.entries.iter().find(|(k, _)| k.eq_value(key)).map(|(_, v)| v.clone())
+        self.get_with(key, &StructuralKeys)
     }
     pub fn contains(&self, key: &Value) -> bool {
-        self.entries.iter().any(|(k, _)| k.eq_value(key))
+        self.contains_with(key, &StructuralKeys)
     }
+    /// The key names of a dictionary, in insertion order.
+    pub fn order_names(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|(k, _)| match k {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn insert(&mut self, key: Value, value: Value) {
+        self.insert_with(key, value, &StructuralKeys);
+    }
+    /// Returns an error for keys CPython refuses as unhashable, so
+    /// `d[[1]] = 2` raises `TypeError` instead of storing the list.
+    pub fn insert_checked(&mut self, key: Value, value: Value) -> Result<(), NyxError> {
+        check_hashable(&key, HashUse::DictKey)?;
+        self.insert(key, value);
+        Ok(())
+    }
+    pub fn remove(&mut self, key: &Value) -> Option<Value> {
+        self.remove_with(key, &StructuralKeys)
+    }
+
+    /// The interpreter-aware forms. The program cannot reach the structural
+    /// helpers above, so only a `dict` value needs these.
+    pub fn get_with(&self, key: &Value, cmp: &dyn KeyEq) -> Option<Value> {
+        self.entries
+            .iter()
+            .find(|(k, _)| cmp.keys_equal(k, key))
+            .map(|(_, v)| v.clone())
+    }
+    pub fn contains_with(&self, key: &Value, cmp: &dyn KeyEq) -> bool {
+        self.entries.iter().any(|(k, _)| cmp.keys_equal(k, key))
+    }
+    /// Replaces the value of an equal key in place, keeping that key object (as
+    /// CPython does) and its insertion position, or appends a new pair.
+    pub fn insert_with(&mut self, key: Value, value: Value, cmp: &dyn KeyEq) {
         for entry in self.entries.iter_mut() {
-            if entry.0.eq_value(&key) {
+            if cmp.keys_equal(&entry.0, &key) {
                 entry.1 = value;
                 return;
             }
         }
         self.entries.push((key, value));
     }
-    /// Returns an error for keys CPython refuses as unhashable, so
-    /// `d[[1]] = 2` raises `TypeError` instead of storing the list.
-    pub fn insert_checked(&mut self, key: Value, value: Value) -> Result<(), NyxError> {
-        check_hashable(&key)?;
-        self.insert(key, value);
+    pub fn insert_checked_with(
+        &mut self,
+        key: Value,
+        value: Value,
+        cmp: &dyn KeyEq,
+    ) -> Result<(), NyxError> {
+        check_hashable(&key, HashUse::DictKey)?;
+        self.insert_with(key, value, cmp);
         Ok(())
     }
-    pub fn remove(&mut self, key: &Value) -> Option<Value> {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k.eq_value(key)) {
+    pub fn remove_with(&mut self, key: &Value, cmp: &dyn KeyEq) -> Option<Value> {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(k, _)| cmp.keys_equal(k, key))
+        {
             Some(self.entries.remove(pos).1)
         } else {
             None
@@ -127,23 +364,200 @@ impl Dict {
 
 pub struct Function {
     pub name: String,
+    /// The qualified name CPython uses in messages, e.g. `f.<locals>.<lambda>`.
+    pub qualname: String,
+    /// PEP 695 type parameters on a `def` header, already evaluated.
+    pub type_params: Vec<Value>,
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     pub closure: Env,
     pub defaults: Vec<Option<Value>>,
     pub is_async: bool,
     pub doc: Option<String>,
+    /// Attributes set on the function object itself. `abc.abstractmethod`
+    /// marks a function with `__isabstractmethod__`, and a decorator generally
+    /// needs somewhere to record what it saw.
+    pub attrs: RefCell<std::collections::HashMap<String, Value>>,
+}
+
+/// One field of a generated dataclass, as the runtime helpers need it.
+#[derive(Clone)]
+pub struct DcField {
+    pub name: String,
+    pub default: Option<Value>,
+    pub factory: Option<Value>,
+    pub init: bool,
+    pub repr: bool,
+    pub compare: bool,
+    pub kw_only: bool,
 }
 
 pub struct Class {
     pub name: String,
+    /// The qualified name CPython reports for a nested class or method.
+    pub qualname: String,
+    /// The module the class was defined in, which `__module__` reports and
+    /// which `repr` of an instance prefixes the class name with.
+    pub module: RefCell<String>,
+    /// PEP 695 type parameters on a `class` header, already evaluated.
+    pub type_params: Vec<Value>,
     pub bases: Vec<Value>,
     pub attrs: RefCell<HashMap<String, Value>>,
+    /// Body-definition order of `attrs`, which is the order CPython uses for
+    /// `__set_name__` and for `__dict__` iteration.
+    pub attr_order: RefCell<Vec<String>>,
+    /// The declared `__slots__` names, flattened. A class with any slots hides
+    /// `__dict__` unless a base already provides one, and an unknown attribute
+    /// cannot be added.
+    pub slots: RefCell<Vec<String>>,
+    /// Whether instances of this class get a `.__dict__`. True unless the
+    /// class declares `__slots__` and no base does. CPython rules: a class
+    /// with slots hides `__dict__` unless a base class already has one.
+    pub has_dict: RefCell<bool>,
+    /// The metaclass this class was created with, when it is not `type`.
+    /// `type(C)` reports it, and a metaclass `__call__` would intercept
+    /// instantiation.
+    pub metaclass: RefCell<Option<Value>>,
+}
+
+/// A suspended generator: a generator function that has not been started
+/// yet, or a body frozen at a `yield`.
+///
+/// A generator cannot keep a Rust stack (`Value` holds `Rc`s, so it cannot run
+/// on its own thread) and it cannot re-run its body (that would repeat side
+/// effects). Instead the one frame it is suspended in is stored as data: see
+/// `Frame` and the generator section of the interpreter.
+pub struct Generator {
+    /// The generator function. Its parameters are already bound in `env`.
+    pub func: Rc<Function>,
+    /// The frame's locals, created at the call (CPython binds arguments then).
+    pub env: Env,
+    pub state: GenState,
+    /// The frozen frame while `state` is `Suspended`.
+    pub frame: Option<Box<GenFrame>>,
+    /// A value thrown in at the `yield` (`throw`, or `GeneratorExit` from
+    /// `close`), raised when the frame runs again.
+    pub thrown: Option<NyxError>,
+    /// The value the body returned, exposed as `StopIteration.value` and as
+    /// the value of a `yield from` that delegated to this generator.
+    pub returned: Option<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GenState {
+    /// Created, body not started.
+    NotStarted,
+    /// Suspended at a `yield`.
+    Suspended,
+    /// Executing right now (guards against `g.send(...)` from inside `g`).
+    Running,
+    /// Finished, exhausted, closed or raised.
+    Closed,
+}
+
+impl Generator {
+    /// `repr(g)`: CPython shows the function name and the address. This tier
+    /// has no stable addresses to show, so the address is omitted.
+    pub fn describe(&self) -> String {
+        format!("<generator object {}>", self.func.name)
+    }
+}
+
+/// One suspended generator frame: enough to run the body again from the point
+/// where it yielded, without repeating any side effect.
+///
+/// Only a `yield` suspends a frame, and it always happens while a statement is
+/// executing. The frame records the statement list, the index of the
+/// statement, and the environment; resuming re-runs that statement.
+///
+/// Re-running it repeats nothing, because evaluating a `yield` aborts the
+/// evaluation of its expression immediately: operands before the `yield` were
+/// never evaluated, so evaluating them on resume is their first evaluation.
+/// The state the statement *did* produce (loop positions, entered `with`
+/// managers, defined locals) is kept here and restored, so a loop continues
+/// instead of restarting. This is CPython's model: a resumed frame continues
+/// after `YIELD_VALUE` with its value stack intact.
+pub struct GenFrame {
+    /// The statement list the suspended statement belongs to.
+    pub body: Rc<Vec<Stmt>>,
+    /// Index inside `body` of the statement that yielded.
+    pub index: usize,
+    pub env: Env,
+    /// The loops that were running, innermost last, with their position, so
+    /// the re-entered statement continues them instead of restarting them.
+    pub loops: Vec<crate::interp::LoopPos>,
+    /// The compound statement blocks (`if`/`try`/`with`/loop bodies) that were
+    /// running, with the index of the statement being executed in each. A
+    /// resumed frame re-enters those blocks at the saved statement instead of
+    /// re-running their prefixes.
+    pub blocks: Vec<(crate::interp::BlockKey, usize)>,
+    /// `finally` blocks that are entered and still owed, innermost last:
+    /// `(statement id, environment, body)`. A `finally` that is entered when
+    /// the frame suspends runs on `close()`, on `throw()`, or when the frame
+    /// finishes.
+    pub finally: Vec<(NodeId, Env, Rc<Vec<Stmt>>, Option<NyxError>)>,
+    /// `with` managers whose `__exit__` is still owed, innermost last:
+    /// `(owning statement id, manager)`.
+    pub managers: Vec<(NodeId, Value)>,
+    /// The `active_method` entries the frame had pushed (`super()` needs
+    /// them), restored when it runs again.
+    pub methods: Vec<(Rc<Class>, Value)>,
+    /// The handled exceptions the frame was inside, restored on resume so
+    /// exception chaining keeps working across a suspension.
+    pub handling: Vec<Value>,
+    /// The sub-iterator of a `yield from` that is being driven, so a resume
+    /// continues the delegation instead of restarting it.
+    pub yield_from_iter: Option<Value>,
+    /// The `except*` merge state of every clause body that is suspended at a
+    /// `yield`, innermost last.
+    pub star: Vec<crate::interp::StarRun>,
+    /// How many `except*` clauses were active when the frame froze, so a bare
+    /// `raise` after resuming is still recognised as a re-raise.
+    pub star_handling: u32,
 }
 
 pub struct Instance {
     pub class: Rc<Class>,
     pub attrs: HashMap<String, Value>,
+    /// Insertion order of `attrs`, so `__dict__` lists attributes the way
+    /// CPython does instead of in hash order.
+    pub attr_order: Vec<String>,
+    /// The built-in value this instance *is*, when the class inherits from one.
+    ///
+    /// A subclass of `list`, `dict`, `str`, `bytes`, `set`, `tuple` or `int`
+    /// carries the underlying value here, and every operation on the instance
+    /// that CPython delegates to the base (subscripting, iteration, `len`,
+    /// comparison, the base's methods) is forwarded to it. `None` for an
+    /// ordinary object.
+    pub builtin: Option<Value>,
+}
+
+impl Instance {
+    pub fn new(class: Rc<Class>) -> Instance {
+        Instance {
+            class,
+            attrs: HashMap::new(),
+            attr_order: Vec::new(),
+            builtin: None,
+        }
+    }
+
+    /// Store an attribute, recording first-time insertion order.
+    pub fn set_attr(&mut self, name: &str, value: Value) {
+        if !self.attrs.contains_key(name) {
+            self.attr_order.push(name.to_string());
+        }
+        self.attrs.insert(name.to_string(), value);
+    }
+
+    /// Remove an attribute, dropping it from the recorded order too.
+    pub fn remove_attr(&mut self, name: &str) -> Option<Value> {
+        let removed = self.attrs.remove(name);
+        if removed.is_some() {
+            self.attr_order.retain(|n| n != name);
+        }
+        removed
+    }
 }
 
 /// The built-in exception names this tier ships. Kept here as well as in the
@@ -156,6 +570,7 @@ pub const BUILTIN_EXCEPTIONS: &[&str] = &[
     "AttributeError",
     "EOFError",
     "FloatingPointError",
+    "FrozenInstanceError",
     "ImportError",
     "IndexError",
     "KeyError",
@@ -170,8 +585,35 @@ pub const BUILTIN_EXCEPTIONS: &[&str] = &[
     "SystemExit",
     "TypeError",
     "UnicodeError",
+    "UnicodeEncodeError",
+    "UnicodeDecodeError",
+    "UnicodeTranslateError",
     "ValueError",
+    // The parser reports a syntax error with this class, so `ast.parse` can
+    // raise it by the name CPython uses.
+    "SyntaxError",
+    "IndentationError",
+    "TabError",
+    "re.error",
+    "binascii.Error",
+    "struct.error",
     "ZeroDivisionError",
+    "ExceptionGroup",
+    "BaseExceptionGroup",
+    // The warning categories are builtins in CPython, not attributes of the
+    // `warnings` module, so `except DeprecationWarning` works without an import.
+    "Warning",
+    "UserWarning",
+    "DeprecationWarning",
+    "PendingDeprecationWarning",
+    "SyntaxWarning",
+    "RuntimeWarning",
+    "FutureWarning",
+    "ImportWarning",
+    "UnicodeWarning",
+    "BytesWarning",
+    "ResourceWarning",
+    "EncodingWarning",
 ];
 
 impl Instance {
@@ -190,8 +632,42 @@ impl Instance {
         walk(&self.class)
     }
 
+    /// True for `BaseExceptionGroup` and `ExceptionGroup` instances (and
+    /// user subclasses), which carry `message` and `exceptions` instead of a
+    /// plain argument tuple.
+    pub fn is_exception_group(&self) -> bool {
+        fn walk(class: &Rc<Class>) -> bool {
+            if class.name == "BaseExceptionGroup" || class.name == "ExceptionGroup" {
+                return true;
+            }
+            class.bases.iter().any(|base| match base {
+                Value::Builtin(b) => b.name == "BaseExceptionGroup" || b.name == "ExceptionGroup",
+                Value::Class(c) => walk(c),
+                _ => false,
+            })
+        }
+        walk(&self.class)
+    }
+
     /// `str(exception)`: the single argument, or the argument tuple.
     pub fn exception_message(&self) -> String {
+        // An exception group formats its message and member count, not the
+        // raw argument tuple: `str(ExceptionGroup('m', [a, b]))` is
+        // `m (2 sub-exceptions)`.
+        if self.is_exception_group() {
+            let message = match self.attrs.get("message") {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(other) => other.to_display(),
+                None => String::new(),
+            };
+            let count = match self.attrs.get("exceptions") {
+                Some(Value::Tuple(items)) => items.len(),
+                Some(Value::List(items)) => items.borrow().len(),
+                _ => 0,
+            };
+            let plural = if count > 1 { "s" } else { "" };
+            return format!("{} ({} sub-exception{})", message, count, plural);
+        }
         let args: Vec<Value> = match self.attrs.get("args") {
             Some(Value::Tuple(items)) => items.as_ref().clone(),
             Some(other) => vec![other.clone()],
@@ -215,6 +691,19 @@ pub struct Builtin {
     pub name: &'static str,
 }
 
+impl Builtin {
+    /// The shared `<class 'object'>` value. Every user class roots its C3
+    /// linearisation there, as in CPython, so `__mro__` ends with it.
+    pub fn object() -> Value {
+        Value::Builtin(Rc::new(Builtin { name: "object" }))
+    }
+
+    /// The shared `<class 'type'>` value, the default metaclass.
+    pub fn type_class() -> Value {
+        Value::Builtin(Rc::new(Builtin { name: "type" }))
+    }
+}
+
 /// A `property` descriptor: the accessor pair attached by `@property`.
 pub struct Property {
     pub fget: Option<Value>,
@@ -230,6 +719,45 @@ pub struct SuperObj {
     pub instance: Value,
 }
 
+/// A PEP 695 type alias, the runtime value of `type Alias = ...`.
+///
+/// CPython exposes it as an instance of `typing.TypeAliasType`; here it is its
+/// own `Value` variant so that `repr`, subscription and the read-only
+/// `__name__` / `__value__` / `__type_params__` attributes behave the same.
+pub struct TypeAliasType {
+    pub name: String,
+    /// The `type NAME = <value>` right-hand side, evaluated on first read.
+    pub value: Expr,
+    /// The scope the value is evaluated in, so a local alias keeps its locals.
+    pub env: Env,
+    /// Module the statement ran in; `__module__` reports it.
+    pub module: String,
+    pub type_params: Vec<TypeParam>,
+    /// The runtime parameter objects, created once when the statement ran, so
+    /// `__type_params__` and `__parameters__` return the same values every time
+    /// and a body that reads `T` sees the very object introspection reports.
+    pub type_param_values: Vec<Value>,
+    /// The remembered `__value__`, once evaluated. A `None` value is a real
+    /// value, so a separate flag records that evaluation happened.
+    pub evaluated: bool,
+    pub cached: Option<Value>,
+}
+
+/// A PEP 695 type variable (`T`), the runtime value of a type parameter.
+///
+/// CPython distinguishes `TypeVar`, `TypeVarTuple` and `ParamSpec`; only the
+/// differences this tier can observe are kept.
+pub struct TypeVarObj {
+    pub name: String,
+    pub kind: TypeParamKind,
+    /// `T: int` — the bound, evaluated where the parameter was declared.
+    pub bound: Option<Value>,
+    /// `T = int` — the PEP 696 default.
+    pub default: Option<Value>,
+    /// The module the parameter was declared in, as `__module__` reports it.
+    pub module: String,
+}
+
 impl fmt::Debug for Builtin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<built-in function {}>", self.name)
@@ -242,11 +770,18 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// A `complex` number: two binary64 components, real then imaginary.
+    Complex(f64, f64),
     Str(RcStr),
+    /// An immutable byte string (`b"..."`).
+    Bytes(Rc<Vec<u8>>),
     List(Rc<RefCell<Vec<Value>>>),
     Tuple(Rc<Vec<Value>>),
     Dict(Rc<RefCell<Dict>>),
     Set(Rc<RefCell<Vec<Value>>>),
+    /// An immutable set (`frozenset`). It shares `set`'s members and lookups
+    /// but has no in-place methods, and its own type name.
+    FrozenSet(Rc<Vec<Value>>),
     Range(i64, i64, i64),
     Function(Rc<Function>),
     Builtin(Rc<Builtin>),
@@ -263,7 +798,60 @@ pub enum Value {
     ClassMethod(Rc<Function>),
     Property(Rc<Property>),
     Super(Rc<SuperObj>),
+    /// A generator object (see `Generator` and the `gen` module).
+    Generator(Rc<RefCell<Generator>>),
+    /// A PEP 695 `TypeAliasType` (`type Alias = int`).
+    TypeAlias(Rc<RefCell<TypeAliasType>>),
+    /// `Alias[int]`: a type alias subscripted with concrete arguments.
+    TypeAliasInstance(Rc<crate::interp::TypeAliasInstance>),
+    /// A PEP 695 type parameter (`TypeVar`, `TypeVarTuple`, `ParamSpec`).
+    TypeVar(Rc<TypeVarObj>),
+    /// A built-in type name used as a generic origin: `list[int]`.
+    ///
+    /// Built-in type names bound in the global scope are `Builtin` functions in
+    /// this tier (a recorded deviation), so the subscript operator gives them
+    /// the `types.GenericAlias` behaviour CPython has.
+    BuiltinType(Rc<str>),
+    /// A PEP 604 union type: `int | None`.
+    ///
+    /// Members are kept in insertion order with duplicates removed, so
+    /// `int | str | None` and `str | int` print as written. `isinstance` and
+    /// `issubclass` accept it as a second argument.
+    Union(Rc<Vec<Value>>),
+    /// The `NotImplemented` singleton. A dunder returns it to tell CPython to
+    /// try the reflected operation; it is not a value the program can use.
+    NotImplemented,
+    /// A `dict` view: `dict.keys()`, `dict.values()`, `dict.items()`.
+    ///
+    /// CPython returns a live view object rather than a list, so `repr` shows
+    /// `dict_keys([...])` and the key/item views behave like sets. The dict is
+    /// shared, so a later mutation is visible through the view.
+    DictView(Rc<RefCell<Dict>>, DictViewKind),
     Ellipsis,
+    /// A `slice` object (`slice(1, 3)`), or the slice half of a subscript.
+    ///
+    /// Slicing a built-in container is handled directly at the subscript, so
+    /// this only carries a slice a program built itself or one handed to a
+    /// user-defined `__getitem__`.
+    Slice(Option<i64>, Option<i64>, Option<i64>),
+}
+
+/// Which of the three `dict` views this is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DictViewKind {
+    Keys,
+    Values,
+    Items,
+}
+
+impl DictViewKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            DictViewKind::Keys => "dict_keys",
+            DictViewKind::Values => "dict_values",
+            DictViewKind::Items => "dict_items",
+        }
+    }
 }
 
 impl fmt::Debug for Value {
@@ -286,6 +874,21 @@ pub struct NyxError {
     /// `repr(e)` and `str(e)` can render it the way CPython does.
     pub args: Option<Value>,
     pub trace: Vec<Frame>,
+    /// True when this is not an error at all: it unwinds the Rust stack of the
+    /// recursive evaluator because a generator body reached a `yield`. Every
+    /// layer that unwinds generators (`exec_try`'s handler search,
+    /// `call_value`'s error paths, the top-level report) must check this flag
+    /// first and propagate instead of treating it as a Python exception.
+    pub suspend: bool,
+    /// Set when a bare `raise` re-raised the exception an `except*` clause was
+    /// handling. It is not a new failure: the merge that closes the `try`
+    /// statement puts it back into its original group position instead of
+    /// treating it as freshly raised.
+    pub star_reraise: bool,
+    /// The stable NYXO diagnostic code when this error *is* a compile-time
+    /// diagnostic the specification names (for example `NYX1004`). `None` for
+    /// ordinary runtime exceptions, which have no code.
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +897,20 @@ pub struct Frame {
     pub span: Span,
     pub line: u32,
     pub column: u32,
+    /// The file the frame ran in. A module body's frames name the module, not
+    /// the script that imported it, so a report across an import is honest
+    /// about where a failure happened.
+    pub path: String,
+    /// The source line the frame points at, captured when the frame was
+    /// recorded so a report does not need the file to still be loaded.
+    pub text: String,
+    /// The last column of the failing expression, so a report can underline the
+    /// whole span rather than a single character.
+    pub end_column: u32,
+    /// Whether this frame is a call that failed, as opposed to a `raise`
+    /// statement. CPython underlines the failing expression in a call frame but
+    /// prints no caret for a `raise`, because the statement is the whole anchor.
+    pub is_call: bool,
 }
 
 impl NyxError {
@@ -305,7 +922,27 @@ impl NyxError {
             instance: None,
             args: None,
             trace: Vec::new(),
+            suspend: false,
+            star_reraise: false,
+            code: None,
         }
+    }
+    /// The unwind signal for a `yield`: not an exception, and never matched by
+    /// an `except` clause (see `NyxError::suspend`).
+    pub fn suspension() -> NyxError {
+        let mut e = NyxError::new("__suspend__", "");
+        e.suspend = true;
+        e
+    }
+    pub fn is_suspension(&self) -> bool {
+        self.suspend
+    }
+    /// A bare `raise` inside an `except*` clause: it is a re-raise, not a new
+    /// exception, and the closing merge must put it back where it came from.
+    pub fn star_reraise(e: NyxError) -> NyxError {
+        let mut e = e;
+        e.star_reraise = true;
+        e
     }
     pub fn type_error(message: impl Into<String>) -> NyxError {
         NyxError::new("TypeError", message)
@@ -345,6 +982,9 @@ impl Value {
     pub fn str(s: &str) -> Value {
         Value::Str(rcstr(s))
     }
+    pub fn bytes(bytes: Vec<u8>) -> Value {
+        Value::Bytes(Rc::new(bytes))
+    }
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(items)))
     }
@@ -357,30 +997,100 @@ impl Value {
     pub fn set(items: Vec<Value>) -> Value {
         Value::Set(Rc::new(RefCell::new(items)))
     }
-    pub fn type_name(&self) -> &'static str {
+
+    /// The empty value of a built-in type, used as the storage of a subclass
+    /// of that type. The name is one of `BUILTIN_SUBCLASSABLE`.
+    pub fn builtin_base(name: &str) -> Value {
+        match name {
+            "list" => Value::list(Vec::new()),
+            "dict" => Value::dict(),
+            "str" => Value::str(""),
+            "bytes" => Value::bytes(Vec::new()),
+            "tuple" => Value::tuple(Vec::new()),
+            "set" => Value::set(Vec::new()),
+            "frozenset" => Value::frozen_set(Vec::new()),
+            "int" => Value::Int(0),
+            "float" => Value::Float(0.0),
+            _ => Value::None,
+        }
+    }
+
+    /// A `frozenset`, which is immutable and reports its own type name.
+    pub fn frozen_set(items: Vec<Value>) -> Value {
+        Value::FrozenSet(Rc::new(items))
+    }
+
+    /// The members of a `set` or a `frozenset`, whichever this is.
+    ///
+    /// It returns `None` for anything else, so a caller that has already matched
+    /// a set-like value can read it without repeating the two arms.
+    pub fn set_members(&self) -> Option<Vec<Value>> {
+        match self {
+            Value::Set(s) => Some(s.borrow().clone()),
+            Value::FrozenSet(s) => Some((**s).clone()),
+            _ => None,
+        }
+    }
+    /// The name CPython uses for this value's type in a message.
+    ///
+    /// A user instance reports its own class name, so
+    /// `unsupported operand type(s) for +=: 'Point' and 'int'` names `Point`
+    /// rather than `object`. The instance case is owned because the class is
+    /// reached through a `RefCell` borrow; every other case is static.
+    /// The qualified name, used in error messages: CPython names a class by
+    /// its `__qualname__` there, so `re.Pattern` reads as `'re.Pattern'`.
+    pub fn qualname_or_type_name(&self) -> Cow<'_, str> {
+        if let Value::Instance(inst) = self {
+            return Cow::Owned(inst.borrow().class.qualname.clone());
+        }
+        self.type_name()
+    }
+
+    pub fn type_name(&self) -> Cow<'_, str> {
+        if let Value::Instance(inst) = self {
+            return Cow::Owned(inst.borrow().class.name.clone());
+        }
+        Cow::Borrowed(self.static_type_name())
+    }
+
+    /// The built-in type name, which is `&'static str` for every variant that
+    /// is not a user instance.
+    fn static_type_name(&self) -> &'static str {
         match self {
             Value::None => "NoneType",
             Value::Bool(_) => "bool",
             Value::Int(_) => "int",
             Value::Float(_) => "float",
+            Value::Complex(_, _) => "complex",
             Value::Str(_) => "str",
+            Value::Bytes(_) => "bytes",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
             Value::Dict(_) => "dict",
             Value::Set(_) => "set",
+            Value::FrozenSet(_) => "frozenset",
             Value::Range(_, _, _) => "range",
             Value::Function(_) => "function",
             Value::Builtin(_) => "builtin_function_or_method",
-            Value::BoundMethod(_, _) | Value::BoundMethodOf(_, _, _) | Value::BoundBuiltin(_, _) => {
-                "method"
-            }
+            Value::BoundMethod(_, _)
+            | Value::BoundMethodOf(_, _, _)
+            | Value::BoundBuiltin(_, _) => "method",
             Value::Class(_) => "type",
             Value::Instance(_) => "object",
             Value::StaticMethod(_) => "staticmethod",
             Value::ClassMethod(_) => "classmethod",
             Value::Property(_) => "property",
             Value::Super(_) => "super",
+            Value::Generator(_) => "generator",
+            Value::TypeAlias(_) => "TypeAliasType",
+            Value::TypeAliasInstance(_) => "GenericAlias",
+            Value::TypeVar(_) => "TypeVar",
+            Value::BuiltinType(_) => "type",
+            Value::Union(_) => "Union",
+            Value::DictView(_, kind) => kind.name(),
             Value::Ellipsis => "ellipsis",
+            Value::NotImplemented => "NotImplementedType",
+            Value::Slice(_, _, _) => "slice",
         }
     }
     pub fn is_truthy(&self) -> bool {
@@ -389,11 +1099,14 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Int(i) => *i != 0,
             Value::Float(f) => *f != 0.0,
+            Value::Complex(re, im) => *re != 0.0 || *im != 0.0,
             Value::Str(s) => !s.is_empty(),
+            Value::Bytes(b) => !b.is_empty(),
             Value::List(l) => !l.borrow().is_empty(),
             Value::Tuple(t) => !t.is_empty(),
             Value::Dict(d) => d.borrow().len() > 0,
             Value::Set(s) => !s.borrow().is_empty(),
+            Value::FrozenSet(s) => !s.is_empty(),
             Value::Range(a, b, step) => {
                 if *step > 0 {
                     a < b
@@ -403,18 +1116,41 @@ impl Value {
                     false
                 }
             }
+            // A subclass of a built-in is as truthy as the value it holds, so
+            // `bool(I(0))` is false for the same reason `bool(0)` is.
+            Value::Instance(inst) => match inst.borrow().builtin.clone() {
+                Some(base) => base.is_truthy(),
+                None => true,
+            },
             _ => true,
         }
     }
     pub fn eq_value(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::None, Value::None) => true,
+            // `bool` is an `int` subclass, so `True == 1 == 1.0` in CPython and
+            // the three numeric representations compare by value.
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
+            // A complex compares equal only to a complex with the same
+            // components; `(1+0j) == 1` is `True` in CPython because the int
+            // is widened, so the numeric arms below cover it too.
+            (Value::Complex(a, b), Value::Complex(c, d)) => a == c && b == d,
+            (Value::Complex(a, b), Value::Float(f)) => b == &0.0 && a == f,
+            (Value::Float(f), Value::Complex(a, b)) => b == &0.0 && f == a,
+            (Value::Complex(a, b), Value::Int(i)) => b == &0.0 && a == &(*i as f64),
+            (Value::Int(i), Value::Complex(a, b)) => b == &0.0 && &(*i as f64) == a,
+            (Value::Complex(a, b), Value::Bool(v)) => b == &0.0 && a == &(*v as i64 as f64),
+            (Value::Bool(v), Value::Complex(a, b)) => b == &0.0 && &(*v as i64 as f64) == a,
+            (Value::Bool(a), Value::Int(b)) => (*a as i64) == *b,
+            (Value::Int(a), Value::Bool(b)) => *a == (*b as i64),
+            (Value::Bool(a), Value::Float(b)) => (*a as i64 as f64) == *b,
+            (Value::Float(a), Value::Bool(b)) => *a == (*b as i64 as f64),
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::List(a), Value::List(b)) => {
                 let a = a.borrow();
                 let b = b.borrow();
@@ -422,6 +1158,57 @@ impl Value {
             }
             (Value::Tuple(a), Value::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_value(y))
+            }
+            // A key or item view compares like the set it represents, and a
+            // values view compares like the list, which is what CPython does.
+            (Value::DictView(a, ka), Value::DictView(b, kb)) if ka == kb => {
+                let a = a.borrow();
+                let b = b.borrow();
+                match ka {
+                    DictViewKind::Values => {
+                        a.len() == b.len()
+                            && a.entries
+                                .iter()
+                                .zip(b.entries.iter())
+                                .all(|(x, y)| x.1.eq_value(&y.1))
+                    }
+                    _ => {
+                        // Set semantics: order and duplicates do not matter.
+                        let left: Vec<Value> = a
+                            .entries
+                            .iter()
+                            .map(|(k, v)| match ka {
+                                DictViewKind::Items => Value::tuple(vec![k.clone(), v.clone()]),
+                                _ => k.clone(),
+                            })
+                            .collect();
+                        let right: Vec<Value> = b
+                            .entries
+                            .iter()
+                            .map(|(k, v)| match ka {
+                                DictViewKind::Items => Value::tuple(vec![k.clone(), v.clone()]),
+                                _ => k.clone(),
+                            })
+                            .collect();
+                        left.len() == right.len()
+                            && left.iter().all(|x| right.iter().any(|y| x.eq_value(y)))
+                    }
+                }
+            }
+            (Value::DictView(a, DictViewKind::Keys), Value::Set(b)) => {
+                let a = a.borrow();
+                let b = b.borrow();
+                a.len() == b.len()
+                    && a.entries
+                        .iter()
+                        .all(|(k, _)| b.iter().any(|x| x.eq_value(k)))
+            }
+            (Value::Set(a), Value::DictView(b, DictViewKind::Keys)) => {
+                let a = a.borrow();
+                let b = b.borrow();
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|k| b.entries.iter().any(|(x, _)| x.eq_value(k)))
             }
             (Value::Dict(a), Value::Dict(b)) => {
                 let a = a.borrow();
@@ -465,10 +1252,21 @@ impl Value {
                     && range_last(*a1, n1, *c1) == range_last(*a2, n2, *c2)
             }
             (Value::Ellipsis, Value::Ellipsis) => true,
+            (Value::NotImplemented, Value::NotImplemented) => true,
+            (Value::BuiltinType(a), Value::BuiltinType(b)) => a == b,
+            // A type parameter compares by identity, so `f.__type_params__[0]`
+            // and the `T` its body returns are the same object.
+            (Value::TypeVar(a), Value::TypeVar(b)) => Rc::ptr_eq(a, b),
+            // Unions compare by membership, so `int | str` equals `str | int`.
+            (Value::Union(a), Value::Union(b)) => {
+                a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| x.eq_value(y)))
+            }
             (Value::StaticMethod(a), Value::StaticMethod(b)) => Rc::ptr_eq(a, b),
             (Value::ClassMethod(a), Value::ClassMethod(b)) => Rc::ptr_eq(a, b),
             (Value::Property(a), Value::Property(b)) => Rc::ptr_eq(a, b),
             (Value::Super(a), Value::Super(b)) => Rc::ptr_eq(a, b),
+            // Generators compare by identity, like every other object.
+            (Value::Generator(a), Value::Generator(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -478,9 +1276,7 @@ impl Value {
         match self {
             Value::Str(s) => s.to_string(),
             // `str(exception)` is its message, not its repr.
-            Value::Instance(i) if i.borrow().inherits_exception() => {
-                i.borrow().exception_message()
-            }
+            Value::Instance(i) if i.borrow().inherits_exception() => i.borrow().exception_message(),
             _ => self.repr(),
         }
     }
@@ -493,7 +1289,9 @@ impl Value {
             Value::Bool(false) => "False".to_string(),
             Value::Int(i) => i.to_string(),
             Value::Float(f) => format_float(*f),
+            Value::Complex(re, im) => format_complex(*re, *im),
             Value::Str(s) => quote_str(s),
+            Value::Bytes(b) => quote_bytes(b),
             Value::List(items) => {
                 let items = items.borrow();
                 let parts: Vec<String> = items.iter().map(|v| v.repr()).collect();
@@ -524,6 +1322,14 @@ impl Value {
                 let parts: Vec<String> = s.iter().map(|v| v.repr()).collect();
                 format!("{{{}}}", parts.join(", "))
             }
+            // An empty `frozenset` needs the call form, as an empty `set` does.
+            Value::FrozenSet(s) => {
+                if s.is_empty() {
+                    return "frozenset()".to_string();
+                }
+                let parts: Vec<String> = s.iter().map(|v| v.repr()).collect();
+                format!("frozenset({})", format!("{{{}}}", parts.join(", ")))
+            }
             Value::Range(a, b, step) => {
                 if *step == 1 {
                     format!("range({}, {})", a, b)
@@ -532,14 +1338,27 @@ impl Value {
                 }
             }
             Value::Function(f) => format!("<function {}>", f.name),
+            // A built-in type name is a class object in CPython, so it prints
+            // the way one does; other built-ins really are functions.
+            Value::Builtin(b) if crate::interp::is_builtin_type_name(b.name) => {
+                format!("<class '{}'>", b.name)
+            }
+            // The dataclasses sentinel prints like the marker object CPython
+            // exposes rather than like a callable.
+            Value::Builtin(b) if b.name == "dataclasses.MISSING" => {
+                "<dataclasses._MISSING_TYPE object>".to_string()
+            }
             Value::Builtin(b) => format!("<built-in function {}>", b.name),
             Value::BoundMethod(_, name) | Value::BoundMethodOf(_, name, _) => {
                 format!("<bound method {}>", name)
             }
             Value::BoundBuiltin(_, name) => format!("<built-in method {}>", name),
-            Value::Class(c) => format!("<class '{}'>", c.name),
-            Value::Instance(i) => {
-                let i = i.borrow();
+            // CPython qualifies a class by its defining module, and this tier
+            // runs one file per process, so the module is always `__main__`.
+            // A nested class keeps its dotted `__qualname__`.
+            Value::Class(c) => format!("<class '__main__{}'>", dot_qualname(&c.qualname)),
+            Value::Instance(i_rc) => {
+                let i = i_rc.borrow();
                 // A `__repr__` defined by the class is run by the interpreter
                 // (or by `repr()` / `print`), which can call into Nyxo code.
                 // Here the best a pure formatter can do is report the class.
@@ -552,14 +1371,102 @@ impl Value {
                     };
                     return format!("{}({})", i.class.name, args.join(", "));
                 }
-                format!("<{} object>", i.class.name)
+                // CPython shows the object's address. The address of this
+                // instance's own allocation is the honest equivalent: it is just
+                // as stable for the lifetime of the object and just as
+                // unreproducible across runs, so a test that prints one cannot
+                // compare it byte-for-byte either interpreter.
+                // A class defined in a module is prefixed with it, so
+                // `<email.header.Header object at ...>` matches CPython.
+                let module = i.class.module.borrow();
+                let qualified = if module.is_empty() || *module == *"__main__" {
+                    i.class.name.clone()
+                } else {
+                    format!("{}.{}", *module, i.class.name)
+                };
+                format!(
+                    "<{} object at 0x{:012X}>",
+                    qualified,
+                    Rc::as_ptr(i_rc) as usize
+                )
             }
             Value::StaticMethod(f) => format!("<staticmethod({})>", f.name),
             Value::ClassMethod(f) => format!("<classmethod({})>", f.name),
             Value::Property(_) => "<property object>".to_string(),
-            Value::Super(s) => format!("<super: <class '{}'>, <{} object>>", s.class.name, s.class.name),
+            Value::Super(s) => format!(
+                "<super: <class '{}'>, <{} object>>",
+                s.class.name, s.class.name
+            ),
+            Value::Generator(g) => g.borrow().describe(),
+            // `repr(A)` and `str(A)` are both the alias name.
+            Value::TypeAlias(a) => a.borrow().name.clone(),
+            Value::TypeAliasInstance(g) => g.text(),
+            Value::TypeVar(t) => t.name.clone(),
+            // A built-in type object prints as the class it names, exactly as
+            // CPython's `repr(int)` does. `alias_part` and `union_part` render
+            // the bare name where CPython does (`list[int]`, `int | None`).
+            Value::BuiltinType(name) => format!("<class '{}'>", name),
+            Value::Union(members) => {
+                let parts: Vec<String> = members.iter().map(union_part).collect();
+                parts.join(" | ")
+            }
+            // A view prints as `dict_keys([...])`, wrapping the same list
+            // `list(view)` produces.
+            Value::DictView(d, kind) => {
+                let d = d.borrow();
+                let inner: Vec<String> = match kind {
+                    DictViewKind::Keys => d.entries.iter().map(|(k, _)| k.repr()).collect(),
+                    DictViewKind::Values => d.entries.iter().map(|(_, v)| v.repr()).collect(),
+                    DictViewKind::Items => d
+                        .entries
+                        .iter()
+                        .map(|(k, v)| format!("({}, {})", k.repr(), v.repr()))
+                        .collect(),
+                };
+                format!("{}([{}])", kind.name(), inner.join(", "))
+            }
             Value::Ellipsis => "Ellipsis".to_string(),
+            Value::Slice(a, b, c) => format!(
+                "slice({}, {}, {})",
+                slice_part(*a),
+                slice_part(*b),
+                slice_part(*c)
+            ),
+            // CPython prints `NotImplemented` and warns when it reaches `bool`.
+            Value::NotImplemented => "NotImplemented".to_string(),
         }
+    }
+}
+
+/// One printed component of a `slice` repr.
+fn slice_part(v: Option<i64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "None".to_string(),
+    }
+}
+
+/// Prepends the `.` that separates a module from the name in a qualified name.
+///
+/// A class's `__qualname__` is already dotted for a nested class (`Outer.Inner`)
+/// but bare for a top-level one, and both spellings join to the module with a
+/// single `.` between them.
+fn dot_qualname(qualname: &str) -> String {
+    format!(".{}", qualname)
+}
+
+/// One member of a PEP 604 union, rendered the way CPython renders it in
+/// `repr`: a built-in type name prints bare (`int`), an instance's class prints
+/// as `module.Name`, and every other subject uses its own `repr`. `NoneType`
+/// renders as `None`, which is how CPython spells the singleton in a union.
+pub fn union_part(v: &Value) -> String {
+    match v {
+        Value::BuiltinType(name) if &**name == "NoneType" => "None".to_string(),
+        Value::BuiltinType(name) => name.to_string(),
+        Value::Builtin(b) if crate::interp::is_builtin_type_name(b.name) => b.name.to_string(),
+        Value::Class(c) => format!("__main__.{}", c.name),
+        Value::None => "None".to_string(),
+        other => other.repr(),
     }
 }
 
@@ -587,12 +1494,69 @@ pub fn quote_str(s: &str) -> String {
     out
 }
 
+pub fn quote_bytes(bytes: &[u8]) -> String {
+    // CPython uses single quotes unless the payload contains a single quote
+    // and no double quote.
+    let has_single = bytes.contains(&b'\'');
+    let has_double = bytes.contains(&b'"');
+    let quote = if has_single && !has_double {
+        b'"'
+    } else {
+        b'\''
+    };
+    let mut out = String::with_capacity(bytes.len() + 3);
+    out.push('b');
+    out.push(quote as char);
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            b if b == quote => {
+                out.push('\\');
+                out.push(b as char);
+            }
+            0x20..=0x7e => out.push(b as char),
+            b => out.push_str(&format!("\\x{:02x}", b)),
+        }
+    }
+    out.push(quote as char);
+    out
+}
+
+/// CPython's `complex` repr: a bare `<imag>j` when the real part is positive
+/// zero, otherwise `(<real><sign><imag>j)` with the imaginary sign folded in.
+pub fn format_complex(re: f64, im: f64) -> String {
+    // A `-0.0` real part is significant: `(-0-1j)` keeps the parentheses.
+    if re == 0.0 && !re.is_sign_negative() {
+        return format!("{}j", complex_part(im));
+    }
+    let sign = if im.is_sign_negative() { '-' } else { '+' };
+    format!("({}{}{}j)", complex_part(re), sign, complex_part(im.abs()))
+}
+
+/// One component of a complex repr. CPython writes `3` rather than `3.0` for a
+/// whole component, so the trailing `.0` of the float repr is dropped while a
+/// scientific accumulation keeps its exponent untouched.
+fn complex_part(x: f64) -> String {
+    let text = format_float(x);
+    match text.strip_suffix(".0") {
+        Some(head) => head.to_string(),
+        None => text,
+    }
+}
+
 pub fn format_float(f: f64) -> String {
     if f.is_nan() {
         return "nan".to_string();
     }
     if f.is_infinite() {
-        return if f > 0.0 { "inf".to_string() } else { "-inf".to_string() };
+        return if f > 0.0 {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        };
     }
     // CPython's reachable repr: plain decimal for 1e-4 <= |x| < 1e16,
     // scientific notation outside that window, always two exponent digits.
@@ -619,11 +1583,21 @@ pub struct Env(pub Rc<RefCell<Scope>>);
 
 pub struct Scope {
     pub vars: HashMap<String, Value>,
+    /// Names in the order they were first bound. A class body needs this:
+    /// `__set_name__` runs in definition order, not `HashMap` order.
+    pub order: Vec<String>,
     pub parent: Option<Env>,
     /// Names declared global in this scope.
     pub global_names: Vec<String>,
     /// Names declared nonlocal in this scope.
     pub nonlocal_names: Vec<String>,
+    /// Whether this scope is a class body.
+    ///
+    /// A class body is not a closure: a function defined in one does not see the
+    /// class's own names, so `class A: x = 1; def f(self): return x` reads the
+    /// module's `x`, not `A.x`. Tracking the distinction here is what lets a
+    /// `def` skip the class scope when it captures its closure.
+    pub is_class_scope: bool,
 }
 
 impl Clone for Env {
@@ -636,18 +1610,45 @@ impl Env {
     pub fn root() -> Env {
         Env(Rc::new(RefCell::new(Scope {
             vars: HashMap::new(),
+            order: Vec::new(),
             parent: None,
             global_names: Vec::new(),
             nonlocal_names: Vec::new(),
+            is_class_scope: false,
         })))
     }
     pub fn child(parent: &Env) -> Env {
         Env(Rc::new(RefCell::new(Scope {
             vars: HashMap::new(),
+            order: Vec::new(),
             parent: Some(parent.clone()),
             global_names: Vec::new(),
             nonlocal_names: Vec::new(),
+            is_class_scope: false,
         })))
+    }
+    /// A child scope that is a class body.
+    pub fn class_child(parent: &Env) -> Env {
+        let env = Env::child(parent);
+        env.0.borrow_mut().is_class_scope = true;
+        env
+    }
+    /// The scope a function defined here should close over.
+    ///
+    /// A `def` inside a class body closes over the scope enclosing the class, so
+    /// the class's own names stay out of the method's reach.
+    pub fn closure_parent(&self) -> Env {
+        let parent = self.0.borrow().parent.clone();
+        match parent {
+            Some(outer) => {
+                if self.0.borrow().is_class_scope {
+                    outer
+                } else {
+                    self.clone()
+                }
+            }
+            None => self.clone(),
+        }
     }
     pub fn global_env(&self) -> Env {
         let mut cur = self.clone();
@@ -663,7 +1664,14 @@ impl Env {
         }
     }
     pub fn define(&self, name: &str, value: Value) {
-        self.0.borrow_mut().vars.insert(name.to_string(), value);
+        self.define_ordered(name, value);
+    }
+    /// Bind a name and remember its position when it is new.
+    pub fn define_ordered(&self, name: &str, value: Value) {
+        let mut scope = self.0.borrow_mut();
+        if scope.vars.insert(name.to_string(), value).is_none() {
+            scope.order.push(name.to_string());
+        }
     }
     pub fn get(&self, name: &str) -> Option<Value> {
         if let Some(v) = self.0.borrow().vars.get(name) {
@@ -730,8 +1738,31 @@ impl Env {
         }
         flat
     }
+    /// The visible bindings as a dictionary, which is what `globals()` and
+    /// `vars()` report. Insertion order is first-bound order.
+    pub fn to_dict(&self) -> Dict {
+        let mut out = Dict::new();
+        let mut chain = Vec::new();
+        let mut cursor = Some(self.clone());
+        while let Some(env) = cursor {
+            chain.push(env.clone());
+            cursor = env.0.borrow().parent.clone();
+        }
+        for env in chain.iter().rev() {
+            let scope = env.0.borrow();
+            for name in scope.order.iter() {
+                if let Some(v) = scope.vars.get(name) {
+                    out.insert(Value::str(name), v.clone());
+                }
+            }
+        }
+        out
+    }
     pub fn set_local(&self, name: &str, value: Value) {
-        self.0.borrow_mut().vars.insert(name.to_string(), value);
+        let mut scope = self.0.borrow_mut();
+        if scope.vars.insert(name.to_string(), value).is_none() {
+            scope.order.push(name.to_string());
+        }
     }
 }
 
@@ -744,7 +1775,11 @@ pub struct RangeIter {
 
 impl RangeIter {
     pub fn new(start: i64, stop: i64, step: i64) -> RangeIter {
-        RangeIter { next: start, stop, step }
+        RangeIter {
+            next: start,
+            stop,
+            step,
+        }
     }
 }
 
@@ -765,5 +1800,44 @@ impl Iterator for RangeIter {
         let v = self.next;
         self.next += self.step;
         Some(Value::Int(v))
+    }
+}
+
+/// Read the dataclass field list recorded on `class`, inherited fields
+/// included and in `__init__` order.
+pub fn value_dataclass_fields(class: &Rc<Class>) -> Option<Vec<DcField>> {
+    match class.attrs.borrow().get("__nyx_dataclass_fields__") {
+        Some(Value::List(items)) => {
+            let mut out = Vec::new();
+            for item in items.borrow().iter() {
+                let Value::Instance(f) = item else { continue };
+                let f = f.borrow();
+                let name = match f.attrs.get("name") {
+                    Some(Value::Str(n)) => n.to_string(),
+                    _ => continue,
+                };
+                let default = match f.attrs.get("default") {
+                    Some(Value::Builtin(b)) if b.name == "dataclasses.MISSING" => None,
+                    Some(v) => Some(v.clone()),
+                    None => None,
+                };
+                let factory = match f.attrs.get("default_factory") {
+                    Some(Value::Builtin(b)) if b.name == "dataclasses.MISSING" => None,
+                    Some(v) => Some(v.clone()),
+                    None => None,
+                };
+                out.push(DcField {
+                    name,
+                    default,
+                    factory,
+                    init: !matches!(f.attrs.get("init"), Some(Value::Bool(false))),
+                    repr: !matches!(f.attrs.get("repr"), Some(Value::Bool(false))),
+                    compare: !matches!(f.attrs.get("compare"), Some(Value::Bool(false))),
+                    kw_only: matches!(f.attrs.get("kw_only"), Some(Value::Bool(true))),
+                });
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }

@@ -49,7 +49,11 @@ impl Diagnostic {
             code: code.to_string(),
             severity: Severity::Error,
             message: message.into(),
-            labels: vec![Label { kind: LabelKind::Primary, span, message: None }],
+            labels: vec![Label {
+                kind: LabelKind::Primary,
+                span,
+                message: None,
+            }],
             notes: Vec::new(),
             help: None,
         }
@@ -150,6 +154,12 @@ pub fn json_string(s: &str) -> String {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}[{}]: {}", self.severity.as_str(), self.code, self.message)
+        write!(
+            f,
+            "{}[{}]: {}",
+            self.severity.as_str(),
+            self.code,
+            self.message
+        )
     }
 }

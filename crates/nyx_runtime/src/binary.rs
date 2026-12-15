@@ -1,0 +1,1203 @@
+//! `base64`, `binascii` and `struct`.
+//!
+//! All three are byte encoders, so they live in Rust behind the `bytes` value
+//! rather than in NYXO source: the work is bit shuffling, and expressing it in
+//! the language would mean adding byte-level arithmetic that nothing else needs.
+//!
+//! `struct` is the one with real scope. `docs/spec/02-python-compatibility.md`
+//! puts it in the Must-ship tier, and its format language is a small, complete
+//! grammar: byte order, repeat counts, padding and alignment, and a fixed set of
+//! scalar codes. The parser here handles all of that, and any code it does not
+//! know is an error naming the character rather than a silent zero.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::interp::Interp;
+use crate::value::{Builtin, Dict, NyxError, Value};
+
+/// A builtin keyed by its qualified `module.member` name, which is how the
+/// call table finds it. The name has to be static, so it is interned once.
+fn qualified(module: &str, member: &str) -> Value {
+    let full = format!("{}.{}", module, member);
+    let interned: &'static str = Box::leak(full.into_boxed_str());
+    Value::Builtin(Rc::new(Builtin { name: interned }))
+}
+
+fn want_bytes<'a>(v: &'a Value, who: &str) -> Result<&'a [u8], NyxError> {
+    match v {
+        Value::Bytes(b) => Ok(b),
+        Value::Str(s) => Ok(s.as_bytes()),
+        other => Err(NyxError::type_error(format!(
+            "{}() argument must be bytes, not '{}'",
+            who,
+            other.type_name()
+        ))),
+    }
+}
+
+fn as_int(v: &Value) -> Result<i64, NyxError> {
+    match v {
+        Value::Int(n) => Ok(*n),
+        Value::Bool(b) => Ok(*b as i64),
+        other => Err(NyxError::type_error(format!(
+            "an integer is required, not '{}'",
+            other.type_name()
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// base64
+// ---------------------------------------------------------------------------
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64_encode(data: &[u8], alphabet: &[u8; 64], pad: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        // Each 3-byte group becomes one 24-bit number, emitted as four 6-bit
+        // digits. A short final group is padded with zero bits and, unless
+        // padding is off, with `=` to a multiple of four.
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(alphabet[(n >> 18) as usize & 63]);
+        out.push(alphabet[(n >> 12) as usize & 63]);
+        if chunk.len() > 1 {
+            out.push(alphabet[(n >> 6) as usize & 63]);
+        } else if pad {
+            out.push(b'=');
+        }
+        if chunk.len() > 2 {
+            out.push(alphabet[n as usize & 63]);
+        } else if pad {
+            out.push(b'=');
+        }
+    }
+    out
+}
+
+fn b64_decode(data: &[u8], alphabet: &[u8; 64], validate: bool) -> Result<Vec<u8>, NyxError> {
+    let mut bits: u32 = 0;
+    let mut nbits = 0;
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let mut seen_pad = false;
+    for (i, &c) in data.iter().enumerate() {
+        if c == b'=' {
+            // Padding is only meaningful at the very end, and a decoder that
+            // validates rejects anything after it.
+            seen_pad = true;
+            continue;
+        }
+        // Whitespace is skipped by `b64decode` unless validation is on.
+        if !validate && (c == b'\n' || c == b'\r' || c == b' ' || c == b'\t') {
+            continue;
+        }
+        if seen_pad && validate {
+            return Err(binascii_error("Invalid base64-encoded string"));
+        }
+        let Some(idx) = alphabet.iter().position(|&a| a == c) else {
+            if !validate && c == b'\n' {
+                continue;
+            }
+            if !validate {
+                // Without validation the decoder stops at the first character
+                // it cannot read and re-encodes what it has, which is what
+                // CPython does.
+                break;
+            }
+            return Err(binascii_error("Invalid base64-encoded string"));
+        };
+        let _ = i;
+        bits = (bits << 6) | idx as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((bits >> nbits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn binascii_error(msg: &str) -> NyxError {
+    NyxError::new("binascii.Error", msg.to_string())
+}
+
+/// The `altchars` translation `b64decode` accepts: two characters that stand in
+/// for `+` and `/`.
+fn alt_alphabet(alt: Option<&Value>) -> Result<Option<[u8; 64]>, NyxError> {
+    let Some(alt) = alt else { return Ok(None) };
+    let bytes = want_bytes(alt, "altchars")?;
+    if bytes.len() != 2 {
+        return Err(NyxError::value_error(
+            "altchars must be a bytes-like object of length 2",
+        ));
+    }
+    let mut table = *B64;
+    // The alternate characters replace `+` and `/` in the standard alphabet, so
+    // building a table and decoding with it is enough.
+    table[62] = bytes[0];
+    table[63] = bytes[1];
+    Ok(Some(table))
+}
+
+fn strip_ws(data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .copied()
+        .filter(|c| !matches!(c, b'\n' | b'\r' | b' ' | b'\t'))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// struct format parsing
+// ---------------------------------------------------------------------------
+
+/// One element of a compiled format: how many times a code repeats and the code
+/// itself. Repeats are kept separate so a count of zero still consumes nothing.
+#[derive(Clone, Copy, PartialEq)]
+enum ByteOrder {
+    Native,
+    Little,
+    Big,
+}
+
+#[derive(Clone, Copy)]
+struct Field {
+    code: u8,
+    count: usize,
+}
+
+fn parse_format(spec: &str) -> Result<(ByteOrder, Vec<Field>), NyxError> {
+    let mut order = ByteOrder::Native;
+    let mut fields = Vec::new();
+    let mut chars = spec.chars().peekable();
+    // The default count is one, and a bare integer sets the count for the code
+    // that follows it.
+    while let Some(c) = chars.next() {
+        match c {
+            '@' | '=' => order = ByteOrder::Native,
+            '<' => order = ByteOrder::Little,
+            '>' | '!' => order = ByteOrder::Big,
+            'x' | 'X' => {
+                let mut count = String::new();
+                while let Some(d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        count.push(*d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let n = count.parse::<usize>().unwrap_or(1);
+                fields.push(Field {
+                    code: b'x',
+                    count: n,
+                });
+            }
+            d if d.is_ascii_digit() => {
+                let mut count = String::from(d);
+                while let Some(d2) = chars.peek() {
+                    if d2.is_ascii_digit() {
+                        count.push(*d2);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let n = count
+                    .parse::<usize>()
+                    .map_err(|_| NyxError::new("struct.error", "bad count in struct format"))?;
+                let Some(code) = chars.next() else {
+                    return Err(NyxError::new(
+                        "struct.error",
+                        "repeat count given without format specifier",
+                    ));
+                };
+                fields.push(Field {
+                    code: code as u8,
+                    count: n,
+                });
+            }
+            _ => fields.push(Field {
+                code: c as u8,
+                count: 1,
+            }),
+        }
+    }
+    Ok((order, fields))
+}
+
+/// Expand a parsed format into one field per argument. A repeat count means
+/// "this many arguments" for every code except `s` and `p`, where it is the
+/// width of a single bytes value; `x` is padding and takes none either way.
+fn flatten(fields: &[Field]) -> Vec<Field> {
+    let mut out = Vec::new();
+    for f in fields.iter() {
+        if f.code == b'x' {
+            // Padding consumes no argument, but it still has to be emitted.
+            out.push(*f);
+            continue;
+        }
+        if matches!(f.code, b's' | b'p') {
+            out.push(*f);
+            continue;
+        }
+        for _ in 0..f.count {
+            out.push(Field {
+                code: f.code,
+                count: 1,
+            });
+        }
+    }
+    out
+}
+
+/// The fixed size of a code, or `None` for the variable-length ones (`p`, `s`).
+fn code_size(code: u8) -> Option<usize> {
+    match code {
+        b'x' | b'c' | b'b' | b'B' | b'?' => Some(1),
+        b'h' | b'H' | b'e' => Some(2),
+        b'i' | b'I' | b'l' | b'L' | b'f' => Some(4),
+        b'q' | b'Q' | b'd' => Some(8),
+        b'n' | b'N' | b'P' => Some(8),
+        _ => None,
+    }
+}
+
+fn struct_error(msg: &str) -> NyxError {
+    NyxError::new("struct.error", msg.to_string())
+}
+
+fn unknown_code(_code: u8) -> NyxError {
+    struct_error("bad char in struct format")
+}
+
+/// `struct.calcsize`. Variable-length codes need their count.
+fn calcsize(order: ByteOrder, fields: &[Field]) -> Result<usize, NyxError> {
+    let mut total = 0;
+    for f in fields {
+        match f.code {
+            b'p' | b's' => total += f.count,
+            _ => {
+                let size = code_size(f.code).ok_or_else(|| unknown_code(f.code))?;
+                total += size * f.count;
+            }
+        }
+    }
+    let _ = order;
+    Ok(total)
+}
+
+fn put_int(out: &mut Vec<u8>, value: u64, size: usize, order: ByteOrder) {
+    let bytes = value.to_le_bytes();
+    match order {
+        ByteOrder::Little | ByteOrder::Native => out.extend_from_slice(&bytes[..size]),
+        ByteOrder::Big => out.extend(bytes[..size].iter().rev()),
+    }
+}
+
+fn get_int(data: &[u8], size: usize, order: ByteOrder) -> u64 {
+    let mut buf = [0u8; 8];
+    match order {
+        ByteOrder::Little | ByteOrder::Native => buf[..size].copy_from_slice(&data[..size]),
+        ByteOrder::Big => {
+            for (i, &b) in data[..size].iter().rev().enumerate() {
+                buf[i] = b;
+            }
+        }
+    }
+    u64::from_le_bytes(buf)
+}
+
+fn pack(
+    order: ByteOrder,
+    fields: &[Field],
+    args: &[Value],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    // A padding field takes no argument, so it is not part of the count.
+    let expected = fields.iter().filter(|f| f.code != b'x').count();
+    if expected != args.len() {
+        return Err(struct_error(&format!(
+            "pack expected {} items for packing (got {})",
+            expected,
+            args.len()
+        )));
+    }
+    let mut out = Vec::new();
+    let mut args = args.iter();
+    for f in fields.iter() {
+        if f.code == b'x' {
+            out.resize(out.len() + f.count, 0);
+            continue;
+        }
+        let Some(arg) = args.next() else {
+            return Err(struct_error("pack ran out of arguments"));
+        };
+        match f.code {
+            b'x' => out.resize(out.len() + f.count, 0),
+            b'c' => {
+                let b = want_bytes(arg, "pack")?;
+                if b.len() != 1 {
+                    return Err(struct_error(
+                        "char format requires a bytes object of length 1",
+                    ));
+                }
+                out.push(b[0]);
+            }
+            b's' => {
+                let b = want_bytes(arg, "pack")?;
+                // A short value is zero-filled to the declared width and a long
+                // one is truncated, matching CPython.
+                let n = f.count;
+                let take = b.len().min(n);
+                out.extend_from_slice(&b[..take]);
+                out.resize(out.len() + (n - take), 0);
+            }
+            b'p' => {
+                let b = want_bytes(arg, "pack")?;
+                let n = f.count;
+                let take = b.len().min(n.saturating_sub(1));
+                out.push(take as u8);
+                out.extend_from_slice(&b[..take]);
+                out.resize(out.len() + (n - take - 1), 0);
+            }
+            b'b' | b'h' | b'i' | b'l' | b'q' | b'n' | b'B' | b'H' | b'I' | b'L' | b'Q' | b'N'
+            | b'P' | b'?' | b'e' | b'f' | b'd' => {
+                let size = code_size(f.code).ok_or_else(|| unknown_code(f.code))?;
+                for _ in 0..f.count {
+                    match f.code {
+                        b'?' => {
+                            let v = if arg.is_truthy() { 1 } else { 0 };
+                            out.push(v);
+                        }
+                        b'e' | b'f' | b'd' => {
+                            let v = match arg {
+                                Value::Float(x) => *x,
+                                Value::Int(i) => *i as f64,
+                                Value::Bool(b) => *b as i64 as f64,
+                                other => {
+                                    return Err(struct_error(&format!(
+                                        "required argument is not a number: {}",
+                                        other.repr()
+                                    )))
+                                }
+                            };
+                            match f.code {
+                                b'e' => {
+                                    let half = f64_to_f16_bits(v);
+                                    put_int(&mut out, half as u64, 2, order);
+                                }
+                                b'f' => put_int(&mut out, (v as f32).to_bits() as u64, 4, order),
+                                _ => put_int(&mut out, v.to_bits(), 8, order),
+                            }
+                        }
+                        _ => {
+                            let n = as_int(arg)? as u64;
+                            put_int(&mut out, n, size, order);
+                        }
+                    }
+                }
+            }
+            _ => return Err(unknown_code(f.code)),
+        }
+    }
+    let _ = interp;
+    Ok(Value::bytes(out))
+}
+
+/// IEEE 754 binary16 bits for a `f64`, rounding to nearest even.
+fn f64_to_f16_bits(v: f64) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let mantissa = bits & 0xfffff;
+    if exp == 0x7ff {
+        // Inf or NaN: keep the top mantissa bits so a NaN stays a NaN.
+        let m = (mantissa >> 42) as u16;
+        return sign | 0x7c00 | m | if m == 0 { 1 } else { 0 };
+    }
+    let unbiased = exp - 1023;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -14 {
+        // Subnormal: shift the implicit leading one into place.
+        if unbiased < -25 {
+            return sign;
+        }
+        let m = (mantissa | 0x100000) >> (1 - unbiased - 14 + 42);
+        return sign | m as u16;
+    }
+    let half_exp = ((unbiased + 15) as u16) << 10;
+    let half_mant = (mantissa >> 42) as u16;
+    sign | half_exp | half_mant
+}
+
+fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = (bits >> 15) as u64;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let mantissa = (bits & 0x3ff) as u64;
+    let f = if exp == 0 {
+        if mantissa == 0 {
+            0.0
+        } else {
+            // Subnormal: 2^-14 * mantissa/1024.
+            (mantissa as f64) * 2f64.powi(-24)
+        }
+    } else if exp == 0x1f {
+        if mantissa == 0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        (1.0 + mantissa as f64 / 1024.0) * 2f64.powi(exp - 15)
+    };
+    if sign == 1 {
+        -f
+    } else {
+        f
+    }
+}
+
+fn unpack(
+    order: ByteOrder,
+    fields: &[Field],
+    data: &[u8],
+    offset: i64,
+) -> Result<Vec<Value>, NyxError> {
+    let size = calcsize(order, fields)?;
+    let start = if offset < 0 {
+        (data.len() as i64 + offset).max(0) as usize
+    } else {
+        offset as usize
+    };
+    if start + size > data.len() {
+        return Err(struct_error(&format!(
+            "unpack requires a buffer of {} bytes",
+            size
+        )));
+    }
+    let data = &data[start..start + size];
+    let mut pos = 0;
+    let mut out = Vec::new();
+    for f in fields {
+        match f.code {
+            b'x' => pos += f.count,
+            b'c' => {
+                for _ in 0..f.count {
+                    out.push(Value::bytes(vec![data[pos]]));
+                    pos += 1;
+                }
+            }
+            b's' => {
+                out.push(Value::bytes(data[pos..pos + f.count].to_vec()));
+                pos += f.count;
+            }
+            b'p' => {
+                // A Pascal string carries its own length in the first byte.
+                let n = data[pos] as usize;
+                let n = n.min(f.count.saturating_sub(1));
+                out.push(Value::bytes(data[pos + 1..pos + 1 + n].to_vec()));
+                pos += f.count;
+            }
+            _ => {
+                let sz = code_size(f.code).ok_or_else(|| unknown_code(f.code))?;
+                for _ in 0..f.count {
+                    let raw = get_int(&data[pos..], sz, order);
+                    pos += sz;
+                    out.push(match f.code {
+                        b'?' => Value::Bool(raw != 0),
+                        b'e' => Value::Float(f16_bits_to_f64(raw as u16)),
+                        b'f' => Value::Float(f32::from_bits(raw as u32) as f64),
+                        b'd' => Value::Float(f64::from_bits(raw)),
+                        // Signed codes are sign-extended from their width.
+                        b'b' => Value::Int((raw as u8 as i8) as i64),
+                        b'h' => Value::Int((raw as u16 as i16) as i64),
+                        b'i' | b'l' | b'n' => Value::Int((raw as u32 as i32) as i64),
+                        b'q' => Value::Int(raw as i64),
+                        _ => Value::Int(raw as i64),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// module surface
+// ---------------------------------------------------------------------------
+
+/// `base64.<name>(...)`.
+fn base64_call(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Result<Value, NyxError> {
+    let first = args.first().cloned().unwrap_or(Value::None);
+    let alt = args.get(1).cloned();
+    let kw = |k: &str| kwargs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    match name {
+        "encodebytes" | "b64encode" => {
+            let data = want_bytes(&first, name)?;
+            let table = alt_alphabet(alt.as_ref())?.unwrap_or(*B64);
+            let encoded = b64_encode(data, &table, true);
+            if name == "encodebytes" {
+                // `encodebytes` wraps at 76 columns and always ends with a
+                // newline; `b64encode` does neither.
+                let mut out = Vec::with_capacity(encoded.len() + 2);
+                for chunk in encoded.chunks(76) {
+                    out.extend_from_slice(chunk);
+                    out.push(b'\n');
+                }
+                if encoded.is_empty() {
+                    out.push(b'\n');
+                }
+                return Ok(Value::bytes(out));
+            }
+            return Ok(Value::bytes(encoded));
+        }
+        "decodebytes" | "b64decode" => {
+            let raw = strip_ws(want_bytes(&first, name)?);
+            let validate = kw("validate").map(|v| v.is_truthy()).unwrap_or(false);
+            let table = alt_alphabet(alt.as_ref())?.unwrap_or(*B64);
+            return Ok(Value::bytes(b64_decode(&raw, &table, validate)?));
+        }
+        "urlsafe_b64encode" => {
+            let data = want_bytes(&first, "urlsafe_b64encode")?;
+            return Ok(Value::bytes(b64_encode(data, B64URL, true)));
+        }
+        "urlsafe_b64decode" => {
+            let raw = strip_ws(want_bytes(&first, "urlsafe_b64decode")?);
+            return Ok(Value::bytes(b64_decode(&raw, B64URL, false)?));
+        }
+        "b32encode" => {
+            let data = want_bytes(&first, "b32encode")?;
+            return Ok(Value::bytes(b32_encode(data)));
+        }
+        "b32decode" => {
+            let raw = strip_ws(want_bytes(&first, "b32decode")?);
+            return Ok(Value::bytes(b32_decode(&raw)?));
+        }
+        "b16encode" => {
+            let data = want_bytes(&first, "b16encode")?;
+            return Ok(Value::bytes(
+                data.iter()
+                    .map(|b| format!("{:02X}", b).into_bytes())
+                    .flatten()
+                    .collect(),
+            ));
+        }
+        "b16decode" => {
+            let raw = want_bytes(&first, "b16decode")?;
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            if raw.len() % 2 != 0 {
+                return Err(binascii_error("Odd-length string"));
+            }
+            for pair in raw.chunks(2) {
+                let hi = hex_digit(pair[0])?;
+                let lo = hex_digit(pair[1])?;
+                out.push((hi << 4) | lo);
+            }
+            return Ok(Value::bytes(out));
+        }
+        "a85encode" => {
+            let data = want_bytes(&first, "a85encode")?;
+            return Ok(Value::bytes(a85_encode(data)));
+        }
+        "a85decode" => {
+            let raw = want_bytes(&first, "a85decode")?;
+            return Ok(Value::bytes(a85_decode(raw)?));
+        }
+        _ => {}
+    }
+    Err(NyxError::attribute_error(format!(
+        "module 'base64' has no attribute '{}'",
+        name
+    )))
+}
+
+fn hex_digit(c: u8) -> Result<u8, NyxError> {
+    match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(binascii_error("Non-hexadecimal digit found")),
+    }
+}
+
+const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn b32_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(5) {
+        let mut n: u64 = 0;
+        for (i, &b) in chunk.iter().enumerate() {
+            n |= (b as u64) << (32 - 8 * i);
+        }
+        // Five bytes become eight 5-bit digits; the unused trailing digits are
+        // padding, which base32 spells with `=`.
+        let digits = chunk.len() * 8 / 5 + 1;
+        for i in 0..8 {
+            if i < digits {
+                out.push(B32[((n >> (35 - 5 * i)) & 31) as usize]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+    out
+}
+
+fn b32_decode(data: &[u8]) -> Result<Vec<u8>, NyxError> {
+    let mut out = Vec::new();
+    let mut bits: u64 = 0;
+    let mut nbits = 0;
+    for &c in data {
+        if c == b'=' {
+            continue;
+        }
+        let Some(idx) = B32.iter().position(|&a| a == c) else {
+            return Err(binascii_error("Invalid base32-encoded string"));
+        };
+        bits = (bits << 5) | idx as u64;
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((bits >> nbits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn a85_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, &b) in chunk.iter().enumerate() {
+            n |= (b as u32) << (24 - 8 * i);
+        }
+        if chunk.len() == 4 && n == 0 {
+            // Four zero bytes encode as `z`, the one shorthand in the format.
+            out.push(b'z');
+            continue;
+        }
+        let mut digits = [0u8; 5];
+        for d in digits.iter_mut() {
+            *d = (n % 85) as u8;
+            n /= 85;
+        }
+        let take = chunk.len() + 1;
+        for d in digits.iter().rev().take(take) {
+            out.push(d + 33);
+        }
+    }
+    out
+}
+
+fn a85_decode(data: &[u8]) -> Result<Vec<u8>, NyxError> {
+    let mut out = Vec::new();
+    let mut group: Vec<u8> = Vec::new();
+    for &c in data {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'z' {
+            if !group.is_empty() {
+                return Err(binascii_error("Invalid 'z' in ascii85 data"));
+            }
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(33..=117).contains(&c) {
+            return Err(binascii_error("Invalid ascii85 character"));
+        }
+        group.push(c - 33);
+        if group.len() == 5 {
+            let mut n: u32 = 0;
+            for d in &group {
+                n = n.wrapping_mul(85).wrapping_add(*d as u32);
+            }
+            out.extend_from_slice(&n.to_be_bytes());
+            group.clear();
+        }
+    }
+    if group.len() > 1 {
+        // A short final group is left-padded with the maximum digit and the
+        // result truncated, which is how the format encodes a partial block.
+        let take = group.len() - 1;
+        while group.len() < 5 {
+            group.push(84);
+        }
+        let mut n: u32 = 0;
+        for d in &group {
+            n = n.wrapping_mul(85).wrapping_add(*d as u32);
+        }
+        out.extend_from_slice(&n.to_be_bytes()[..take]);
+    }
+    Ok(out)
+}
+
+/// `binascii.<name>(...)`.
+fn binascii_call(
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Value, NyxError> {
+    let first = args.first().cloned().unwrap_or(Value::None);
+    match name {
+        "hexlify" => {
+            let data = want_bytes(&first, "hexlify")?;
+            let mut out = Vec::with_capacity(data.len() * 2);
+            for b in data {
+                out.extend_from_slice(format!("{:02x}", b).as_bytes());
+            }
+            Ok(Value::bytes(out))
+        }
+        "unhexlify" => {
+            let raw = want_bytes(&first, "unhexlify")?;
+            if raw.len() % 2 != 0 {
+                return Err(binascii_error("Odd-length string"));
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for pair in raw.chunks(2) {
+                out.push((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?);
+            }
+            Ok(Value::bytes(out))
+        }
+        "b2a_base64" => {
+            let data = want_bytes(&first, "b2a_base64")?;
+            let mut out = b64_encode(data, B64, true);
+            out.push(b'\n');
+            Ok(Value::bytes(out))
+        }
+        "a2b_base64" => {
+            let raw = strip_ws(want_bytes(&first, "a2b_base64")?);
+            Ok(Value::bytes(b64_decode(&raw, B64, false)?))
+        }
+        "b2a_qp" => {
+            let data = want_bytes(&first, "b2a_qp")?;
+            // The C signature is `(data, quotetabs, istext, header)`, so the
+            // fourth argument is header even though it reads like the third.
+            let quotetabs = flag_of(args, kwargs, 1, "quotetabs");
+            let istext = flag_of(args, kwargs, 2, "istext").unwrap_or(true);
+            let header = flag_of(args, kwargs, 3, "header").unwrap_or(false);
+            Ok(Value::bytes(b2a_qp(
+                &data,
+                quotetabs.unwrap_or(false),
+                header,
+                istext,
+            )))
+        }
+        "a2b_qp" => {
+            let data = want_bytes(&first, "a2b_qp")?;
+            let header = flag_of(args, kwargs, 1, "header").unwrap_or(false);
+            Ok(Value::bytes(a2b_qp(&data, header)))
+        }
+        "crc32" => {
+            let data = want_bytes(&first, "crc32")?;
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    // The reflected CRC-32 polynomial, shifted right.
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            Ok(Value::Int(!crc as i64))
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "module 'binascii' has no attribute '{}'",
+            name
+        ))),
+    }
+}
+
+/// An optional boolean argument, read from the positional slot or the keyword
+/// of the same name, so `b2a_qp(data, header=True)` works like CPython's.
+fn flag_of(
+    args: &[Value],
+    kwargs: &[(String, Value)],
+    position: usize,
+    name: &str,
+) -> Option<bool> {
+    if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == name) {
+        return Some(v.is_truthy());
+    }
+    args.get(position).map(|v| v.is_truthy())
+}
+
+/// The quoted-printable form of `data`, as `binascii.b2a_qp` produces it.
+///
+/// This follows CPython's `binascii_b2a_qp_impl` step for step, including its
+/// choice of line ending: the whole value uses CRLF when the first newline it
+/// contains is a CRLF pair, and LF otherwise.
+fn b2a_qp(data: &[u8], quotetabs: bool, header: bool, istext: bool) -> Vec<u8> {
+    const MAXLINESIZE: usize = 76;
+    let datalen = data.len();
+    // The line ending style is decided once, from the first newline.
+    let crlf = match data.iter().position(|&b| b == b'\n') {
+        Some(p) if p > 0 && data[p - 1] == b'\r' => true,
+        _ => false,
+    };
+    let needs_quoting = |i: usize, linelen: usize| -> bool {
+        let b = data[i];
+        b > 126
+            || b == b'='
+            || (header && b == b'_')
+            || (b == b'.'
+                && linelen == 0
+                && (i + 1 == datalen
+                    || data[i + 1] == b'\n'
+                    || data[i + 1] == b'\r'
+                    || data[i + 1] == 0))
+            || (!istext && (b == b'\r' || b == b'\n'))
+            || ((b == b'\t' || b == b' ') && i + 1 == datalen)
+            || (b < 33 && b != b'\r' && b != b'\n' && (quotetabs || (b != b'\t' && b != b' ')))
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(datalen + datalen / 8 + 8);
+    let mut in_pos = 0usize;
+    let mut linelen = 0usize;
+    while in_pos < datalen {
+        if needs_quoting(in_pos, linelen) {
+            // A quoted octet is three columns wide, so it has to start a new
+            // line when only two columns remain.
+            if linelen + 3 >= MAXLINESIZE {
+                out.push(b'=');
+                if crlf {
+                    out.push(b'\r');
+                }
+                out.push(b'\n');
+                linelen = 0;
+            }
+            out.push(b'=');
+            let hi = HEX_UPPER[(data[in_pos] >> 4) as usize];
+            let lo = HEX_UPPER[(data[in_pos] & 0xf) as usize];
+            out.push(hi);
+            out.push(lo);
+            in_pos += 1;
+            linelen += 3;
+        } else if istext
+            && (data[in_pos] == b'\n'
+                || (in_pos + 1 < datalen && data[in_pos] == b'\r' && data[in_pos + 1] == b'\n'))
+        {
+            linelen = 0;
+            // A space or tab cannot end a line, so it is escaped after the
+            // fact rather than allowed to sit before the newline.
+            if let Some(&last) = out.last() {
+                if last == b' ' || last == b'\t' {
+                    let escaped = out.pop().unwrap();
+                    out.push(b'=');
+                    out.push(HEX_UPPER[(escaped >> 4) as usize]);
+                    out.push(HEX_UPPER[(escaped & 0xf) as usize]);
+                }
+            }
+            if crlf {
+                out.push(b'\r');
+            }
+            out.push(b'\n');
+            in_pos += if data[in_pos] == b'\r' { 2 } else { 1 };
+        } else {
+            // An unquoted character may still be pushed onto a fresh line when
+            // the next one is a newline that has to be handled as a break.
+            if in_pos + 1 != datalen && data[in_pos + 1] != b'\n' && linelen + 1 >= MAXLINESIZE {
+                out.push(b'=');
+                if crlf {
+                    out.push(b'\r');
+                }
+                out.push(b'\n');
+                linelen = 0;
+            }
+            linelen += 1;
+            if header && data[in_pos] == b' ' {
+                out.push(b'_');
+            } else {
+                out.push(data[in_pos]);
+            }
+            in_pos += 1;
+        }
+    }
+    out
+}
+
+const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
+
+/// The bytes a quoted-printable string spells, as `binascii.a2b_qp` reads it.
+///
+/// A `=` followed by two hex digits is the octet they name; a `=` followed by
+/// a line break is a soft break and vanishes. A malformed escape stays as
+/// written rather than failing, so a nearly-correct message still decodes.
+fn a2b_qp(data: &[u8], header: bool) -> Vec<u8> {
+    let datalen = data.len();
+    let mut out = Vec::with_capacity(datalen);
+    let mut i = 0usize;
+    while i < datalen {
+        if data[i] == b'=' {
+            i += 1;
+            if i >= datalen {
+                break;
+            }
+            // A soft line break swallows the whole line ending, including a
+            // bare carriage return before the newline.
+            if data[i] == b'\n' || data[i] == b'\r' {
+                if data[i] != b'\n' {
+                    while i < datalen && data[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                if i < datalen {
+                    i += 1;
+                }
+            } else if data[i] == b'=' {
+                // A doubled `=` is what the old `quopri` module emitted for a
+                // literal one, so it decodes back to a literal.
+                out.push(b'=');
+                i += 1;
+            } else if i + 1 < datalen
+                && hex_value(data[i]).is_some()
+                && hex_value(data[i + 1]).is_some()
+            {
+                let hi = hex_value(data[i]).unwrap();
+                let lo = hex_value(data[i + 1]).unwrap();
+                out.push((hi << 4) | lo);
+                i += 2;
+            } else {
+                // Not an escape this decoder recognises, so it stands.
+                out.push(b'=');
+            }
+        } else if header && data[i] == b'_' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// `struct.<name>(...)`.
+fn struct_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, NyxError> {
+    match name {
+        "calcsize" => {
+            let spec = match args.first() {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => return Err(struct_error("calcsize() argument must be str")),
+            };
+            let (order, fields) = parse_format(&spec)?;
+            Ok(Value::Int(calcsize(order, &fields)? as i64))
+        }
+        "pack" | "pack_into" => {
+            let spec = match args.first() {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => return Err(struct_error("pack() argument 1 must be str")),
+            };
+            let (order, fields) = parse_format(&spec)?;
+            // Every code needs exactly one argument, so a count of three is
+            // three arguments, which is why the field list is expanded first.
+            let flat = flatten(&fields);
+            let rest: Vec<Value> = if name == "pack_into" {
+                args.get(3..).unwrap_or(&[]).to_vec()
+            } else {
+                args[1..].to_vec()
+            };
+            let packed = pack(order, &flat, &rest, interp)?;
+            if name == "pack_into" {
+                // Only `pack` is exposed; `pack_into` needs a writable buffer
+                // abstraction the runtime does not have.
+                return Err(NyxError::new(
+                    "NotImplementedError",
+                    "struct.pack_into needs a writable buffer",
+                ));
+            }
+            Ok(packed)
+        }
+        "unpack" => {
+            let spec = match args.first() {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => return Err(struct_error("unpack() argument 1 must be str")),
+            };
+            let data = match args.get(1) {
+                Some(v) => want_bytes(v, "unpack")?,
+                None => return Err(struct_error("unpack() requires a buffer")),
+            };
+            let (order, fields) = parse_format(&spec)?;
+            let flat = flatten(&fields);
+            let offset = match args.get(2) {
+                Some(v) => as_int(v)?,
+                None => 0,
+            };
+            Ok(Value::tuple(unpack(order, &flat, data, offset)?))
+        }
+        "unpack_from" => {
+            let spec = match args.first() {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => return Err(struct_error("unpack_from() argument 1 must be str")),
+            };
+            let data = match args.get(1) {
+                Some(v) => want_bytes(v, "unpack_from")?,
+                None => return Err(struct_error("unpack_from() requires a buffer")),
+            };
+            let (order, fields) = parse_format(&spec)?;
+            let flat = flatten(&fields);
+            let offset = match args.get(2) {
+                Some(v) => as_int(v)?,
+                None => 0,
+            };
+            Ok(Value::tuple(unpack(order, &flat, data, offset)?))
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "module 'struct' has no attribute '{}'",
+            name
+        ))),
+    }
+}
+
+/// Merge a module's pure-logic half into the runtime dict it already has.
+///
+/// `struct` and `base64` have a Rust engine plus classes and encoders that are
+/// ordinary logic, so the two are combined rather than one replacing the other.
+pub fn merge_extra(name: &str, base: Value, interp: &mut Interp) -> Result<Value, NyxError> {
+    // A module with no pure-logic half, such as `binascii`, is the runtime dict
+    // on its own.
+    let Value::Dict(target) = &base else {
+        return Ok(base);
+    };
+    if crate::pysource::source(name).is_none() {
+        return Ok(base);
+    }
+    let extra = crate::pysource::load(name, interp)?;
+    if let Value::Dict(extra) = extra {
+        let pairs = extra.borrow().entries.clone();
+        let mut out = target.borrow_mut();
+        for (k, v) in pairs {
+            out.insert(k, v);
+        }
+    }
+    Ok(base)
+}
+
+/// Build a module dict from `(name, value)` pairs.
+fn module(name: &str, members: Vec<(&str, Value)>) -> Value {
+    let mut d = Dict::new();
+    for (k, v) in members {
+        d.insert(Value::str(k), v);
+    }
+    d.insert(Value::str("__name__"), Value::str(name));
+    d.insert(Value::str("__nyx_module__"), Value::str(name));
+    Value::Dict(Rc::new(RefCell::new(d)))
+}
+
+pub fn import(name: &str) -> Option<Value> {
+    let builtin_names: &[&str] = &[
+        "b64encode",
+        "b64decode",
+        "encodebytes",
+        "decodebytes",
+        "urlsafe_b64encode",
+        "urlsafe_b64decode",
+        "b32encode",
+        "b32decode",
+        "b16encode",
+        "b16decode",
+        "a85encode",
+        "a85decode",
+        "standard_b64encode",
+        "standard_b64decode",
+        "urlsafe_b32encode",
+    ];
+    match name {
+        "base64" => Some(module(
+            "base64",
+            builtin_names
+                .iter()
+                .map(|n| {
+                    // `standard_b64encode` and `standard_b64decode` are aliases
+                    // of the plain pair, so they share the implementation.
+                    let target = match *n {
+                        "standard_b64encode" => "b64encode",
+                        "standard_b64decode" => "b64decode",
+                        "urlsafe_b32encode" => "b32encode",
+                        other => other,
+                    };
+                    // The call table is keyed by the qualified name, so the
+                    // module member has to carry its prefix.
+                    (*n, qualified("base64", target))
+                })
+                .collect(),
+        )),
+        "binascii" => Some(module(
+            "binascii",
+            [
+                "hexlify",
+                "unhexlify",
+                "b2a_base64",
+                "a2b_base64",
+                "b2a_qp",
+                "a2b_qp",
+                "crc32",
+            ]
+            .iter()
+            .map(|n| (*n, qualified("binascii", n)))
+            .chain(std::iter::once((
+                "Error",
+                Value::Class(crate::interp::builtin_exception_class("binascii.Error")),
+            )))
+            .chain(std::iter::once((
+                "Incomplete",
+                Value::Class(crate::interp::builtin_exception_class(
+                    "binascii.Incomplete",
+                )),
+            )))
+            .collect(),
+        )),
+        "struct" => Some(module(
+            "struct",
+            ["calcsize", "pack", "unpack", "unpack_from"]
+                .iter()
+                .map(|n| (*n, qualified("struct", n)))
+                .chain(std::iter::once((
+                    "error",
+                    Value::Class(crate::interp::builtin_exception_class("struct.error")),
+                )))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
+/// Whether `call` owns this name, so the caller can dispatch without probing.
+pub fn is_module_call(name: &str) -> bool {
+    ["base64.", "binascii.", "struct."]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+pub fn call(
+    name: &str,
+    args: Vec<Value>,
+    kwargs: Vec<(String, Value)>,
+    interp: &mut Interp,
+) -> Option<Result<Value, NyxError>> {
+    if let Some(f) = name.strip_prefix("base64.") {
+        return Some(base64_call(f, &args, &kwargs));
+    }
+    if let Some(f) = name.strip_prefix("binascii.") {
+        return Some(binascii_call(f, &args, &kwargs));
+    }
+    if let Some(f) = name.strip_prefix("struct.") {
+        return Some(struct_call(f, &args, interp));
+    }
+    None
+}

@@ -12,7 +12,12 @@ pub struct StrFlags {
 
 impl StrFlags {
     pub fn plain() -> StrFlags {
-        StrFlags { raw: false, bytes: false, fstring: false, triple: false }
+        StrFlags {
+            raw: false,
+            bytes: false,
+            fstring: false,
+            triple: false,
+        }
     }
 }
 
@@ -20,7 +25,9 @@ impl StrFlags {
 pub enum TokKind {
     Name,
     Number,
-    Str { flags: StrFlags },
+    Str {
+        flags: StrFlags,
+    },
     Op,
     /// End of a logical line.
     Newline,
@@ -40,7 +47,8 @@ pub struct Token {
 
 impl Token {
     pub fn text<'a>(&self, src: &'a str) -> &'a str {
-        src.get(self.span.start as usize..self.span.end as usize).unwrap_or("")
+        src.get(self.span.start as usize..self.span.end as usize)
+            .unwrap_or("")
     }
 
     pub fn is_op(&self, src: &str, op: &str) -> bool {
@@ -54,10 +62,10 @@ impl Token {
 
 /// The statement keywords of CPython 3.13.
 pub const KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
-    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
-    "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
-    "try", "while", "with", "yield",
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
 ];
 
 /// Soft keywords, which are names outside their statement context.

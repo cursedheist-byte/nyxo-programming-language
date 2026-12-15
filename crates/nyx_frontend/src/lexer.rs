@@ -43,7 +43,10 @@ pub fn lex(file: &SourceFile) -> LexOutput {
         stopped: false,
     };
     lx.run();
-    LexOutput { tokens: lx.tokens, diagnostics: lx.diags }
+    LexOutput {
+        tokens: lx.tokens,
+        diagnostics: lx.diags,
+    }
 }
 
 pub fn is_ident_start(c: char) -> bool {
@@ -88,12 +91,19 @@ impl<'a> Lexer<'a> {
         if self.tokens.len() >= MAX_TOKENS {
             if !self.stopped {
                 self.stopped = true;
-                let d = Diagnostic::error("NYX1091", "too many tokens in one file", Span::new(start, end));
+                let d = Diagnostic::error(
+                    "NYX1091",
+                    "too many tokens in one file",
+                    Span::new(start, end),
+                );
                 self.diags.push(d);
             }
             return;
         }
-        self.tokens.push(Token { kind, span: Span::new(start, end) });
+        self.tokens.push(Token {
+            kind,
+            span: Span::new(start, end),
+        });
     }
 
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) -> Diagnostic {
@@ -142,12 +152,15 @@ impl<'a> Lexer<'a> {
                     let start = self.pos;
                     self.pos += 1;
                     let span = Span::new(start, self.pos);
-                    let d = self.error(
-                        "NYX1204",
-                        "unexpected character after a line continuation",
-                        span,
-                    )
-                    .with_help("a backslash continues a line only immediately before a newline");
+                    let d = self
+                        .error(
+                            "NYX1204",
+                            "unexpected character after a line continuation",
+                            span,
+                        )
+                        .with_help(
+                            "a backslash continues a line only immediately before a newline",
+                        );
                     let _ = d;
                 }
             } else if c == SQUOTE || c == DQUOTE {
@@ -199,6 +212,29 @@ impl<'a> Lexer<'a> {
     }
     /// Handle indentation and blank/comment-only lines. Returns false at end of input.
     fn line_start(&mut self) -> bool {
+        // Inside brackets a newline is implicit line joining, so leading
+        // whitespace is insignificant and must not open or close an indented
+        // block. Only the physical newline is emitted, as `Nl`.
+        if self.brackets > 0 {
+            self.at_line_start = false;
+            let mut blank = true;
+            while let Some(c) = self.peek() {
+                if c == b' ' || c == TAB || c == 0x0c {
+                    self.pos += 1;
+                } else if c == HASH {
+                    self.comment();
+                } else if c == NL {
+                    self.pos += 1;
+                } else {
+                    blank = false;
+                    break;
+                }
+            }
+            if blank && self.at_eof() {
+                return false;
+            }
+            return true;
+        }
         loop {
             self.at_line_start = false;
             let mut col = 0usize;
@@ -330,7 +366,8 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        if self.peek() == Some(b'.') && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        if self.peek() == Some(b'.') && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
+        {
             is_float = true;
             self.pos += 1;
             while let Some(c) = self.peek() {
@@ -474,20 +511,21 @@ impl<'a> Lexer<'a> {
                 if triple {
                     if self.peek_at(1) == Some(quote) && self.peek_at(2) == Some(quote) {
                         self.pos += 3;
-                        self.emit_string(flags, start.start as usize);
+                        self.emit_string_checked(flags, start.start as usize);
                         return;
                     }
                     self.pos += 1;
                     continue;
                 }
                 self.pos += 1;
-                self.emit_string(flags, start.start as usize);
+                self.emit_string_checked(flags, start.start as usize);
                 return;
             }
             self.bump();
         }
         let span = Span::new(start.start as usize, self.pos);
-        let d = self.error("NYX1203", "unterminated string literal", span)
+        let d = self
+            .error("NYX1203", "unterminated string literal", span)
             .with_help("add the closing quote before the end of the line");
         let _ = d;
         self.emit_string(flags, start.start as usize);
@@ -496,6 +534,28 @@ impl<'a> Lexer<'a> {
     fn emit_string(&mut self, flags: StrFlags, start: usize) {
         self.push(TokKind::Str { flags }, start, self.pos);
         self.line_has_token = true;
+    }
+
+    /// Emits a string token, first rejecting a non-ASCII character in a
+    /// `bytes` literal. CPython refuses `b"é"` at parse time because a bytes
+    /// literal is a sequence of byte values, not text.
+    fn emit_string_checked(&mut self, flags: StrFlags, start: usize) {
+        if flags.bytes {
+            let end = self.pos;
+            if let Some(offset) = self.src[start..end]
+                .char_indices()
+                .find(|(_, c)| !c.is_ascii())
+                .map(|(i, _)| i)
+            {
+                let span = Span::new(start + offset, end);
+                let _ = self.error(
+                    "NYX1215",
+                    "bytes can only contain ASCII literal characters",
+                    span,
+                );
+            }
+        }
+        self.emit_string(flags, start);
     }
 
     fn skip_nested_string(&mut self) {
@@ -540,13 +600,13 @@ impl<'a> Lexer<'a> {
 
     fn operator(&mut self) {
         const OPS3: [&str; 5] = ["...", "**=", "//=", ">>=", "<<="];
-        const OPS2: [&str; 18] = [
-            "**", "//", ">>", "<<", "<=", ">=", "==", "!=", "->", ":=", "+=", "-=", "*=", "/=", "%=",
-            "&=", "|=", "^=",
+        const OPS2: [&str; 19] = [
+            "**", "//", ">>", "<<", "<=", ">=", "==", "!=", "->", ":=", "+=", "-=", "*=", "/=",
+            "%=", "&=", "|=", "^=", "@=",
         ];
         const OPS1: [&str; 25] = [
-            "+", "-", "*", "/", "%", "@", "&", "|", "^", "~", "<", ">", "(", ")", "[", "]", "{", "}",
-            ",", ":", ".", ";", "=", "!", "?",
+            "+", "-", "*", "/", "%", "@", "&", "|", "^", "~", "<", ">", "(", ")", "[", "]", "{",
+            "}", ",", ":", ".", ";", "=", "!", "?",
         ];
         let start = self.pos;
         let rest = &self.src[self.pos..];
@@ -594,12 +654,9 @@ impl<'a> Lexer<'a> {
                 self.brackets += 1;
                 if self.brackets > MAX_NESTING {
                     let span = Span::new(start, start + 1);
-                    let _ = self.error(
-                        "NYX1090",
-                        "nesting too deep",
-                        span,
-                    )
-                    .with_help("the parser limit is 200 nested brackets");
+                    let _ = self
+                        .error("NYX1090", "nesting too deep", span)
+                        .with_help("the parser limit is 200 nested brackets");
                 }
             }
             ")" | "]" | "}" => {
