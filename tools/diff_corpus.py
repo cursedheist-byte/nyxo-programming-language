@@ -24,7 +24,13 @@ CASES = ROOT / 'crates' / 'nyx_runtime' / 'tests' / 'cases'
 
 
 def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    # CPython's console writer emits CRLF on Windows while `nyxo` writes LF. The
+    # corpus harness compares printed bytes; this tool compares text, so the
+    # line ending is normalised or every case would fail for the wrong reason.
+    if result.stdout:
+        result.stdout = result.stdout.replace('\r\n', '\n')
+    return result
 
 
 def main():
@@ -38,11 +44,28 @@ def main():
         if not expected_path.exists():
             continue
         expected = expected_path.read_text(encoding='utf-8')
+        if not expected.endswith('\n'):
+            expected += '\n'
+        # A `.nyx`-only case uses statement decorators, which CPython rejects as
+        # a SyntaxError. Those cases are marked by a companion `.nyxonly` file so
+        # the differential run does not report a dialect difference as a defect.
+        nyx_only = case.with_suffix('.nyxonly').exists()
         py = run([sys.executable, str(case)])
         ny = run([args.nyxo, 'run', str(case)])
         py_ok = py.returncode == 0 and py.stdout == expected
         ny_ok = ny.returncode == 0 and ny.stdout == expected
         checked += 1
+        if nyx_only:
+            # Only the interpreter under test is compared; CPython cannot parse
+            # the source by construction.
+            if ny_ok:
+                print(f'PASS {case.stem} (nyxo dialect)')
+                continue
+            failures += 1
+            print(f'FAIL {case.stem}: nyxo_ok=False')
+            if ny.stderr:
+                print('  nyxo stderr: ' + ny.stderr.strip().splitlines()[-1])
+            continue
         if py_ok and ny_ok:
             print(f'PASS {case.stem}')
             continue
