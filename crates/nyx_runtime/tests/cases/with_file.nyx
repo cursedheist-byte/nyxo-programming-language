@@ -1,0 +1,68 @@
+# `with` over a real file: the context-manager protocol, `closed` before and
+# after, iteration inside the block, and the parenthesised manager list.
+import os
+import tempfile
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, "data.txt")
+
+# A write block closes the file on exit.
+with open(p, "w") as f:
+    f.write("line1\nline2\n")
+    print("closed inside write block:", f.closed)
+    print("writable:", f.writable())
+
+print("closed after write block:", f.closed)
+print("name survives close:", os.path.basename(f.name))
+
+# Iteration inside the block, one line at a time.
+with open(p) as f:
+    for line in f:
+        print("line:", line.rstrip("\n"))
+    print("closed inside read block:", f.closed)
+
+# Reading the whole file at once.
+with open(p) as f:
+    print("read:", repr(f.read()))
+
+# A parenthesised list of managers, which the grammar allows. A trailing
+# comma keeps it a list, and a single manager needs no `as`.
+with (open(p) as a, open(p) as b):
+    print("two managers:", a.read().splitlines(), b.read().splitlines())
+
+with (open(p), open(p)):
+    print("no-as pair still a manager list")
+
+with (open(p) as only,):
+    print("trailing comma:", len(only.read()))
+
+# A genuinely parenthesised tuple is one expression, so it is one manager, and
+# a tuple has no protocol: CPython raises TypeError naming `__exit__`.
+try:
+    with ((open(p), open(p))):
+        print("tuple reached (wrong)")
+except TypeError:
+    print("tuple rejected as a manager")
+
+# A class that suppresses the exception in `__exit__`.
+class Suppress:
+    def __init__(self, catch):
+        self.catch = catch
+    def __enter__(self):
+        return self
+    def __exit__(self, et, ev, tb):
+        return et is self.catch
+
+with Suppress(ValueError):
+    raise ValueError("suppressed")
+print("ValueError suppressed")
+
+try:
+    with Suppress(ValueError):
+        raise KeyError("not suppressed")
+except KeyError:
+    print("KeyError propagated")
+
+os.remove(p)
+os.rmdir(d)
+print("cleaned up")

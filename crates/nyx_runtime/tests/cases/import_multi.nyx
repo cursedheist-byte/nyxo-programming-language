@@ -1,0 +1,42 @@
+# Importing from two modules at once, plus the forms that surround it: aliasing,
+# `from ... import` with two names, dotted modules and a submodule reached
+# through its parent package. Every case here is valid CPython 3.14.
+import json
+import re
+import json as j2
+from os import sep, path as osp
+
+# Two independent modules in the same statement group.
+print("json+re:", json.dumps([1, 2]), re.findall(r"\d+", "a1b22"))
+
+# The second binding of a module is the same object, because the import cache
+# answers it: this is what `json is j2` checks.
+print("aliased identity:", json is j2)
+
+# `from m import a, b` binds both names in order.
+print("from-import two:", repr(sep), osp.basename("/x/y/z"))
+
+# A dotted import binds the top-level package and makes the dotted path reachable.
+import os.path
+print("dotted:", os.path.basename("/q/r/s"))
+
+# A submodule imported through its parent, then used directly.
+from os.path import join
+print("submodule name:", join("m", "n"))
+
+# Two modules that both define a same-named function keep their own.
+import json
+import csv
+import io
+print("distinct modules:", json is not csv, json is not io)
+
+# Import inside a function is local to that function's scope.
+def load():
+    import math
+    return math.floor(2.7)
+
+print("function import:", load())
+try:
+    math
+except NameError:
+    print("function import is local")

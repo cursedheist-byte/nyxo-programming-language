@@ -1,0 +1,8 @@
+json+re: [1, 2] ['1', '22']
+aliased identity: True
+from-import two: '\\' z
+dotted: s
+submodule name: m\n
+distinct modules: True True
+function import: 2
+function import is local

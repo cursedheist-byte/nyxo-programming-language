@@ -1,0 +1,15 @@
+closed inside write block: False
+writable: True
+closed after write block: True
+name survives close: data.txt
+line: line1
+line: line2
+closed inside read block: False
+read: 'line1\nline2\n'
+two managers: ['line1', 'line2'] ['line1', 'line2']
+no-as pair still a manager list
+trailing comma: 12
+tuple rejected as a manager
+ValueError suppressed
+KeyError propagated
+cleaned up
