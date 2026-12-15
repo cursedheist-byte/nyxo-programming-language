@@ -572,6 +572,9 @@ pub const BUILTIN_EXCEPTIONS: &[&str] = &[
     "FloatingPointError",
     "FrozenInstanceError",
     "ImportError",
+    // A plain `import x` for an unknown module raises the subclass CPython
+    // defines for it, so `except ModuleNotFoundError` catches it.
+    "ModuleNotFoundError",
     "IndexError",
     "KeyError",
     "LookupError",
@@ -889,6 +892,10 @@ pub struct NyxError {
     /// diagnostic the specification names (for example `NYX1004`). `None` for
     /// ordinary runtime exceptions, which have no code.
     pub code: Option<String>,
+    /// The module an import could not find. `ModuleNotFoundError` publishes it
+    /// as `e.name`, so it is kept on the error rather than parsed back out of
+    /// the message.
+    pub missing_module: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -925,7 +932,16 @@ impl NyxError {
             suspend: false,
             star_reraise: false,
             code: None,
+            missing_module: None,
         }
+    }
+    /// The `ModuleNotFoundError` CPython raises for an unknown module. The
+    /// message and `e.name` both name the module, and `e.msg` repeats the
+    /// message, which is what separates it from a plain `ImportError`.
+    pub fn module_not_found(name: &str) -> NyxError {
+        let mut err = NyxError::new("ModuleNotFoundError", format!("No module named '{}'", name));
+        err.missing_module = Some(name.to_string());
+        err
     }
     /// The unwind signal for a `yield`: not an exception, and never matched by
     /// an `except` clause (see `NyxError::suspend`).

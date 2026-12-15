@@ -2311,6 +2311,13 @@ pub fn call_method(
         return result;
     }
     match recv {
+        // `add_note` belongs to `BaseException`, so every exception instance
+        // has it, not only a group. Dispatching it before the group arm keeps
+        // one implementation for both.
+        Value::Instance(inst) if name == "add_note" && inst.borrow().inherits_exception() => {
+            exception_group_method(recv, name, &args)?;
+            Ok(Value::None)
+        }
         Value::Instance(inst) if inst.borrow().is_exception_group() => {
             if let Some(r) = exception_group_method(recv, name, &args)? {
                 return Ok(r);
@@ -6459,12 +6466,7 @@ fn build_module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
                 );
             }
         }
-        other => {
-            return Err(NyxError::new(
-                "ImportError",
-                format!("no module named '{}'", other),
-            ))
-        }
+        other => return Err(NyxError::module_not_found(other)),
     }
     let _ = interp;
     // Every module answers `__name__`, which a program reads to label what it
@@ -6978,7 +6980,12 @@ fn special_builtin(
             // `mkstemp` answers `(fd, path)` with a real descriptor, so the
             // documented `os.close(fd)` releases the handle this tier holds in
             // its file table instead of operating on a placeholder zero.
-            match crate::files::open_file(&path.to_string_lossy(), "r+", interp) {
+            match crate::files::open_file(
+                &path.to_string_lossy(),
+                "r+",
+                crate::files::Newline::Universal,
+                interp,
+            ) {
                 Ok((fd, _)) => Some(Ok(Value::tuple(vec![
                     Value::Int(fd),
                     Value::str(&path.to_string_lossy()),

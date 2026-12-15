@@ -89,6 +89,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "OverflowError",
     "RecursionError",
     "ImportError",
+    "ModuleNotFoundError",
     "StopIteration",
     "SystemExit",
     "Exception",
@@ -936,9 +937,23 @@ impl Interp {
                     "step limit exceeded; possible infinite loop",
                 ));
             }
-            match self.exec_stmt(stmt, env)? {
-                Control::Normal => continue,
-                other => return Ok(other),
+            match self.exec_stmt(stmt, env) {
+                Ok(Control::Normal) => continue,
+                Ok(other) => return Ok(other),
+                Err(mut err) => {
+                    // The innermost traceback frame is where the failure
+                    // actually happened. A `raise` records its own frame, but
+                    // an error raised by an operator, an attribute lookup or a
+                    // builtin has none yet, so the statement that triggered it
+                    // supplies one. Without this the callee frame was lost and
+                    // the caller's name was printed in its place.
+                    if err.trace.is_empty() && !err.is_suspension() {
+                        let (line, column) = self.line_col(stmt.span);
+                        err.trace
+                            .push(self.frame_for(stmt.span, line, column, false));
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(Control::Normal)
@@ -4419,12 +4434,25 @@ impl Interp {
                         name.to_string(),
                     ));
                 }
+                // `BaseException.add_note` is a method of every exception, not
+                // just a group, so `e.add_note("...")` works on a plain
+                // `ValueError` too. It is answered here because no class body
+                // defines it.
+                if name == "add_note" && inst.borrow().inherits_exception() {
+                    return Ok(Value::BoundMethod(
+                        Box::new(value.clone()),
+                        name.to_string(),
+                    ));
+                }
                 // `BaseException` always defines these, even when a subclass
                 // `__init__` never calls `super().__init__()`.
                 if inst.borrow().inherits_exception() {
                     match name {
                         "__cause__" | "__context__" | "__traceback__" => return Ok(Value::None),
                         "__suppress_context__" => return Ok(Value::Bool(false)),
+                        // CPython creates `__notes__` lazily: it only exists
+                        // once a note has been added, and reading it before
+                        // then raises `AttributeError`.
                         _ => {}
                     }
                 }
@@ -7829,22 +7857,32 @@ impl Interp {
     /// keeps the handled exception as `__context__`, while
     /// `raise ... from ...` sets `__cause__` (and `from None` suppresses the
     /// context display).
+    /// Record the chain an exception carries. `cause` is `Some` whenever the
+    /// `raise` had a `from` clause, including `from None`, which suppresses the
+    /// implicit context rather than pretending no exception was in flight.
+    /// CPython keeps `__context__` pointing at the active exception in every
+    /// case; only `__suppress_context__` decides whether the report prints it.
     fn set_exception_chain(&self, value: &Value, cause: Option<&Value>) {
         let Value::Instance(inst) = value else {
             return;
         };
+        // `__context__` is the exception the innermost handler is processing,
+        // whether the `raise` names a cause, names `None`, or names nothing.
+        let active = self.handling.last().cloned();
         let mut inst = inst.borrow_mut();
-        match cause {
-            Some(c) => {
-                inst.attrs.insert("__cause__".to_string(), c.clone());
-                inst.attrs
-                    .insert("__suppress_context__".to_string(), Value::Bool(true));
+        if let Some(ctx) = active {
+            // Never chain an exception to itself: CPython leaves
+            // `__context__` alone in that case.
+            if !is_identical(value, &ctx) {
+                inst.attrs.insert("__context__".to_string(), ctx);
             }
-            None => {
-                if let Some(ctx) = self.handling.last() {
-                    inst.attrs.insert("__context__".to_string(), ctx.clone());
-                }
-            }
+        }
+        // An explicit cause, including `from None`, always suppresses the
+        // context in a printed traceback.
+        if let Some(c) = cause {
+            inst.attrs.insert("__cause__".to_string(), c.clone());
+            inst.attrs
+                .insert("__suppress_context__".to_string(), Value::Bool(true));
         }
     }
 
@@ -7917,6 +7955,18 @@ impl Interp {
                 _ => Value::None,
             };
             attrs.insert("value".to_string(), value);
+        }
+        // `ModuleNotFoundError` adds `name` (the module that was missing) and
+        // `msg` (the message without it), and leaves `path` as `None`.
+        if e.class == "ModuleNotFoundError" {
+            if let Some(name) = e.missing_module.as_ref() {
+                attrs.insert("name".to_string(), Value::str(name));
+                attrs.insert(
+                    "msg".to_string(),
+                    Value::str(format!("No module named '{}'", name).as_str()),
+                );
+                attrs.insert("path".to_string(), Value::None);
+            }
         }
         let attr_order: Vec<String> = attrs.keys().cloned().collect();
         Value::Instance(Rc::new(RefCell::new(Instance {
@@ -9251,6 +9301,7 @@ pub fn builtin_exception_base(name: &str) -> Option<&'static str> {
         | "OSError" => "Exception",
         "ZeroDivisionError" | "OverflowError" | "FloatingPointError" => "ArithmeticError",
         "IndexError" | "KeyError" => "LookupError",
+        "ModuleNotFoundError" => "ImportError",
         "IndentationError" | "TabError" => "SyntaxError",
         "RecursionError" => "RuntimeError",
         "Warning" => "Exception",

@@ -1015,10 +1015,7 @@ pub fn module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
             Ok(wrapped(d))
         }
         "string" => string_module(interp),
-        _ => Err(NyxError::new(
-            "ImportError",
-            format!("no module named '{}'", name),
-        )),
+        _ => Err(NyxError::module_not_found(name)),
     }
 }
 

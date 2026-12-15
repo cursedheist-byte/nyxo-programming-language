@@ -57,6 +57,9 @@ pub struct FileHandle {
     pub path: PathBuf,
     pub file: fs::File,
     pub text: bool,
+    /// How newlines are treated on the way in and out. `open(newline=...)`
+    /// chooses it; the default is CPython's universal-newline behaviour.
+    pub newline: Newline,
     pub closed: bool,
     /// Bytes read from the descriptor but not yet handed to the interpreter.
     /// Reading a line needs read-ahead, and without somewhere to keep the
@@ -71,6 +74,7 @@ pub type FileTable = std::collections::HashMap<i64, FileHandle>;
 pub(crate) fn open_file(
     path: &str,
     mode: &str,
+    newline: Newline,
     interp: &mut Interp,
 ) -> Result<(i64, String), NyxError> {
     let p = Path::new(path);
@@ -124,6 +128,7 @@ pub(crate) fn open_file(
             path: p.to_path_buf(),
             file,
             text,
+            newline,
             closed: false,
             pending: Vec::new(),
         },
@@ -145,14 +150,92 @@ fn handle_ref<'a>(interp: &'a Interp, id: i64) -> Result<&'a FileHandle, NyxErro
     }
 }
 
-/// A text file read is in universal-newline mode, so \r\n and a lone \r
-/// both arrive as \n, and a line keeps exactly one trailing newline.
-/// A binary read keeps every byte as Latin-1 so nothing is lost.
-fn decode(bytes: &[u8], text: bool) -> String {
+/// What a text-mode file does with newlines, as CPython's `newline=`
+/// argument defines it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Newline {
+    /// `newline=None`: reading accepts every separator and reports a line
+    /// feed; writing turns each line feed into the platform separator.
+    Universal,
+    /// `newline=""`: reading accepts every separator; writing translates
+    /// nothing, so the text reaches the disk exactly as written.
+    Keep,
+    /// A specific separator: writing turns each line feed into it.
+    Exact(&'static str),
+}
+
+impl Newline {
+    /// The setting an `open()` call's `newline` argument asks for.
+    fn from_arg(arg: Option<&Value>) -> Result<Newline, NyxError> {
+        match arg {
+            None | Some(Value::None) => Ok(Newline::Universal),
+            Some(Value::Str(s)) => match &**s {
+                "" => Ok(Newline::Keep),
+                "\n" => Ok(Newline::Exact("\n")),
+                "\r\n" => Ok(Newline::Exact("\r\n")),
+                "\r" => Ok(Newline::Exact("\r")),
+                other => Err(NyxError::value_error(format!(
+                    "illegal newline value: {}",
+                    other
+                ))),
+            },
+            Some(other) => Err(NyxError::type_error(format!(
+                "open() argument 'newline' must be str or None, not {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// The separator this mode writes in place of each line feed.
+    fn write_sep(self) -> &'static str {
+        match self {
+            Newline::Universal => {
+                if cfg!(windows) {
+                    "\r\n"
+                } else {
+                    "\n"
+                }
+            }
+            Newline::Keep => "\n",
+            Newline::Exact(sep) => sep,
+        }
+    }
+
+    /// True when this mode normalises every line ending to a single line feed.
+    /// Only `newline=None` does; the other settings report the separators the
+    /// file actually contains, so a round trip does not lose bytes.
+    fn translates(self) -> bool {
+        matches!(self, Newline::Universal)
+    }
+
+    /// The byte sequences that end a line, longest first so a CRLF is matched
+    /// as one separator rather than as CR followed by LF.
+    fn terminators(self) -> &'static [&'static str] {
+        match self {
+            // Universal and `newline=""` both recognise the three common
+            // separators when splitting lines; they differ only in whether the
+            // text handed back is translated.
+            Newline::Universal | Newline::Keep => &["\r\n", "\r", "\n"],
+            Newline::Exact(sep) => match sep {
+                "\r\n" => &["\r\n"],
+                "\r" => &["\r"],
+                _ => &["\n"],
+            },
+        }
+    }
+}
+
+/// A text read hands back the file's own separators unless the mode is
+/// `newline=None`, which normalises a CRLF pair and a lone CR to a single line
+/// feed. A binary read keeps every byte as Latin-1 so nothing is lost.
+fn decode(bytes: &[u8], text: bool, newline: Newline) -> String {
     if !text {
         return bytes.iter().map(|b| *b as char).collect();
     }
     let s = String::from_utf8_lossy(bytes);
+    if !newline.translates() {
+        return s.into_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -168,13 +251,13 @@ fn decode(bytes: &[u8], text: bool) -> String {
     out
 }
 
-/// A text write translates \n to the platform separator, so two written
-/// lines are two separators on disk.
-fn encode(text: &str) -> Vec<u8> {
-    if cfg!(windows) {
-        text.replace('\n', "\r\n").into_bytes()
-    } else {
+/// A text write translates each line feed to the separator the mode asks for.
+fn encode(text: &str, newline: Newline) -> Vec<u8> {
+    let sep = newline.write_sep();
+    if sep == "\n" {
         text.as_bytes().to_vec()
+    } else {
+        text.replace('\n', sep).into_bytes()
     }
 }
 
@@ -213,33 +296,56 @@ fn take(h: &mut FileHandle, want: i64) -> Result<Vec<u8>, NyxError> {
 /// One read's payload: the raw bytes, and whether the file is a text file.
 /// A binary read must produce `bytes`, so the decoding decision cannot be made
 /// here.
-fn read_chunk(interp: &mut Interp, id: i64, size: i64) -> Result<(Vec<u8>, bool), NyxError> {
+fn read_chunk(
+    interp: &mut Interp,
+    id: i64,
+    size: i64,
+) -> Result<(Vec<u8>, bool, Newline), NyxError> {
     let h = handle_mut(interp, id)?;
     let text = h.text;
+    let newline = h.newline;
     let bytes = take(h, size)?;
-    Ok((bytes, text))
+    Ok((bytes, text, newline))
 }
 
 /// A payload as the value the mode calls for: bytes in binary mode, text
 /// otherwise.
-fn read_value(bytes: &[u8], text: bool) -> Value {
+fn read_value(bytes: &[u8], text: bool, newline: Newline) -> Value {
     if text {
-        Value::str(&decode(bytes, true))
+        Value::str(&decode(bytes, true, newline))
     } else {
         Value::bytes(bytes.to_vec())
     }
 }
 
-/// One line, newline included, or `None` at end of file. The surplus the
+/// One line, terminator included, or `None` at end of file. The surplus the
 /// read-ahead pulled in stays in `pending`, so the next call continues where
 /// this one stopped.
-fn take_line(interp: &mut Interp, id: i64) -> Result<Option<(Vec<u8>, bool)>, NyxError> {
+///
+/// Which byte sequence ends a line depends on `newline=`: a text file opened
+/// with `newline=""` splits on CRLF, CR or LF and keeps whichever it found,
+/// while an explicit separator splits on that sequence alone.
+fn take_line(interp: &mut Interp, id: i64) -> Result<Option<(Vec<u8>, bool, Newline)>, NyxError> {
     let h = handle_mut(interp, id)?;
     let text = h.text;
+    let newline = h.newline;
+    let terms = newline.terminators();
     let mut line: Vec<u8> = Vec::new();
     loop {
-        if let Some(pos) = h.pending.iter().position(|b| *b == b'\n') {
-            line.extend(h.pending.drain(..=pos));
+        // The earliest terminator anywhere in the buffer wins. For `newline=""`
+        // that can be a CR or a CRLF, so the search is over the whole buffer
+        // rather than over one byte.
+        let mut found: Option<(usize, usize)> = None;
+        for term in terms {
+            let tb = term.as_bytes();
+            if let Some(pos) = find_subslice(&h.pending, tb) {
+                if found.map_or(true, |(at, _)| pos < at) {
+                    found = Some((pos, tb.len()));
+                }
+            }
+        }
+        if let Some((at, len)) = found {
+            line.extend(h.pending.drain(..at + len));
             break;
         }
         line.extend(std::mem::take(&mut h.pending));
@@ -250,7 +356,17 @@ fn take_line(interp: &mut Interp, id: i64) -> Result<Option<(Vec<u8>, bool)>, Ny
     if line.is_empty() {
         return Ok(None);
     }
-    Ok(Some((line, text)))
+    Ok(Some((line, text, newline)))
+}
+
+/// The first index of `needle` in `haystack`.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 // ---------------------------------------------------------------------------
@@ -679,14 +795,43 @@ pub fn open_call(
         }
         None => "r".to_string(),
     };
+    let mut newline_arg: Option<&Value> = None;
     for (k, v) in kwargs {
-        if k == "mode" {
-            if let Value::Str(s) = v {
-                mode = s.to_string();
+        match k.as_str() {
+            "mode" => {
+                if let Value::Str(s) = v {
+                    mode = s.to_string();
+                }
             }
+            "newline" => newline_arg = Some(v),
+            // `encoding` and `errors` only matter when the platform default
+            // cannot represent the text; UTF-8 is what this tier reads and
+            // writes, so the check is that they are the values it honours.
+            "encoding" => {
+                if let Value::Str(s) = v {
+                    if !matches!(&**s, "utf-8" | "utf8" | "UTF-8" | "UTF8") {
+                        return Err(NyxError::new(
+                            "LookupError",
+                            format!("unknown encoding: {}", s),
+                        ));
+                    }
+                }
+            }
+            "errors" => {
+                if let Value::Str(s) = v {
+                    if !matches!(&**s, "strict" | "ignore" | "replace") {
+                        return Err(NyxError::value_error(format!(
+                            "unknown error handler name '{}'",
+                            s
+                        )));
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    let (id, _) = open_file(&path, &mode, interp)?;
+    let newline = Newline::from_arg(newline_arg)?;
+    let (id, _) = open_file(&path, &mode, newline, interp)?;
     file_instance(interp, id)
 }
 
@@ -714,20 +859,20 @@ pub fn file_helper(
                 _ => -1,
             };
             match read_chunk(interp, id, size) {
-                Ok((bytes, text)) => Ok(read_value(&bytes, text)),
+                Ok((bytes, text, nl)) => Ok(read_value(&bytes, text, nl)),
                 Err(e) => Err(e),
             }
         }
         "__file_readline" => match take_line(interp, id) {
-            Ok(Some((line, text))) => Ok(read_value(&line, text)),
-            Ok(None) => Ok(read_value(&[], true)),
+            Ok(Some((line, text, nl))) => Ok(read_value(&line, text, nl)),
+            Ok(None) => Ok(read_value(&[], true, Newline::Universal)),
             Err(e) => Err(e),
         },
         "__file_readlines" => {
             let mut lines = Vec::new();
             loop {
                 match take_line(interp, id) {
-                    Ok(Some((line, text))) => lines.push(read_value(&line, text)),
+                    Ok(Some((line, text, nl))) => lines.push(read_value(&line, text, nl)),
                     Ok(None) => break,
                     Err(e) => return Some(Err(e)),
                 }
@@ -738,11 +883,13 @@ pub fn file_helper(
             let Some(data) = args.get(1) else {
                 return Some(Err(NyxError::type_error("write() missing argument")));
             };
-            let text_mode = handle_ref(interp, id).map(|h| h.text).unwrap_or(true);
+            let (text_mode, newline) = handle_ref(interp, id)
+                .map(|h| (h.text, h.newline))
+                .unwrap_or((true, Newline::Universal));
             let bytes: Vec<u8> = match data {
                 Value::Str(s) => {
                     if text_mode {
-                        encode(s)
+                        encode(s, newline)
                     } else {
                         s.as_bytes().to_vec()
                     }
@@ -771,7 +918,12 @@ pub fn file_helper(
             let mut total = 0i64;
             for line in lines {
                 let bytes = match &line {
-                    Value::Str(s) => encode(s),
+                    Value::Str(s) => {
+                        let nl = handle_ref(interp, id)
+                            .map(|h| h.newline)
+                            .unwrap_or(Newline::Universal);
+                        encode(s, nl)
+                    }
                     Value::Bytes(b) => b.as_ref().clone(),
                     other => other.to_display().into_bytes(),
                 };
@@ -862,7 +1014,7 @@ pub fn file_helper(
             interp.files.get(&id).map(|h| h.text).unwrap_or(true),
         )),
         "__file_next" => match take_line(interp, id) {
-            Ok(Some((line, text))) => Ok(read_value(&line, text)),
+            Ok(Some((line, text, nl))) => Ok(read_value(&line, text, nl)),
             Ok(None) => Err(NyxError::new("StopIteration", "")),
             Err(e) => Err(e),
         },
@@ -1057,7 +1209,7 @@ pub fn call(
             // current one. Only the read/write capability is inferred.
             let path = handle.path.clone();
             let mode = if handle.text { "r+" } else { "r+b" };
-            match open_file(&path.to_string_lossy(), mode, interp) {
+            match open_file(&path.to_string_lossy(), mode, Newline::Universal, interp) {
                 Ok((new_id, _)) => Ok(Value::Int(new_id)),
                 Err(e) => Err(e),
             }
@@ -1746,7 +1898,7 @@ pub fn pathlib_member(
                 Some(Value::Str(s)) => s.to_string(),
                 _ => "r".to_string(),
             };
-            match open_file(&path.to_string_lossy(), &mode, interp) {
+            match open_file(&path.to_string_lossy(), &mode, Newline::Universal, interp) {
                 Ok((id, _)) => file_instance(interp, id),
                 Err(e) => Err(e),
             }
@@ -2056,12 +2208,7 @@ pub fn module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
             }
             return Ok(loaded);
         }
-        _ => {
-            return Err(NyxError::new(
-                "ImportError",
-                format!("no module named '{}'", name),
-            ))
-        }
+        _ => return Err(NyxError::module_not_found(name)),
     }
     Ok(Value::Dict(Rc::new(RefCell::new(d))))
 }
