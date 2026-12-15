@@ -555,7 +555,10 @@ pub fn execution_placement_error(kind: &StmtKind) -> Option<&'static str> {
 }
 
 pub fn directive_error(code: &str, message: &str, help: &str) -> NyxError {
-    let mut err = NyxError::new("DirectiveError", format!("[{}] {} (help: {})", code, message, help));
+    let mut err = NyxError::new(
+        "DirectiveError",
+        format!("[{}] {} (help: {})", code, message, help),
+    );
     err.code = Some(code.to_string());
     err
 }
@@ -1689,10 +1692,19 @@ impl Interp {
                     // imported `importlib.util`.
                     let v = match self.get_attr(&m, name) {
                         Ok(v) => v,
-                        Err(err) => {
+                        Err(_) => {
                             let submodule = format!("{}.{}", module, name);
                             if name.contains('.') || !crate::module_exists(&submodule) {
-                                return Err(err);
+                                // A name that is neither an attribute nor a
+                                // submodule is `ImportError`, not the
+                                // `AttributeError` the lookup raised: CPython
+                                // reports "cannot import name 'x' from 'm'", and
+                                // only `ImportError` is catchable the way a
+                                // caller writes it.
+                                return Err(NyxError::new(
+                                    "ImportError",
+                                    format!("cannot import name '{}' from '{}'", name, module),
+                                ));
                             }
                             let loaded = builtins::import_module(&submodule, self)?;
                             if let Value::Dict(d) = &m {
@@ -5251,6 +5263,25 @@ impl Interp {
     }
 }
 impl Interp {
+    /// Whether a value can be used as a `with` manager for the named protocol
+    /// method.
+    ///
+    /// Only an instance can answer today: a file object carries the protocol as
+    /// generated class members, and a user class defines it itself, so both
+    /// resolve through `class_lookup` or the instance dictionary. A built-in
+    /// value such as a tuple or an `int` has no protocol, and probing it up front
+    /// is what lets that be reported as CPython's `TypeError` before any part of
+    /// the statement runs.
+    fn supports_context_protocol(&mut self, value: &Value, name: &str) -> bool {
+        match value {
+            Value::Instance(inst) => {
+                let class = Rc::clone(&inst.borrow().class);
+                self.class_lookup(&class, name).is_some() || inst.borrow().attrs.contains_key(name)
+            }
+            _ => false,
+        }
+    }
+
     /// Executes a `with` statement.
     ///
     /// Every manager is entered in order and exited in reverse order. `__exit__`
@@ -5291,6 +5322,34 @@ impl Interp {
                         break;
                     }
                 };
+                // CPython reports a missing protocol method as a `TypeError`
+                // naming the method and the type, not as the `AttributeError` a
+                // plain attribute read would raise, so `except TypeError`
+                // catches it. `__exit__` is looked up first, and `__enter__`
+                // only after it, which is the order the interpreter uses: a
+                // manager that lacks `__exit__` never runs its entry side
+                // effect, and a class that defines only `__exit__` is reported
+                // as missing `__enter__`.
+                if !self.supports_context_protocol(&ctx, "__exit__") {
+                    failure = Some(NyxError::new(
+                        "TypeError",
+                        format!(
+                            "'{}' object does not support the context manager protocol (missed __exit__ method)",
+                            ctx.type_name()
+                        ),
+                    ));
+                    break;
+                }
+                if !self.supports_context_protocol(&ctx, "__enter__") {
+                    failure = Some(NyxError::new(
+                        "TypeError",
+                        format!(
+                            "'{}' object does not support the context manager protocol (missed __enter__ method)",
+                            ctx.type_name()
+                        ),
+                    ));
+                    break;
+                }
                 match self.call_method(&ctx, "__enter__", Vec::new()) {
                     Ok(value) => {
                         entered.push(ctx);
@@ -5492,10 +5551,7 @@ impl Interp {
                     "`{}` was rebound, so `@{}` no longer names the built-in directive",
                     name, name
                 ),
-                &format!(
-                    "write `with {}: <statement>` to use your own object",
-                    name
-                ),
+                &format!("write `with {}: <statement>` to use your own object", name),
             ));
         }
         Ok(expected)
@@ -8268,6 +8324,16 @@ pub fn is_identical(a: &Value, b: &Value) -> bool {
         (Value::Range(x1, x2, x3), Value::Range(y1, y2, y3)) => x1 == y1 && x2 == y2 && x3 == y3,
         (Value::Function(x), Value::Function(y)) => Rc::ptr_eq(x, y),
         (Value::Builtin(x), Value::Builtin(y)) => x.name == y.name,
+        // Two built-in exception classes are one object per name. The runtime
+        // mints a class on demand for a raised error, so without this
+        // `type(a) is type(b)` for two `ValueError`s created on separate paths
+        // would be false.
+        (Value::Class(x), Value::Class(y))
+            if BUILTIN_EXCEPTIONS.contains(&x.name.as_str())
+                && BUILTIN_EXCEPTIONS.contains(&y.name.as_str()) =>
+        {
+            x.name == y.name
+        }
         (Value::Class(x), Value::Class(y)) => Rc::ptr_eq(x, y),
         (Value::Instance(x), Value::Instance(y)) => Rc::ptr_eq(x, y),
         (Value::Tuple(x), Value::Tuple(y)) => Rc::ptr_eq(x, y),
@@ -8285,6 +8351,14 @@ pub fn is_identical(a: &Value, b: &Value) -> bool {
         // built-in name the program used, so the two spellings are one object.
         (Value::BuiltinType(x), Value::Builtin(y)) | (Value::Builtin(y), Value::BuiltinType(x)) => {
             &**x == y.name
+        }
+        // A built-in exception is one object however it is reached: the bare
+        // name `ValueError` binds a built-in, while `type(e)` of a raised
+        // exception yields the `Class` its instance carries. CPython has a
+        // single class object behind both, so `et is ValueError` is true and
+        // the idiom `__exit__` uses to pick what it suppresses works.
+        (Value::Class(c), Value::Builtin(b)) | (Value::Builtin(b), Value::Class(c)) => {
+            BUILTIN_EXCEPTIONS.contains(&&*b.name) && c.name == b.name
         }
         (Value::ClassMethod(x), Value::ClassMethod(y)) => Rc::ptr_eq(x, y),
         (Value::StaticMethod(x), Value::StaticMethod(y)) => Rc::ptr_eq(x, y),

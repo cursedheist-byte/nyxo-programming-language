@@ -6931,7 +6931,6 @@ fn special_builtin(
                 Some(Value::Str(s)) => s.to_string(),
                 _ => "tmp".to_string(),
             };
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             // `mkdtemp`/`mkstemp` promise a **fresh** name. `create_dir_all`
             // succeeds on an existing directory, so a reused process id plus a

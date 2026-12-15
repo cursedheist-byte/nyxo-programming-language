@@ -68,7 +68,11 @@ pub struct FileHandle {
 /// The open files, keyed by the handle a `File` instance carries.
 pub type FileTable = std::collections::HashMap<i64, FileHandle>;
 
-pub(crate) fn open_file(path: &str, mode: &str, interp: &mut Interp) -> Result<(i64, String), NyxError> {
+pub(crate) fn open_file(
+    path: &str,
+    mode: &str,
+    interp: &mut Interp,
+) -> Result<(i64, String), NyxError> {
     let p = Path::new(path);
     let text = !mode.contains('b');
     let mut opts = fs::OpenOptions::new();
@@ -128,17 +132,17 @@ pub(crate) fn open_file(path: &str, mode: &str, interp: &mut Interp) -> Result<(
 }
 
 fn handle_mut<'a>(interp: &'a mut Interp, id: i64) -> Result<&'a mut FileHandle, NyxError> {
-    interp
-        .files
-        .get_mut(&id)
-        .ok_or_else(|| NyxError::value_error("I/O operation on closed file"))
+    match interp.files.get_mut(&id) {
+        Some(h) if !h.closed => Ok(h),
+        _ => Err(NyxError::value_error("I/O operation on closed file")),
+    }
 }
 
 fn handle_ref<'a>(interp: &'a Interp, id: i64) -> Result<&'a FileHandle, NyxError> {
-    interp
-        .files
-        .get(&id)
-        .ok_or_else(|| NyxError::value_error("I/O operation on closed file"))
+    match interp.files.get(&id) {
+        Some(h) if !h.closed => Ok(h),
+        _ => Err(NyxError::value_error("I/O operation on closed file")),
+    }
 }
 
 /// A text file read is in universal-newline mode, so \r\n and a lone \r
@@ -422,6 +426,22 @@ fn file_class(interp: &mut Interp) -> Result<Rc<crate::value::Class>, NyxError> 
         let f = crate::dataclasses::compile(src, name)?;
         attrs.insert(name.to_string(), f);
     }
+    // `closed`, `name`, `mode` and `text` read as attributes rather than as
+    // calls, so each is a property whose getter is a generated body. Without
+    // `closed` a `with` block could not be asked whether it released the
+    // descriptor, which is the usual thing a caller checks afterwards.
+    for (member, helper) in FILE_PROPERTIES {
+        let src = format!("def {}(self): return {}(self)", member, helper);
+        let f = crate::dataclasses::compile(&src, member)?;
+        attrs.insert(
+            member.to_string(),
+            Value::Property(Rc::new(crate::value::Property {
+                fget: Some(f),
+                fset: None,
+                fdel: None,
+            })),
+        );
+    }
     let class = interp.make_class_full(
         "TextIOWrapper",
         Vec::new(),
@@ -437,6 +457,15 @@ fn file_class(interp: &mut Interp) -> Result<Rc<crate::value::Class>, NyxError> 
     *interp.file_class.borrow_mut() = Some(Rc::clone(&c));
     Ok(c)
 }
+
+/// A file attribute that reads as a property: its name and the `__file_*`
+/// built-in that answers it.
+const FILE_PROPERTIES: &[(&str, &str)] = &[
+    ("closed", "__file_closed"),
+    ("name", "__file_name"),
+    ("mode", "__file_mode"),
+    ("text", "__file_text"),
+];
 
 /// The generated methods of a file object. Every one of them delegates to a
 /// `__file_*` built-in so the Rust side owns the descriptor.
@@ -495,18 +524,9 @@ fn file_instance(interp: &mut Interp, id: i64) -> Result<Value, NyxError> {
     let mut inst = Instance::new(Rc::clone(&class));
     inst.attrs.insert("_id".to_string(), Value::Int(id));
     inst.attr_order.push("_id".to_string());
-    if let Some(h) = interp.files.get(&id) {
-        inst.attrs
-            .insert("name".to_string(), Value::str(&h.path.to_string_lossy()));
-        inst.attrs.insert(
-            "mode".to_string(),
-            Value::str(if h.text { "r" } else { "rb" }),
-        );
-        inst.attrs.insert("text".to_string(), Value::Bool(h.text));
-        inst.attr_order.push("name".to_string());
-        inst.attr_order.push("mode".to_string());
-        inst.attr_order.push("text".to_string());
-    }
+    // `name`, `mode`, `text` and `closed` are class properties, not instance
+    // attributes. A per-instance copy would shadow the property and freeze the
+    // value at open time, so `closed` would never become true.
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
 
@@ -633,7 +653,8 @@ fn path_of(v: &Value) -> Result<PathBuf, NyxError> {
 }
 
 /// `io.open`/`builtins.open`.
-pub fn open_call(    args: &[Value],
+pub fn open_call(
+    args: &[Value],
     kwargs: &[(String, Value)],
     interp: &mut Interp,
 ) -> Result<Value, NyxError> {
@@ -767,11 +788,14 @@ pub fn file_helper(
             Ok(Value::None)
         }
         "__file_close" => {
+            // The handle stays in the table with `closed` set, rather than being
+            // removed: CPython lets a closed file report `name` and `mode`, and
+            // `closed` has to keep answering true. Every read and write path
+            // checks `closed` first, so a stale entry cannot be used.
             if let Some(h) = interp.files.get_mut(&id) {
                 h.closed = true;
                 let _ = h.file.flush();
             }
-            interp.files.remove(&id);
             Ok(Value::None)
         }
         "__file_flush" => {
@@ -815,6 +839,28 @@ pub fn file_helper(
             }
         }
         "__file_flag" => Ok(Value::Bool(handle_ref(interp, id).is_ok())),
+        // `closed` reports the handle's own flag, so it turns true when
+        // `close()` runs and stays true afterwards. `name`, `mode` and `text`
+        // read from the handle rather than from a copy taken at open time, so
+        // they stay correct for the life of the file, including after close.
+        "__file_closed" => Ok(Value::Bool(match interp.files.get(&id) {
+            Some(h) => h.closed,
+            None => true,
+        })),
+        "__file_name" => Ok(Value::str(
+            &interp
+                .files
+                .get(&id)
+                .map(|h| h.path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        )),
+        "__file_mode" => Ok(Value::str(match interp.files.get(&id) {
+            Some(h) if !h.text => "rb",
+            _ => "r",
+        })),
+        "__file_text" => Ok(Value::Bool(
+            interp.files.get(&id).map(|h| h.text).unwrap_or(true),
+        )),
         "__file_next" => match take_line(interp, id) {
             Ok(Some((line, text))) => Ok(read_value(&line, text)),
             Ok(None) => Err(NyxError::new("StopIteration", "")),

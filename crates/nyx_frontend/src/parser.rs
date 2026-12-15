@@ -1788,9 +1788,22 @@ impl<'a> Parser<'a> {
     fn parse_with(&mut self, is_async: bool) -> Option<Stmt> {
         let start = self.span();
         self.advance();
+        // PEP 617 allows the manager list to be parenthesised:
+        //     with (open(a) as f, open(b) as g):
+        // The parentheses are ambiguous with an ordinary expression used as a
+        // single manager, and the grammar settles it: the parentheses belong to
+        // the statement when the group's `)` is immediately followed by `:`.
+        let parenthesised = self.at_op("(") && self.paren_group_is_manager_list();
+        if parenthesised {
+            self.advance();
+        }
         let mut items = Vec::new();
         loop {
-            let context = self.parse_expression()?;
+            let context = if parenthesised {
+                self.parse_named_expression()?
+            } else {
+                self.parse_expression()?
+            };
             let mut target = None;
             if self.at_name("as") {
                 self.advance();
@@ -1800,6 +1813,16 @@ impl<'a> Parser<'a> {
             if !self.eat_op(",") {
                 break;
             }
+            // A trailing comma before the closing parenthesis is allowed:
+            // `with (a as f,):` is one manager, not a syntax error.
+            if parenthesised && self.at_op(")") {
+                break;
+            }
+        }
+        if parenthesised && !self.eat_op(")") {
+            let span = self.span();
+            self.error("NYX1202", "expected ) to close the manager list", span);
+            return None;
         }
         let body = self.parse_block();
         let id = self.id();
@@ -1813,6 +1836,51 @@ impl<'a> Parser<'a> {
                 is_async,
             },
         })
+    }
+
+    /// Whether the parenthesis group starting at the cursor is a parenthesised
+    /// manager list rather than one parenthesised expression.
+    ///
+    /// The grammar (docs/spec/01-lexical-and-grammar.md) allows
+    /// `with (item, item, ...):`, where the parentheses belong to the statement.
+    /// That reading applies exactly when the group's closing parenthesis is the
+    /// last token before the `:` of the `with` line: `with (a, b):` is two
+    /// managers, while `with (a, b), c:` and `with (a).b:` use the parentheses
+    /// inside a larger expression and stay one manager each. An `as` inside the
+    /// group is not what decides it — CPython treats `with (a, b):` as two
+    /// managers even with no `as` at all.
+    fn paren_group_is_manager_list(&self) -> bool {
+        debug_assert!(self.at_op("("));
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while let Some(tok) = self.toks.get(i) {
+            let text = self.file.slice(tok.span);
+            match tok.kind {
+                TokKind::Op => match text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            // The group is a manager list when nothing but the
+                            // statement's `:` follows it.
+                            return matches!(
+                                self.toks
+                                    .get(i + 1)
+                                    .map(|t| (t.kind, self.file.slice(t.span))),
+                                Some((TokKind::Op, ":"))
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+                // A logical line end before the group closes means the text is
+                // malformed; leave it to the normal parse to report.
+                TokKind::Newline | TokKind::EndMarker => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 
     fn parse_funcdef(&mut self, is_async: bool, decorators: Vec<Expr>) -> Option<Stmt> {
