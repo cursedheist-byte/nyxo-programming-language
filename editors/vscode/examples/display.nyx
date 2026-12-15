@@ -1,0 +1,5 @@
+@display
+def report(total: int) -> None:
+    print("Rows processed:", total)
+
+report(3)

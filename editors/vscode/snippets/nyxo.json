@@ -1,0 +1,8 @@
+{
+  "Function": { "prefix": "def", "body": ["def ${1:name}(${2:args}):", "    ${0:pass}"], "description": "Define a NYXO function" },
+  "Typed function": { "prefix": "deft", "body": ["def ${1:name}(${2:value}: ${3:str}) -> ${4:str}:", "    ${0:pass}"], "description": "Define a function with type annotations" },
+  "Class": { "prefix": "class", "body": ["class ${1:Name}:", "    ${0:pass}"], "description": "Define a NYXO class" },
+  "If": { "prefix": "if", "body": ["if ${1:condition}:", "    ${0:pass}"], "description": "If block" },
+  "For": { "prefix": "for", "body": ["for ${1:item} in ${2:items}:", "    ${0:pass}"], "description": "For loop" },
+  "Display block": { "prefix": "display", "body": ["@display", "${1:for item in items}:", "    ${0:print(item)}"], "description": "Execute a statement block under the NYXO display sink" }
+}

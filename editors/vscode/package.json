@@ -1,0 +1,51 @@
+{
+  "name": "nyxo-language-support",
+  "displayName": "NYXO Language Support",
+  "description": "NYXO language support and runtime integration for Visual Studio Code.",
+  "version": "0.1.0",
+  "publisher": "nyxo",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages", "Other"],
+  "keywords": ["nyxo", "language", "runtime"],
+  "main": "./out/extension.js",
+  "activationEvents": ["onLanguage:nyxo", "workspaceContains:**/*.nyx"],
+  "contributes": {
+    "languages": [{
+      "id": "nyxo", "aliases": ["NYXO", "nyxo"], "extensions": [".nyx"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{ "language": "nyxo", "scopeName": "source.nyxo", "path": "./syntaxes/nyxo.tmLanguage.json" }],
+    "snippets": [{ "language": "nyxo", "path": "./snippets/nyxo.json" }],
+    "commands": [
+      { "command": "nyxo.runFile", "title": "NYXO: Run File" },
+      { "command": "nyxo.stopExecution", "title": "NYXO: Stop Execution" },
+      { "command": "nyxo.selectRuntime", "title": "NYXO: Select NYXO Runtime" },
+      { "command": "nyxo.buildCli", "title": "NYXO: Build NYXO CLI" },
+      { "command": "nyxo.openTerminal", "title": "NYXO: Open NYXO Terminal" },
+      { "command": "nyxo.checkFile", "title": "NYXO: Check File" }
+    ],
+    "menus": {
+      "editor/title": [{ "command": "nyxo.runFile", "when": "resourceExtname == .nyx", "group": "navigation@1" }],
+      "editor/context": [
+        { "command": "nyxo.runFile", "when": "resourceExtname == .nyx", "group": "navigation@1" },
+        { "command": "nyxo.checkFile", "when": "resourceExtname == .nyx", "group": "navigation@2" }
+      ]
+    },
+    "keybindings": [{ "command": "nyxo.runFile", "key": "ctrl+f5", "when": "editorTextFocus && resourceExtname == .nyx" }],
+    "configuration": {
+      "title": "NYXO",
+      "properties": {
+        "nyxo.executablePath": { "type": "string", "default": "", "description": "Path to the NYXO CLI executable. Empty means discover `nyxo` or `nyxo.exe` on PATH." },
+        "nyxo.runtimeWorkspace": { "type": "string", "default": "", "description": "Rust workspace containing crates/nyxo_cli, used by NYXO: Build NYXO CLI." },
+        "nyxo.checkOnSave": { "type": "boolean", "default": true, "description": "Run `nyxo check` when a .nyx file is saved or opened." }
+      }
+    }
+  },
+  "scripts": { "compile": "tsc -p .", "watch": "tsc -watch -p .", "vscode:prepublish": "npm run compile", "package": "vsce package --allow-missing-repository" },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.7.2"
+  }
+}

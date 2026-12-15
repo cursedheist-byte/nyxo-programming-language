@@ -1,0 +1,5 @@
+node_modules/
+out/
+*.map
+examples/.vscode/
+examples/test_*.nyx
