@@ -3979,8 +3979,147 @@ tool reported a dialect difference as a defect.
 
 ### Next executable task
 
-The corpus is at 139/139 agreement and `cargo test` is clean, so the next task
-is coverage rather than repair: extend the differential corpus to a program that
-imports from two modules at once and to `with` over a file, since the file
-object, the context-manager protocol and the import machinery all exist but are
-only exercised separately.
+See `## Session 5` below, which carries the task forward.
+
+## Session 5 - imports from two modules and `with` over a file
+
+Authorisation: continue the mandate. No specification, ADR or phase file was
+touched. Every change is code, a corpus fixture, a tool fix, or this log.
+
+### Scope
+
+The task inherited from Session 4 was coverage of two constructs that existed
+but were only exercised in isolation: importing from two modules at once, and
+`with` over a real file. Both were read against the specification before any
+code was touched:
+
+* `docs/spec/01-lexical-and-grammar.md:86` requires `with` and parenthesised
+  context managers;
+* `docs/spec/02-python-compatibility.md:40-45` requires the context-manager
+  protocol (`__exit__` return rules, suppression, multiple managers) and import
+  caching through `sys.modules`.
+
+The first pass was a differential probe rather than a new feature: every case
+was run through `nyxo` and the CPython sidecar (3.14.7) and the outputs
+compared. Seven real defects came out of it. They are listed in the order they
+were found, because several masked each other.
+
+### Defect 1 - a parenthesised manager list did not parse
+
+`with (open(a) as f, open(b) as g):` failed with
+`error[NYX1202]: expected ) to close the parenthesised expression`. The parser
+had no `with`-specific handling for the parenthesised form. The grammar allows
+the manager list itself to carry the parentheses, and that reading is
+distinguishable from an ordinary tuple by syntax alone: the parentheses belong
+to the statement exactly when the group's `)` is the last token before the `:`.
+
+The first attempt keyed off a top-level `as` inside the group. That is wrong,
+and CPython proves it: `with (C(), C()):` enters **both** managers even though
+neither has an `as`. The second attempt therefore replaced the heuristic with a
+lookahead, `parser.rs::paren_group_is_manager_list`, which scans to the matching
+bracket and tests whether `:` follows. Verified against CPython on the six
+boundary forms: `with (a, b):` (two managers), `with (a,):` (one),
+`with (a):` (one), `with ((a, b)):` (one tuple, so a `TypeError`), `with (a).b:`
+(one), and `with (a, b), c:` (one tuple plus one manager).
+
+### Defect 2 - `f.closed` did not exist
+
+`AttributeError: 'TextIOWrapper' object has no attribute 'closed'`. `closed`
+appeared in the class-member ordering list but had no implementation behind it.
+`name`, `mode` and `text` were instance attributes copied at open time. All four
+are now class properties in `files.rs` (`FILE_PROPERTIES`), answered by four new
+`__file_*` built-ins which were also added to the resolution whitelist in
+`dataclasses.rs`. The per-instance copies were removed, because an instance
+`__dict__` entry shadows a class property and `closed` would then have been
+frozen at `False`.
+
+### Defect 3 - `name` was lost after `close()`
+
+`__file_close` removed the handle from `interp.files`, which discarded the path.
+CPython keeps `name` and `mode` readable on a closed file. The handle now stays
+in the table with `closed: true`, and `handle_mut`/`handle_ref` test that flag
+instead of the table entry's presence, so a closed descriptor cannot be read or
+written but can still be described.
+
+### Defect 4 - a missing protocol raised the wrong exception class
+
+`with (1):` reported an `AttributeError` from the `__enter__` lookup. CPython
+raises a `TypeError` naming the missing method:
+`'int' object does not support the context manager protocol (missed __exit__
+method)`. `Interp::supports_context_protocol` now probes both methods before the
+statement runs, and a missing one is reported as that `TypeError`. `__exit__` is
+probed first and `__enter__` second, matching the interpreter's order: a class
+defining only `__exit__` is reported as missing `__enter__`, and a manager
+lacking `__exit__` never runs its entry side effect.
+
+### Defect 5 - `from m import missing` raised `AttributeError`
+
+`from json import no_such_name` produced
+`AttributeError: module has no attribute 'no_such_name'`. CPython raises the
+catchable `ImportError: cannot import name 'x' from 'm'`, and only that class is
+what a caller writes an `except` for. The `StmtKind::ImportFrom` arm now reports
+`ImportError` when the name is neither an attribute nor an importable submodule.
+
+### Defect 6 - `et is SomeBuiltin` was always false
+
+This was the subtle one. A `with` block that decides what to suppress with
+`return et is self.catch` never suppressed anything, because the identity was
+always false. `ValueError` as a name evaluates to `Value::Builtin`, while the
+`et` handed to `__exit__` is a `Value::Class` carried by the exception instance,
+and `is_identical` compared those two variants by pointer. Two spellings of one
+CPython object therefore never matched.
+
+CPython has a single class object behind both. `is_identical` now agrees with
+that: a built-in exception `Builtin` and a `Class` of the same name are
+identical, and two built-in exception `Class` objects are identical when their
+names match. A user class is deliberately excluded, so a program's own
+`class ValueError` is still its own object, and pointer identity is unchanged
+for every user class. Verified against CPython on user subclass hierarchies,
+`isinstance`, a re-raised subclass caught by its base, and a user class named
+after a built-in.
+
+### Defect 7 - `sys.modules` caching was unverified
+
+No defect, but the specification requires import caching, so it was tested
+rather than assumed: `import json` twice yields the same object, `import json as
+j2` is identical to `json`, and both names appear in `sys.modules`. All three
+hold, and they are now in the corpus.
+
+### Corpus additions
+
+| Behaviour | Fixture |
+| --- | --- |
+| Two modules at once, aliasing, `from m import a, b`, dotted and submodule imports, function-local import | `import_multi.nyx` |
+| `with` over a real file: `closed` before and after, iteration in the block, parenthesised manager lists, tuple rejection, `__exit__` suppression by class identity | `with_file.nyx` |
+| `from json import no_such_name` is a catchable `ImportError` | `errors/import_missing_name` |
+| `with (1):` is a `TypeError` naming `__exit__` | `errors/with_bad_manager` |
+
+The corpus is now 141 output cases and 17 error cases, all agreeing with the
+CPython sidecar (3.14.7).
+
+### Deviations
+
+46. **A closed file handle stays in the file table.** CPython keeps the
+    descriptor object and marks it closed; this tier keeps the table entry with
+    a `closed` flag. The observable behaviour matches - `closed` is true,
+    `name` and `mode` still read - but the entry is not reclaimed until the
+    process ends.
+
+47. **Built-in exception identity is by name, not by a unique object.** CPython
+    mints one class object per built-in exception at startup. This tier has no
+    startup class table, so `builtin_exception_class` creates a class on demand
+    and `is_identical` treats two classes with the same built-in exception name
+    as one object. The difference is unobservable through `is`, `issubclass` or
+    `isinstance`, but `id(ValueError)` is not stable across calls.
+
+48. **A parenthesised manager list is decided syntactically.** The parentheses
+    belong to the statement when the group's `)` is immediately followed by `:`.
+    That reproduces CPython's grammar. A caller who wants a tuple manager must
+    write the doubled form `with ((a, b)):`, which is what CPython requires too.
+
+### Next executable task
+
+The immediate engineering goal is a stable, tested L1 subset before any JIT work.
+The next task is `match` statement parsing: it belongs to both dialects and is a
+`SyntaxError` in CPython only when malformed, so it is the next construct on the
+L1 list that the front end does not yet accept.
