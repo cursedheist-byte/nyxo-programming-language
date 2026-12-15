@@ -4120,6 +4120,154 @@ CPython sidecar (3.14.7).
 ### Next executable task
 
 The immediate engineering goal is a stable, tested L1 subset before any JIT work.
-The next task is `match` statement parsing: it belongs to both dialects and is a
-`SyntaxError` in CPython only when malformed, so it is the next construct on the
-L1 list that the front end does not yet accept.
+Session 6 measured what is actually missing; see its closing section for the
+current task. Note that the `match` work named here was already complete when
+this was written - see "Corrected claim about `match`" in Session 6.
+
+## Session 6 - compatibility expansion audit
+
+Authorisation: continue the mandate. No specification, ADR or phase file was
+touched. Every change is code, a corpus fixture, a test, or this log.
+
+### Method
+
+The previous session closed with a green corpus, which is evidence that the
+behaviours the corpus covers agree with CPython - not that the implementation is
+broadly compatible. This session therefore measured before changing anything, in
+the seven areas the mandate names.
+
+Every defect below was found by writing a small program, running it under this
+interpreter and under the CPython sidecar (3.14.7), and diffing stdout, stderr,
+exception class and exit status. A defect is only recorded as fixed when both
+runs agree byte for byte and a fixture is in the corpus.
+
+### Corrected claim about `match`
+
+The previous session's next-task note said `match` statement parsing was still
+to do. That was stale. `match` is implemented in the front end and the
+interpreter across the whole surface: literal, sequence, mapping (including
+`**rest`), class patterns with `__match_args__`, `as` captures, or-patterns,
+guards, star patterns, and nested combinations. Probed against the sidecar, all
+of these produce identical output. No parser work was needed. The task list was
+wrong, not the code.
+
+### Defects found and fixed
+
+1. **The innermost traceback frame was attributed to the caller.**
+
+   For any failure that was not a `raise` statement - a division by zero, an
+   out-of-range index, a missing name, a failed builtin - the callee's frame was
+   missing from the report and the caller's name appeared twice. `call_function`
+   pops the callee from `call_stack` before returning the error, so the frame the
+   call site then recorded was named after whoever was still running.
+
+   The fix records the innermost frame at the statement that triggered the
+   error, before the callee unwinds: `exec_block` adds a frame when the error has
+   none, mirroring what the `raise` statement already did. A `raise` still owns
+   its own frame, so it is not double-counted.
+
+2. **`raise X from None` lost `__context__`.**
+
+   `set_exception_chain` treated `from None` as "no cause" and left
+   `__context__` unset. CPython keeps the active exception as `__context__` and
+   only sets `__suppress_context__` to hide it in the printed report. The method
+   now records `__context__` in every case, sets `__cause__` and
+   `__suppress_context__` whenever a `from` clause was present, and never chains
+   an exception to itself.
+
+3. **`add_note` and `__notes__` did not exist on ordinary exceptions.**
+
+   `add_note` was implemented but reachable only through the exception-group
+   attribute gate, so calling it on a `ValueError` raised `AttributeError`.
+   `BaseException.add_note` belongs to every exception. The method is now
+   offered for any instance that inherits an exception, and `__notes__` still
+   only appears after the first note, as CPython creates it lazily.
+
+4. **`newline=` was parsed and then ignored.**
+
+   The encoder unconditionally rewrote every line feed to CRLF on Windows, so
+   `newline=""` produced `b'a\r\r\nb'` instead of `b'a\nb'`, and the read side
+   always normalised. The handle now carries a `Newline` mode, `open_call`
+   accepts `newline=` (and validates `encoding=` and `errors=`), and both
+   directions honour it: `None` translates, the empty string preserves, and an
+   explicit separator is written for each line feed and used as the only line
+   terminator when reading.
+
+5. **A missing module raised the wrong class with no attributes.**
+
+   `import x` reported `ImportError: no module named 'x'`. CPython raises
+   `ModuleNotFoundError` - a subclass of `ImportError` - with the message
+   `No module named 'x'` and the attributes `name`, `msg` and `path`. The class
+   is now in the built-in hierarchy, `NyxError::module_not_found` records the
+   module on the error, and `error_to_value` publishes `name`, `msg` and `path`
+   on the catchable instance. `from m import missing` correctly stays a plain
+   `ImportError` naming the name, not the module.
+
+### Module import inventory
+
+Importing every CPython stdlib module named in the probe: this tier imports 64
+of 99, the sidecar 99 of 99. The 35 that raise `ImportError` here are:
+
+    array asyncio atexit builtins calendar copyreg ctypes decimal difflib dis
+    fileinput gc gzip html http imaplib keyword linecache mailbox pkgutil select
+    signal socket ssl stat stringprep subprocess tarfile threading token tokenize
+    unicodedata xml zipfile zlib
+
+These are unimplemented modules, not regressions: no fixture exercises them and
+the specification's stdlib tiers are still being filled in. Recording the list
+is the honest alternative to claiming broader coverage than exists. Several are
+not implementable in this tier at all - `threading`, `asyncio`, `socket`, `ssl`,
+`select`, `signal` and `subprocess` need facilities the Tier 0 interpreter
+deliberately does not have.
+
+### Also verified as already correct
+
+`str()`, `repr()` and `args` for `ValueError()`, `ValueError("msg")` and
+`ValueError(1, 2)`; `__cause__` with an explicit cause; implicit `__context__`
+on a plain re-raise inside `except`; traceback frame lists for a chained
+`raise`; `os.stat`, `os.getcwd`, `os.environ`, `os.mkdir`, `os.listdir`,
+`os.chdir`, `os.linesep`, `os.pathsep` and `os.stat_result.st_size`; `io` modes
+and `encoding=` on read.
+
+### Corpus additions
+
+| Behaviour | Fixture |
+| --- | --- |
+| Every `newline=` mode on read, write, `readlines` and a lossless round trip | `newline_modes.nyx` |
+| `__context__`, `__cause__` and `__suppress_context__` for implicit, `from None` and explicit causes; `add_note`; `__notes__`; `str`/`repr`/`args` | `exception_semantics.nyx` |
+| `ModuleNotFoundError` class, `name`/`msg`/`path`, `isinstance` against `ImportError`, and `from m import missing` staying `ImportError` | `import_missing_module.nyx` |
+| Traceback frame lists for a `raise` chain, an operator error and a builtin error inside a method | `tests/corpus.rs` (three tests) |
+
+`errors/import_error.error` previously recorded the pre-fix wording. That
+expectation encoded the defect, so it was corrected to the sidecar's actual
+output, `ModuleNotFoundError: No module named 'nosuchmodule'`.
+
+The corpus is now 144 output cases and 17 error cases, all agreeing with the
+CPython sidecar (3.14.7).
+
+### Deviations
+
+49. **`newline="\r"` on read is approximated.** CPython splits only on CR and
+    reports the intervening LF bytes as ordinary text; this tier converts CR to
+    a line feed and leaves LF alone. The two agree on which separators end a
+    line and on `readlines()` for a CR-only file, but a file that mixes CR and
+    LF can differ inside a line's text.
+
+50. **`__traceback__` is still `None`.** Unchanged from deviation 36. Fixing the
+    frame *report* did not create traceback *objects*; `sys.exc_info()` still
+    reports `(type, value, None)`.
+
+51. **35 stdlib modules are absent.** Listed above. Seven of them
+    (`threading`, `asyncio`, `socket`, `ssl`, `select`, `signal`, `subprocess`)
+    cannot be implemented without concurrency or OS-handle facilities the Tier 0
+    interpreter does not have; the rest are unwritten, not impossible.
+
+### Next executable task
+
+The largest measured gap is standard-library surface: 35 modules the sidecar
+imports and this tier does not. The pure-computation ones are the tractable next
+target - `decimal`, `difflib`, `calendar`, `unicodedata`, `html`, `token`,
+`keyword`, `copyreg`, `atexit`, `gc`, `linecache` - each of which needs a
+genuine implementation rather than a stub. `array`, `zlib`, `gzip`, `tarfile`
+and `zipfile` need a binary-format engine, which the `struct`-backed `binary`
+module already provides a base for.
