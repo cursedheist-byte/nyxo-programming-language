@@ -1,0 +1,28 @@
+row 0
+row 1
+caught invalid literal for int() with base 10: 'not a number'
+sink restored
+row a
+caught boom
+rendering a
+return value aa
+rendering b
+return value bb
+name render
+wrapped True
+managed {'table': 'users'}
+captured by capture()
+after capture
+plain text
+# Report
+| name | score |
+| --- | --- |
+| a | 1 |
+| b | 2 |
+
+epochs 0/10
+mode auto
+discarded 1
+visible again
+inner
+records 7

@@ -1,0 +1,76 @@
+# Statement directives: the T1–T15 matrix from
+# docs/resolution/decorator-semantics.md, minus the cases that must fail
+# (those live in tests/cases/errors/ so their codes are asserted).
+
+# T2 — `@display` on a `for` with `break` inside: the context exits once and
+# the loop exits normally.
+@display
+for i in range(5):
+    print("row", i)
+    if i == 1:
+        break
+
+# T1 — an exception inside the sink restores it; the exception propagates.
+try:
+    @display
+    int("not a number")
+except ValueError as e:
+    print("caught", e)
+# The sink is gone, so this line is plain output.
+print("sink restored")
+
+# T3 — an exception inside a decorated `for`: `__exit__` runs once, text
+# written before the failure is still flushed, and the exception propagates.
+try:
+    @display
+    for name in ["a", "b"]:
+        print("row", name)
+        raise ValueError("boom")
+except ValueError as e:
+    print("caught", e)
+
+# T4 — `@display` on a `def`: each call runs under a fresh sink, and the
+# wrapper keeps the metadata a decorator must preserve.
+@display
+def render(tag):
+    print("rendering", tag)
+    return tag * 2
+
+
+print("return value", render("a"))
+print("return value", render("b"))
+print("name", render.__name__)
+print("wrapped", hasattr(render, "__wrapped__"))
+
+# T5 (.py equivalent) — the value form of `@database` is `db = database(rhs)`,
+# so the statement form replaces the handle with the managed proxy.
+@database
+handle = {"table": "users"}
+print("managed", handle)
+
+# The `.py`-compatible spelling of the statement form.
+with display.capture():
+    print("captured by capture()")
+print("after capture")
+
+# The output API from spec §2.3.
+display.write("plain text")
+display.markdown("# Report")
+display.table([{"name": "a", "score": 1}, {"name": "b", "score": 2}],
+              headers=["name", "score"])
+display.progress(total=10, label="epochs")
+
+# Modes: `off` still counts records but renders nothing, and `terminal` is the
+# default fallback.
+print("mode", display.mode())
+display.configure("off")
+display.write("discarded by off mode")
+print("discarded", display.discarded())
+display.configure("terminal")
+display.write("visible again")
+
+# Nesting through the context-manager form; a `display.*` call inside a sink is
+# recorded exactly once.
+with display:
+    display.write("inner")
+print("records", len(display.records()))

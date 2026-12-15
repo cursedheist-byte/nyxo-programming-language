@@ -1,0 +1,9 @@
+# T15: `@display` on a generator function is rejected, because the wrapper would
+# return the generator without running the body, so the sink would cover
+# creation rather than iteration.
+@display
+def rows():
+    yield 1
+
+
+print(list(rows()))

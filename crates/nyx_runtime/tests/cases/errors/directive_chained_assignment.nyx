@@ -1,0 +1,4 @@
+# T6, second half: a chained assignment is NYX1008, and it is reported before
+# the placement error because shape is checked first.
+@database
+a = b = {}

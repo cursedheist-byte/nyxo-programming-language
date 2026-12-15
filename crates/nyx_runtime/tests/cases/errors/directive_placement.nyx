@@ -1,0 +1,8 @@
+# T9: `@display` on a statement that transfers control is NYX1007, not a silent
+# no-op.
+def f(x):
+    @display
+    return x
+
+
+print(f(1))

@@ -1,0 +1,11 @@
+# T7: a program that rebinds `display` makes `@display` a shadowed name, so the
+# extended statement form is NYX1004. The `.py`-compatible `with display:` form
+# is ordinary Python and keeps working.
+def my_logger(x):
+    print("logged", x)
+
+
+display = my_logger
+
+@display
+print(1)
