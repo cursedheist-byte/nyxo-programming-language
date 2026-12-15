@@ -1,0 +1,27 @@
+# A traceback can be captured and formatted after the exception is handled, and
+# the type-and-value form reports the same line as the one-object form.
+import traceback
+
+
+def fail():
+    raise ValueError("boom")
+
+
+try:
+    fail()
+except ValueError as error:
+    caught = error
+
+print(traceback.format_exception_only(type(caught), caught))
+print(traceback.format_exception_only(caught))
+
+captured = traceback.TracebackException.from_exception(caught)
+print(captured.exc_type_str)
+print(repr(str(captured)))
+print(list(captured.format_exception_only()))
+
+# The report names the function the exception passed through.
+report = traceback.format_exception(caught)
+print(report[0].strip())
+print(report[-1].strip())
+print(any("in fail" in line for line in report))

@@ -1,0 +1,26 @@
+strict UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 1: ordinal not in range(128)
+ignore b'a'
+replace b'a?'
+backslashreplace b'a\\xe9'
+namereplace b'a\\N{LATIN SMALL LETTER E WITH ACUTE}'
+xmlcharrefreplace b'a&#233;'
+
+strict UnicodeDecodeError: 'ascii' codec can't decode byte 0xff in position 1: ordinal not in range(128)
+ignore 'ab'
+replace 'a\ufffdb'
+backslashreplace 'a\\xffb'
+
+utf8 lone ff -> UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+utf8 truncated -> UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe9 in position 1: invalid continuation byte
+utf8 eof -> UnicodeDecodeError: 'utf-8' codec can't decode byte 0xc3 in position 0: unexpected end of data
+utf8 continuation -> UnicodeDecodeError: 'utf-8' codec can't decode byte 0x80 in position 0: invalid start byte
+utf8 surrogate -> UnicodeDecodeError: 'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte
+ascii encode -> UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+latin1 encode -> UnicodeEncodeError: 'latin-1' codec can't encode character '\u65e5' in position 0: ordinal not in range(256)
+
+b'\xe6\x97\xa5\xe6\x9c\xac'
+'\u65e5'
+b'\xe9'
+'\xe9'
+'\ufffd\ufffd'
+'\xe9'

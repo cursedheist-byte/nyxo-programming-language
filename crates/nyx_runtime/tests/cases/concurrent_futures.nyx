@@ -1,0 +1,97 @@
+import concurrent.futures
+from concurrent.futures import Future, ThreadPoolExecutor
+
+# The errors a caller catches, and that they are exceptions.
+print(issubclass(concurrent.futures.CancelledError, Exception))
+print(issubclass(concurrent.futures.TimeoutError, Exception))
+print(issubclass(concurrent.futures.InvalidStateError, Exception))
+print(issubclass(concurrent.futures.BrokenExecutor, Exception))
+
+print(concurrent.futures.FIRST_COMPLETED)
+print(concurrent.futures.FIRST_EXCEPTION)
+print(concurrent.futures.ALL_COMPLETED)
+
+# A fresh future is pending, so none of the predicates hold yet.
+f = Future()
+print(f.cancelled(), f.running(), f.done())
+
+# Cancelling pending work succeeds, and the result accessors then raise.
+print(f.cancel())
+print(f.cancelled(), f.done())
+try:
+    f.result()
+except concurrent.futures.CancelledError:
+    print("result CancelledError")
+try:
+    f.exception()
+except concurrent.futures.CancelledError:
+    print("exception CancelledError")
+
+# A future that has started cannot be cancelled.
+g = Future()
+print(g.set_running_or_notify_cancel())
+print(g.running(), g.done())
+print(g.cancel())
+
+# Setting the result finishes it, and a second result is an error.
+g.set_result(42)
+print(g.done(), g.result(), g.exception())
+try:
+    g.set_result(1)
+except concurrent.futures.InvalidStateError:
+    print("InvalidStateError")
+
+# An exception is reported by `exception` and raised by `result`.
+bad = Future()
+bad.set_exception(ValueError("bad"))
+print(type(bad.exception()).__name__)
+try:
+    bad.result()
+except ValueError as exc:
+    print("raised:", str(exc))
+
+# A callback runs once the future is done, and at once if it already is.
+seen = []
+h = Future()
+h.add_done_callback(lambda fut: seen.append(fut.result()))
+h.set_result(7)
+print(seen)
+late = []
+h.add_done_callback(lambda fut: late.append("again"))
+print(late)
+
+# An executor runs the callable and hands back its value.
+with ThreadPoolExecutor() as ex:
+    print(ex.submit(pow, 2, 10).result())
+    print(list(ex.map(abs, [-1, -2, -3])))
+    print(list(ex.map(lambda a, b: a + b, [1, 2], [10, 20])))
+    # A failing callable is reported through `result`, which re-raises.
+    failed = ex.submit(int, "nope")
+    try:
+        failed.result()
+    except ValueError as exc:
+        print("submit raised:", str(exc))
+
+# A shut-down executor refuses new work.
+ex = ThreadPoolExecutor(2)
+ex.shutdown()
+try:
+    ex.submit(pow, 2, 2)
+except RuntimeError as exc:
+    print("shutdown:", str(exc))
+
+# A worker count of zero is rejected.
+try:
+    ThreadPoolExecutor(0)
+except ValueError as exc:
+    print("workers:", str(exc))
+
+# `wait` splits the futures that are done from the ones that are not.
+done = Future()
+done.set_result(1)
+pending = Future()
+waiter = concurrent.futures.wait([done, pending], return_when=concurrent.futures.FIRST_COMPLETED)
+print(len(waiter.done), len(waiter.not_done))
+
+# `as_completed` yields the finished ones.
+print([fut.result() for fut in concurrent.futures.as_completed([done])])

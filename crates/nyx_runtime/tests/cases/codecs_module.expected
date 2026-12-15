@@ -1,0 +1,13 @@
+nop
+b'YWJj\n'
+b'616263'
+utf-8
+b'abc'
+abc
+b'abc'
+b'abc'
+LookupError unknown encoding: nonsense-zzz
+True
+True
+5
+True

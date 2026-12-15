@@ -1,0 +1,28 @@
+3j 1j (-0-1j) 0j 1.5j
+3j (1+2j) 0j (-0-0j)
+(1+2j) 0j
+(1+2j) 3j
+(4+2j) (-2+2j) (1+4j) (1+1j)
+(-5+10j)
+(-3+4j) (1.272019649514069+0.7861513777574233j)
+5.0 3.0
+1.0 2.0 (1-2j)
+True False True
+<class 'complex'> True
+(1+2j) (1+2j)
+TypeError: int() argument must be a string, a bytes-like object or a real number, not 'complex'
+TypeError: '<' not supported between instances of 'complex' and 'complex'
+TypeError: unsupported operand type(s) for divmod(): 'complex' and 'int'
+(3+0j) (3.5+0j) (1+0j)
+2.23606797749979
+False True
+0j (3+0j) (1+2j)
+(-1+0j) (-1+0j)
+(-0+0j) -0j
+(0.001+0.002j) (-1-2j)
+1j -1j 1j
+(inf+0j) False
+(0.44+0.08j)
+(8+0j) (0.5+0j) (0.15384615384615385-0.23076923076923078j)
+True True
+(-0+1j) (-0+1j)

@@ -1,0 +1,32 @@
+# `datetime` reports the fields of a moment and a duration, and `string.Template`
+# replaces `$name` markers from a mapping.
+import datetime
+import os
+import pathlib
+import string
+import textwrap
+
+d = datetime.datetime(2021, 3, 4, 5, 6, 7, 890)
+print(d.isoformat(), d.strftime("%Y/%m/%d %H:%M"))
+print(d.replace(year=2022).isoformat(), d.weekday(), d.isoweekday())
+print(d.timestamp() > 0)
+print(datetime.datetime.fromtimestamp(0, datetime.timezone.utc).isoformat())
+print((d - datetime.datetime(2021, 1, 1)).days)
+print(datetime.timedelta(days=1, seconds=3661))
+print(datetime.timedelta(0).total_seconds())
+print(d.date().isoformat(), d.time().isoformat())
+print(datetime.date.today().year >= 2020)
+
+print(string.Template("$a-$b").substitute(a=1, b=2))
+print(string.Template("$a-$b").safe_substitute(a=1))
+print(string.Template("$a").get_identifiers())
+print(string.Template("$$").substitute())
+
+print(textwrap.dedent("    a\n      b\n"))
+print(textwrap.fill("a b c d e", 5))
+
+print(os.path.join("a", "b", "c"), os.path.join("a", "/b"))
+print(os.path.basename("/a/b.txt"), os.path.splitext("a/b.txt"))
+print(os.path.normpath("a/../b/./c"))
+print(pathlib.PurePosixPath("/a/b/c.txt").suffix)
+print(pathlib.PurePosixPath("/a/b/c.txt").stem)

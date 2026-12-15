@@ -1,0 +1,20 @@
+# `sort_keys` orders object members by key, at every depth. Without it the
+# insertion order is kept, which is what a plain `dumps` writes.
+import json
+
+data = {"b": 1, "a": 2, "c": {"z": 3, "y": 4}}
+
+print(json.dumps(data, sort_keys=True))
+print(json.dumps(data, sort_keys=False))
+print(json.dumps(data))
+
+# A list keeps its order; only object members are sorted.
+print(json.dumps({"b": [3, 1, 2], "a": 0}, sort_keys=True))
+
+# A round trip preserves the values whatever the order.
+print(json.loads(json.dumps(data, sort_keys=True)) == data)
+
+# `indent` and the other spacing options are accepted and ignored, so the
+# compact form is written either way; that is the documented formatting
+# deviation, not a value one.
+

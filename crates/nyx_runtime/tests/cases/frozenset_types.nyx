@@ -1,0 +1,39 @@
+# A `frozenset` is its own type: it reports its own name, prints with the call
+# form, and answers only the read-only set methods. Its members are hashable, so
+# it can be a dictionary key where a `set` cannot.
+frozen = frozenset([1, 2])
+plain = {1, 2}
+
+print(type(frozen).__name__, repr(frozen), len(frozen))
+print(isinstance(frozen, frozenset), isinstance(frozen, set))
+print(isinstance(plain, set), isinstance(plain, frozenset))
+
+# Comparison ignores the order the members were given in, and a set and a
+# frozenset with the same members are equal.
+print(frozen == plain, frozen == frozenset([2, 1]), frozen == {1})
+print(1 in frozen, 3 in frozen)
+
+# The operators accept either container, and a frozen operand makes the result
+# frozen.
+print(sorted(frozen | {3}), sorted(frozen & {2}))
+print(sorted(frozen - {1}), sorted(frozen ^ {1, 9}))
+print(sorted(frozen.union([3])), sorted(frozen.intersection([2])))
+print(type(frozen | {3}).__name__, type(plain | frozen).__name__)
+
+# Only an empty frozen set prints with the call form; an empty set does too.
+print(repr(frozenset()), type(frozenset()).__name__)
+
+# A frozen set is hashable, so it works as a key, and a set is not.
+keys = {frozenset([1]): "k"}
+print(keys[frozenset([1])])
+print(hash(frozenset([1])) == hash(frozenset([1])))
+try:
+    {plain: 1}
+except TypeError as error:
+    print("unhashable")
+
+# A pickle round trip keeps the type, so a frozen set comes back frozen.
+import pickle
+for value in [1, 2.5, "s", b"b", [1, 2], (1, 2), {1, 2}, frozenset([1]), complex(1, 2)]:
+    restored = pickle.loads(pickle.dumps(value))
+    print(type(restored).__name__, restored == value)

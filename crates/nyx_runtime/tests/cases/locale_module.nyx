@@ -1,0 +1,12 @@
+import locale
+
+print(locale.normalize("en_US.UTF-8"))
+print(locale.normalize("en_US.UTF-8"))
+print(locale.normalize("de_DE.UTF-8@euro"))
+print(locale.strcoll("a", "b"), locale.strcoll("b", "a"), locale.strcoll("a", "a"))
+print(locale.strxfrm("x"))
+print(locale.localeconv()["decimal_point"])
+print(locale.setlocale(locale.LC_ALL, "C"))
+print(issubclass(locale.Error, Exception))
+print(locale.CHAR_MAX)
+print(locale.atof("1.5"), locale.atoi("12"))

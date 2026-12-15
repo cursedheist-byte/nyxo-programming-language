@@ -1,0 +1,32 @@
+0 P 1 [2, 3] True
+2 P 1 [2, 3] True
+4 P 1 [2, 3] True
+5 P 1 [2, 3] True
+None NoneType
+True bool
+1 int
+-2 int
+3.5 float
+'s' str
+b'by' bytes
+[1, [2]] list
+(1, 2) tuple
+{1: 'a'} dict
+{1, 2} set
+frozenset({3}) frozenset
+(2+3j) complex
+True
+True
+a%20b/c a b/c
+a+b%2Fc a b/c
+a=1&b=x+y
+a=1&a=2
+http://a/d
+ParseResult(scheme='http', netloc='u:p@h:8080', path='/a', params='', query='q=1', fragment='f')
+http h /a q=1  http://h/a?q=1
+{'a': ['1', '2']} [('a', '1'), ('a', '2')]
+%C3%A9 True
+h
+http://h/p?q=1#f
+{'a': ['1']}
+abc~-._

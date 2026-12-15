@@ -1,0 +1,42 @@
+bbb
+  
+['1', '22', '333']
+[('a', 'b'), ('a', 'b')]
+a-b-c
+['a', 'b', 'c']
+bob@host bob host ('bob', 'host')
+7 15 (7, 15)
+None
+None
+['h', 'l', 'l']
+two one
+hello
+yy
+2024 05
+a\.b\*c
+['ab']
+['axxb']
+('f00', 2)
+[]
+[]
+['aa', 'aaa', 'aaa']
+['ac', 'abc']
+Hello
+X two
+2
+['wor']
+[b]
+['aa', 'aaa', 'aaa']
+['ac', 'abc']
+Hello
+X two
+2
+['ab', 'cd']
+['cd']
+bad pattern caught
+\d+
+12
+['1', '22']
+aXbX
+['a', 'b', '']
+['9']

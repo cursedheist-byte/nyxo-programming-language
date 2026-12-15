@@ -1,0 +1,33 @@
+import enum
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+    BLUE = 3
+
+print(list(Color))
+print(len(Color), Color.RED, repr(Color.RED))
+print(Color.RED.name, Color.RED.value)
+print(Color["GREEN"])
+print(Color.RED == Color.RED, Color.RED == Color.GREEN)
+for c in Color:
+    print(c.name, c.value)
+
+class Size(enum.IntEnum):
+    S = 1
+    M = 2
+
+print(list(Size))
+print(Size.S, repr(Size.S), Size.S.value)
+
+class Perm(enum.Flag):
+    R = 1
+    W = 2
+
+print(len(Perm), [m.name for m in Perm])
+print(Color.RED in Color, Color.BLUE in Color)
+print(sorted([m.name for m in Color]))
+try:
+    Color["NOPE"]
+except KeyError as e:
+    print("KeyError", e)

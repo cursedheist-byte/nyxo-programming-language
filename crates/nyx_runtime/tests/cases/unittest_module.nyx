@@ -1,0 +1,68 @@
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_pass(self):
+        self.assertEqual(1, 1)
+
+    def test_fail(self):
+        self.assertEqual(1, 2)
+
+    @unittest.skip("not now")
+    def test_skip(self):
+        pass
+
+    @unittest.expectedFailure
+    def test_expected(self):
+        self.assertEqual(1, 2)
+
+    def test_error(self):
+        raise ValueError("boom")
+
+    def test_raises(self):
+        with self.assertRaises(KeyError):
+            {}["k"]
+        self.assertRaises(ValueError, int, "x")
+
+
+# A loader finds the methods in name order and runs each one.
+r = unittest.TestLoader().loadTestsFromTestCase(T).run(unittest.TestResult())
+print(r.testsRun)
+print(len(r.failures), len(r.errors), len(r.skipped), len(r.expectedFailures))
+print(r.wasSuccessful())
+print([t.id() for t, _ in r.failures])
+print([t.id() for t, _ in r.errors])
+print([t.id() for t, _ in r.skipped])
+print([t.id() for t, _ in r.expectedFailures])
+
+# A skipped method is not run at all, and `setUp`/`tearDown` bracket a test.
+ran = []
+
+
+class Order(unittest.TestCase):
+    def setUp(self):
+        ran.append("setUp")
+
+    def tearDown(self):
+        ran.append("tearDown")
+
+    def test_one(self):
+        ran.append("one")
+
+
+unittest.TestLoader().loadTestsFromTestCase(Order).run(unittest.TestResult())
+print(ran)
+
+
+# The report is written to the result's stream, so a caller can capture it.
+class Cap(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+    def test_bad(self):
+        self.assertEqual("a", "b", "custom message")
+
+
+print(unittest.TextTestRunner().run(
+    unittest.TestLoader().loadTestsFromTestCase(Cap)
+).wasSuccessful())

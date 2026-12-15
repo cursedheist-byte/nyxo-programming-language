@@ -1,0 +1,29 @@
+class P:
+    def __init__(self, x):
+        self.x = x
+    def __repr__(self):
+        return f"P({self.x})"
+    def __str__(self):
+        return f"str P({self.x})"
+
+p = P(1)
+print(p)
+print(f"{p}")
+print(f"{p!r}")
+print(f"{p!s}")
+print(format(p, ""))
+print(f"{P(2)!r}")
+
+class Q:
+    def __format__(self, spec):
+        return f"formatted[{spec}]"
+
+print(f"{Q():abc}")
+print(format(Q(), "xyz"))
+print(ascii("é"), ascii("日本"), ascii("a"))
+print(ascii([1, "é"]))
+print(repr("e"), ascii("é"))
+try:
+    print(f"{p:>10}")
+except TypeError as e:
+    print("TypeError:", e)

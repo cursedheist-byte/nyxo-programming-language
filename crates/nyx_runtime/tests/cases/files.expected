@@ -1,0 +1,21 @@
+'alpha\nbeta\n'
+['alpha\n', 'beta\n']
+alpha beta
+['alpha\n', 'beta\n']
+20
+note.txt nyxo_files_tmp
+('nyxo_files_tmp\\note', '.txt')
+('nyxo_files_tmp', 'note.txt')
+True True False
+False
+note.txt note .txt
+True True True
+['alpha', 'beta', 'gamma']
+['note.txt']
+nyxo_files_tmp
+True
+hello
+
+2
+5
+False

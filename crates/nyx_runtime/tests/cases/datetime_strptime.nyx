@@ -1,0 +1,34 @@
+import datetime as dt
+
+# combine takes the calendar fields from a date and the clock fields from a time.
+d = dt.date(2024, 3, 5)
+print(dt.datetime.combine(d, dt.time(10, 30)))
+print(dt.datetime.combine(d, dt.time(0, 0)))
+print(dt.datetime.combine(d, dt.time(23, 59, 59)))
+
+# strptime reads a string against a format, which is the inverse of strftime.
+print(dt.datetime.strptime("2024-03-05", "%Y-%m-%d"))
+print(dt.datetime.strptime("2024-03-05 10:30:45", "%Y-%m-%d %H:%M:%S"))
+print(dt.datetime.strptime("05/03/24", "%d/%m/%y"))
+print(dt.datetime.strptime("Mar 5 2024", "%b %d %Y"))
+print(dt.datetime.strptime("March 5 2024", "%B %d %Y"))
+print(dt.datetime.strptime("2024-03-05 10:30:45.123456", "%Y-%m-%d %H:%M:%S.%f"))
+
+# A value survives a round trip through its own format.
+original = dt.datetime(2024, 3, 5, 10, 30, 45)
+print(dt.datetime.strptime(original.strftime("%Y-%m-%d %H:%M:%S"),
+                           "%Y-%m-%d %H:%M:%S") == original)
+
+# A string that does not match is an error, not a silently wrong value.
+try:
+    dt.datetime.strptime("bad", "%Y-%m-%d")
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    dt.datetime.strptime("2024-03-05", "%Y/%m/%d")
+except ValueError as e:
+    print("ValueError:", e)
+
+# The program's own path is available, as is the module name.
+print(__name__)
+print(__file__.replace("\\", "/").endswith(".nyx") or __file__.endswith(".py"))

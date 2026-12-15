@@ -1,0 +1,36 @@
+class M:
+    def __init__(self, v):
+        self.v = v
+
+    def __matmul__(self, other):
+        return M(self.v * other.v)
+
+    def __rmatmul__(self, other):
+        return M(other + self.v)
+
+    def __repr__(self):
+        return "M(" + str(self.v) + ")"
+
+
+a = M(2)
+b = M(3)
+print(a @ b)
+print(4 @ b)
+c = M(5)
+c @= b
+print(c)
+print(a @ b @ M(10))
+print(2 * 3 @ M(4))
+
+try:
+    print([1] @ [2])
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    print(1 @ 2)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    print("s" @ 2)
+except TypeError as e:
+    print("TypeError:", e)

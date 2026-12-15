@@ -1,0 +1,60 @@
+from collections import deque, Counter, defaultdict, OrderedDict, namedtuple, ChainMap
+
+d = deque([1, 2, 3])
+d.append(4)
+d.appendleft(0)
+print(list(d), len(d))
+print(d.pop(), d.popleft(), list(d))
+d.rotate(1)
+print(list(d))
+d.rotate(-1)
+print(list(d))
+d.extend([9, 8])
+d.extendleft([7])
+print(list(d))
+print(deque([1], maxlen=2), deque([1, 2]).maxlen)
+print(list(reversed(deque([1, 2, 3]))))
+print(d.count(9) if hasattr(d, "count") else "no count")
+d2 = deque([1, 2])
+d2.remove(1)
+print(list(d2))
+print(deque([1, 2])[0], deque([1, 2])[-1])
+
+c = Counter("aabbb")
+print(c, c.most_common(1), c["a"], c["z"])
+c2 = Counter([1, 1, 2])
+print(c2.total(), sorted(c2.elements()))
+
+dd = defaultdict(list)
+dd["x"].append(1)
+print(dict(dd), dd["missing"])
+dd2 = defaultdict(int)
+dd2["n"] += 1
+print(dict(dd2))
+
+od = OrderedDict([("a", 1), ("b", 2)])
+print(list(od), list(od.keys()), od.popitem())
+
+P = namedtuple("P", "x y")
+p = P(1, 2)
+print(p, p.x, p._asdict(), p._replace(y=3))
+print(P._fields, tuple(p))
+
+cm = ChainMap({"a": 1}, {"b": 2})
+print(cm["a"], cm["b"], sorted(cm))
+print(len(cm))
+
+import heapq
+print("heapq", heapq.__name__)
+h = [3, 1, 2]
+heapq.heapify(h)
+print(h[0], heapq.heappush(h, 0) or h[0])
+print(heapq.heappop(h))
+print(heapq.nsmallest(2, [3, 1, 2]))
+print(heapq.nlargest(2, [3, 1, 2]))
+
+import bisect
+b = [1, 3, 5]
+print(bisect.bisect_left(b, 3), bisect.bisect_right(b, 3))
+bisect.insort(b, 4)
+print(b)

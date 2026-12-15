@@ -1,0 +1,14 @@
+42 42 1
+True True True True
+{"a": [1, 2]}
+{'a': 1}
+. ['sub'] ['top.txt']
+sub [] ['deep.txt']
+['sub', 'top.txt']
+[True, False]
+TextIOWrapper
+True
+['the quick', 'brown fox', 'jumps']
+  the
+quick
+brown fox

@@ -1,0 +1,29 @@
+ExceptionGroup('m', [ValueError('a'), TypeError('b')])
+m (2 sub-exceptions)
+m
+(ValueError('a'), TypeError('b'))
+('m', [ValueError('a'), TypeError('b')])
+ExceptionGroup
+True True True
+value ExceptionGroup('m', [ValueError('a')])
+type ExceptionGroup('m', [TypeError('b')])
+full no raise
+value ExceptionGroup('m', [ValueError('a')])
+partial ExceptionGroup ExceptionGroup('m', [TypeError('b')])
+naked nomatch ValueError ValueError('a')
+bound ExceptionGroup ExceptionGroup('', (ValueError('a'),))
+naked match no raise
+reraise ExceptionGroup ExceptionGroup('m', [ValueError('a'), TypeError('b')])
+new exc ExceptionGroup ExceptionGroup('', [RuntimeError('r'), ExceptionGroup('m', [TypeError('b')])])
+tuple ExceptionGroup('m', [ValueError('a'), KeyError('k')])
+tuple no raise
+matched ExceptionGroup('top', [ValueError('a'), ExceptionGroup('in', [ValueError('b')])])
+rest ExceptionGroup('top', [ExceptionGroup('in', [TypeError('t')]), KeyError('k')])
+subgroup ExceptionGroup('top', [ExceptionGroup('in', [TypeError('t')])])
+split no raise
+derive ExceptionGroup('top', [KeyError('k')])
+derive no raise
+['t', 'v']
+gen no raise
+['v', 'k', 'i', 'end']
+nested no raise

@@ -1,0 +1,161 @@
+def counter(n):
+    i = 0
+    while i < n:
+        yield i
+        i += 1
+
+print(list(counter(4)))
+print(sum(counter(5)))
+print(sorted(counter(3), reverse=True))
+
+g = counter(2)
+print(next(g))
+print(next(g))
+print(next(g, "done"))
+print(next(g, "again"))
+
+def fib():
+    a, b = 0, 1
+    while True:
+        yield a
+        a, b = b, a + b
+
+first = []
+for x in fib():
+    if x > 20:
+        break
+    first.append(x)
+print(first)
+
+def nested():
+    for i in range(3):
+        for j in range(2):
+            yield i * 10 + j
+
+print(list(nested()))
+
+def evens(n):
+    for i in range(n):
+        if i % 2 == 0:
+            continue
+        yield i
+
+print(list(evens(7)))
+
+def classify(values):
+    for v in values:
+        if v < 0:
+            yield "neg"
+        elif v == 0:
+            yield "zero"
+        else:
+            yield "pos"
+
+print(list(classify([-1, 0, 2, 3, -4])))
+
+def for_else():
+    for i in range(2):
+        yield i
+    else:
+        yield "else"
+    yield "after"
+
+print(list(for_else()))
+
+def guarded():
+    try:
+        yield 1
+        yield 2
+    finally:
+        print("cleanup")
+
+h = guarded()
+print(next(h))
+print(next(h))
+print("closing")
+h.close()
+
+def inner():
+    yield "a"
+    yield "b"
+    return 99
+
+def outer():
+    result = yield from inner()
+    print("inner returned", result)
+    yield "c"
+
+print(list(outer()))
+
+print(sum(x * x for x in range(5)))
+print(list(x for x in range(4) if x % 2 == 0))
+
+def acc():
+    total = 0
+    while True:
+        value = yield total
+        total += value
+
+a = acc()
+print(next(a))
+print(a.send(5))
+print(a.send(7))
+
+def catcher():
+    while True:
+        try:
+            yield "ready"
+        except ValueError as exc:
+            yield "caught " + str(exc)
+
+c = catcher()
+print(next(c))
+print(c.throw(ValueError("boom")))
+
+def early(flag):
+    if flag:
+        return "skipped"
+    yield "ran"
+
+print(list(early(True)))
+print(list(early(False)))
+
+def broken():
+    yield 1
+    raise StopIteration("nope")
+
+b = broken()
+print(next(b))
+try:
+    next(b)
+except RuntimeError as e:
+    print("pep479", e)
+
+for i in range(3):
+    if i == 1:
+        break
+else:
+    print("for else ran")
+
+w = 0
+while w < 3:
+    w += 1
+    if w == 2:
+        break
+else:
+    print("while else ran")
+print("loop done", w)
+def fin_yield():
+    try:
+        yield "body"
+    finally:
+        yield "finally"
+        print("finally tail")
+
+f = fin_yield()
+print(next(f))
+print(next(f))
+try:
+    next(f)
+except StopIteration:
+    print("stopped")

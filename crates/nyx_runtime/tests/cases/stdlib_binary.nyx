@@ -1,0 +1,44 @@
+# The runtime-engine modules that also carry an ordinary-logic half, plus the
+# in-memory file objects and the pickler classes.
+import base64
+import binascii
+import io
+import pickle
+import struct
+import types
+
+# A compiled format remembers its spec and forwards to the module functions.
+packed = struct.Struct("<2i")
+print(packed.size, packed.format)
+print(packed.pack(1, 2))
+print(packed.unpack(packed.pack(3, 4)))
+print(repr(packed))
+
+# The base encodings beyond the runtime's own are table transforms.
+for payload in [b"", b"a", b"ab", b"abc", b"abcd", b"hello", bytes(range(10))]:
+    encoded = base64.b85encode(payload)
+    print(encoded, base64.b85decode(encoded) == payload)
+
+print(base64.b32hexencode(b"hello"), base64.b32hexencode(b"a"))
+
+# `Incomplete` is its own failure, not a kind of `Error`.
+print(issubclass(binascii.Incomplete, Exception))
+print(issubclass(binascii.Incomplete, binascii.Error))
+
+# The in-memory file objects answer the file protocol.
+text = io.StringIO("hello" + chr(10) + "world")
+print(repr(text.read(5)), repr(text.readline()))
+print(repr(text.getvalue()), text.tell())
+
+raw = io.BytesIO(b"abc")
+print(raw.read(2), raw.getvalue())
+raw.write(b"XY")
+print(raw.getvalue(), raw.tell())
+
+# A pickler writes through a file object and an unpickler reads it back.
+buffer = io.BytesIO()
+pickle.Pickler(buffer).dump({"a": [1, 2]})
+print(pickle.Unpickler(buffer).load() if buffer.seek(0) == 0 else None)
+
+print(io.BytesIO.__name__, io.StringIO.__name__)
+print(types.TracebackType.__name__, types.ModuleType.__name__)

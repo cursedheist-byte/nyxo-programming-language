@@ -1,0 +1,120 @@
+import warnings
+
+# `showwarning` is replaced so the fixture compares what was reported rather
+# than where it went. The format is CPython's `file:line: Category: message`.
+log = []
+
+
+class Recorder:
+
+    def write(self, text):
+        log.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+rec = Recorder()
+
+
+def hook(message, category, filename, lineno, file=None, line=None):
+    # The line number `warn` reports is the caller's, which needs `stacklevel`
+    # frame access, and the source line CPython appends after it needs
+    # `linecache`; both are L3 details, so the fixture keeps only the
+    # `file:line: Category: message` line.
+    text = warnings.formatwarning(message, category, "f.py", 1)
+    rec.write(text.split(chr(10))[0] + chr(10))
+
+
+warnings.showwarning = hook
+
+
+def report(label):
+    print(label, len(log))
+    for entry in log:
+        print("  " + entry.strip())
+    log.clear()
+
+
+warnings.simplefilter("always")
+warnings.warn("careful")
+warnings.warn("careful")
+report("always-twice")
+
+warnings.simplefilter("ignore")
+warnings.warn("hidden")
+report("ignore")
+
+warnings.simplefilter("error")
+try:
+    warnings.warn("bad", DeprecationWarning)
+except DeprecationWarning as e:
+    print("error-action:", e)
+report("error")
+
+warnings.simplefilter("once")
+warnings.warn("repeated")
+warnings.warn("repeated")
+report("once")
+
+warnings.resetwarnings()
+warnings.warn("defaulted")
+report("default")
+
+# A filter on a base category covers every subclass, and a message filter only
+# matches the exact text.
+warnings.resetwarnings()
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.warn("x", DeprecationWarning)
+warnings.warn("x", FutureWarning)
+report("by-category")
+
+warnings.resetwarnings()
+warnings.filterwarnings("ignore", message="noisy")
+warnings.warn("noisy")
+warnings.warn("quiet")
+report("by-message")
+
+print(warnings.formatwarning("m", UserWarning, "f.py", 3).split(chr(10))[0].strip())
+print(Warning.__name__)
+print(issubclass(DeprecationWarning, Warning))
+print(issubclass(Warning, Exception))
+print(DeprecationWarning.__mro__[1].__name__)
+
+# Every documented category exists and derives from Warning.
+names = [
+    UserWarning,
+    DeprecationWarning,
+    PendingDeprecationWarning,
+    SyntaxWarning,
+    RuntimeWarning,
+    FutureWarning,
+    ImportWarning,
+    UnicodeWarning,
+    BytesWarning,
+    ResourceWarning,
+    EncodingWarning,
+]
+print(all(issubclass(n, Warning) for n in names))
+
+# `catch_warnings` restores the filter list even when the body raises.
+warnings.simplefilter("error")
+try:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        warnings.warn("suppressed")
+        raise RuntimeError("escape")
+except RuntimeError as e:
+    print("escaped:", e)
+try:
+    warnings.warn("still-error")
+except UserWarning:
+    print("restored")
+
+# An explicit `None` category defaults to UserWarning, and passing a warning
+# instance keeps its own class.
+warnings.resetwarnings()
+warnings.warn("plain")
+warnings.warn(RuntimeWarning("instance"))
+report("defaults")

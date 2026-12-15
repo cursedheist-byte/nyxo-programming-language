@@ -1,0 +1,33 @@
+import os.path as osp
+import os
+import json
+import pathlib
+
+# `os.path` is the host flavour, so its separators follow the platform; the
+# POSIX flavour is `posixpath`, which the next block covers.
+print(osp.join("a", "b", "c"), os.sep)
+print(os.path.__name__)
+print(osp.split("/a/b/c"))
+print(osp.splitext("a/b.tar.gz"))
+print(osp.basename("/a/b/"), repr(osp.basename("/")))
+print(osp.normpath("a/./b/../c"))
+
+import posixpath
+print(posixpath.join("a", "b", "c"), posixpath.__name__)
+print(posixpath.split("/a/b/c"))
+print(posixpath.splitext("a/b.tar.gz"))
+print(posixpath.basename("/a/b/"), repr(posixpath.basename("/")))
+print(posixpath.dirname("/a/b"), repr(posixpath.dirname("a")))
+print(posixpath.normpath("a/./b/../c"), posixpath.normpath("//a//b"))
+print(posixpath.isabs("/a"), posixpath.isabs("a"))
+print(posixpath.commonprefix(["/a/b", "/a/c"]))
+
+print(json.dumps({"b": 1, "a": [1, 2]}, sort_keys=True))
+print(json.dumps({"k": "v"}, separators=(",", ":")))
+print(json.dumps({"x": None, "y": True}))
+print(json.loads('{"a": 1.5, "b": null}'))
+print(repr(json.loads('[]')))
+
+p = pathlib.Path("/a/b/c.txt")
+print(p.name, p.stem, p.suffix)
+print(p.with_suffix(".md").name)

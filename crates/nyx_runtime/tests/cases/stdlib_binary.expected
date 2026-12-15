@@ -1,0 +1,21 @@
+8 <2i
+b'\x01\x00\x00\x00\x02\x00\x00\x00'
+(3, 4)
+Struct('<2i')
+b'' True
+b'VE' True
+b'VPX' True
+b'VPaz' True
+b'VPa!s' True
+b'Xk~0{Zv' True
+b'009C61O)~M2nh' True
+b'D1IMOR3F' b'C4======'
+True
+False
+'hello' '\n'
+'hello\nworld' 6
+b'ab' b'abc'
+b'abXY' 4
+{'a': [1, 2]}
+BytesIO StringIO
+traceback module

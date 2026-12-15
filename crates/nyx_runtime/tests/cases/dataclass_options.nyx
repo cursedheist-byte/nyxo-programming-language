@@ -1,0 +1,46 @@
+import dataclasses
+
+@dataclasses.dataclass
+class A:
+    x: int
+    y: int = 0
+
+print(A(1), A(1, 2))
+print(A(1) == A(1, 0))
+print(dataclasses.asdict(A(1, 2)))
+print(dataclasses.astuple(A(1, 2)))
+print(dataclasses.fields(A)[0].name, dataclasses.fields(A)[0].type)
+print(dataclasses.replace(A(1, 2), y=5))
+
+@dataclasses.dataclass(frozen=True)
+class F:
+    x: int
+
+print(hash(F(1)) == hash(F(1)))
+try:
+    F(1).x = 2
+except Exception as e:
+    print(type(e).__name__)
+
+@dataclasses.dataclass(order=True)
+class O:
+    x: int
+
+print(O(1) < O(2), O(1) >= O(1))
+
+@dataclasses.dataclass
+class D:
+    x: int = dataclasses.field(default=5, repr=False)
+
+print(D())
+print(repr(D()))
+
+@dataclasses.dataclass
+class M:
+    xs: list = dataclasses.field(default_factory=list)
+
+a, b = M(), M()
+a.xs.append(1)
+print(a.xs, b.xs)
+
+print(dataclasses.is_dataclass(A), dataclasses.is_dataclass(A(1)))

@@ -1,0 +1,62 @@
+from collections import namedtuple, ChainMap
+
+# A named tuple exposes its fields as attributes and as items.
+Point = namedtuple("Point", "x y")
+p = Point(1, 2)
+print(p.x, p.y, p[0], p[1])
+print(p)
+print(len(p), tuple(p))
+
+# The class carries its field metadata.
+print(Point._fields)
+print(Point._field_defaults)
+
+# A record compares equal to the values it holds.
+print(p == (1, 2))
+print(p == Point(1, 2))
+print(p == Point(2, 1))
+
+# `_asdict` and `_replace` are the two convenience methods.
+print(p._asdict())
+print(p._replace(y=9))
+print(p)
+
+# Trailing fields may have defaults, and `D()` fills them all in.
+D = namedtuple("D", ["a", "b"], defaults=[10, 20])
+print(D(1), D(1, 2), D())
+
+# A field is read-only.
+try:
+    p.x = 5
+except AttributeError:
+    print("read-only")
+
+# `rename` replaces a leading-underscore field, and the others are rejected.
+R = namedtuple("R", ["_x", "y"], rename=True)
+print(R._fields)
+try:
+    namedtuple("B", "x x")
+except ValueError as exc:
+    print("duplicate:", str(exc))
+try:
+    namedtuple("B", "_x")
+except ValueError as exc:
+    print("underscore:", str(exc))
+
+# A chain map searches its maps in order.
+c = ChainMap({"a": 1}, {"a": 2, "b": 3})
+print(c["a"], c["b"])
+print(len(c))
+print(list(c))
+print("a" in c, "z" in c)
+print(c.get("z"), c.get("a"))
+
+# A write goes to the first map only, so the shadowed value is untouched.
+c["a"] = 99
+print(c["a"], c.maps[1]["a"])
+
+# `new_child` puts a fresh map in front, and `parents` drops the first.
+print(c.new_child({"c": 4})["c"])
+print(c.parents["a"])
+print(list(c.items()))
+print(c)

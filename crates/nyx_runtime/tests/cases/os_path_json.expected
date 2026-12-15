@@ -1,0 +1,21 @@
+a\b\c \
+ntpath
+('/a/b', 'c')
+('a/b.tar', '.gz')
+ ''
+a\c
+a/b/c posixpath
+('/a/b', 'c')
+('a/b.tar', '.gz')
+ ''
+/a ''
+a/c //a/b
+True False
+/a/
+{"a": [1, 2], "b": 1}
+{"k":"v"}
+{"x": null, "y": true}
+{'a': 1.5, 'b': None}
+[]
+c.txt c .txt
+c.md

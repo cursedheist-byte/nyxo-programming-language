@@ -1,0 +1,16 @@
+Number
+Number
+Table
+(T,)
+(T,)
+dict[str, T]
+Table[int]
+Table[int]
+Table
+1
+dict[str, T]
+Row[str]
+1
+Row[str, int]
+Plain
+TypeError Only generic type aliases are subscriptable

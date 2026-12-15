@@ -1,0 +1,63 @@
+# The remaining names a compatibility sweep reaches for across the pure-logic
+# modules, each of which is ordinary logic on top of the runtime engine.
+import functools
+import os
+import json
+import io
+import textwrap
+import tempfile
+
+# `cached_property` computes once and keeps the result.
+class Model:
+    def __init__(self):
+        self.calls = 0
+
+    @functools.cached_property
+    def expensive(self):
+        self.calls += 1
+        return 6 * 7
+
+m = Model()
+print(m.expensive, m.expensive, m.calls)
+
+# `total_ordering` fills in the comparisons a class has not written.
+@functools.total_ordering
+class Level:
+    def __init__(self, rank):
+        self.rank = rank
+
+    def __eq__(self, other):
+        return self.rank == other.rank
+
+    def __lt__(self, other):
+        return self.rank < other.rank
+
+print(Level(1) < Level(2), Level(1) <= Level(1), Level(2) > Level(1), Level(2) >= Level(2))
+
+# The encoder and decoder hold the settings the module functions take.
+print(json.JSONEncoder().encode({"a": [1, 2]}))
+print(json.JSONDecoder().decode('{"a": 1}'))
+
+# A tree walk reports each directory with its subdirectories and files.
+root = tempfile.mkdtemp()
+os.mkdir(os.path.join(root, "sub"))
+with open(os.path.join(root, "top.txt"), "w") as handle:
+    handle.write("x")
+with open(os.path.join(root, "sub", "deep.txt"), "w") as handle:
+    handle.write("y")
+
+for dirpath, dirnames, filenames in os.walk(root):
+    print(os.path.relpath(dirpath, root), dirnames, filenames)
+
+entries = sorted(os.scandir(root), key=lambda e: e.name)
+print([e.name for e in entries])
+print([e.is_dir() for e in entries])
+
+# The class `open` returns is the one `io` names.
+print(io.TextIOWrapper.__name__)
+print(hasattr(io, "BufferedReader"))
+
+# `TextWrapper` holds the same options `wrap` takes.
+wrapper = textwrap.TextWrapper(width=10)
+print(wrapper.wrap("the quick brown fox jumps"))
+print(textwrap.TextWrapper(width=10, initial_indent="  ").fill("the quick brown fox"))

@@ -1,0 +1,22 @@
+Empty True
+Full True
+ShutDown True
+True False 0 0
+3 False False
+1 2
+1
+joined
+True
+Full
+Empty
+empty get_nowait
+3 2 1
+1 2 3 4 5
+(1, 'a') (2, 'a') (2, 'b')
+True 0
+2 x y
+simple empty
+True
+shutdown put
+1
+shutdown get

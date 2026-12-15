@@ -1,0 +1,8 @@
+X = type("X", (), {"a": 1})
+print(X.__name__, X().a, type(X).__name__)
+Y = type("Y", (X,), {"b": 2})
+print(Y.__name__, Y().a, Y().b)
+print([c.__name__ for c in Y.__mro__])
+print(type(1).__name__, type("s").__name__)
+Z = type("Z", (), {"__init__": lambda self, v: setattr(self, "v", v)})
+print(Z(7).v)

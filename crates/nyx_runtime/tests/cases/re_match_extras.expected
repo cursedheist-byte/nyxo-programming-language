@@ -1,0 +1,15 @@
+XXa
+a#b#
+('a#b#', 2)
+('a#b2', 1)
+{'name': 'user', 'host': 'host'}
+('user', 'host')
+user user
+host:user
+{'a': 'a', 'b': None}
+{'a': 'a', 'b': 'none'}
+list tuple
+float complex
+NoneType bool
+int str dict
+Point type

@@ -1,0 +1,9 @@
+6
+h h
+1 b:y
+20
+name a D
+name b D
+5
+{'a': 1}
+TypeError: Fail.__init_subclass__() takes no keyword arguments

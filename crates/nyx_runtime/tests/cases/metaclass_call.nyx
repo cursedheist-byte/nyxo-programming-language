@@ -1,0 +1,31 @@
+# A metaclass intercepts class creation (`__prepare__`) and instantiation
+# (`__call__`).
+
+class Meta(type):
+    @classmethod
+    def __prepare__(mcls, name, bases, **kw):
+        print("prepare", name, kw)
+        return {"seeded": 1}
+
+    def __call__(cls, *a, **k):
+        print("call", cls.__name__, a, k)
+        return super().__call__(*a, **k)
+
+
+class Box(metaclass=Meta):
+    def __init__(self, v):
+        self.v = v
+
+
+b = Box(1)
+print(b.v)
+print(Box.seeded)
+
+
+# A keyword on a class whose chain ends at `object` is rejected, because
+# `object.__init_subclass__` takes no parameters.
+try:
+    class Fail(metaclass=Meta, tag="t"):
+        pass
+except TypeError as e:
+    print("TypeError:", e)

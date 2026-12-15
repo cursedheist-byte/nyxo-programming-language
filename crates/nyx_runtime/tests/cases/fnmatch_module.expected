@@ -1,0 +1,14 @@
+True True
+True
+['a.py', 'c.py']
+(?s:.*\.py)\z
+['a/b.py', 'c.py']
+['a/b.py']
+True True True
+True
+False False
+True
+True True True
+True True True
+True True
+(?s:a.c)\z (?s:[^a])\z

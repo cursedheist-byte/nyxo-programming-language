@@ -1,0 +1,12 @@
+a,b AB ['a', 'b']
+bb True
+{'a': 0, 'b': 0} {'a': None}
+{'x': None}
+1 3 1 3
+a bb
+7 7
+ValueError: min() iterable argument is empty
+ValueError: max() iterable argument is empty
+TypeError: min expected at least 1 argument, got 0
+AttributeError: type object 'str' has no attribute 'nonexistent'
+int.from_bytes is bound

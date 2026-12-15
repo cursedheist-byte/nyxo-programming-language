@@ -1,0 +1,10 @@
+True
+False
+True
+False
+['x'] []
+[] ['y']
+['RCS', 'CVS', 'tags']
+True
+None
+(['x'], [], [])

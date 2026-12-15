@@ -1,0 +1,143 @@
+g = ExceptionGroup("m", [ValueError("a"), TypeError("b")])
+print(repr(g))
+print(str(g))
+print(g.message)
+print(repr(g.exceptions))
+print(g.args)
+print(type(g).__name__)
+print(isinstance(g, ExceptionGroup), isinstance(g, BaseExceptionGroup), isinstance(g, Exception))
+
+
+def run(label, fn):
+    try:
+        fn()
+        print(label, "no raise")
+    except BaseException as e:
+        print(label, type(e).__name__, repr(e))
+
+
+def full():
+    try:
+        raise ExceptionGroup("m", [ValueError("a"), TypeError("b")])
+    except* ValueError as e:
+        print("value", repr(e))
+    except* TypeError as e:
+        print("type", repr(e))
+
+
+run("full", full)
+
+
+def partial():
+    try:
+        raise ExceptionGroup("m", [ValueError("a"), TypeError("b")])
+    except* ValueError as e:
+        print("value", repr(e))
+
+
+run("partial", partial)
+
+
+def naked_nomatch():
+    try:
+        raise ValueError("a")
+    except* TypeError:
+        print("never")
+
+
+run("naked nomatch", naked_nomatch)
+
+
+def naked_match():
+    try:
+        raise ValueError("a")
+    except* ValueError as e:
+        print("bound", type(e).__name__, repr(e))
+
+
+run("naked match", naked_match)
+
+
+def reraise():
+    try:
+        raise ExceptionGroup("m", [ValueError("a"), TypeError("b")])
+    except* ValueError:
+        raise
+
+
+run("reraise", reraise)
+
+
+def new_exc():
+    try:
+        raise ExceptionGroup("m", [ValueError("a"), TypeError("b")])
+    except* ValueError:
+        raise RuntimeError("r")
+
+
+run("new exc", new_exc)
+
+
+def tuple_types():
+    try:
+        raise ExceptionGroup("m", [ValueError("a"), KeyError("k")])
+    except* (ValueError, KeyError) as e:
+        print("tuple", repr(e))
+
+
+run("tuple", tuple_types)
+
+
+def split():
+    inner = ExceptionGroup("in", [TypeError("t"), ValueError("b")])
+    group = ExceptionGroup("top", [ValueError("a"), inner, KeyError("k")])
+    matched, rest = group.split(ValueError)
+    print("matched", repr(matched))
+    print("rest", repr(rest))
+    print("subgroup", repr(group.subgroup(TypeError)))
+
+
+run("split", split)
+
+
+def derive():
+    group = ExceptionGroup("top", [ValueError("a"), TypeError("t")])
+    print("derive", repr(group.derive([KeyError("k")])))
+
+
+run("derive", derive)
+
+
+def gen():
+    try:
+        raise ExceptionGroup("m", [ValueError("a"), TypeError("b")])
+    except* TypeError:
+        yield "t"
+    except* ValueError:
+        yield "v"
+
+
+run("gen", lambda: print(list(gen())))
+
+
+def nested_star():
+    log = []
+
+    def inner():
+        try:
+            raise ExceptionGroup("in", [KeyError("k"), IndexError("i")])
+        except* KeyError:
+            yield "k"
+        except* IndexError:
+            yield "i"
+
+    try:
+        raise ExceptionGroup("out", [ValueError("a")])
+    except* ValueError:
+        log.append("v")
+        log.extend(inner())
+        log.append("end")
+    print(log)
+
+
+run("nested", nested_star)

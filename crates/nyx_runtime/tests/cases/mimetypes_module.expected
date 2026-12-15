@@ -1,0 +1,9 @@
+('text/plain', None)
+('image/png', None)
+(None, None)
+('text/css', None)
+('text/plain', 'gzip')
+.txt
+('text/x-foo', None)
+text/plain
+True

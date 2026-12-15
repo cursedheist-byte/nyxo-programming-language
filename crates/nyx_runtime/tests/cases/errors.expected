@@ -1,0 +1,39 @@
+TypeError: g() missing 2 required positional arguments: 'a' and 'b'
+TypeError: g() missing 1 required positional argument: 'b'
+TypeError: g() takes 2 positional arguments but 3 were given
+TypeError: g() got multiple values for argument 'a'
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+NameError: name 'undefined_name' is not defined
+ValueError: invalid literal for int() with base 10: 'x'
+ValueError: could not convert string to float: 'x'
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+IndexError: list index out of range
+IndexError: tuple index out of range
+IndexError: string index out of range
+IndexError: index out of range
+IndexError: range object index out of range
+IndexError: list index out of range
+KeyError: 'k'
+AttributeError: 'int' object has no attribute 'nope'
+TypeError: 'int' object is not callable
+TypeError: object of type 'int' has no len()
+IndexError: pop from empty list
+ValueError: list.remove(x): x not in list
+TypeError: unhashable type: 'list'
+ValueError: range() arg 3 must not be zero
+TypeError: '<' not supported between instances of 'int' and 'str'
+skip
+TypeError: f() missing 1 required positional argument: 'a'
+TypeError: C.m() missing 1 required positional argument: 'a'
+TypeError: C.lam.<locals>.<lambda>() missing 2 required positional arguments: 'x' and 'y'
+nested.<locals>.Inner
+C C
+AttributeError: 'object' object has no attribute 'x' and no __dict__ for setting new attributes
+AttributeError: 'list_iterator' object has no attribute 'nope'
+AttributeError: 'tuple_iterator' object has no attribute 'nope'
+AttributeError: 'str_ascii_iterator' object has no attribute 'nope'
+AttributeError: 'set_iterator' object has no attribute 'nope'
+AttributeError: 'dict_keyiterator' object has no attribute 'nope'
+AttributeError: 'range_iterator' object has no attribute 'nope'

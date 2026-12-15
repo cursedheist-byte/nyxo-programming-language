@@ -1,0 +1,58 @@
+import functools
+import itertools
+import operator
+
+@functools.lru_cache(maxsize=2)
+def sq(x):
+    print("compute", x)
+    return x * x
+
+print(sq(2), sq(2), sq(3), sq(4), sq(2))
+print(sq.cache_info())
+
+calls = []
+def add(a, b):
+    calls.append((a, b))
+    return a + b
+
+print(functools.reduce(add, [1, 2, 3]))
+print(functools.reduce(add, [1, 2, 3], 10))
+# `reduce` of an empty sequence is a TypeError, which the traceback does not
+# compare byte for byte.
+try:
+    functools.reduce(add, [])
+except TypeError as e:
+    print(type(e).__name__)
+
+@functools.wraps(add)
+def wrapped(*a, **k):
+    return add(*a, **k)
+print(wrapped.__name__)
+
+def inc(x):
+    return x + 1
+
+print(functools.partial(add, 1)(2))
+p = functools.partial(inc)
+print(p(1), p.func(2))
+
+print(list(itertools.accumulate([1, 2, 3])))
+print(list(itertools.accumulate([1, 2, 3], operator.mul)))
+print(list(itertools.combinations([1, 2, 3], 2)))
+print(list(itertools.permutations([1, 2], 2)))
+print(list(itertools.product([1, 2], "ab")))
+print(list(itertools.chain([1], [2, 3])))
+print(list(itertools.islice(itertools.count(5), 3)))
+print(list(itertools.repeat("x", 3)))
+print(list(itertools.pairwise([1, 2, 3])))
+print(list(itertools.starmap(pow, [(2, 3), (3, 2)])))
+print(list(itertools.compress("abcd", [1, 0, 1, 0])))
+print(list(itertools.dropwhile(lambda x: x < 3, [1, 2, 3, 1])))
+print(list(itertools.takewhile(lambda x: x < 3, [1, 2, 3, 1])))
+print(list(itertools.filterfalse(lambda x: x % 2, range(5))))
+print(list(itertools.groupby("aab")) and [(k, len(list(g))) for k, g in itertools.groupby("aab")])
+
+print(operator.add(2, 3), operator.itemgetter(1)([4, 5]))
+print(operator.attrgetter("real")(3), operator.methodcaller("upper")("ab"))
+print(sorted([3, 1], key=operator.neg))
+print(operator.eq(1, 1), operator.contains([1, 2], 2))

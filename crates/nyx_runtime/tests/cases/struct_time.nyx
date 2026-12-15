@@ -1,0 +1,8 @@
+import time
+t = time.gmtime(0)
+print(t.tm_year, t.tm_mon, t.tm_mday, t.tm_wday, t.tm_yday, t.tm_isdst)
+print(t[0], t[1])
+print(t[:3])
+print(len(t))
+print(list(t))
+print(t == (1970, 1, 1, 0, 0, 0, 3, 1, 0))

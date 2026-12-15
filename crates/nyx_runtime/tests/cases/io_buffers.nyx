@@ -1,0 +1,35 @@
+import io
+
+s = io.StringIO("hello world")
+print(s.read(5), s.tell())
+s.seek(0)
+print(s.read())
+s.seek(6)
+print(s.read())
+print(s.getvalue())
+s2 = io.StringIO()
+print(s2.write("abc"), s2.getvalue())
+print(s2.tell())
+s2.seek(0)
+print(s2.readline())
+print(s2.closed)
+s2.close()
+print(s2.closed)
+try:
+    s2.read()
+except ValueError as e:
+    print("closed")
+
+b = io.BytesIO(b"abcdef")
+print(b.read(2), b.tell())
+b.seek(-1, 2)
+print(b.read())
+print(b.getvalue())
+print(b.readable(), b.writable(), b.seekable())
+
+print(io.StringIO("a\nb\n").readlines())
+print(io.StringIO("x").readline(0))
+
+f = io.StringIO("one\ntwo\nthree\n")
+print(f.readline().strip())
+print(f.readlines())

@@ -1,0 +1,68 @@
+import functools
+from functools import wraps, lru_cache, cache
+
+# `wraps` copies the wrapped function's metadata onto the wrapper.
+def greet(name):
+    """Say hello."""
+    return "hello " + name
+
+noisy = wraps(greet)(lambda name: "[" + greet(name) + "]")
+print(noisy.__name__)
+print(noisy.__doc__)
+print(noisy.__wrapped__ is greet)
+print(noisy("world"))
+
+# A cached call runs the function once per distinct argument set.
+calls = []
+
+@lru_cache(maxsize=None)
+def square(n):
+    calls.append(n)
+    return n * n
+
+print(square(3), square(3), square(4))
+print(calls)
+print(square.cache_info())
+
+# Clearing drops the results and the counters, so the next call recomputes.
+square.cache_clear()
+print(square.cache_info())
+print(square(3), calls)
+
+# A bounded cache evicts, so a repeated argument is recomputed.
+bounded = []
+
+@lru_cache(maxsize=2)
+def keep(n):
+    bounded.append(n)
+    return n
+
+for n in [1, 2, 3, 1]:
+    keep(n)
+print(bounded)
+print(keep.cache_info())
+
+# A keyword call and a positional call are different keys.
+kw = []
+
+@cache
+def add(a=0, b=0):
+    kw.append((a, b))
+    return a + b
+
+print(add(1, b=2), add(1, b=2))
+print(len(kw))
+
+# An unhashable argument raises rather than being silently uncached.
+@cache
+def identity(value):
+    return value
+
+try:
+    identity([1, 2])
+except TypeError:
+    print("TypeError")
+
+# The runtime-implemented members still work alongside these.
+print(functools.reduce(lambda a, b: a + b, [1, 2, 3]))
+print(functools.partial(pow, 2)(10))

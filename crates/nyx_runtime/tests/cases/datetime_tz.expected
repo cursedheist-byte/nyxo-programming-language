@@ -1,0 +1,22 @@
+datetime.timezone.utc UTC 'UTC' datetime.timedelta(0)
+datetime.timezone(datetime.timedelta(days=-1, seconds=68400), 'EST') EST EST -1 day, 19:00:00
+datetime.timezone(datetime.timedelta(seconds=19800)) UTC+05:30 datetime.timedelta(seconds=19800) 'UTC+05:30'
+True False datetime.timezone(datetime.timedelta(0), 'X') True
+False True
+TypeError can't compare offset-naive and offset-aware datetimes
+0:00:00 None UTC None
+2020-01-01 00:00:00 00:00:00+00:00
+2020-01-01T00:00:00+00:00 1577836800.0 datetime.datetime(2020, 1, 1, 0, 0, tzinfo=datetime.timezone.utc)
+datetime.datetime(2020, 1, 1, 5, 6) datetime.datetime(2020, 1, 1, 5, 6, 7)
+datetime.datetime(2020, 1, 1, 5, 6, 7, 8, tzinfo=datetime.timezone.utc)
+datetime.datetime(2020, 1, 1, 0, 0, fold=1) datetime.time(1, 2, fold=1)
+datetime.time(1, 2, 3, tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=68400), 'EST')) 01:02:03-05:00 -1 day, 19:00:00 EST
+2020-01-02 03:04:05 -0500
+datetime.datetime(1970, 1, 1, 0, 0, tzinfo=datetime.timezone.utc)
+time.struct_time(tm_year=2020, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=2, tm_yday=1, tm_isdst=-1) time.struct_time(tm_year=2020, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=2, tm_yday=1, tm_isdst=-1)
+3 2
+datetime.timedelta(days=-1, seconds=68400) -1 day, 19:00:00 -1 68400 0
+datetime.timedelta(days=-1, seconds=86399, microseconds=999999) -1 day, 23:59:59.999999 -1 86399 999999
+datetime.timedelta(days=1, seconds=1) 1 day, 0:00:01 1 1 0
+datetime.timedelta(days=-2, seconds=82739) -2 days, 22:58:59 -2 82739 0
+1 1

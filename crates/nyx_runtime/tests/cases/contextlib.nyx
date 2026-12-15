@@ -1,0 +1,42 @@
+import contextlib
+
+@contextlib.contextmanager
+def tag(name):
+    print("enter", name)
+    yield name.upper()
+    print("exit", name)
+
+with tag("a") as t:
+    print("body", t)
+
+print("---")
+with contextlib.suppress(ZeroDivisionError):
+    print(1 / 0)
+print("suppressed")
+
+print("---")
+class C:
+    def __init__(self):
+        self.closed = False
+    def close(self):
+        self.closed = True
+c = C()
+with contextlib.closing(c) as x:
+    print(x is c)
+print(c.closed)
+
+print("---")
+with contextlib.ExitStack() as stack:
+    stack.callback(print, "cleanup one")
+    stack.callback(print, "cleanup two")
+    print("inside")
+
+print("---")
+@contextlib.contextmanager
+def boom():
+    try:
+        yield 1
+    except ValueError as e:
+        print("caught", e)
+with boom():
+    raise ValueError("bad")

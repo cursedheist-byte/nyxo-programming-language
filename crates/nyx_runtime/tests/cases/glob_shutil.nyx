@@ -1,0 +1,52 @@
+import glob
+import shutil
+import tempfile
+import os
+
+d = tempfile.mkdtemp()
+for n in ("a.txt", "b.txt", "c.py"):
+    open(os.path.join(d, n), "w").write("x")
+print(sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, "*.txt"))))
+print(len(glob.glob(os.path.join(d, "*"))))
+print(len(glob.glob(os.path.join(d, "?.py"))))
+
+sub = os.path.join(d, "sub")
+os.mkdir(sub)
+open(os.path.join(sub, "inner.txt"), "w").write("y")
+print(shutil.copy(os.path.join(d, "a.txt"), os.path.join(sub, "a2.txt")) != "")
+print(os.path.exists(os.path.join(sub, "a2.txt")))
+shutil.move(os.path.join(sub, "a2.txt"), os.path.join(d, "moved.txt"))
+print(os.path.exists(os.path.join(d, "moved.txt")))
+print(shutil.which("python") is not None)
+shutil.rmtree(sub)
+print(os.path.exists(sub))
+
+d = tempfile.mkdtemp()
+for n in ("a.txt", "b.txt", "c.py", ".hid"):
+    open(os.path.join(d, n), "w").write("x")
+os.makedirs(os.path.join(d, "sub", "deep"))
+open(os.path.join(d, "sub", "s.txt"), "w").write("s")
+open(os.path.join(d, "sub", "deep", "t.txt"), "w").write("t")
+
+print(sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, "*.txt"))))
+print(len(glob.glob(os.path.join(d, "*"))))
+print(len(glob.glob(os.path.join(d, "[ab].txt"))))
+print(len(glob.glob(os.path.join(d, "[!a].txt"))))
+print(len(glob.glob(os.path.join(d, "?.txt"))))
+print(sorted(os.path.basename(p) for p in glob.iglob(os.path.join(d, "*.txt"))))
+print(glob.has_magic("*.txt"), glob.has_magic("abc"))
+print(glob.escape("a*b"))
+print(len(glob.glob(os.path.join(d, "**", "*.txt"), recursive=True)))
+
+dst = os.path.join(d, "copy")
+shutil.copytree(os.path.join(d, "sub"), dst)
+print(os.path.exists(os.path.join(dst, "s.txt")))
+print(os.path.exists(os.path.join(dst, "deep", "t.txt")))
+shutil.rmtree(dst)
+print(os.path.exists(dst))
+
+f = os.path.join(d, "z.txt")
+shutil.copy2(os.path.join(d, "a.txt"), f)
+print(os.path.exists(f), os.path.getsize(f))
+shutil.rmtree(d)
+print(os.path.exists(d))

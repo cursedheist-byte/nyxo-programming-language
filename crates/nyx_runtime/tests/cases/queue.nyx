@@ -1,0 +1,93 @@
+import queue
+
+# The errors a caller catches, and that they are distinct from `Exception`'s
+# built-in siblings.
+print(queue.Empty.__name__, issubclass(queue.Empty, Exception))
+print(queue.Full.__name__, issubclass(queue.Full, Exception))
+print(queue.ShutDown.__name__, issubclass(queue.ShutDown, Exception))
+
+# A queue starts empty, with the maximum size it was given.
+q = queue.Queue()
+print(q.empty(), q.full(), q.qsize(), q.maxsize)
+
+for n in [1, 2, 3]:
+    q.put(n)
+print(q.qsize(), q.empty(), q.full())
+
+# Items come out in the order they went in.
+print(q.get(), q.get_nowait())
+print(q.qsize())
+
+# `task_done` balances the two items taken, and one too many is an error.
+q.task_done()
+q.task_done()
+try:
+    q.task_done()
+except ValueError as exc:
+    print("task_done:", str(exc))
+q.join()
+print("joined")
+
+# A bounded queue reports itself full, and `put` without waiting is refused.
+small = queue.Queue(1)
+small.put("a")
+print(small.full())
+try:
+    small.put("b", False)
+except queue.Full:
+    print("Full")
+
+# An empty queue refuses `get` without waiting.
+empty = queue.Queue()
+try:
+    empty.get(False)
+except queue.Empty:
+    print("Empty")
+try:
+    empty.get_nowait()
+except queue.Empty:
+    print("empty get_nowait")
+
+# A LIFO queue returns the newest item first.
+lifo = queue.LifoQueue()
+for n in [1, 2, 3]:
+    lifo.put(n)
+print(lifo.get(), lifo.get(), lifo.get())
+
+# A priority queue returns the lowest item first.
+prio = queue.PriorityQueue()
+for n in [5, 1, 4, 2, 3]:
+    prio.put(n)
+print(prio.get(), prio.get(), prio.get(), prio.get(), prio.get())
+
+# Items that are tuples order by their first element, then the next.
+prio = queue.PriorityQueue()
+for pair in [(2, "b"), (1, "a"), (2, "a")]:
+    prio.put(pair)
+print(prio.get(), prio.get(), prio.get())
+
+# `SimpleQueue` is the unbounded FIFO without task tracking.
+simple = queue.SimpleQueue()
+print(simple.empty(), simple.qsize())
+simple.put("x")
+simple.put_nowait("y")
+print(simple.qsize(), simple.get(), simple.get_nowait())
+try:
+    simple.get_nowait()
+except queue.Empty:
+    print("simple empty")
+
+# A shut-down queue refuses new work but still gives up what it holds.
+done = queue.Queue()
+done.put(1)
+done.shutdown()
+print(done.is_shutdown)
+try:
+    done.put(2)
+except queue.ShutDown:
+    print("shutdown put")
+print(done.get())
+try:
+    done.get()
+except queue.ShutDown:
+    print("shutdown get")

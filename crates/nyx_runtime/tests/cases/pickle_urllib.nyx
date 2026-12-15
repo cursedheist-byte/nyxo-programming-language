@@ -1,0 +1,35 @@
+import pickle
+import urllib.parse as up
+
+class P:
+    def __init__(self):
+        self.a = 1
+        self.b = [2, 3]
+
+p = P()
+for proto in (0, 2, 4, 5):
+    data = pickle.dumps(p, protocol=proto)
+    back = pickle.loads(data)
+    print(proto, type(back).__name__, back.a, back.b, len(data) > 0)
+
+for v in (None, True, 1, -2, 3.5, "s", b"by", [1, [2]], (1, 2), {1: "a"}, {1, 2}, frozenset([3]), 2+3j):
+    back = pickle.loads(pickle.dumps(v))
+    print(repr(back), type(back).__name__)
+
+print(pickle.HIGHEST_PROTOCOL >= 5)
+print(pickle.loads(pickle.dumps(p)).b == [2, 3])
+
+print(up.quote("a b/c"), up.unquote("a%20b%2Fc"))
+print(up.quote_plus("a b/c"), up.unquote_plus("a+b%2Fc"))
+print(up.urlencode({"a": 1, "b": "x y"}))
+print(up.urlencode([("a", 1), ("a", 2)]))
+print(up.urljoin("http://a/b/c", "../d"))
+print(up.urlparse("http://u:p@h:8080/a?q=1#f"))
+r = up.urlparse("http://h/a?q=1")
+print(r.scheme, r.netloc, r.path, r.query, r.fragment, r.geturl())
+print(up.parse_qs("a=1&a=2&b="), up.parse_qsl("a=1&a=2"))
+print(up.quote("é"), up.unquote("%C3%A9") == "é")
+print(up.urlsplit("//h/p").netloc)
+print(up.urlunsplit(("http", "h", "/p", "q=1", "f")))
+print(up.parse_qs("a=1", keep_blank_values=True))
+print(up.quote("abc~-._"))

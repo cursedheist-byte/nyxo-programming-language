@@ -1,0 +1,47 @@
+# dir() lists the names bound in the running scope.
+marker = "here"
+print("marker" in dir())
+
+# With an argument it is the object's attributes, sorted, and only the ones that
+# actually resolve.
+print("capitalize" in dir("abc"))
+print("append" in dir([]))
+print("keys" in dir({}))
+print("nosuchattr" not in dir("abc"))
+
+# A class instance lists what it and its class define.
+class Point:
+    def __init__(self, x):
+        self.x = x
+
+    def double(self):
+        return self.x * 2
+
+p = Point(3)
+print(sorted(vars(p)))
+print("x" in dir(p))
+print("double" in dir(p))
+print("__init__" in dir(Point))
+
+# vars() with no argument is the running scope, which holds the bindings made so
+# far; globals() and locals() are the same table.
+print("marker" in vars())
+print("marker" in globals())
+print(vars(p)["x"])
+print(globals()["marker"])
+
+# sys reports the version a compatibility check compares against.
+import sys
+# The tuple compares and slices like the version tuple it is, which is what a
+# compatibility check does; the exact numbers depend on the target dialect.
+print(sys.version_info[0] >= 3)
+print(len(sys.version_info[:2]))
+print(sys.version_info >= (3, 10))
+print(sys.version_info >= (3, 10))
+print(sys.maxsize)
+print(sys.byteorder)
+print(type(sys.argv).__name__)
+print(sys.getdefaultencoding())
+# A standard stream reports what it is; the descriptor details CPython prints do
+# not exist here (deviation 34).
+print(str(sys.stdout).startswith("<"), str(sys.stderr).startswith("<"))

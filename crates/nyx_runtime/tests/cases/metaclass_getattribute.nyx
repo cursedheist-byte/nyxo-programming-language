@@ -1,0 +1,49 @@
+class Log:
+    def __getattribute__(self, name):
+        print("attr:", name)
+        return object.__getattribute__(self, name)
+l = Log()
+l.x = 5
+print(l.x)
+class Meta(type):
+    def __new__(mcls, name, bases, ns):
+        print("meta new", name)
+        return super().__new__(mcls, name, bases, ns)
+class WithMeta(metaclass=Meta):
+    pass
+print(type(WithMeta).__name__)
+print(isinstance(WithMeta, Meta), issubclass(Meta, type))
+class Base:
+    def f(self):
+        return "base"
+class Mid(Base):
+    def f(self):
+        return "mid:" + super().f()
+class Top(Mid):
+    def f(self):
+        return "top:" + super().f()
+print(Top().f())
+class A:
+    def f(self):
+        return "A"
+class B(A):
+    def f(self):
+        return "B" + super().f()
+class C(A):
+    def f(self):
+        return "C" + super().f()
+class D(B, C):
+    def f(self):
+        return "D" + super().f()
+print(D().f())
+print([c.__name__ for c in D.__mro__])
+X = type("X", (), {"a": 1})
+print(X.__name__, X().a, type(X).__name__)
+Y = type("Y", (X,), {"__slots__": ("b",)})
+print(Y.__name__, Y().a, hasattr(Y(), "__dict__"))
+class Hook:
+    def __init_subclass__(cls, tag="d", **kw):
+        cls.tag = tag
+class Sub(Hook, tag="t1"):
+    pass
+print(Sub.tag)

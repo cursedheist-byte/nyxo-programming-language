@@ -1,0 +1,6 @@
+prepare Box {}
+call Box (1,) {}
+1
+1
+prepare Fail {'tag': 't'}
+TypeError: Fail.__init_subclass__() takes no keyword arguments

@@ -1,0 +1,50 @@
+('Name', 'a@b.com')
+Name <a@b.com>
+[('', 'a@b.com'), ('', 'c@d.com')]
+a b a b
+('', 'a@b.com')
+multipart/mixed B True
+['text/plain', 'text/html']
+'preamble' 'epilogue\n'
+'body one'
+'<p>two</p>'
+['multipart/mixed', 'text/plain', 'text/html']
+[None, 'utf-8', None]
+hello a@example.com ['From', 'To', 'Subject', 'Content-Type']
+False 'preamble'
+'From: a@example.com\nSubject: plain\n\nhello\nworld\n'
+'From: a@example.com\nSubject: plain\n\nhello\nworld\n'
+b'From: a@example.'
+a b =3D c =E9
+aGVsbG8=
+
+a b
+utf-8''a%20b
+['xxxxxxxxxx']
+['text/plain', 'text/html']
+(1995, 11, 20, 19, 12, 8, 0, 1, -1)
+816912728
+Sun, 06 Nov 1994 08:49:37 -0000
+True
+utf-8 3 2
+1
+['utf-8', '', 'a%20b']
+=?utf-8?b?TsOkbWU=?= <a@b.com>
+Header
+[(b'caf\xc3\xa9', 'utf-8')]
+text/plain aGVsbG8K
+ base64
+image/png [('name', 'a.png')] '\ufffdPNG'
+multipart/alternative 2
+['text/plain', 'text/html']
+application/octet-stream None
+HeaderRegistry
+'hello' ()
+78 None
+hello
+
+b'data'
+3 True True
+round trip 2 True
+['multipart/mixed', 'text/plain', 'application/octet-stream']
+'body text\n'

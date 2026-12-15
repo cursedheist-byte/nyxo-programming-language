@@ -1,0 +1,16 @@
+1 ['T', 'h', 'e', 'q', 'u', 'i', 'c', 'k', 'b', 'r', 'o', 'w', 'n', 'f', 'o', 'x', 'j', 'u', 'm', 'p', 's', 'o', 'v', 'e', 'r', 't', 'h', 'e', 'l', 'a', 'z', 'y', 'd', 'o', 'g']
+5 ['The', 'quick', 'brown', 'fox', 'jumps', 'over', 'the', 'lazy', 'dog']
+10 ['The quick', 'brown fox', 'jumps over', 'the lazy', 'dog']
+11 ['The quick', 'brown fox', 'jumps over', 'the lazy', 'dog']
+19 ['The quick brown fox', 'jumps over the lazy', 'dog']
+20 ['The quick brown fox', 'jumps over the lazy', 'dog']
+21 ['The quick brown fox', 'jumps over the lazy', 'dog']
+70 ['The quick brown fox jumps over the lazy dog']
+['A very', 'long', 'word', 'indeed']
+[] []
+> one two
+.. three
+.. four
+['hyphen-a', 'ted', 'words', 'here']
+'hello world...'
+'x'

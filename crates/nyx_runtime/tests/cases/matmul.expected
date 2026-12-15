@@ -1,0 +1,8 @@
+M(6)
+M(7)
+M(15)
+M(60)
+M(10)
+TypeError: unsupported operand type(s) for @: 'list' and 'list'
+TypeError: unsupported operand type(s) for @: 'int' and 'int'
+TypeError: unsupported operand type(s) for @: 'str' and 'int'

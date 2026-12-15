@@ -1,0 +1,89 @@
+import ast
+
+
+def show(label, value):
+    print(label, "->", value)
+
+
+show("parse", ast.dump(ast.parse("x = 1")))
+show("empty", ast.dump(ast.parse("")))
+show("empty_all", ast.dump(ast.parse(""), show_empty=True))
+show("const_none", ast.dump(ast.parse("None")))
+show("expr", ast.dump(ast.parse("f(1, *a, **k)")))
+show("binop", ast.dump(ast.parse("x = 2 ** 3 + 4 // 5")))
+show("compare", ast.dump(ast.parse("x < y <= z != w")))
+show("boolop", ast.dump(ast.parse("x and y or not z")))
+show("slice", ast.dump(ast.parse("x[1:2:3, :]")))
+show("attrs", ast.dump(ast.parse("a.b = -c.d")))
+show("assign", ast.dump(ast.parse("a, (b, *c) = x")))
+show("augassign", ast.dump(ast.parse("x += 1")))
+show("annassign", ast.dump(ast.parse("x: int = 3")))
+show("delete", ast.dump(ast.parse("del a[0]")))
+show("if", ast.dump(ast.parse("if x:\n    pass\nelif y:\n    pass\nelse:\n    pass")))
+show("while", ast.dump(ast.parse("while x:\n    break\nelse:\n    continue")))
+show("for", ast.dump(ast.parse("for i in y:\n    pass\nelse:\n    pass")))
+show("asyncfor", ast.dump(ast.parse("async def f():\n    async for i in y:\n        pass")))
+show("asyncwith", ast.dump(ast.parse("async def f():\n    async with a as b:\n        pass")))
+show("await", ast.dump(ast.parse("async def f():\n    return await g()")))
+show("with", ast.dump(ast.parse("with a as b, c:\n    pass")))
+show("try", ast.dump(ast.parse("try:\n    pass\nexcept E as e:\n    pass\nelse:\n    pass\nfinally:\n    pass")))
+show("trystar", ast.dump(ast.parse("try:\n    pass\nexcept* E as e:\n    pass")))
+show("raisemulti", ast.dump(ast.parse("raise E from F")))
+show("func", ast.dump(ast.parse("def f(a: int = 1, /, b=2, *c: str, d=3, **e) -> int:\n    pass")))
+show("lambda", ast.dump(ast.parse("lambda x=1, *a, **k: x if y else z")))
+show("class", ast.dump(ast.parse("@dec\nclass C(A, metaclass=M):\n    z = 1")))
+show("typeparams", ast.dump(ast.parse("def g[T](x: T) -> T:\n    pass")))
+show("typealias", ast.dump(ast.parse("type R = int")))
+show("walrus", ast.dump(ast.parse("(x := 1)")))
+show("fstring", ast.dump(ast.parse("f'a{b!r:>{w}}c'")))
+show("fstring_conv", ast.dump(ast.parse("f'{x!s}'")))
+show("comprehensions", ast.dump(ast.parse("[x for x in y if x]")))
+show("dictcomp", ast.dump(ast.parse("{k: v for k, v in y}")))
+show("setcomp", ast.dump(ast.parse("{x for x in y}")))
+show("genexp", ast.dump(ast.parse("(x for x in y)")))
+show("asyncgen", ast.dump(ast.parse("async def f():\n    return [x async for x in y]")))
+show("literals", ast.dump(ast.parse("(1, 2.5, 3j, 'a', b'b', True, ..., None)")))
+show("containers", ast.dump(ast.parse("{'a': 1, **b}")))
+show("import", ast.dump(ast.parse("import os.path as p, sys")))
+show("importfrom", ast.dump(ast.parse("from a.b import c as d")))
+show("importdot", ast.dump(ast.parse("from . import x")))
+show("importdots", ast.dump(ast.parse("from .. import y")))
+show("global", ast.dump(ast.parse("global g")))
+show("nonlocal", ast.dump(ast.parse("def f():\n    def g():\n        nonlocal n")))
+show("assert", ast.dump(ast.parse("assert x, 'm'")))
+show("yield", ast.dump(ast.parse("def f():\n    yield from x")))
+show("matched", ast.dump(ast.parse("match x:\n    case 1:\n        pass\n    case [a, *r]:\n        pass\n    case {'k': v, **rest}:\n        pass\n    case Point(x, y=0):\n        pass\n    case _:\n        pass")))
+show("matchor", ast.dump(ast.parse("match x:\n    case 1 | 2 as n if n:\n        pass")))
+show("positions", ast.dump(ast.parse("x = foo(1) + bar\ny = [i for i in range(3)]\n"), include_attributes=True))
+show("module_pos", ast.dump(ast.parse("x"), include_attributes=True))
+
+tree = ast.parse("x = foo(1) + bar\ny = [i for i in range(3)]\n")
+kinds = []
+for node in ast.walk(tree):
+    kinds.append(type(node).__name__)
+print("walk", kinds)
+print("walk_func", [type(n).__name__ for n in ast.walk(ast.parse("f(1)"))])
+
+
+class Collector(ast.NodeVisitor):
+    def __init__(self):
+        self.seen = []
+
+    def visit_Name(self, node):
+        self.seen.append(node.id)
+
+    def visit_Call(self, node):
+        self.seen.append("call:" + node.func.id)
+        self.generic_visit(node)
+
+
+collector = Collector()
+collector.visit(tree)
+print("visitor", collector.seen)
+
+show("literal", ast.literal_eval("(1, 2.5, 'a', b'b', None, True, 1j, -3)"))
+show("literal_expr", ast.literal_eval(ast.parse("[1, {'k': (2,)}]", mode="eval")))
+show("docstring", ast.get_docstring(ast.parse('"""  Hi.\n\n      Indented line.\n  """')))
+show("func_docstring", ast.get_docstring(ast.parse('def f():\n    """Doc."""\n    pass')))
+show("no_docstring", ast.get_docstring(ast.parse("x = 1")))
+show("fstring_join", ast.dump(ast.parse("''.join(['a'])")))

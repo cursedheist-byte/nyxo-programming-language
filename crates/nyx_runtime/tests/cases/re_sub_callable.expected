@@ -1,0 +1,12 @@
+AbcAb
+[ab] cd
+('a2b44', 2)
+-a-b-c- -a-b- |ab| |cd|
+('-a-b-c-', 4)
+['', ''] ['', '']
+['ab', 'AB'] ['a\nb']
+> a
+> b
+Xbcab XbcXb
+<ab> <cd>
+XX

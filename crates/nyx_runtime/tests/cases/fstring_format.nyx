@@ -1,0 +1,19 @@
+x = 42
+name = "w"
+
+print(f"{x}", f"{x!r}", f"{x!s}")
+print(f"{x:>5}|", f"{x:05d}", f"{x:,}")
+print(f"{x=}", f"{x = }", f"{name=}")
+print(f"{1 + 2}", f"{{literal}}", f"{3.14159:.2f}")
+print("{} and {}".format(1, 2))
+print("{0} {1} {0}".format("a", "b"))
+print("{k}".format(k=9))
+print("{:>4}".format("x"), "{!r}".format("s"))
+print("{k[0]}".format(k=[7, 8]))
+print("{0}".format(5))
+d = {"k": 1}
+print("{k}".format(**d))
+print(f"{f'{x}'}")
+print(f"{x:d}|{x:b}|{x:o}|{x:x}")
+print(f"{2.5:.1f}|{1234.5678:,.2f}")
+print(f"{'ab':*^7}")

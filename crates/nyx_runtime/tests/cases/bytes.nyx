@@ -1,0 +1,47 @@
+b = b"Hello, World"
+print(repr(b), str(b), len(b), b[0], b[-1], b[2:5], b[::2], b[::-1])
+print(list(b[:3]))
+print(b + b"!", b"ab" * 3, 3 * b"ab")
+print(b"abc" == b"abc", b"abc" < b"abd", b"b" in b"abc", 97 in b"abc")
+print(repr(b"a\x00\xff\'\"\n\t\\"))
+print(repr(b"\101\102\103"), repr(b"\0\12\1234"))
+print(repr(rb"a\x00"))
+print(b.upper(), b.lower())
+print(b.split(b", "), b.rsplit(b"o"), b.replace(b"l", b"L", 1))
+print(b.startswith(b"Hello"), b.endswith(b"World"))
+print(b.find(b"o"), b.rfind(b"o"), b.count(b"o"))
+print(b"  x  ".strip(), b"  x  ".lstrip(), b"  x  ".rstrip())
+print(b"-".join([b"a", b"b", b"c"]))
+print(b"abc".hex(), b"abc".decode(), b"h\xe9".decode("latin-1") == "hé")
+print("hé".encode("latin-1"), "hé".encode())
+print(bytes(3), bytes([1, 2, 255]), bytes(b"x"), bytes("hi", "utf-8"))
+print(b"%d-%x-%s" % (10, 255, b"zz"), b"%c" % 65)
+print(b"abc".index(b"b"), b"abc".count(b"b"))
+print(b"abc".partition(b"b"), b"abc".rpartition(b"b"))
+print(b"abc".removeprefix(b"a"), b"abc".removesuffix(b"c"))
+print(b"a b c".split(), b"a\nb\n".splitlines())
+print(b"abc".isdigit(), b"123".isdigit(), b"abc".isalpha(), b"   ".isspace())
+print(b"abc".zfill(6), b"abc".center(7, b"-"), b"abc".ljust(5, b"."))
+print(sorted([b"b", b"a", b"ab"]))
+print(isinstance(b"x", bytes), b"abc" in {b"abc": 1})
+
+try:
+    print(bytes("x"))
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    print(bytes([256]))
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    print(bytes(-1))
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    print(b"abc".index(b"z"))
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    print(b"a" + "b")
+except TypeError as e:
+    print("TypeError:", e)

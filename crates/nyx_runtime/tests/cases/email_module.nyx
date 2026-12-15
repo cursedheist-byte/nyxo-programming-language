@@ -1,0 +1,133 @@
+import email
+import email.utils
+import email.errors
+import email.charset
+import email.encoders
+import email.quoprimime
+import email.base64mime
+import email.header
+import email.iterators
+from email.message import Message
+from email.parser import Parser, HeaderParser, BytesParser
+from email.generator import Generator, BytesGenerator
+from email import message_from_string
+from io import StringIO, BytesIO
+
+print(email.utils.parseaddr("Name <a@b.com>"))
+print(email.utils.formataddr(("Name", "a@b.com")))
+print(email.utils.getaddresses(["a@b.com, c@d.com"]))
+print(email.utils.quote("a b"), email.utils.unquote('"a b"'))
+print(email.utils.parseaddr("a@b.com"))
+
+raw = """From: a@example.com
+To: b@example.com
+Subject: hello
+Content-Type: multipart/mixed; boundary="B"
+
+preamble
+--B
+Content-Type: text/plain; charset="utf-8"
+
+body one
+--B
+Content-Type: text/html
+
+<p>two</p>
+--B--
+epilogue
+"""
+m = message_from_string(raw)
+print(m.get_content_type(), m.get_boundary(), m.is_multipart())
+print([p.get_content_type() for p in m.get_payload()])
+print(repr(m.preamble), repr(m.epilogue))
+print(repr(m.get_payload()[0].get_payload()))
+print(repr(m.get_payload()[1].get_payload()))
+print([str(p.get_content_type()) for p in m.walk()])
+print(m.get_charsets())
+print(m.get("subject"), m["from"], m.keys())
+
+h = HeaderParser().parsestr(raw)
+print(h.is_multipart(), repr(h.get_payload()[:8]))
+
+msg = Message()
+msg["From"] = "a@example.com"
+msg["Subject"] = "plain"
+msg.set_payload("hello\nworld\n")
+print(repr(msg.as_string()))
+
+gen = StringIO()
+Generator(gen).flatten(msg)
+print(repr(gen.getvalue()))
+
+bytes_gen = BytesIO()
+BytesGenerator(bytes_gen).flatten(msg)
+print(bytes_gen.getvalue()[:16])
+
+print(email.quoprimime.body_encode("a b = c \u00e9"))
+print(email.base64mime.body_encode(b"hello"))
+print(email.utils.collapse_rfc2231_value(("utf-8", "", "a b")))
+print(email.utils.encode_rfc2231("a b", "utf-8"))
+
+part = Message()
+part["Content-Type"] = "text/plain"
+part.set_payload("x" * 10)
+print([l for l in email.iterators.body_line_iterator(part)])
+print([p.get_content_type() for p in email.iterators.typed_subpart_iterator(m)])
+
+print(email.utils.parsedate("Mon, 20 Nov 1995 19:12:08 -0500"))
+print(email.utils.mktime_tz(email.utils.parsedate_tz("Mon, 20 Nov 1995 19:12:08 -0500")))
+print(email.utils.formatdate(784111777, localtime=False, usegmt=False))
+print(len(email.utils.make_msgid(domain="example.com")) > 10)
+
+cs = email.charset.Charset("utf-8")
+print(cs.input_charset, cs.header_encoding, cs.body_encoding)
+print(email.charset.Charset("iso-8859-1").body_encoding)
+print(email.utils.decode_rfc2231("utf-8''a%20b"))
+
+print(email.utils.formataddr(("N\u00e4me", "a@b.com"), charset="utf-8"))
+print(email.header.make_header([("Näme", "utf-8")]).__class__.__name__)
+buf = BytesIO()
+print(repr(email.header.decode_header("=?utf-8?q?caf=C3=A9?=")))
+
+# --- email.mime.* ---
+import email.mime.text
+import email.mime.base
+import email.mime.multipart
+import email.mime.application
+
+mt = email.mime.text.MIMEText("hello\n", "plain", "utf-8")
+print(mt.get_content_type(), mt.get_payload(), mt["Content-Transfer-Encoding"])
+mb = email.mime.base.MIMEBase("image", "png", Name="a.png")
+mb.set_payload(b"\x89PNG")
+print(mb.get_content_type(), mb.get_params()[1:], repr(mb.get_payload()).encode("ascii", "backslashreplace").decode("ascii"))
+mp = email.mime.multipart.MIMEMultipart("alternative")
+mp.attach(mt)
+mp.attach(email.mime.text.MIMEText("<p>x</p>", "html", "utf-8"))
+print(mp.get_content_type(), len(mp.get_payload()))
+print([p.get_content_type() for p in mp.get_payload()])
+ma = email.mime.application.MIMEApplication(b"data", Name="f.bin")
+print(ma.get_content_type(), ma["Content-Disposition"])
+
+# --- policy ---
+print(type(email.policy.default.header_factory).__name__)
+hdr = email.policy.default.header_factory("Subject", "hello")
+print(repr(hdr), hdr.defects)
+print(email.policy.SMTP.max_line_length, email.policy.HTTP.max_line_length)
+
+# --- contentmanager ---
+print(email.contentmanager.raw_data_manager.get_content(mt))
+print(email.contentmanager.raw_data_manager.get_content(ma))
+
+# --- round trip through the generator ---
+full = email.message.EmailMessage()
+full["From"] = "a@example.com"
+full["To"] = "b@example.com"
+full["Subject"] = "round trip"
+full.set_content("body text\n")
+full.add_attachment(b"\x00\x01", maintype="application", subtype="octet-stream", filename="d.bin")
+text = full.as_string()
+print(text.count("Content-Type"), "Content-Type" in text, "d.bin" in text)
+reparsed = email.parser.Parser().parsestr(text)
+print(reparsed["Subject"], len(reparsed.get_payload()), reparsed.is_multipart())
+print([p.get_content_type() for p in reparsed.walk()])
+print(repr(email.parser.Parser().parsestr(text).get_payload()[0].get_payload()))

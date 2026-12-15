@@ -1,0 +1,42 @@
+import filecmp
+import os
+import tempfile
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, "a.txt")
+f = open(p, "w")
+f.write("hello")
+f.close()
+q = os.path.join(d, "b.txt")
+f = open(q, "w")
+f.write("hello")
+f.close()
+r = os.path.join(d, "c.txt")
+f = open(r, "w")
+f.write("other")
+f.close()
+
+print(filecmp.cmp(p, q, shallow=False))
+print(filecmp.cmp(p, r, shallow=False))
+print(filecmp.cmp(p, q))
+print(filecmp.cmp(p, r, shallow=True))
+
+os.mkdir(os.path.join(d, "s1"))
+os.mkdir(os.path.join(d, "s2"))
+f = open(os.path.join(d, "s1", "x"), "w")
+f.write("1")
+f.close()
+f = open(os.path.join(d, "s2", "x"), "w")
+f.write("1")
+f.close()
+f = open(os.path.join(d, "s2", "y"), "w")
+f.write("2")
+f.close()
+
+c = filecmp.dircmp(os.path.join(d, "s1"), os.path.join(d, "s2"))
+print(c.same_files, c.diff_files)
+print(c.left_only, c.right_only)
+print(filecmp.DEFAULT_IGNORES[:3])
+print(isinstance(filecmp.BUFSIZE, int))
+print(filecmp.clear_cache())
+print(filecmp.cmpfiles(os.path.join(d, "s1"), os.path.join(d, "s2"), ["x"]))

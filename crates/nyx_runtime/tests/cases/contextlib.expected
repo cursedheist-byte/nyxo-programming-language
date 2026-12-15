@@ -1,0 +1,14 @@
+enter a
+body A
+exit a
+---
+suppressed
+---
+True
+True
+---
+inside
+cleanup two
+cleanup one
+---
+caught bad

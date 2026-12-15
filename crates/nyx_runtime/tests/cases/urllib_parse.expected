@@ -1,0 +1,31 @@
+a%20b/c%3Fd
+a%20b
+a+b%2Bc
+a b/c
+a b
+%zz
+a=1+2&b=x%26y
+k=v&k=w
+a=1&a=2
+SplitResult(scheme='https', netloc='example.com', path='/a/b', query='q=1', fragment='f')
+https example.com /a/b q=1 f
+https example.com /a/b q=1 f
+True
+https://example.com/a/b?q=1#f
+ParseResult(scheme='https', netloc='example.com', path='/a/b', params='x=1', query='q=1', fragment='f')
+x=1
+https://example.com/a/b;x=1?q=1#f
+SplitResult(scheme='mailto', netloc='', path='a@b.c', query='', fragment='')
+SplitResult(scheme='', netloc='', path='/just/a/path', query='', fragment='')
+SplitResult(scheme='', netloc='host', path='/p', query='', fragment='')
+https://example.com/a b?q=1#f
+https://example.com/a;x=1?q=1#f
+https://example.com/c
+https://example.com/root
+https://other.org/z
+https://example.com/a/b?q=2
+https://example.com/a/b#frag
+{'a': ['1', '3'], 'b': ['2']}
+{'b': ['2']}
+{'a': [''], 'b': ['2']}
+[('a', '1'), ('b', '2'), ('a', '3')]

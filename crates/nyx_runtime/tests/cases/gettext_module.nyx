@@ -1,0 +1,24 @@
+import gettext
+
+t = gettext.NullTranslations()
+print(t.gettext("hello"), t.ngettext("one", "many", 1), t.ngettext("one", "many", 5))
+print(t.pgettext("ctx", "msg"), t.npgettext("ctx", "one", "many", 2))
+print(t.info(), t.charset())
+print(gettext.textdomain())
+print(gettext.gettext("plain"))
+
+
+class Upper(gettext.NullTranslations):
+    def gettext(self, message):
+        return message.upper()
+
+
+print(Upper().gettext("abc"))
+
+
+class Plural(gettext.NullTranslations):
+    def ngettext(self, one, many, n):
+        return one if n == 1 else many
+
+
+print(Plural().ngettext("1 cat", "%d cats" % 3, 3))

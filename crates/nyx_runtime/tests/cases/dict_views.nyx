@@ -1,0 +1,24 @@
+# `dict.keys()`, `dict.values()` and `dict.items()` are live views, not lists.
+d = {"a": 1, "b": 2}
+k, v, i = d.keys(), d.values(), d.items()
+print(k, v, i)
+print(list(k), list(v), list(i))
+print(len(k), len(v), len(i))
+print("a" in k, 1 in v, ("a", 1) in i, ("a", 2) in i)
+print(k == {"a", "b"}, sorted(k | {"c"}), sorted(k & {"a"}))
+print(sorted(k - {"a"}), sorted(k ^ {"a", "z"}))
+print(type(k).__name__, type(v).__name__, type(i).__name__)
+
+# A view is live: it tracks later mutation of the same dict.
+d["c"] = 3
+print(k, list(i))
+del d["a"]
+print(k, list(v))
+
+# Views iterate, so comprehensions and `dict()` accept them.
+e = {"x": 10, "y": 20}
+print([key.upper() for key in e.keys()])
+print(dict(e.items()))
+print(sorted(e.items()))
+print(list(reversed(e.keys())))
+print([f"{a}={b}" for a, b in e.items()])

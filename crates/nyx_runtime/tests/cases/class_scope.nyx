@@ -1,0 +1,71 @@
+tidings = "module"
+
+
+def helper():
+    return "module"
+
+
+class A:
+    static = 5
+
+    def m(self):
+        return helper()
+
+    def n(self):
+        return static
+
+    def o(self):
+        return tidings
+
+    squares = [i * i for i in range(3)]
+
+    def p(self):
+        return self.squares
+
+
+print(A().m())
+print(A().o())
+
+
+class B:
+    def f(x):
+        return "f:" + str(x)
+
+    find_module = f
+
+
+print(B.find_module(1))
+try:
+    print(B().find_module(1))
+except TypeError:
+    print("TypeError")
+
+
+class C:
+    @staticmethod
+    def g(x):
+        return "g:" + str(x)
+
+
+class D(C):
+    value = C.g("d")
+
+
+print(D.value)
+
+
+class Outer:
+    v = 7
+
+    class Inner:
+        def f(self):
+            return Outer.v
+
+
+print(Outer.Inner().f())
+print(Outer.squares if hasattr(Outer, "squares") else "absent")
+
+try:
+    print(A().n())
+except NameError:
+    print("NameError")

@@ -1,0 +1,10 @@
+import time
+print(time.strptime("2021-03-04", "%Y-%m-%d")[:3])
+print(type(time.strptime("2021", "%Y")).__name__)
+print(time.mktime((2021, 3, 4, 0, 0, 0, 0, 0, -1)) > 0)
+print(time.asctime(time.gmtime(0)))
+# `ctime` reads the local clock; the runtime has no timezone database, so it
+# reports UTC and is not compared here.
+print(time.strftime("%a %A %b %B %p", time.gmtime(0)))
+print(repr(time.strftime("%c", time.gmtime(0))))
+print(repr(time.strftime("%x %X", time.gmtime(0))))

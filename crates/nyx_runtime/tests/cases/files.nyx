@@ -1,0 +1,51 @@
+import os, pathlib, io
+
+base = "nyxo_files_tmp"
+if not os.path.exists(base):
+    os.mkdir(base)
+p = os.path.join(base, "note.txt")
+
+with open(p, "w") as f:
+    f.write("alpha\n")
+    f.write("beta\n")
+
+with open(p) as f:
+    print(repr(f.read()))
+with open(p) as f:
+    print([line for line in f])
+with open(p) as f:
+    print(f.readline().strip(), f.readline().strip())
+with open(p) as f:
+    print(f.readlines())
+
+with open(p, "a") as f:
+    f.write("gamma\n")
+print(os.path.getsize(p))
+
+print(os.path.basename(p), os.path.dirname(p))
+print(os.path.splitext(p))
+print(os.path.split(p))
+print(os.path.isdir(base), os.path.isfile(p), os.path.isfile(base))
+print(os.path.exists(os.path.join(base, "missing.txt")))
+
+d = pathlib.Path(base)
+q = d / "note.txt"
+print(q.name, q.stem, q.suffix)
+print(q.exists(), q.is_file(), d.is_dir())
+print(q.read_text().split())
+print([x.name for x in sorted(d.iterdir())])
+print((d / "sub").parent.name)
+print(str(q) == p)
+
+w = pathlib.Path(base) / "written.txt"
+w.write_text("hello\n")
+print(w.read_text())
+print(len(list(pathlib.Path(base).iterdir())))
+
+with q.open() as f:
+    print(f.read().count("a"))
+
+os.remove(p)
+os.remove(w)
+os.rmdir(base)
+print(os.path.exists(base))

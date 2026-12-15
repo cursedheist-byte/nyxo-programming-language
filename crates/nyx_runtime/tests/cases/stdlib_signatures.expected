@@ -1,0 +1,6 @@
+1.0 1.5 -1.0
+1.5
+red <Color.RED: 'red'> red
+True
+<class 'dataclasses.InitVar'>
+InitVar dataclasses

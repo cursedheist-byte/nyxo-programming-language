@@ -1,0 +1,8 @@
+('get', True, 'A')
+('get', False, 'A')
+('set', 7) True
+10 10
+deleted
+AE: no delete
+9 {'p': 9}
+9

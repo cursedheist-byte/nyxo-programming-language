@@ -1,0 +1,74 @@
+from dataclasses import dataclass, field, fields, asdict, astuple, replace, is_dataclass
+
+
+@dataclass
+class Point:
+    x: int
+    y: int = 0
+
+
+p = Point(3, 4)
+print(p)
+print(p == Point(3, 4), p == Point(3, 5))
+print(asdict(p))
+print(astuple(p))
+print([f.name for f in fields(p)])
+print(replace(p, y=9))
+
+
+@dataclass
+class Bag:
+    items: list = field(default_factory=list)
+
+
+a, b = Bag(), Bag()
+a.items.append(1)
+print(a, b)
+
+
+@dataclass(frozen=True)
+class Frozen:
+    a: int
+    b: int = 5
+
+
+f = Frozen(1)
+print(f)
+try:
+    f.a = 2
+except Exception as e:
+    print(type(e).__name__, e)
+
+
+@dataclass
+class Base:
+    x: int
+
+
+@dataclass
+class Child(Base):
+    y: int = 7
+
+
+print(Child(1), Child(1, 2), Child(1) == Child(1, 7))
+
+
+@dataclass
+class Kw:
+    a: int
+    b: int = field(kw_only=True, default=2)
+
+
+print(Kw(1), Kw(1, b=5))
+
+
+@dataclass
+class Mixed:
+    shown: int
+    hidden: int = field(default=0, repr=False)
+
+
+print(Mixed(7), Mixed(7).hidden)
+
+print(is_dataclass(Point), is_dataclass(p), is_dataclass(int))
+print(Point.__annotations__)

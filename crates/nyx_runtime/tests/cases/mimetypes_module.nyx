@@ -1,0 +1,12 @@
+import mimetypes
+
+print(mimetypes.guess_type("a.txt"))
+print(mimetypes.guess_type("a.png"))
+print(mimetypes.guess_type("a.unknownzz"))
+print(mimetypes.guess_type("http://x/a.css"))
+print(mimetypes.guess_type("report.txt.gz"))
+print(mimetypes.guess_extension("text/plain"))
+mimetypes.add_type("text/x-foo", ".foo")
+print(mimetypes.guess_type("a.foo"))
+print(mimetypes.types_map[".txt"])
+print(".txt" in mimetypes.guess_all_extensions("text/plain"))

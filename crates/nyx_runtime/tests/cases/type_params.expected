@@ -1,0 +1,17 @@
+(T,)
+T
+5
+T
+True
+(T, U)
+(T, U)
+(T,)
+T
+True
+typing
+<class 'int'>
+<class 'int'>
+()
+True
+True
+NameError

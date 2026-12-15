@@ -1,0 +1,14 @@
+Point(x=3, y=4)
+True False
+{'x': 3, 'y': 4}
+(3, 4)
+['x', 'y']
+Point(x=3, y=9)
+Bag(items=[1]) Bag(items=[])
+Frozen(a=1, b=5)
+FrozenInstanceError cannot assign to field 'a'
+Child(x=1, y=7) Child(x=1, y=2) True
+Kw(a=1, b=2) Kw(a=1, b=5)
+Mixed(shown=7) 0
+True True False
+{'x': <class 'int'>, 'y': <class 'int'>}

@@ -1,0 +1,83 @@
+# Each pure-logic module reaches for a few names that a compatibility sweep
+# checks for; they are the ordinary-logic half of the module, so they are real
+# definitions rather than stubs.
+import itertools
+import enum
+import functools
+import operator
+import re
+import abc
+import collections.abc
+import typing
+
+# `zip_longest` runs to the longest input and fills the short ones.
+print(list(itertools.zip_longest([1, 2], [3], fillvalue=0)))
+print(list(itertools.zip_longest([1], [2], [3])))
+print(list(itertools.zip_longest()))
+
+# `auto()` continues from the previous member, and `unique` rejects a clash.
+class Color(enum.Enum):
+    RED = enum.auto()
+    GREEN = enum.auto()
+    BLUE = 10
+    CYAN = enum.auto()
+
+print([(m.name, m.value) for m in Color])
+print(repr(enum.auto()), repr(enum.auto(5)))
+
+try:
+    class Dup(enum.Enum):
+        A = 1
+        B = 1
+    enum.unique(Dup)
+except ValueError as e:
+    print("ValueError:", e)
+
+# An abstract class refuses to be instantiated until every method is defined.
+class Shape(abc.ABC):
+    @abc.abstractmethod
+    def area(self):
+        pass
+
+class Square(Shape):
+    def __init__(self, side):
+        self.side = side
+
+    def area(self):
+        return self.side * self.side
+
+print(Square(3).area())
+try:
+    Shape()
+except TypeError as e:
+    print("TypeError:", e)
+
+# The abstract bases are a real hierarchy.
+print(issubclass(collections.abc.Sequence, collections.abc.Iterable))
+print(issubclass(collections.abc.MutableSequence, collections.abc.Sequence))
+
+# A pattern and a match are instances of the classes the module exposes.
+m = re.match("(a)(b)", "ab")
+print(isinstance(m, re.Match), isinstance(m, re.Pattern))
+print(isinstance(re.compile("a"), re.Pattern))
+
+# `operator.index` is the conversion a slice bound performs.
+print(operator.index(3), operator.index(True))
+try:
+    operator.index("x")
+except TypeError as e:
+    print("TypeError:", e)
+
+# `typing` re-exports the abstract bases, so the two spellings are one name.
+print(typing.Iterable is not None)
+print(typing.List[int])
+
+Point = typing.NamedTuple("Point", [("x", int), ("y", int)])
+p = Point(1, 2)
+print(p.x, p.y, p)
+
+class Movie(typing.TypedDict):
+    title: str
+
+movie = Movie(title="Alien")
+print(dict(movie.items()), movie["title"], len(movie))

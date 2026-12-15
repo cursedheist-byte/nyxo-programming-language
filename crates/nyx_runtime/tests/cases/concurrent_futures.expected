@@ -1,0 +1,29 @@
+True
+True
+True
+True
+FIRST_COMPLETED
+FIRST_EXCEPTION
+ALL_COMPLETED
+False False False
+True
+True True
+result CancelledError
+exception CancelledError
+True
+True False
+False
+True 42 None
+InvalidStateError
+ValueError
+raised: bad
+[7]
+['again']
+1024
+[1, 2, 3]
+[11, 22]
+submit raised: invalid literal for int() with base 10: 'nope'
+shutdown: cannot schedule new futures after shutdown
+workers: max_workers must be greater than 0
+1 1
+[1]

@@ -1,0 +1,52 @@
+class P:
+    def __init__(self):
+        self._v = 0
+    @property
+    def v(self):
+        return self._v
+    @v.setter
+    def v(self, x):
+        self._v = x * 2
+    @v.deleter
+    def v(self):
+        self._v = -1
+    @property
+    def ro(self):
+        return "ro"
+
+p = P()
+print(p.v, p.ro)
+p.v = 5
+print(p.v)
+del p.v
+print(p.v)
+try:
+    p.ro = 1
+except AttributeError as e:
+    print("AE:", e)
+
+class Dyn:
+    def __getattr__(self, n):
+        return "dyn:" + n
+
+print(Dyn().missing)
+
+class Hook:
+    def __init__(self):
+        object.__setattr__(self, "a", 1)
+    def __setattr__(self, n, v):
+        object.__setattr__(self, n, v * 10)
+
+h = Hook()
+h.b = 2
+print(h.a, h.b, h.__dict__)
+print(getattr(h, "a"), setattr(h, "c", 3), h.c)
+print(delattr(h, "c"), h.__dict__)
+print(hasattr(h, "a"), hasattr(h, "zz"), getattr(h, "zz", "dflt"))
+
+class Plain:
+    def __init__(self):
+        self.x = 1
+
+q = Plain()
+print(q.__dict__, hasattr(q, "x"))

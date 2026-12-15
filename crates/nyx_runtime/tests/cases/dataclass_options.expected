@@ -1,0 +1,13 @@
+A(x=1, y=0) A(x=1, y=2)
+True
+{'x': 1, 'y': 2}
+(1, 2)
+x <class 'int'>
+A(x=1, y=5)
+True
+FrozenInstanceError
+True True
+D()
+D()
+[1] []
+True True

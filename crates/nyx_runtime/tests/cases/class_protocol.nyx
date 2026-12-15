@@ -1,0 +1,101 @@
+# The class-creation protocol: classmethod `super()`, `__getattr__` fallback,
+# property setters, `__set_name__` order and `__init_subclass__` keywords.
+
+class Base:
+    @classmethod
+    def make(cls, v):
+        return cls(v)
+
+    @staticmethod
+    def helper():
+        return "h"
+
+    def __init__(self, v):
+        self.v = v
+
+
+class Sub(Base):
+    @classmethod
+    def make(cls, v):
+        return super().make(v)
+
+    def __init__(self, v):
+        super().__init__(v * 2)
+
+
+# `super().make` in a classmethod still binds `cls` to the subclass.
+print(Sub.make(3).v)
+print(Sub.helper(), Sub(1).helper())
+
+
+class A:
+    x = 1
+
+
+class B(A):
+    def __getattr__(self, n):
+        return "b:" + n
+
+
+b = B()
+print(b.x, b.y)
+
+
+class P:
+    def __init__(self):
+        self._v = 1
+
+    @property
+    def v(self):
+        return self._v
+
+    @v.setter
+    def v(self, n):
+        self._v = n * 10
+
+
+p = P()
+p.v = 2
+print(p.v)
+
+
+class Tag:
+    def __set_name__(self, owner, name):
+        print("name", name, owner.__name__)
+
+    def __get__(self, o, t):
+        return 5
+
+
+class D:
+    a = Tag()
+    b = Tag()
+
+
+print(D().a)
+
+
+class Hook:
+    def __init_subclass__(cls, **kw):
+        cls.seen = kw
+
+
+class Tagged(Hook, a=1):
+    pass
+
+
+print(Tagged.seen)
+
+
+class Picky:
+    def __init_subclass__(cls, **kw):
+        # The chain ends at `object.__init_subclass__`, which takes no keyword
+        # arguments, so passing one is a `TypeError` naming the new class.
+        super().__init_subclass__(**kw)
+
+
+try:
+    class Fail(Picky, a=1):
+        pass
+except TypeError as e:
+    print("TypeError:", e)

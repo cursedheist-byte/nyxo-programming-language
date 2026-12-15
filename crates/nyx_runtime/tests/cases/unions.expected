@@ -1,0 +1,22 @@
+int | None
+int | None
+int | None
+int | str | None
+int | str | None
+int | str | None
+True
+True
+<class 'int'>
+2
+<class 'typing.Union'>
+True
+False
+True
+True
+True
+True
+False
+__main__.Animal | None
+True
+list[int] | None
+TypeError unsupported operand type(s) for |: 'int' and 'NoneType'

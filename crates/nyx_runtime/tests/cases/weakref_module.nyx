@@ -1,0 +1,24 @@
+import weakref
+
+
+class A:
+    pass
+
+
+a = A()
+r = weakref.ref(a)
+print(r() is a)
+print(weakref.getweakrefcount(a))
+print(r == weakref.ref(a))
+print(hash(r) == hash(weakref.ref(a)))
+print(len(weakref.getweakrefs(a)) >= 1)
+d = weakref.WeakValueDictionary()
+d["k"] = a
+print(list(d.keys()), d["k"] is a, len(d))
+print("k" in d, d.get("z"), d.get("z", 0))
+s = weakref.WeakSet([a])
+print(len(s), a in s)
+s.discard(a)
+print(len(s))
+print(type(weakref.ref(a)).__name__, type(weakref.proxy(a)).__name__)
+print(weakref.ref(a).__call__ is not None)

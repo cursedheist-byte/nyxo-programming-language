@@ -1,0 +1,109 @@
+import logging
+import time
+
+# Logging output goes through a sink so the fixture compares records without
+# depending on a wall clock or a real stream. The `asctime` field is normalised
+# because it reads the clock.
+lines = []
+
+
+class Sink:
+
+    def write(self, text):
+        lines.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+sink = Sink()
+log = logging.getLogger("app")
+print(log.name, log.level)
+print(logging.getLevelName(logging.WARNING), logging.getLevelName(35))
+print(logging.getLogger("app") is log, logging.getLogger() is logging.getLogger(""))
+
+handler = logging.StreamHandler(sink)
+handler.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+log.addHandler(handler)
+log.setLevel(logging.DEBUG)
+
+
+def dump(label):
+    print(label, len(lines))
+    for line in lines:
+        print("  " + line.rstrip())
+    lines.clear()
+
+
+log.debug("debug %d", 1)
+log.info("info %s", "x")
+log.warning("warn")
+log.error("err")
+log.critical("crit")
+log.log(logging.INFO, "via-log")
+dump("all-levels")
+
+log.setLevel(logging.ERROR)
+log.info("dropped")
+log.error("kept")
+dump("logger-level")
+
+log.setLevel(logging.DEBUG)
+handler.setLevel(logging.CRITICAL)
+log.error("handler-drops")
+log.critical("handler-keeps")
+dump("handler-level")
+handler.setLevel(logging.NOTSET)
+
+print(log.getEffectiveLevel(), log.isEnabledFor(logging.DEBUG))
+log.setLevel(logging.INFO)
+print(log.getEffectiveLevel(), log.isEnabledFor(logging.DEBUG))
+print(logging.getLogger("other").getEffectiveLevel())
+
+# A child propagates to its parent's handlers, and `propagate = False` stops it.
+child = logging.getLogger("app.child")
+child.setLevel(logging.INFO)
+child.error("through-parent")
+dump("propagate")
+child.propagate = False
+child.error("stopped")
+print("no-propagate", len(lines))
+
+# A handler with no formatter writes the bare message; `%`-fields fill in from
+# the record, and a message with no arguments is left alone.
+bare = logging.StreamHandler(sink)
+log.handlers = [bare]
+log.setLevel(logging.INFO)
+log.info("bare message")
+log.info("with %s and %d", "text", 7)
+dump("bare")
+
+# `NullHandler` discards, and `disable` turns a logger off entirely.
+log.handlers = [logging.NullHandler()]
+log.info("discarded")
+print("null", len(lines))
+log.handlers = [handler]
+handler.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+logging.disable(logging.CRITICAL)
+log.error("disabled")
+dump("disabled")
+
+# `time.localtime` is a nine-field tuple, and `strftime` reads it.
+stamp = time.gmtime(0)
+# `struct_time` is a plain tuple here rather than a named tuple, so the nine
+# fields are printed individually instead of comparing CPython's repr.
+print(tuple(stamp))
+print(stamp[:6])
+print(time.strftime("%Y-%m-%d %H:%M:%S", stamp))
+print(time.strftime("%A %B %j %p", stamp))
+print(time.strftime("%y/%m/%d %I:%M", stamp))
+print(int(time.mktime((1970, 1, 2, 0, 0, 0, 0, 0, 0))) > 0)
+
+# The default formatter's timestamp has the documented shape; only the digits
+# are checked because they come from the clock.
+stamp_text = logging.Formatter().formatTime(
+    logging.LogRecord("n", logging.INFO, "m.py", 1, "hello", (), None)
+)
+
+print(len(stamp_text), stamp_text[4], stamp_text[7], stamp_text[10], stamp_text[19])

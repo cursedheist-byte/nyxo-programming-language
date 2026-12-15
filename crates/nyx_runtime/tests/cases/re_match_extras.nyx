@@ -1,0 +1,37 @@
+# `sub` honours `count` whether it is passed positionally or by name, and a
+# match reports its named groups as a dict and can expand a template from the
+# groups it captured.
+import re
+
+# The keyword form is the documented one; the positional form is deprecated and
+# warns, so it is not exercised here.
+print(re.sub(r"a", "X", "aaa", count=2))
+print(re.sub(r"\d", "#", "a1b2"))
+
+# `subn` also reports how many replacements it made.
+print(re.subn(r"\d", "#", "a1b2"))
+print(re.subn(r"\d", "#", "a1b2", count=1))
+
+match = re.match(r"(?P<name>\w+)@(?P<host>\w+)", "user@host")
+print(match.groupdict())
+print(match.groups())
+print(match.group("name"), match.group(1))
+print(match.expand(r"\2:\1"))
+
+# A group that did not take part is `None` in the dict, or the supplied default.
+partial = re.match(r"(?P<a>a)|(?P<b>b)", "a")
+print(partial.groupdict())
+print(partial.groupdict("none"))
+
+# `__class__` is the type object of every value, not just an instance.
+print([1, 2].__class__.__name__, (1,).__class__.__name__)
+print((1.5).__class__.__name__, (1 + 2j).__class__.__name__)
+print(None.__class__.__name__, True.__class__.__name__)
+print(type(1).__name__, type("s").__name__, type({}).__name__)
+
+
+class Point:
+    pass
+
+
+print(Point().__class__.__name__, Point.__class__.__name__)

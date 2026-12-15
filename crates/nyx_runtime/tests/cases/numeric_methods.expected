@@ -1,0 +1,20 @@
+3 0 1 4
+8 9
+b'\x00\x05' b'\x05\x00'
+b'\xff\xff'
+b'\xfb\xff\xff\xff'
+b''
+258 513
+-1 255
+0 66051
+False True False
+(5, 2) (3, 2) (1, 2)
+(4, 1) (2, 1)
+(3602879701896397, 36028797018963968)
+7 1 7 0
+7.5 0.0 7 7.5
+1 1 0
+OverflowError: int too big to convert
+ValueError: length argument must be non-negative
+ValueError: byteorder must be either 'little' or 'big'
+OverflowError: can't convert negative int to unsigned

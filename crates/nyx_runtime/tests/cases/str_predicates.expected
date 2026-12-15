@@ -1,0 +1,17 @@
+True False True False True False
+False False False False False False
+False True True False False False
+False False False False False False
+False False False True False False
+False False True False False False
+False True True False False True
+False False False False False False
+A B A b AbC aaa abc
+True False True False False
+--x-- x.. ..x 00x
+True True ('a', 'b', 'c') ('', '', 'abc')
+bc ab ['a', 'b', '', 'c'] ['x']
+2 1 a-b 
+['a', 'b'] a   b 
+True True False
+b'abc' abc

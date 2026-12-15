@@ -1,0 +1,11 @@
+for s in ["123", "12.5", "abc", "", " ", "a1", "ABC", "a b"]:
+    print(s.isdigit(), s.isalpha(), s.isalnum(), s.isspace(), s.isdecimal(), s.isupper())
+print("a b".title(), "a b".capitalize(), "aBc".swapcase(), "AAA".casefold(), "aBc".casefold())
+print("abc".isidentifier(), "1a".isidentifier(), "_x".isidentifier(), "".isidentifier(), "x y".isidentifier())
+print("x".center(5, "-"), "x".ljust(3, "."), "x".rjust(3, "."), "x".zfill(3))
+print("abc".startswith(("x", "a")), "abc".endswith(("c",)), "abc".partition("b"), "abc".rpartition("x"))
+print("abc".removeprefix("a"), "abc".removesuffix("c"), "a,b,,c".split(","), "  x  ".split())
+print("abcabc".count("a"), "abcabc".count("a", 3), "-".join(["a", "b"]), "".join([]))
+print("a\nb".splitlines(), "a\tb".expandtabs(4), "ab".lstrip("a").rstrip("b"))
+print(" ".isspace(), "\t\n".isspace(), "".isspace())
+print("abc".encode(), "abc".encode("utf-8").decode())

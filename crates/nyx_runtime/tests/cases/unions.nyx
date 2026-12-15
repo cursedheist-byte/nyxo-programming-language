@@ -1,0 +1,52 @@
+# PEP 604 union types: `X | Y` builds a `types.UnionType` at run time.
+
+print(int | None)
+print(repr(int | None))
+print(str(int | None))
+print(int | str | None)
+
+# Members flatten and keep insertion order; duplicates collapse.
+print((int | str) | None)
+print(int | (str | None))
+print(int | str | None == int | str | None)
+print((int | None) == (None | int))
+
+# A union of one member is that member, and the name renders bare because a
+# built-in type is a function in this tier (recorded deviation 12).
+print(int | int)
+
+# Introspection: `__args__` in insertion order, `__origin__` as typing.Union.
+print(len((int | None).__args__))
+print((int | None).__origin__)
+
+# `isinstance` accepts a union and tests each member; `bool` counts as `int`.
+print(isinstance(True, int | str))
+print(isinstance(1.5, int | str))
+print(isinstance(1.5, int | float))
+print(isinstance(None, int | None))
+
+# `issubclass` accepts a union too, for built-in names and user classes alike.
+print(issubclass(bool, int | str))
+print(issubclass(bool, int))
+print(issubclass(float, int | str))
+
+
+class Animal:
+    pass
+
+
+class Dog(Animal):
+    pass
+
+
+print(Animal | None)
+print(issubclass(Dog, Animal | None))
+
+# A subscripted alias is a valid operand, so `list[int] | None` works.
+print(list[int] | None)
+
+# A non-type operand keeps its own meaning: `1 | None` is a `TypeError`.
+try:
+    print(1 | None)
+except TypeError as exc:
+    print("TypeError", exc)

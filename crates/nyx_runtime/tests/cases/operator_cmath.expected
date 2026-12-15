@@ -1,0 +1,15 @@
+3 2 8
+3.5 3 1
+True True True
+-5 -6 True
+1 2
+20 [1, 2]
+20
+1j
+1.5707963267948966 (1.0, 1.5707963267948966)
+(1+0j) 0j
+False True
+abcde 0123456789
+Hello World Foo
+<class 'NoneType'> <class 'function'>
+!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~

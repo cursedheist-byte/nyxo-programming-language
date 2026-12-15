@@ -1,0 +1,32 @@
+import datetime
+T = datetime.timezone
+Z = datetime.timedelta
+utc = T.utc
+print(repr(utc), str(utc), repr(utc.tzname(None)), repr(utc.utcoffset(None)))
+est = T(Z(hours=-5), "EST")
+print(repr(est), str(est), est.tzname(None), est.utcoffset(None))
+half = T(Z(hours=5, minutes=30))
+print(repr(half), str(half), repr(half.utcoffset(None)), repr(half.tzname(None)))
+print(utc == T(Z(0)), utc == est, repr(T(Z(0), "X")), hash(utc) == hash(T(Z(0))))
+naive = datetime.datetime(2020, 1, 1)
+aware = datetime.datetime(2020, 1, 1, tzinfo=utc)
+print(naive == aware, aware == datetime.datetime(2020, 1, 1, 1, tzinfo=T(Z(hours=1))))
+try:
+    naive < aware
+except TypeError as e:
+    print("TypeError", e)
+print(aware.utcoffset(), naive.utcoffset(), aware.tzinfo, naive.tzinfo)
+print(aware.date(), aware.time(), aware.timetz())
+print(aware.isoformat(), aware.timestamp(), repr(aware))
+print(repr(datetime.datetime(2020, 1, 1, 5, 6)), repr(datetime.datetime(2020, 1, 1, 5, 6, 7)))
+print(repr(datetime.datetime(2020, 1, 1, 5, 6, 7, 8, tzinfo=utc)))
+print(repr(datetime.datetime(2020, 1, 1, fold=1)), repr(datetime.time(1, 2, fold=1)))
+t = datetime.time(1, 2, 3, tzinfo=est)
+print(repr(t), t.isoformat(), t.utcoffset(), t.tzinfo)
+print(datetime.datetime(2020, 1, 2, 3, 4, 5, tzinfo=est).strftime("%Y-%m-%d %H:%M:%S %z"))
+print(repr(datetime.datetime.fromtimestamp(0, utc)))
+print(naive.timetuple(), aware.timetuple())
+print(datetime.date(2020, 1, 2).timetuple().tm_wday, datetime.date(2020, 1, 2).timetuple()[7])
+for td in (Z(seconds=-18000), Z(microseconds=-1), Z(days=1, seconds=1), Z(seconds=-90061)):
+    print(repr(td), str(td), td.days, td.seconds, td.microseconds)
+print(datetime.datetime(2020, 1, 1, fold=1).fold, datetime.time(1, fold=1).fold)

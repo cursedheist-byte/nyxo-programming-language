@@ -1,0 +1,45 @@
+import importlib
+import importlib.machinery
+import importlib.util
+
+m = importlib.import_module("json")
+print(m.__name__, m is importlib.import_module("json"))
+
+spec = importlib.util.find_spec("json")
+print(spec.name, spec.has_location)
+print(importlib.util.find_spec("no_such_module_xyz"))
+
+print(len(importlib.util.MAGIC_NUMBER))
+print(importlib.machinery.SOURCE_SUFFIXES[0], importlib.machinery.BYTECODE_SUFFIXES[0])
+print(importlib.machinery.EXTENSION_SUFFIXES[-1])
+print(importlib.invalidate_caches())
+print(importlib.reload(m) is m)
+
+print(importlib.machinery.BuiltinImporter.find_spec("sys").name)
+print(importlib.machinery.BuiltinImporter.find_spec("not_a_module"))
+
+print(importlib.util.resolve_name(".b", "a.c"))
+print(importlib.util.resolve_name("b", "a.c"))
+print(importlib.util.cache_from_source("a/b.py"))
+print(importlib.util.cache_from_source("b.nyx"))
+
+try:
+    importlib.util.source_from_cache("a/b.pyc")
+except ValueError:
+    print("ValueError")
+
+print(importlib.util.spec_from_loader("json", None).name)
+print(importlib.machinery.ModuleSpec("a.b", None, origin="o").parent)
+print(importlib.machinery.ModuleSpec("a", None, origin="o").parent)
+print(importlib.machinery.all_suffixes()[-1])
+print(importlib.util.spec_from_file_location("x", "y.py").has_location)
+
+print(importlib.machinery.FileFinder("d").find_spec("json"))
+
+
+class Box:
+    def __init__(self, name):
+        self.name = name
+
+
+print(importlib.import_module(".path", "os") is importlib.import_module("os.path"))

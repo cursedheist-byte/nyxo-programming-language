@@ -1,0 +1,34 @@
+# PEP 695 `type` statements: binding, introspection and generic subscripting.
+
+type Number = int
+print(Number)
+print(Number.__name__)
+
+# A parameterised alias keeps its type variables in the value and substitutes
+# nothing, exactly as CPython's `TypeAliasType` does.
+type Table[T] = dict[str, T]
+print(Table)
+print(Table.__type_params__)
+print(Table.__parameters__)
+print(Table.__value__)
+print(Table[int])
+print(str(Table[int]))
+print(Table[int].__origin__)
+# `__args__` holds the subscripts; only the count is portable here because a
+# built-in type name is a function in this tier (recorded deviation 12).
+print(len(Table[int].__args__))
+print(Table[int].__value__)
+
+# A subscripted alias keeps only its own arguments, and several of them.
+type Row[T] = list[T]
+print(Row[str])
+print(len(Row[str].__args__))
+print(Row[str, int])
+
+# Subscripting a plain alias is a `TypeError`, as in CPython.
+type Plain = int
+print(Plain)
+try:
+    Plain[int]
+except TypeError as exc:
+    print("TypeError", exc)

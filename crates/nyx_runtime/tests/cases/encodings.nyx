@@ -1,0 +1,36 @@
+s = "aé"
+for err in ["strict", "ignore", "replace", "backslashreplace", "namereplace", "xmlcharrefreplace"]:
+    try:
+        print(err, ascii(s.encode("ascii", err)))
+    except Exception as e:
+        print(err, type(e).__name__ + ":", e)
+print()
+b = b"a\xffb"
+for err in ["strict", "ignore", "replace", "backslashreplace"]:
+    try:
+        got = b.decode("ascii", err)
+        print(err, ascii(got))
+    except Exception as e:
+        print(err, type(e).__name__ + ":", e)
+print()
+cases = [
+    (lambda: b"\xff".decode("utf-8"), "utf8 lone ff"),
+    (lambda: b"a\xe9b".decode("utf-8"), "utf8 truncated"),
+    (lambda: b"\xc3".decode("utf-8"), "utf8 eof"),
+    (lambda: b"\x80abc".decode("utf-8"), "utf8 continuation"),
+    (lambda: b"\xed\xa0\x80".decode("utf-8"), "utf8 surrogate"),
+    (lambda: "é".encode("ascii"), "ascii encode"),
+    (lambda: "日".encode("latin-1"), "latin1 encode"),
+]
+for fn, label in cases:
+    try:
+        print(label, "->", repr(fn()))
+    except Exception as e:
+        print(label, "->", type(e).__name__ + ":", e)
+print()
+print(ascii("日本".encode("utf-8")))
+print(ascii(b"\xe6\x97\xa5".decode("utf-8")))
+print(ascii("é".encode("latin-1", "strict")))
+print(ascii(b"\xe9".decode("latin-1")))
+print(ascii(b"\xff\xfe".decode("utf-8", "replace")))
+print(ascii(b"\xc3\xa9".decode("utf-8", "ignore")))

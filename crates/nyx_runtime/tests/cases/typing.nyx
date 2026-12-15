@@ -1,0 +1,58 @@
+import typing
+from typing import Any, Optional, List, TypeVar
+
+print(typing.Any, typing.Any is typing.Any, typing.NoReturn)
+print(typing.List[int], typing.Dict[str, int], typing.Tuple[int, str])
+print(typing.Optional[int], typing.Union[int, str])
+print(typing.get_origin(typing.List[int]))
+print(typing.get_args(typing.Dict[str, int]))
+print(typing.get_origin(int), typing.get_args(int))
+
+T = TypeVar("T")
+print(T, T.__name__, T.__bound__)
+S = TypeVar("S", bound=int)
+print(S, S.__bound__)
+print(T is S, T is T)
+
+
+class Box(typing.Generic[T]):
+    def __init__(self, item):
+        self.item = item
+
+    def get(self):
+        return self.item
+
+
+b = Box(42)
+print(b.get(), type(b).__name__, Box.__module__)
+print(issubclass(Box, typing.Generic))
+print(typing.cast(int, 7), typing.assert_type("s", str))
+print(typing.get_type_hints(Box))
+print(typing.final(Box) is Box)
+
+
+@typing.runtime_checkable
+class Sized(typing.Protocol):
+    def size(self):
+        ...
+
+
+print(Sized._is_protocol, Sized._is_runtime_protocol)
+
+
+class Thing(Sized):
+    def size(self):
+        return 3
+
+
+print(Thing().size())
+
+
+def bad(target):
+    try:
+        typing.runtime_checkable(target)
+    except TypeError as e:
+        return str(e)
+
+
+print(bad(Box))

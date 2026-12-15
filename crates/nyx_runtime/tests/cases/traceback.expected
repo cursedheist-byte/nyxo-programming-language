@@ -1,0 +1,36 @@
+(None, None, None)
+<class 'KeyError'>
+["KeyError: 'k'\n"]
+Traceback (most recent call last):
+  File <path>, line 37, in <module>
+    raise KeyError("k")
+KeyError: 'k'
+
+Traceback (most recent call last):
+  File <path>, line 44, in <module>
+    middle()
+  File <path>, line 31, in middle
+    raise RuntimeError("wrapped") from None
+RuntimeError: wrapped
+
+Traceback (most recent call last):
+  File <path>, line 50, in <module>
+    raise TypeError("cause")
+TypeError: cause
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File <path>, line 52, in <module>
+    raise ValueError("effect") from first
+ValueError: effect
+
+cause
+True
+['ValueError\n']
+['NoneType: None\n']
+Traceback (most recent call last):
+  File <path>, line 68, in nested
+    raise OSError("disk")
+OSError: disk
+

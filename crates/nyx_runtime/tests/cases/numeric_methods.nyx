@@ -1,0 +1,34 @@
+# Integer and float methods, including the read-only numeric attributes.
+print((5).bit_length(), (0).bit_length(), (-1).bit_length(), (-8).bit_length())
+print((255).bit_length(), (256).bit_length())
+print((5).to_bytes(2, "big"), (5).to_bytes(2, "little"))
+print((-1).to_bytes(2, "big", signed=True))
+print((-5).to_bytes(4, "little", signed=True))
+print((0).to_bytes(0, "big"))
+print(int.from_bytes(b"\x01\x02", "big"), int.from_bytes(b"\x01\x02", "little"))
+print(int.from_bytes(b"\xff", "big", signed=True), int.from_bytes(b"\xff", "big"))
+print(int.from_bytes(b"", "big"), int.from_bytes(b"\x00\x00\x01\x02\x03", "big"))
+print((2.5).is_integer(), (2.0).is_integer(), (0.5).is_integer())
+print((2.5).as_integer_ratio(), (1.5).as_integer_ratio(), (0.5).as_integer_ratio())
+print((4.0).as_integer_ratio(), (2).as_integer_ratio())
+print((0.1).as_integer_ratio())
+print((7).numerator, (7).denominator, (7).real, (7).imag)
+print((7.5).real, (7.5).imag, (7).conjugate(), (7.5).conjugate())
+print((True).bit_length(), (True).numerator, (False).bit_length())
+
+try:
+    (256).to_bytes(1, "big")
+except OverflowError as e:
+    print("OverflowError:", e)
+try:
+    (5).to_bytes(-1, "big")
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    (5).to_bytes(2, "mid")
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    (-5).to_bytes(2, "big")
+except OverflowError as e:
+    print("OverflowError:", e)

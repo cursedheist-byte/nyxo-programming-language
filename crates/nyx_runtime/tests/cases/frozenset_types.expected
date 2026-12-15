@@ -1,0 +1,22 @@
+frozenset frozenset({1, 2}) 2
+True False
+True False
+True True False
+True False
+[1, 2, 3] [2]
+[2] [2, 9]
+[1, 2, 3] [2]
+frozenset set
+frozenset() frozenset
+k
+True
+unhashable
+int True
+float True
+str True
+bytes True
+list True
+tuple True
+set True
+frozenset True
+complex True

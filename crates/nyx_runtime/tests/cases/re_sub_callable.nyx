@@ -1,0 +1,12 @@
+import re
+print(re.sub(r"a", lambda m: m.group(0).upper(), "abcab"))
+print(re.sub(r"(\w+)", lambda m: "[%s]" % m.group(1), "ab cd", count=1))
+print(re.subn(r"\d+", lambda m: str(int(m.group(0)) * 2), "a1b22"))
+print(re.sub("x*", "-", "abc"), re.sub("", "-", "ab"), re.sub(r"\b", "|", "ab cd"))
+print(re.subn("x*", "-", "abc"))
+print(re.findall(r"(?m)^", "a\nb"), re.findall(r"^", "a\nb", re.M))
+print(re.findall(r"(?i)AB", "abAB"), re.findall(r"(?s)a.b", "a\nb"))
+print(re.sub(r"(?m)^", "> ", "a\nb"))
+print(re.sub(r"a", "X", "abcab", count=1), re.sub(r"a", "X", "abcab"))
+print(re.sub(r"(?P<w>\w+)", r"<\g<w>>", "ab cd"))
+print(re.sub(r"a", "X", string="aa", count=2))

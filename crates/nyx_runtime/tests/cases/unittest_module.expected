@@ -1,0 +1,9 @@
+6
+1 1 1 1
+False
+['__main__.T.test_fail']
+['__main__.T.test_error']
+['__main__.T.test_skip']
+['__main__.T.test_expected']
+['setUp', 'one', 'tearDown']
+False

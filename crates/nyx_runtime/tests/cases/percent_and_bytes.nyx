@@ -1,0 +1,47 @@
+# `%` formatting: `%r`/`%a` format the repr, `%s` the display form.
+print("%r|%s|%a" % ("b", "b", "b"))
+print("%r|%s" % ([1, "a"], [1, "a"]))
+print("%5.2f|%-5s|%r|%x|%o" % (3.14159, "a", "b", 255, 8))
+print("%03d|%+d|% d|%%" % (7, 7, 7))
+print("%.3e|%.2f" % (12345.6789, 2.675))
+
+# `bytes` construction and class method.
+print(bytes([65, 66]), bytes(3), b"ab" + b"cd", b"ab" * 2)
+print(bytes.fromhex("616263"), b"\x00\x01".hex())
+print(bytes.fromhex("61 62 63"))
+print(len(b"abc"), b"abc"[0], b"abc"[1:], list(b"ab"))
+print(b"abc".upper(), b"abc".decode(), "abc".encode())
+
+try:
+    bytes.fromhex("6 61")
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    bytes.fromhex("zz")
+except ValueError as e:
+    print("ValueError:", e)
+print("%(k)s" % {"k": "v"})
+print("%(a)d %(b)05.2f" % {"a": 1, "b": 3.14159})
+print("%(x)r" % {"x": "q"})
+print(b"%(k)s" % {b"k": b"v"})
+print(b"%(a)d-%(b)s" % {b"a": 7, b"b": b"z"})
+try:
+    print("%(missing)s" % {"k": "v"})
+except KeyError as e:
+    print("KeyError:", e)
+try:
+    print("%(k)s" % 5)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    print("%s %(k)s %s" % ("first",))
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    print("%s %s" % ("only",))
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    print("%s" % ("a", "b"))
+except TypeError as e:
+    print("TypeError:", e)

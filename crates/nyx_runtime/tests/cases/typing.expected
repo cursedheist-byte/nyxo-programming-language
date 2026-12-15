@@ -1,0 +1,17 @@
+typing.Any True typing.NoReturn
+typing.List[int] typing.Dict[str, int] typing.Tuple[int, str]
+int | None int | str
+<class 'list'>
+(<class 'str'>, <class 'int'>)
+None ()
+~T T None
+~S <class 'int'>
+False True
+42 Box __main__
+True
+7 s
+{}
+True
+True True
+3
+@runtime_checkable can be only applied to protocol classes, got <class '__main__.Box'>

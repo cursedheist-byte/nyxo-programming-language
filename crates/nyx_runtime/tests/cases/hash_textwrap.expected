@@ -1,0 +1,23 @@
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+32 64 sha256
+True
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+ba7816bf b'\xbax\x16\xbf'
+900150983cd24fb0d6963f7d28e17f72
+a9993e364706816aba3e25717850c26c9cd0d89d
+ddaf35a193617aba
+True
+64
+['blake2b', 'blake2s', 'md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha3_224', 'sha3_256', 'sha3_384', 'sha3_512', 'sha512', 'shake_128', 'shake_256']
+2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628
+18e3548c59ad40dd03907b7aeee71d67
+True False
+'hello [...]'
+['aaa bbb', 'ccc']
+aaa bbb
+ccc
+'a\nb\n'
+> a
+> b
+
+'\nx\n  y\n'

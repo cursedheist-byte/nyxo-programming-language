@@ -1,0 +1,15 @@
+import numbers
+from fractions import Fraction
+
+print(isinstance(1, numbers.Number), isinstance(1.0, numbers.Real))
+print(isinstance(1, numbers.Integral), isinstance(1, numbers.Rational))
+print(isinstance(1j, numbers.Complex), isinstance(1j, numbers.Real))
+print(isinstance(True, numbers.Integral))
+print(isinstance(Fraction(1, 2), numbers.Rational))
+print(isinstance(Fraction(1, 2), numbers.Integral))
+print(issubclass(int, numbers.Integral), issubclass(float, numbers.Real))
+print(issubclass(numbers.Integral, numbers.Rational))
+print(issubclass(numbers.Rational, numbers.Real))
+print(issubclass(numbers.Real, numbers.Complex))
+print(issubclass(numbers.Complex, numbers.Number))
+print(sorted(c.__name__ for c in (numbers.Number, numbers.Complex, numbers.Real, numbers.Rational, numbers.Integral)))

@@ -1,0 +1,66 @@
+# PEP 695 type parameters on `def` and `class` headers.
+
+# A generic function reports its parameters; the name does not leak into the
+# enclosing scope, but the body can still read it.
+def identity[T](x: T) -> T:
+    return x
+
+
+print(identity.__type_params__)
+print(identity.__type_params__[0].__name__)
+print(identity(5))
+
+
+def which[T](x):
+    return T
+
+
+print(which(1))
+print(which.__type_params__[0] is which(1))
+
+# Several parameters stay in declaration order.
+def pair[T, U](a, b):
+    return (T, U)
+
+
+print(pair(1, 2))
+print(pair.__type_params__)
+
+
+# A generic class hands its parameters to the class body.
+class Box[T]:
+    element = T
+
+
+print(Box.__type_params__)
+print(Box.element)
+print(Box.__type_params__[0] is Box.element)
+print(Box.__type_params__[0].__module__)
+
+
+# A bound and a PEP 696 default are evaluated where the parameter is declared.
+def bounded[T: int](x):
+    return T
+
+
+def defaulted[T = int](x):
+    return T
+
+
+print(bounded.__type_params__[0].__bound__)
+print(defaulted.__type_params__[0].__default__)
+print(bounded.__type_params__[0].__constraints__)
+
+# Parameter and return annotations are accepted on ordinary functions too.
+def plain(x: int, y: str = "s") -> bool:
+    return True
+
+
+print(plain(1))
+print(plain(1, "t"))
+
+# The parameter name is not defined at module level.
+try:
+    print(T)
+except NameError:
+    print("NameError")

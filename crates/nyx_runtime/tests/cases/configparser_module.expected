@@ -1,0 +1,15 @@
+2 1 1
+['sec'] True
+[('a', '2'), ('b', '1'), ('x', '1')]
+2 2
+fb
+'[DEFAULT]\nx = 1\n\n[sec]\na = 2\nb = %(x)s\n\n'
+True
+DEFAULT
+sec
+2 ['a', 'b', 'x']
+skip
+True False
+%(a)s
+True
+True

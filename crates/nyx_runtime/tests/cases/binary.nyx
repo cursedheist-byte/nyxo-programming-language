@@ -1,0 +1,40 @@
+import base64, binascii, struct
+
+print(base64.b64encode(b"hello"), base64.b64encode(b"hello world!"))
+print(base64.b64decode(b"aGVsbG8="))
+print(base64.urlsafe_b64encode(b"\xfb\xff"), base64.urlsafe_b64decode(b"-_8="))
+print(base64.b32encode(b"hi"), base64.b16encode(b"\x01\xab"))
+print(base64.b16decode(b"01AB"))
+print(base64.encodebytes(b"abc"))
+print(binascii.hexlify(b"\xde\xad"), binascii.unhexlify(b"dead"))
+print(binascii.crc32(b"123456789"))
+print(base64.a85encode(b"Hello"), base64.a85decode(b"87cURDZ"))
+
+print(struct.calcsize("<i"), struct.calcsize(">ihb"))
+print(struct.pack("<i", 1), struct.pack(">H", 258))
+print(struct.unpack("<i", struct.pack("<i", -5)))
+print(struct.unpack(">fh", struct.pack(">fh", 1.5, -2)))
+print(struct.pack("4s", b"ab"), struct.unpack("4s", b"ab\x00\x00"))
+print(struct.pack("?", True), struct.unpack("?", b"\x00"))
+print(struct.unpack("3b", b"\x01\x02\x03"))
+print(struct.pack("<d", 2.5), struct.unpack("<d", struct.pack("<d", 2.5)))
+print(struct.pack(">h", 258), struct.pack("<h", 258))
+print(struct.unpack(">b", b"\xff"), struct.unpack("<b", b"\xff"))
+print(struct.calcsize("2i"), struct.calcsize("10s"))
+print(struct.pack("c", b"Z"), struct.unpack("c", b"Z"))
+print(struct.pack("5p", b"abc"))
+print(struct.unpack("5p", struct.pack("5p", b"abc")))
+print(struct.pack("3x"))
+print(struct.unpack("3x", b"\x00\x00\x00"))
+print(struct.unpack(">d", struct.pack(">d", -0.0)))
+print(struct.unpack("<e", struct.pack("<e", 1.0)))
+try:
+    struct.unpack("<i", b"ab")
+except Exception as e:
+    print("error:", e)
+try:
+    struct.calcsize("Z")
+except Exception as e:
+    print("error:", e)
+print(base64.b64encode(b""), binascii.hexlify(b""))
+print(base64.urlsafe_b64encode(b"a"), struct.calcsize(""))

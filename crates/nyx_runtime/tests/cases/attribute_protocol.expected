@@ -1,0 +1,10 @@
+0 ro
+10
+-1
+AE: property 'ro' of 'P' object has no setter
+dyn:missing
+1 20 {'a': 1, 'b': 20}
+1 None 30
+None {'a': 1, 'b': 20}
+True False dflt
+{'x': 1} True

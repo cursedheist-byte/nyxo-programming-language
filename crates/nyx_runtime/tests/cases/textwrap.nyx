@@ -1,0 +1,9 @@
+import textwrap
+for w in (1, 5, 10, 11, 19, 20, 21, 70):
+    print(w, textwrap.wrap("The quick brown fox jumps over the lazy dog", w))
+print(textwrap.wrap("A very long word indeed", 8))
+print(textwrap.wrap("", 10), textwrap.wrap("   ", 10))
+print(textwrap.fill("one two three four", 9, initial_indent="> ", subsequent_indent=".. "))
+print(textwrap.wrap("hyphen-ated words here", 8, break_on_hyphens=False))
+print(repr(textwrap.shorten("hello world this is long", 15, placeholder="...")))
+print(repr(textwrap.fill("x", 5)))

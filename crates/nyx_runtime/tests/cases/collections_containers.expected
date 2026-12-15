@@ -1,0 +1,34 @@
+deque([1, 2], maxlen=3) 2 3
+deque([2, 3, 4], maxlen=3)
+deque([0, 2, 3], maxlen=3)
+3 0
+deque([2], maxlen=3)
+IndexError: pop from an empty deque
+deque([3, 1, 2])
+deque([2, 3, 1])
+[3, 2, 1]
+True False
+True 2 1
+deque([1, 2, 3]) None
+OrderedDict({'b': 2, 'a': 1, 'c': 3})
+['b', 'a', 'c'] ['b', 'a', 'c'] [2, 1, 3] [('b', 2), ('a', 1), ('c', 3)]
+['a', 'c', 'b']
+['c', 'a', 'b']
+('b', 2) ['c', 'a']
+('c', 3) ['a']
+OrderedDict({'x': 1, 'y': 2})
+OrderedDict({'a': 1, 'b': 2})
+OrderedDict({'p': 0, 'q': 0})
+KeyError
+True None 9
+defaultdict(<class 'list'>, {'x': [1, 2]})
+[]
+['x', 'y'] 2
+0
+defaultdict(<class 'int'>, {'a': 1})
+defaultdict(None, {})
+KeyError
+TypeError
+True <class 'list'>
+True True
+False False

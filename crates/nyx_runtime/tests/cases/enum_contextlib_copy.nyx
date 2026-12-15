@@ -1,0 +1,59 @@
+import enum
+import contextlib
+import copy
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+print(Color.RED, Color.RED.value, Color.RED.name)
+print(list(Color), Color(1), Color["GREEN"])
+print(Color.RED == Color.RED, Color.RED is Color.RED, Color.RED == 1)
+print(len(list(Color)))
+
+class Flag(enum.IntFlag):
+    A = 1
+    B = 2
+
+print(Flag.A | Flag.B, int(Flag.A))
+
+class IntE(enum.IntEnum):
+    ONE = 1
+
+print(IntE.ONE == 1, IntE.ONE + 1)
+
+print(enum.Enum.__name__)
+
+with contextlib.suppress(ValueError):
+    int("x")
+print("suppressed")
+
+@contextlib.contextmanager
+def tag(name):
+    print("enter", name)
+    yield name
+    print("exit", name)
+
+with tag("a") as v:
+    print("body", v)
+
+resources = []
+with contextlib.ExitStack() as stack:
+    stack.callback(lambda: resources.append("cb"))
+print(resources)
+
+class C:
+    def __init__(self):
+        self.x = [1, 2]
+
+c = C()
+d = copy.copy(c)
+e = copy.deepcopy(c)
+d.x.append(3)
+print(c.x, e.x)
+print(c is d, c.x is d.x, c.x is e.x)
+print(copy.copy([1, 2]) == [1, 2])
+nested = {"a": [1]}
+deep = copy.deepcopy(nested)
+deep["a"].append(2)
+print(nested, deep)

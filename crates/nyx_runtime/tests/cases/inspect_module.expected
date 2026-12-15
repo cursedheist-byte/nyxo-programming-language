@@ -1,0 +1,12 @@
+True True True
+True True True
+A docstring.
+
+Indented body.
+['a', 'b']
+(1,)
+(a, b=1)
+['m']
+A
+x
+y

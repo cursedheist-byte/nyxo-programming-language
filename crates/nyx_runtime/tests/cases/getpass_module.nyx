@@ -1,0 +1,5 @@
+import getpass
+
+print(getpass.getuser() is not None)
+print(issubclass(getpass.GetPassWarning, UserWarning))
+print(callable(getpass.getpass))

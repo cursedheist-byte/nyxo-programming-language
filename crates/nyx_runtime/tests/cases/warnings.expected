@@ -1,0 +1,25 @@
+always-twice 2
+  f.py:1: UserWarning: careful
+  f.py:1: UserWarning: careful
+ignore 0
+error-action: bad
+error 0
+once 1
+  f.py:1: UserWarning: repeated
+default 1
+  f.py:1: UserWarning: defaulted
+by-category 1
+  f.py:1: FutureWarning: x
+by-message 1
+  f.py:1: UserWarning: quiet
+f.py:3: UserWarning: m
+Warning
+True
+True
+Warning
+True
+escaped: escape
+restored
+defaults 2
+  f.py:1: UserWarning: plain
+  f.py:1: RuntimeWarning: instance

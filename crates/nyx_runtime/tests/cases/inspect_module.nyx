@@ -1,0 +1,27 @@
+import inspect
+
+
+def f(a, b=1):
+    """  A docstring.
+
+        Indented body.
+    """
+    pass
+
+
+class A:
+    x = 1
+
+    def m(self):
+        pass
+
+
+print(inspect.isclass(A), inspect.isfunction(f), inspect.ismethod(A().m))
+print(inspect.ismodule(inspect), inspect.isbuiltin(len), inspect.isroutine(len))
+print(inspect.getdoc(f))
+print(inspect.getfullargspec(f).args)
+print(inspect.getfullargspec(f).defaults)
+print(str(inspect.signature(f)))
+print([n for n, _ in inspect.getmembers(A, inspect.isfunction)])
+print(inspect.getmro(A)[0].__name__)
+print(inspect.cleandoc("  x\n    y"))

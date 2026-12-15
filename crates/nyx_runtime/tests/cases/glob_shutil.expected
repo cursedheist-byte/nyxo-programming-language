@@ -1,0 +1,22 @@
+['a.txt', 'b.txt']
+3
+1
+True
+True
+True
+True
+False
+['a.txt', 'b.txt']
+4
+2
+1
+2
+['a.txt', 'b.txt']
+True False
+a[*]b
+4
+True
+True
+False
+True 1
+False

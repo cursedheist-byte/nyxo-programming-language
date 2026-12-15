@@ -1,0 +1,33 @@
+# Class-level methods: `str.join(sep, seq)`, `dict.fromkeys`, and `min`/`max`
+# with `default=` and `key=`.
+print(str.join(",", ["a", "b"]), str.upper("ab"), str.split("a b"))
+print(str.replace("aa", "a", "b"), str.startswith("abc", "ab"))
+print(dict.fromkeys(["a", "b"], 0), dict.fromkeys(["a", "a"]))
+print(dict.fromkeys(["x"]))
+
+print(min([3, 1, 2]), max([3, 1, 2]), min(1, 2, 3), max(1, 2, 3))
+print(min(["bb", "a"], key=len), max(["bb", "a"], key=len))
+print(min([], default=7), max([], default=7))
+
+try:
+    min([])
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    max([])
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    min()
+except TypeError as e:
+    print("TypeError:", e)
+
+try:
+    str.nonexistent
+except AttributeError as e:
+    print("AttributeError:", e)
+try:
+    int.from_bytes
+    print("int.from_bytes is bound")
+except AttributeError as e:
+    print("AttributeError:", e)

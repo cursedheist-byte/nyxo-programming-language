@@ -1,0 +1,34 @@
+# Every module answers `__name__`, which a program reads to label what it
+# imported, and the modules that hold state answer it by the name CPython uses.
+import base64
+import collections
+import datetime
+import functools
+import hashlib
+import hmac
+import itertools
+import json
+import logging
+import math
+import os
+import random
+import re
+import secrets
+import string
+import sys
+import textwrap
+import time
+import uuid
+
+for module in [
+    base64, collections, datetime, functools, hashlib, hmac, itertools, json,
+    logging, math, os, random, re, secrets, string, sys, textwrap, time, uuid,
+]:
+    print(module.__name__)
+
+# `os.path` is a module of its own, so it carries its own name.
+print(os.path.__name__)
+
+# `hmac` reports the sizes of the digest it defaults to.
+print(hmac.digest_size)
+print(hashlib.sha256(b"x").digest_size, hashlib.sha256(b"x").block_size)

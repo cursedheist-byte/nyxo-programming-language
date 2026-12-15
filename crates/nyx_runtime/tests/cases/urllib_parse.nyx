@@ -1,0 +1,54 @@
+from urllib.parse import (
+    quote,
+    quote_plus,
+    unquote,
+    unquote_plus,
+    urlencode,
+    urlsplit,
+    urlparse,
+    urlunsplit,
+    urlunparse,
+    urljoin,
+    parse_qs,
+    parse_qsl,
+)
+
+print(quote("a b/c?d"))
+print(quote("a b", safe=""))
+print(quote_plus("a b+c"))
+print(unquote("a%20b%2Fc"))
+print(unquote_plus("a+b"))
+print(unquote("%zz"))
+print(urlencode({"a": "1 2", "b": "x&y"}))
+print(urlencode([("k", "v"), ("k", "w")]))
+print(urlencode({"a": [1, 2]}, doseq=True))
+
+parts = urlsplit("https://example.com/a/b?q=1#f")
+print(parts)
+print(parts.scheme, parts.netloc, parts.path, parts.query, parts.fragment)
+scheme, netloc, path, query, fragment = parts
+print(scheme, netloc, path, query, fragment)
+print(parts == ("https", "example.com", "/a/b", "q=1", "f"))
+print(parts.geturl())
+
+parsed = urlparse("https://example.com/a/b;x=1?q=1#f")
+print(parsed)
+print(parsed.params)
+print(parsed.geturl())
+
+print(urlsplit("mailto:a@b.c"))
+print(urlsplit("/just/a/path"))
+print(urlsplit("//host/p"))
+print(urlunsplit(("https", "example.com", "/a b", "q=1", "f")))
+print(urlunparse(("https", "example.com", "/a", "x=1", "q=1", "f")))
+
+print(urljoin("https://example.com/a/b", "../c"))
+print(urljoin("https://example.com/a/b", "/root"))
+print(urljoin("https://example.com/a/b", "https://other.org/z"))
+print(urljoin("https://example.com/a/b", "?q=2"))
+print(urljoin("https://example.com/a/b", "#frag"))
+
+print(parse_qs("a=1&b=2&a=3"))
+print(parse_qs("a=&b=2"))
+print(parse_qs("a=&b=2", keep_blank_values=True))
+print(parse_qsl("a=1&b=2&a=3"))

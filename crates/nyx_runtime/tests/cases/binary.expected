@@ -1,0 +1,31 @@
+b'aGVsbG8=' b'aGVsbG8gd29ybGQh'
+b'hello'
+b'-_8=' b'\xfb\xff'
+b'NBUQ====' b'01AB'
+b'\x01\xab'
+b'YWJj\n'
+b'dead' b'\xde\xad'
+3421780262
+b'87cURDZ' b'Hello'
+4 7
+b'\x01\x00\x00\x00' b'\x01\x02'
+(-5,)
+(1.5, -2)
+b'ab\x00\x00' (b'ab\x00\x00',)
+b'\x01' (False,)
+(1, 2, 3)
+b'\x00\x00\x00\x00\x00\x00\x04@' (2.5,)
+b'\x01\x02' b'\x02\x01'
+(-1,) (-1,)
+8 10
+b'Z' (b'Z',)
+b'\x03abc\x00'
+(b'abc',)
+b'\x00\x00\x00'
+()
+(-0.0,)
+(1.0,)
+error: unpack requires a buffer of 4 bytes
+error: bad char in struct format
+b'' b''
+b'YQ==' 0

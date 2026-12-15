@@ -1,0 +1,73 @@
+import sys
+import traceback
+
+# The exact path in a `File "..."` line and the width of a caret run are L3
+# details (docs/spec/02-python-compatibility.md:25), so the fixture normalises
+# them away and compares the structure: the frame order, the function names, the
+# line numbers, the source lines and the exception chain.
+def norm(text):
+    out = []
+    for line in text.split(chr(10)):
+        stripped = line.strip()
+        if stripped != "" and set(stripped) <= set("^~"):
+            continue
+        if line.startswith('  File "'):
+            close = line.find('"', 9)
+            rest = line[close + 1 :]
+            out.append('  File <path>' + rest)
+        else:
+            out.append(line)
+    return chr(10).join(out)
+
+
+def fail():
+    raise ValueError("inner failure")
+
+
+def middle():
+    try:
+        fail()
+    except ValueError:
+        raise RuntimeError("wrapped") from None
+
+
+print(sys.exc_info())
+
+try:
+    raise KeyError("k")
+except KeyError as e:
+    print(sys.exc_info()[0])
+    print(traceback.format_exception_only(e))
+    print(norm("".join(traceback.format_exception(e))))
+
+try:
+    middle()
+except RuntimeError as e:
+    print(norm("".join(traceback.format_exception(e))))
+
+try:
+    try:
+        raise TypeError("cause")
+    except TypeError as first:
+        raise ValueError("effect") from first
+except ValueError as e:
+    print(norm("".join(traceback.format_exception(e))))
+    print(e.__cause__)
+    print(e.__suppress_context__)
+
+try:
+    raise ValueError
+except ValueError as e:
+    print(traceback.format_exception_only(e))
+
+print(traceback.format_exception_only(None))
+
+
+def nested():
+    try:
+        raise OSError("disk")
+    except OSError as e:
+        return norm("".join(traceback.format_exception(e)))
+
+
+print(nested())

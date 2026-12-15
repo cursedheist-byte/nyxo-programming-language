@@ -1,0 +1,17 @@
+import copy, abc
+a = [1, [2, 3], {"k": 4}]
+b = copy.copy(a)
+c = copy.deepcopy(a)
+print(b, c, a == c, b is a, b[1] is a[1], c[1] is a[1])
+class P:
+    def __init__(self):
+        self.v = [1]
+p = P()
+q = copy.deepcopy(p)
+q.v.append(2)
+print(p.v, q.v, p is q)
+@abc.abstractmethod
+def m():
+    pass
+print(m.__isabstractmethod__)
+print(issubclass(type(abc.ABC), abc.ABCMeta), abc.ABC.__name__)

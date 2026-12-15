@@ -1,0 +1,14 @@
+dict_keys(['a', 'b']) dict_values([1, 2]) dict_items([('a', 1), ('b', 2)])
+['a', 'b'] [1, 2] [('a', 1), ('b', 2)]
+2 2 2
+True True True False
+True ['a', 'b', 'c'] ['a']
+['b'] ['b', 'z']
+dict_keys dict_values dict_items
+dict_keys(['a', 'b', 'c']) [('a', 1), ('b', 2), ('c', 3)]
+dict_keys(['b', 'c']) [2, 3]
+['X', 'Y']
+{'x': 10, 'y': 20}
+[('x', 10), ('y', 20)]
+['y', 'x']
+['x=10', 'y=20']

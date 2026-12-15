@@ -1,0 +1,93 @@
+from collections import deque, OrderedDict, defaultdict, Counter
+
+# A bounded deque drops from the far end when it is full.
+q = deque([1, 2], maxlen=3)
+print(q, len(q), q.maxlen)
+q.append(3)
+q.append(4)
+print(q)
+q.appendleft(0)
+print(q)
+
+# Popping takes from either end and raises when empty.
+print(q.pop(), q.popleft())
+print(q)
+try:
+    deque().pop()
+except IndexError as e:
+    print("IndexError:", e)
+
+# Rotating shifts items without disturbing their order.
+rot = deque()
+rot.extend([1, 2, 3])
+rot.rotate(1)
+print(rot)
+rot.rotate(-2)
+print(rot)
+print(list(reversed(deque([1, 2, 3]))))
+
+# A deque compares by value, not identity.
+print(deque([1, 2, 3]) == deque([1, 2, 3]), deque([1]) == deque([2]))
+print(3 in deque([1, 2, 3]), deque([1, 2, 2]).count(2), deque([1, 2, 3]).index(2))
+
+# An unbounded deque keeps everything and has no maxlen.
+plain = deque()
+plain.extend([1, 2, 3])
+print(plain, plain.maxlen)
+
+# OrderedDict remembers insertion order and can reorder.
+d = OrderedDict()
+d["b"] = 2
+d["a"] = 1
+d["c"] = 3
+print(d)
+print(list(d), list(d.keys()), list(d.values()), list(d.items()))
+
+# move_to_end is what an LRU cache is built from.
+d.move_to_end("b")
+print(list(d))
+d.move_to_end("c", last=False)
+print(list(d))
+
+# popitem takes the newest pair by default and the oldest on request.
+print(d.popitem(), list(d))
+print(d.popitem(last=False), list(d))
+
+print(OrderedDict([("x", 1), ("y", 2)]))
+print(OrderedDict(a=1, b=2))
+print(OrderedDict.fromkeys(["p", "q"], 0))
+try:
+    OrderedDict().popitem()
+except KeyError:
+    print("KeyError")
+print("a" in d, d.get("z"), d.get("z", 9))
+
+# defaultdict calls its factory for a missing key, which the old
+# implementation never did.
+dd = defaultdict(list)
+dd["x"].append(1)
+dd["x"].append(2)
+print(dd)
+print(dd["y"])
+print(list(dd.keys()), len(dd))
+print(defaultdict(int)["n"])
+print(defaultdict(int, {"a": 1}))
+print(defaultdict(None))
+
+# Without a factory, a missing key is still an error.
+try:
+    defaultdict(None)["k"]
+except KeyError:
+    print("KeyError")
+
+# A factory has to be callable.
+try:
+    defaultdict(5)
+except TypeError:
+    print("TypeError")
+print("x" in dd, dd.default_factory)
+
+# A Counter compares equal to a mapping with the same counts, and an absent key
+# counts as zero on either side.
+print(Counter("aab") == Counter("aba"), Counter("a") == {"a": 1})
+print(Counter("a") == {"a": 1, "b": 0}, Counter("ab") == {"a": 1})

@@ -1,0 +1,60 @@
+class D:
+    def __get__(self, obj, owner):
+        return ("get", obj is None, owner.__name__)
+    def __set__(self, obj, val):
+        obj._v = ("set", val)
+class A:
+    d = D()
+a = A()
+print(A.d)
+print(a.d)
+a.d = 7
+print(a._v, hasattr(a, "_v"))
+class Num:
+    def __init__(self):
+        self.v = 0
+    def __get__(self, obj, owner):
+        return self.v
+    def __set__(self, obj, val):
+        self.v = val * 2
+class B:
+    n = Num()
+b = B()
+b.n = 5
+print(b.n, B().n)
+class Ghost:
+    def __get__(self, obj, owner):
+        return 1
+    def __set__(self, obj, val):
+        pass
+    def __delete__(self, obj):
+        print("deleted")
+class C:
+    g = Ghost()
+del C().g
+class Nod:
+    def __get__(self, obj, owner):
+        return 2
+    def __set__(self, obj, val):
+        pass
+    def __delete__(self, obj):
+        raise AttributeError("no delete")
+class E:
+    q = Nod()
+try:
+    del E().q
+except AttributeError as e:
+    print("AE:", e)
+class Plain:
+    def __get__(self, obj, owner):
+        return 3
+class F:
+    p = Plain()
+f = F()
+f.p = 9
+print(f.p, f.__dict__)
+class Prop:
+    @property
+    def z(self):
+        return 9
+print(Prop().z)

@@ -1,0 +1,63 @@
+import pickle
+
+# The error hierarchy a caller catches.
+print(pickle.PicklingError.__name__, issubclass(pickle.PicklingError, pickle.PickleError))
+print(pickle.UnpicklingError.__name__, issubclass(pickle.UnpicklingError, pickle.PickleError))
+
+# The scalars, written at protocol 0 and read back.
+scalars = [None, True, False, 0, 1, -7, 300, 2.5, -0.125]
+for value in scalars:
+    text = pickle.dumps(value, 0)
+    print(repr(value), "->", repr(text), "->", repr(pickle.loads(text)))
+
+# The containers.
+containers = [[], [1, 2, 3], (), (1,), {"a": 1}, {1: "x"}]
+for value in containers:
+    text = pickle.dumps(value, 0)
+    back = pickle.loads(text)
+    print(repr(value), "->", repr(back), back == value)
+
+# A text value at protocol 1 keeps its newlines and its tabs.
+for value in ["abc", "a b" + chr(10) + "c", "tab" + chr(9) + "here"]:
+    text = pickle.dumps(value, 1)
+    print(repr(text), "->", repr(pickle.loads(text)))
+
+# Bytes go through `codecs.encode(..., "latin1")` at protocol 0.
+raw = bytes([114, 97, 119]) + bytes([0]) + bytes([98])
+text = pickle.dumps(raw, 0)
+print(pickle.loads(text) == raw, len(pickle.loads(text)))
+
+# A shared sub-object stays shared, and a cycle stays a cycle.
+shared = ["x"]
+pair = pickle.loads(pickle.dumps([shared, shared], 0))
+print(pair[0] is pair[1])
+cyclic = [1]
+cyclic.append(cyclic)
+back = pickle.loads(pickle.dumps(cyclic, 0))
+print(back[0], back[1] is back)
+
+# Protocol 1 writes the same values with binary opcodes.
+for value in [None, True, 1, 300, 2.5, "abc", [1, 2], {"a": 1}]:
+    text = pickle.dumps(value, 1)
+    back = pickle.loads(text)
+    print(repr(value), "->", len(text), "->", repr(back), back == value)
+
+
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __eq__(self, other):
+        return type(other) is Point and (self.x, self.y) == (other.x, other.y)
+
+
+# An instance is stored by its class name and its dictionary.
+point = Point(1, "two")
+text = pickle.dumps(point, 0)
+back = pickle.loads(text)
+print(type(back).__name__, back.x, back.y, back == point)
+
+# The same instance at protocol 1.
+back = pickle.loads(pickle.dumps(point, 1))
+print(type(back).__name__, back.x, back.y, back == point)

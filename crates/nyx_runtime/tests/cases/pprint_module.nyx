@@ -1,0 +1,10 @@
+import pprint
+print(repr(pprint.pformat([1, 2, 3], width=5)))
+print(repr(pprint.pformat({"a": 1, "b": [1, 2]}, width=5)))
+print(repr(pprint.pformat({"a": 1, "b": [1, 2]}, width=80)))
+print(repr(pprint.pformat([1, 2, 3], width=80)))
+print(repr(pprint.pformat([[1, 2], [3, 4]], width=10)))
+print(repr(pprint.pformat(set([1]))))
+print(repr(pprint.pformat(())))
+print(repr(pprint.pformat([])))
+print(repr(pprint.pformat({})))

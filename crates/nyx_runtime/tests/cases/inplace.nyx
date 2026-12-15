@@ -1,0 +1,182 @@
+class A:
+    def __init__(s, v): s.v = v
+    def __iadd__(s, o):
+        print("iadd", o)
+        s.v += o
+        return s
+    def __add__(s, o):
+        print("add", o)
+        return A(s.v + o)
+
+a = A(1)
+b = a
+a += 2
+print(a is b, a.v)
+
+class B:
+    def __init__(s, v): s.v = v
+    def __add__(s, o):
+        print("B.add")
+        return B(s.v + o)
+c = B(1)
+d = c
+c += 2
+print(c is d, c.v)
+
+class C:
+    def __iadd__(s, o):
+        print("C.iadd")
+        return NotImplemented
+    def __add__(s, o):
+        print("C.add")
+        return "added"
+e = C()
+e += 1
+print(e)
+
+# radd fallback
+class R:
+    def __radd__(s, o):
+        print("R.radd", o)
+        return "radd"
+f = 1
+f += R()
+print(f)
+
+# __iadd__ returning something else
+class D:
+    def __iadd__(s, o): return o * 2
+g = D(); g += 5
+print(g)
+
+# list in-place
+x = [1]; y = x; x += [2]; print(x is y, x)
+
+# missing __iadd__ and __add__
+class N: pass
+h = N()
+try:
+    h += 1
+except TypeError as err:
+    print("TypeError:", err)
+
+# imul etc
+class M:
+    def __imul__(s, o):
+        print("imul")
+        return "m"
+m = M(); m *= 3
+print(m)
+
+# inplace on attribute / subscript
+class E2:
+    def __init__(s): s.n = 1
+k = E2(); k.n += 5; print(k.n)
+lst = [1]; lst[0] += 5; print(lst)
+d2 = {"a": 1}; d2["a"] += 5; print(d2)
+# in-place on int/str/float falls back and rebinds
+x = 5
+x += 3
+print(x)
+s = "a"
+s += "b"
+print(s)
+
+# list += tuple works (extend accepts any iterable)
+l = [1]
+l += (2, 3)
+print(l)
+
+# list *= int does in-place repeat
+m = [1, 2]
+n = m
+m *= 2
+print(m is n, m)
+
+# dict |= dict
+a = {"x": 1}
+b = a
+a |= {"y": 2}
+print(a is b, a)
+
+# set |= set
+p = {1}
+q = p
+p |= {2}
+print(p is q, sorted(p))
+
+# tuple += tuple rebinds
+t = (1,)
+u = t
+t += (2,)
+print(t is u, t)
+
+# __iadd__ returning NotImplemented falls back
+class C:
+    def __iadd__(self, other):
+        return NotImplemented
+    def __add__(self, other):
+        return "binary"
+c = C()
+c += 1
+print(c)
+
+# only reflected on rhs
+class R:
+    def __radd__(self, other):
+        return "reflected"
+v = 1
+v += R()
+print(v)
+
+# in-place methods for other ops
+class M:
+    def __isub__(self, o): return "sub"
+    def __imul__(self, o): return "mul"
+    def __itruediv__(self, o): return "div"
+    def __ifloordiv__(self, o): return "fdiv"
+    def __imod__(self, o): return "mod"
+    def __ipow__(self, o): return "pow"
+    def __iand__(self, o): return "and"
+    def __ior__(self, o): return "or"
+    def __ixor__(self, o): return "xor"
+    def __ilshift__(self, o): return "lsh"
+    def __irshift__(self, o): return "rsh"
+
+m = M()
+m -= 1; print(m)
+m2 = M(); m2 *= 1; print(m2)
+m3 = M(); m3 /= 1; print(m3)
+m4 = M(); m4 //= 1; print(m4)
+m5 = M(); m5 %= 1; print(m5)
+m6 = M(); m6 **= 1; print(m6)
+m7 = M(); m7 &= 1; print(m7)
+m8 = M(); m8 |= 1; print(m8)
+m9 = M(); m9 ^= 1; print(m9)
+m10 = M(); m10 <<= 1; print(m10)
+m11 = M(); m11 >>= 1; print(m11)
+
+# attribute and subscript targets mutate in place
+class P:
+    def __init__(self): self.n = [1]
+p = P()
+p.n += [2]
+print(p.n)
+
+d = {"k": [1]}
+d["k"] += [2]
+print(d)
+
+# error message for each operator
+class Z: pass
+z = Z()
+for op in ["+", "-", "*"]:
+    pass
+try:
+    z -= 1
+except TypeError as e:
+    print(type(e).__name__, e)
+try:
+    z **= 1
+except TypeError as e:
+    print(type(e).__name__, e)

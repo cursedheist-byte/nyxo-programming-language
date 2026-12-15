@@ -1,0 +1,32 @@
+app 0
+WARNING Level 35
+True True
+all-levels 6
+  DEBUG app debug 1
+  INFO app info x
+  WARNING app warn
+  ERROR app err
+  CRITICAL app crit
+  INFO app via-log
+logger-level 1
+  ERROR app kept
+handler-level 1
+  CRITICAL app handler-keeps
+10 True
+20 False
+30
+propagate 1
+  ERROR app.child through-parent
+no-propagate 0
+bare 2
+  bare message
+  with text and 7
+null 0
+disabled 0
+(1970, 1, 1, 0, 0, 0, 3, 1, 0)
+(1970, 1, 1, 0, 0, 0)
+1970-01-01 00:00:00
+Thursday January 001 AM
+70/01/01 12:00
+True
+23 - -   ,

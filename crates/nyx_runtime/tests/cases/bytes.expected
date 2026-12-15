@@ -1,0 +1,30 @@
+b'Hello, World' b'Hello, World' 12 72 100 b'llo' b'Hlo ol' b'dlroW ,olleH'
+[72, 101, 108]
+b'Hello, World!' b'ababab' b'ababab'
+True True True True
+b'a\x00\xff\'"\n\t\\'
+b'ABC' b'\x00\nS4'
+b'a\\x00'
+b'HELLO, WORLD' b'hello, world'
+[b'Hello', b'World'] [b'Hell', b', W', b'rld'] b'HeLlo, World'
+True True
+4 8 2
+b'x' b'x  ' b'  x'
+b'a-b-c'
+616263 abc True
+b'h\xe9' b'h\xc3\xa9'
+b'\x00\x00\x00' b'\x01\x02\xff' b'x' b'hi'
+b'10-ff-zz' b'A'
+1 1
+(b'a', b'b', b'c') (b'a', b'b', b'c')
+b'bc' b'ab'
+[b'a', b'b', b'c'] [b'a', b'b']
+False True True True
+b'000abc' b'--abc--' b'abc..'
+[b'a', b'ab', b'b']
+True True
+TypeError: string argument without an encoding
+ValueError: bytes must be in range(0, 256)
+ValueError: negative count
+ValueError: subsection not found
+TypeError: can't concat str to bytes

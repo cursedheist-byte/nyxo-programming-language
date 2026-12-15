@@ -1,0 +1,55 @@
+# Implicit line joining: inside brackets a newline continues the expression and
+# leading whitespace never opens or closes a block.
+x = (
+    1,
+    2,
+    3,
+)
+print(x)
+print([
+    1,
+    2,
+])
+print({
+    "a": 1,
+    "b": 2,
+})
+print(
+    "two",
+    "arguments",
+)
+print((1 +
+       2) * 3)
+
+# A single element tuple keeps its trailing comma.
+single = (
+    "a",
+)
+print(single, len(single))
+
+# The continuation also works for calls and subscripts.
+def f(a,
+      b):
+    return a + b
+print(f(
+    1,
+    2,
+))
+print([
+    1,
+    2,
+    3,
+][
+    1:
+])
+
+# Indentation at module level is unaffected.
+if True:
+    print(
+        "inside",
+    )
+    y = [
+        1,
+    ]
+    print(y)
+print(type(single).__name__)

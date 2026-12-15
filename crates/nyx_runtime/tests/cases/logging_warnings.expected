@@ -1,0 +1,8 @@
+10 20 30 40 50
+INFO 20
+app 0 n/a
+'INFO:app:shown\n'
+[('WARNING', 'w fmt')]
+False
+1 UserWarning ('careful',)
+0

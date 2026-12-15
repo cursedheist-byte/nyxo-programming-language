@@ -1,0 +1,32 @@
+import hashlib
+import hmac
+import textwrap
+
+h = hashlib.sha256(b"abc")
+print(h.hexdigest())
+print(h.digest_size, h.block_size, h.name)
+h2 = hashlib.sha256()
+h2.update(b"a")
+h2.update(b"bc")
+print(h2.hexdigest() == h.hexdigest())
+print(h.copy().hexdigest())
+print(h.hexdigest()[:8], h.digest()[:4])
+print(hashlib.md5(b"abc").hexdigest())
+print(hashlib.sha1(b"abc").hexdigest())
+print(hashlib.sha512(b"abc").hexdigest()[:16])
+print(hashlib.new("sha256", b"abc").hexdigest() == h.hexdigest())
+print(len(hashlib.sha256().hexdigest()))
+# The set order follows hash randomisation, so the names are sorted for a
+# stable comparison.
+print(sorted(hashlib.algorithms_guaranteed))
+
+print(hmac.new(b"key", b"msg", "sha256").hexdigest())
+print(hmac.digest(b"key", b"msg", "md5").hex())
+print(hmac.compare_digest(b"a", b"a"), hmac.compare_digest(b"a", b"b"))
+
+print(repr(textwrap.shorten("hello world foo bar", width=12)))
+print(textwrap.wrap("aaa bbb ccc", 7))
+print(textwrap.fill("aaa bbb ccc", 7))
+print(repr(textwrap.dedent("    a\n    b\n")))
+print(textwrap.indent("a\nb\n", "> "))
+print(repr(textwrap.dedent("\n    x\n      y\n")))

@@ -1,0 +1,22 @@
+'b'|b|'b'
+[1, 'a']|[1, 'a']
+ 3.14|a    |'b'|ff|10
+007|+7| 7|%
+1.235e+04|2.67
+b'AB' b'\x00\x00\x00' b'abcd' b'abab'
+b'abc' 0001
+b'abc'
+3 97 b'bc' [97, 98]
+b'ABC' abc b'abc'
+ValueError: non-hexadecimal number found in fromhex() arg at position 1
+ValueError: non-hexadecimal number found in fromhex() arg at position 0
+v
+1 03.14
+'q'
+b'v'
+b'7-z'
+KeyError: 'missing'
+TypeError: format requires a mapping
+TypeError: format requires a mapping
+TypeError: not enough arguments for format string
+TypeError: not all arguments converted during string formatting

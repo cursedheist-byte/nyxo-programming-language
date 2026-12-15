@@ -1,0 +1,27 @@
+# `math.remainder` rounds the quotient to the nearest integer, which differs
+# from `fmod` when the quotient is past the halfway point.
+import contextlib
+import dataclasses
+import enum
+import math
+
+print(math.remainder(7.0, 3.0), math.remainder(7.5, 3.0), math.remainder(-7.0, 3.0))
+print(math.fmod(7.5, 3.0))
+
+# A `StrEnum` prints as the string it holds, not as `Color.RED`.
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+print(str(Color.RED), repr(Color.RED), Color.RED.value)
+
+# `redirect_stderr` is the stderr twin of `redirect_stdout`.
+import io
+captured = io.StringIO()
+with contextlib.redirect_stderr(captured):
+    pass
+print(hasattr(contextlib, "redirect_stderr"))
+
+# `InitVar` marks a field the generated `__init__` accepts but does not keep.
+print(repr(dataclasses.InitVar))
+print(dataclasses.InitVar.__name__, dataclasses.InitVar.__module__)

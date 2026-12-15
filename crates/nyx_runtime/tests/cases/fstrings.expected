@@ -1,0 +1,12 @@
+str P(1)
+str P(1)
+P(1)
+str P(1)
+str P(1)
+P(2)
+formatted[abc]
+formatted[xyz]
+'\xe9' '\u65e5\u672c' 'a'
+[1, '\xe9']
+'e' '\xe9'
+TypeError: unsupported format string passed to P.__format__
