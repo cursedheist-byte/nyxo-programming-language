@@ -1,0 +1,150 @@
+# The decimal module: construction, arithmetic, rounding, formatting and the
+# context. Every line here is checked against CPython 3.14.7 by
+# tools/gen/decdiff.py; this file is the readable subset kept in the corpus.
+
+from decimal import (Decimal, Context, getcontext, setcontext, localcontext,
+    DefaultContext, BasicContext, ExtendedContext, ROUND_CEILING, ROUND_DOWN,
+    ROUND_FLOOR, ROUND_HALF_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, ROUND_UP,
+    ROUND_05UP, InvalidOperation, DivisionByZero, Overflow, Underflow,
+    Clamped, Inexact, Rounded, Subnormal, ConversionSyntax)
+
+# --- construction -----------------------------------------------------------
+
+print(repr(Decimal(0)), repr(Decimal(-1)), repr(Decimal(314)))
+print(repr(Decimal("1.10")), repr(Decimal("-0")), repr(Decimal("1e10")))
+print(repr(Decimal("  1.5  ")), repr(Decimal("+.5")), repr(Decimal(".5")))
+print(repr(Decimal("-.5")), repr(Decimal("1E+5")), repr(Decimal("0e0")))
+print(repr(Decimal("Infinity")), repr(Decimal("-Infinity")), repr(Decimal("Inf")))
+print(repr(Decimal("NaN")), repr(Decimal("-sNaN")), repr(Decimal("NaN123")))
+print(repr(Decimal((0, (1, 4, 1), -2))), repr(Decimal((1, (1,), "F"))))
+print(repr(Decimal("1_000")), repr(Decimal("1_0.0_1")))
+print(repr(Decimal(Decimal("1.5"))), repr(Decimal(1.5)), repr(Decimal(0.1)))
+
+for bad in ["", " ", "x", "1..2", "1e", "E5", "+-1", "1.5x"]:
+    try:
+        Decimal(bad)
+    except Exception as e:
+        print("bad", repr(bad), type(e).__name__)
+
+# --- exact arithmetic ------------------------------------------------------
+
+print(repr(Decimal("1.1") + Decimal("2.2")))
+print(repr(Decimal("1.10") - Decimal("1.1")))
+print(repr(Decimal("0.1") * Decimal("0.2")))
+print(repr(Decimal("10") / Decimal("4")))
+print(repr(Decimal("1") / Decimal("3")))
+print(repr(Decimal("2") ** 10), repr(Decimal("2") ** -2))
+print(repr(Decimal("10") // Decimal("3")), repr(Decimal("10") % Decimal("3")))
+print(repr(divmod(Decimal("10"), Decimal("3"))))
+print(repr(Decimal("1e10") * Decimal("1e10")))
+print(repr(Decimal("1000000000000000000000") + Decimal("1")))
+
+# Precision 28 is the default, so this division is inexact and rounded once.
+print(repr(Decimal("1") / Decimal("7")))
+print(repr(Decimal("2") / Decimal("3")))
+print(repr(Decimal("1") / Decimal("Infinity")))
+print(repr(Decimal("0E-1000026")))
+
+# --- sign handling --------------------------------------------------------
+
+print(repr(-Decimal("0")), repr(+Decimal("0")), repr(abs(Decimal("-0"))))
+print(repr(-Decimal("0.00")), repr(-Decimal("-1.5")))
+print(Decimal("0") == Decimal("-0"), Decimal("0") < Decimal("-0"))
+
+# --- comparison -----------------------------------------------------------
+
+print(Decimal("1.10") == Decimal("1.1"))
+print(Decimal("1.0") < Decimal("1"), Decimal("1.0") > Decimal("1"))
+print(repr(Decimal("1.10").compare(Decimal("1.1"))))
+print(repr(Decimal("1").compare(Decimal("2"))))
+print(repr(Decimal("-1").compare(Decimal("2"))))
+print(repr(Decimal("1").compare_total(Decimal("-1"))))
+print(repr(Decimal("1").compare_total_mag(Decimal("-1"))))
+print(repr(Decimal("NaN").is_nan()), repr(Decimal("1").is_finite()))
+
+# --- rounding and contexts ------------------------------------------------
+
+setcontext(Context())
+ctx = getcontext()
+print(ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax)
+for mode in [ROUND_HALF_EVEN, ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_DOWN,
+             ROUND_UP, ROUND_CEILING, ROUND_FLOOR, ROUND_05UP]:
+    with localcontext() as local:
+        local.prec = 3
+        local.rounding = mode
+        print(local.rounding, repr(+Decimal("1.2345")), repr(+Decimal("1.2355")))
+        print(local.rounding, repr(+Decimal("-1.2345")), repr(+Decimal("9.995")))
+
+print(repr(Decimal("1.2345").quantize(Decimal("0.01"))))
+print(repr(Decimal("1.2345").quantize(Decimal("1"))))
+print(repr(Decimal("1.5").to_integral_value()))
+print(repr(Decimal("-5350543246365E-50").to_integral_exact()))
+print(repr(Decimal("1.500").normalize()))
+print(repr(Decimal("0.00").normalize()))
+print(repr(Decimal("100").normalize()))
+print(repr(Decimal("1E+5").normalize()))
+
+with localcontext() as local:
+    local.prec = 3
+    print(repr(Decimal("1") / Decimal("3")))
+    local.prec = 6
+    print(repr(Decimal("1") / Decimal("3")))
+
+# --- formatting -----------------------------------------------------------
+
+print(str(Decimal("1.5")), str(Decimal("1e10")), str(Decimal("1e-7")))
+print(str(Decimal("0.000001")), str(Decimal("100")), str(Decimal("1E+5")))
+print(format(Decimal("1.5"), ".3e"), format(Decimal("1.5"), ".2f"))
+print(format(Decimal("1.5"), "f"), format(Decimal("1.5"), "g"))
+print(format(Decimal("1234567"), ","), format(Decimal("0.5"), "%"))
+print(format(Decimal("1.5"), "+.2f"), format(Decimal("-1.5"), " .2f"))
+print(format(Decimal("1.5"), "010.2f"), format(Decimal("1.5"), ".0f"))
+print(format(Decimal("Infinity"), "+e"), format(Decimal("-NaN"), "f"))
+
+# --- conversions ----------------------------------------------------------
+
+print(int(Decimal("12.99")), int(Decimal("-12.99")))
+print(float(Decimal("1.5")), bool(Decimal("0")), bool(Decimal("0.1")))
+print(Decimal("1.5").as_tuple(), Decimal("-0.001").as_tuple())
+print(Decimal("1.5").as_integer_ratio(), Decimal("0.25").as_integer_ratio())
+print(Decimal("100").as_integer_ratio(), Decimal("0.00").as_integer_ratio())
+
+# --- signals and traps ---------------------------------------------------
+
+print(DefaultContext.prec, BasicContext.prec, ExtendedContext.prec)
+print(DefaultContext.rounding, BasicContext.rounding)
+print(DefaultContext.traps[Overflow], DefaultContext.traps[Inexact])
+
+try:
+    Decimal("1") / Decimal("0")
+except DivisionByZero:
+    print("DivisionByZero")
+
+try:
+    Decimal("0") / Decimal("0")
+except InvalidOperation:
+    print("InvalidOperation")
+
+with localcontext() as local:
+    local.traps[Inexact] = True
+    try:
+        +Decimal("1.2345")
+    except Inexact:
+        print("Inexact trapped")
+
+with localcontext() as local:
+    local.traps[InvalidOperation] = False
+    print(local.create_decimal("x"))
+
+with localcontext() as local:
+    local.prec = 2
+    print(repr(local.create_decimal("1.2345")))
+
+# The flags record what happened without raising anything.
+with localcontext() as local:
+    +Decimal("1.2345")
+    print(local.flags[Inexact], local.flags[Rounded])
+    local.clear_flags()
+    print(local.flags[Inexact], local.flags[Rounded])
+
+print("done")

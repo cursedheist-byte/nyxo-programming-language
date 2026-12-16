@@ -1,0 +1,92 @@
+Decimal('0') Decimal('-1') Decimal('314')
+Decimal('1.10') Decimal('-0') Decimal('1E+10')
+Decimal('1.5') Decimal('0.5') Decimal('0.5')
+Decimal('-0.5') Decimal('1E+5') Decimal('0')
+Decimal('Infinity') Decimal('-Infinity') Decimal('Infinity')
+Decimal('NaN') Decimal('-sNaN') Decimal('NaN123')
+Decimal('1.41') Decimal('-Infinity')
+Decimal('1000') Decimal('10.01')
+Decimal('1.5') Decimal('1.5') Decimal('0.1000000000000000055511151231257827021181583404541015625')
+bad '' InvalidOperation
+bad ' ' InvalidOperation
+bad 'x' InvalidOperation
+bad '1..2' InvalidOperation
+bad '1e' InvalidOperation
+bad 'E5' InvalidOperation
+bad '+-1' InvalidOperation
+bad '1.5x' InvalidOperation
+Decimal('3.3')
+Decimal('0.00')
+Decimal('0.02')
+Decimal('2.5')
+Decimal('0.3333333333333333333333333333')
+Decimal('1024') Decimal('0.25')
+Decimal('3') Decimal('1')
+(Decimal('3'), Decimal('1'))
+Decimal('1E+20')
+Decimal('1000000000000000000001')
+Decimal('0.1428571428571428571428571429')
+Decimal('0.6666666666666666666666666667')
+Decimal('0E-1000026')
+Decimal('0E-1000026')
+Decimal('0') Decimal('0') Decimal('0')
+Decimal('0.00') Decimal('1.5')
+True False
+True
+False False
+Decimal('0')
+Decimal('-1')
+Decimal('-1')
+Decimal('1')
+Decimal('0')
+True True
+28 ROUND_HALF_EVEN -999999 999999
+ROUND_HALF_EVEN Decimal('1.23') Decimal('1.24')
+ROUND_HALF_EVEN Decimal('-1.23') Decimal('10.0')
+ROUND_HALF_UP Decimal('1.23') Decimal('1.24')
+ROUND_HALF_UP Decimal('-1.23') Decimal('10.0')
+ROUND_HALF_DOWN Decimal('1.23') Decimal('1.24')
+ROUND_HALF_DOWN Decimal('-1.23') Decimal('9.99')
+ROUND_DOWN Decimal('1.23') Decimal('1.23')
+ROUND_DOWN Decimal('-1.23') Decimal('9.99')
+ROUND_UP Decimal('1.24') Decimal('1.24')
+ROUND_UP Decimal('-1.24') Decimal('10.0')
+ROUND_CEILING Decimal('1.24') Decimal('1.24')
+ROUND_CEILING Decimal('-1.23') Decimal('10.0')
+ROUND_FLOOR Decimal('1.23') Decimal('1.23')
+ROUND_FLOOR Decimal('-1.24') Decimal('9.99')
+ROUND_05UP Decimal('1.23') Decimal('1.23')
+ROUND_05UP Decimal('-1.23') Decimal('9.99')
+Decimal('1.23')
+Decimal('1')
+Decimal('2')
+Decimal('-0')
+Decimal('1.5')
+Decimal('0')
+Decimal('1E+2')
+Decimal('1E+5')
+Decimal('0.333')
+Decimal('0.333333')
+1.5 1E+10 1E-7
+0.000001 100 1E+5
+1.500e+0 1.50
+1.5 1.5
+1,234,567 50%
++1.50 -1.50
+0000001.50 2
++Infinity -NaN
+12 -12
+1.5 False True
+DecimalTuple(sign=0, digits=(1, 5), exponent=-1) DecimalTuple(sign=1, digits=(1,), exponent=-3)
+(3, 2) (1, 4)
+(100, 1) (0, 1)
+28 9 9
+ROUND_HALF_EVEN ROUND_HALF_UP
+True False
+DivisionByZero
+InvalidOperation
+NaN
+Decimal('1.2')
+True True
+False False
+done
