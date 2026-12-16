@@ -5023,12 +5023,56 @@ fn is_std_stream(v: &Value) -> bool {
 
 /// Renders a value the way `print` and `str()` do.
 ///
+/// Whether `str(value)` is `repr(value)` for this instance.
+///
+/// `object.__str__` is literally `repr(self)`, and only `str`, `bytes` and
+/// `bytearray` define a `__str__` of their own. A `list`, `tuple`, `dict`,
+/// `set`, `int` or `float` subclass that overrides just `__repr__` therefore
+/// changes `str()` too, because the base it inherits `__str__` from renders
+/// through the *subclass's* `__repr__`.
+fn inherits_object_str(interp: &Interp, v: &Value) -> bool {
+    let Value::Instance(inst) = v else {
+        return false;
+    };
+    let inst_ref = inst.borrow();
+    // Exceptions answer `str()` with their message, which is a separate rule
+    // applied further down.
+    if inst_ref.inherits_exception() {
+        return false;
+    }
+    // A class implemented in Rust rather than in Python source - `uuid.UUID`,
+    // `re.Match`, a directive - has no definition module and supplies its own
+    // `__str__`, which this rule must not pre-empt.
+    if inst_ref.class.module.borrow().is_empty() {
+        return false;
+    }
+    // A `__str__` defined in Python wins over the base's.
+    if interp.class_lookup(&inst_ref.class, "__str__").is_some() {
+        return false;
+    }
+    // What the instance inherits from its built-in base is only
+    // `object.__str__` for the bases that do not define their own. `str`,
+    // `bytes` and `bytearray` do, so a subclass of those - `email`'s
+    // `Terminal` is one - keeps the base's rendering.
+    match &inst_ref.builtin {
+        None => true,
+        Some(base) => !matches!(base.type_name().as_ref(), "str" | "bytes" | "bytearray"),
+    }
+}
+
 /// `print(x)` calls `str(x)`: a user `__str__` wins for instances, and
 /// containers are rendered through `repr_value` so their elements use their
 /// own `__repr__`. Built-in exceptions print their message.
 pub fn print_str(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
     match v {
         Value::Instance(_) => {
+            // `object.__str__` renders through `repr`, so a class that never
+            // defines `__str__` has `str(x) == repr(x)`. Reading the class's
+            // `__repr__` here is what makes a `__repr__` override in a
+            // container subclass show up in `str()` as well.
+            if inherits_object_str(interp, v) {
+                return repr_value(interp, v);
+            }
             if let Ok(method) = interp.get_attr(v, "__str__") {
                 let out = interp.call_value(&method, Vec::new(), Vec::new())?;
                 return Ok(out.to_display());

@@ -22,3 +22,27 @@ for text in ["", " ", "abc", "\u0301", "\u00e9", "\u00a0", "\u200b",
              "\u0378", "\ue000", "\u2028", "a\u00a0b", "\U0001f600",
              "\t", "a\tb"]:
     print(text.isprintable())
+
+# `object.__str__` is `repr(self)`, so a class that never defines `__str__`
+# renders through its own `__repr__`, including a container subclass.
+class Box(tuple):
+    def __repr__(self):
+        return "Box!"
+
+
+class Tag(str):
+    def __repr__(self):
+        return "Tag!"
+
+
+class Num(int):
+    def __repr__(self):
+        return "Num!"
+
+
+class Plain:
+    pass
+
+
+print(repr(str(Box())), repr(str(Tag("a"))), repr(str(Num(3))))
+print(repr(Box()), repr(str(Plain())) == repr(Plain()))
