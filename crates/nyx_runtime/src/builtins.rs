@@ -3390,16 +3390,20 @@ fn bytes_method(
             if raw.len() as i64 >= width {
                 return Ok(Value::bytes(raw.to_vec()));
             }
-            let pad = (width - raw.len() as i64) as usize;
+            let marg = width - raw.len() as i64;
+            // Same parity rule as `str.center`, so bytes centre identically.
             let (left, right) = match name {
-                "ljust" => (0, pad),
-                "rjust" => (pad, 0),
-                _ => (pad / 2, pad - pad / 2),
+                "ljust" => (0, marg),
+                "rjust" => (marg, 0),
+                _ => {
+                    let left = marg / 2 + (marg & width & 1);
+                    (left, marg - left)
+                }
             };
-            let mut out = Vec::with_capacity(raw.len() + pad);
-            out.extend(std::iter::repeat(fill).take(left));
+            let mut out = Vec::with_capacity(raw.len() + marg.max(0) as usize);
+            out.extend(std::iter::repeat(fill).take(left.max(0) as usize));
             out.extend_from_slice(raw);
-            out.extend(std::iter::repeat(fill).take(right));
+            out.extend(std::iter::repeat(fill).take(right.max(0) as usize));
             Ok(Value::bytes(out))
         }
         "expandtabs" => {
@@ -3831,17 +3835,24 @@ fn str_method(
             if len >= width {
                 return Ok(Value::str(s));
             }
-            let pad = (width - len) as usize;
+            let marg = width - len;
+            // `center` does not simply halve the padding: CPython adds one to
+            // the left margin when the margin is odd and the width is odd, so
+            // "abc".center(6) is " abc  " while "Monday".center(9) is
+            // "  Monday ". The extra bit is that `marg & width & 1` term.
             let (left, right) = match name {
-                "ljust" => (0, pad),
-                "rjust" => (pad, 0),
-                _ => (pad / 2, pad - pad / 2),
+                "ljust" => (0, marg),
+                "rjust" => (marg, 0),
+                _ => {
+                    let left = marg / 2 + (marg & width & 1);
+                    (left, marg - left)
+                }
             };
             let out = format!(
                 "{}{}{}",
-                fill.to_string().repeat(left),
+                fill.to_string().repeat(left.max(0) as usize),
                 s,
-                fill.to_string().repeat(right)
+                fill.to_string().repeat(right.max(0) as usize)
             );
             Ok(Value::str(&out))
         }
