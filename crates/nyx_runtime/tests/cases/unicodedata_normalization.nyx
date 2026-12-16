@@ -1,0 +1,28 @@
+import unicodedata
+
+# The four forms over the cases that separate a partial implementation from the
+# real one: Hangul jamo, a composition exclusion, a compatibility character, a
+# singleton, and a combining sequence that reorders.
+
+def cps(s):
+    return " ".join(["%04X" % ord(c) for c in s])
+
+CASES = [
+    "A\u030a",             # composes to U+00C5
+    "\u212b",              # ANGSTROM SIGN, a singleton to U+00C5
+    "\u0958",              # in the composition exclusions: never recomposed
+    "\u1100\u1161\u11a8",  # Hangul jamo, composed arithmetically
+    "\uac01",              # the same syllable already composed
+    "q\u0307\u0323",       # two marks, reordered by combining class
+    "\u1e9b\u0323",        # a dot above and a dot below
+    "\u2460",              # a compatibility character: only the K forms see 1
+    "\u0f73",              # a canonical decomposition of two marks
+    "\u0344",              # two marks that compose to one
+    "\u2adc",              # a composition exclusion with two marks
+    "\u0b47\u0b3e",        # a two-part vowel, unchanged under NFC
+]
+
+for text in CASES:
+    for form in ["NFC", "NFD", "NFKC", "NFKD"]:
+        out = unicodedata.normalize(form, text)
+        print(form, cps(text), "->", cps(out), unicodedata.is_normalized(form, text))

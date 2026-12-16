@@ -4205,13 +4205,13 @@ wrong, not the code.
 
 ### Module import inventory
 
-Importing every CPython stdlib module named in the probe: this tier imports 64
-of 99, the sidecar 99 of 99. The 35 that raise `ImportError` here are:
+Importing every CPython stdlib module named in the probe: this tier imports 65
+of 99, the sidecar 99 of 99. The 34 that raise `ImportError` here are:
 
     array asyncio atexit builtins calendar copyreg ctypes decimal difflib dis
     fileinput gc gzip html http imaplib keyword linecache mailbox pkgutil select
     signal socket ssl stat stringprep subprocess tarfile threading token tokenize
-    unicodedata xml zipfile zlib
+    xml zipfile zlib
 
 These are unimplemented modules, not regressions: no fixture exercises them and
 the specification's stdlib tiers are still being filled in. Recording the list
@@ -4266,8 +4266,106 @@ CPython sidecar (3.14.7).
 
 The largest measured gap is standard-library surface: 35 modules the sidecar
 imports and this tier does not. The pure-computation ones are the tractable next
-target - `decimal`, `difflib`, `calendar`, `unicodedata`, `html`, `token`,
-`keyword`, `copyreg`, `atexit`, `gc`, `linecache` - each of which needs a
-genuine implementation rather than a stub. `array`, `zlib`, `gzip`, `tarfile`
+target - `decimal`, `difflib`, `calendar`, `html`, `token`, `keyword`,
+`copyreg`, `atexit`, `gc`, `linecache` - each of which needs a genuine
+implementation rather than a stub. `array`, `zlib`, `gzip`, `tarfile`
 and `zipfile` need a binary-format engine, which the `struct`-backed `binary`
 module already provides a base for.
+
+## Session 7 - `unicodedata` as generated NYXO tables
+
+### Scope
+
+`unicodedata` was on the absent-module list (deviation 51) and is one of the
+pure-computation modules the previous session named as the next tractable
+target. CPython's module is a thin C wrapper over the UAX #44 tables; this tier
+links no Unicode database, so the module is NYXO source over data generated
+from CPython's own tables by `tools/gen/unicode_data.py`.
+
+### Shape
+
+The database is 8.7 MB of NYXO source (`unicode_data.in`), so the module is not
+one string literal. Every table is its own top-level statement and carries a
+`# _NAME` marker comment; the loader cuts the file at those markers, joins whole
+tables into groups of about 256 KB, and parses each group separately. That keeps
+every parse at a size the front end was built for instead of one 8.7 MB literal
+that would have to be parsed as NYXO anyway.
+
+Only the property tables are parsed at import. The name and decomposition tables
+are 98% of the data and are deferred: `_load()` runs the built-in
+`unicodedata.__load_tables__`, which drains a pending-group list the loader left
+on the interpreter. Import costs about 210 ms for a program that only reads
+categories, and the deferred tables arrive on the first `name`, `lookup`,
+`decomposition` or normalisation call.
+
+### Defects found and fixed in this session
+
+1. **`_COMPOSE` contained the composition exclusions.** The generator's filter
+   required `normalize("NFC", ch) == ch`, but that is also true of a character
+   that is never composed because it is excluded - both a character in the
+   exclusion list and one already decomposed report themselves unchanged. The
+   filter now keeps only pairs whose first element is a starter, which is the
+   property that distinguishes a composable pair from an excluded one. Before
+   the fix `NFC("\u0958")` stayed composed and `is_normalized("NFC", "\u0958")`
+   was `True`; CPython decomposes it and reports `False`. The stale data file
+   had also survived the generator fix, so the fix did not take effect until the
+   file was regenerated.
+
+2. **Hangul reordering used the wrong composition condition.** A lead and a
+   vowel both have combining class 0, so the "outranks every mark since" test
+   never let them compose. `_compose` now also composes when the new character
+   directly follows the starter, which is the same rule that covers a second
+   jamo trailing consonant.
+
+3. **`lookup` scanned every name on each miss.** It compared the wanted name
+   against all 148,853 assembled names, and `_NAMES` is indexed by code point,
+   not by name, so nothing could be searched. It also could not resolve a
+   formal alias (`BYTE ORDER MARK`, `ZWJ`) or a named sequence (`KEYCAP DIGIT
+   ONE`, `DEVANAGARI SEQUENCE FOR LETTER QA`), because neither is the `name()`
+   of any single code point. A miss took 97 seconds and a late hit 77 seconds.
+
+   The generator now emits `_NAME_ORDER`, the ranks into `_NAMES` sorted by the
+   name they assemble to, plus `_EXTRA_NAMES`, `_EXTRA_STARTS` and `_EXTRA_CODES`
+   for the aliases and named sequences. Both are read from the Unicode
+   Consortium's published `NameAliases.txt` and `NamedSequences.txt`, vendored
+   under `tools/gen/ucd/` so generation is reproducible, and the generator
+   asserts every row against `unicodedata.lookup` before writing. `lookup` is
+   now two binary searches. An exhaustive sweep of all 149,791 names went from
+   over five minutes to 8.7 seconds with no differences.
+
+4. **A duplicate `chunked` helper**, left by an earlier patch, shadowed the first
+   definition. Removed.
+
+### Verification
+
+Four differential harnesses, all comparing the CPython 3.14 sidecar with this
+build:
+
+| Harness | Coverage | Differences |
+| --- | --- | --- |
+| `tools/gen/ucdiff.py` | 112 lines: every function, error case and default | 0 |
+| `tools/gen/sweep.py` | 30,490 lines: a property sweep over sampled code points | 0 |
+| `tools/gen/normdiff.py` | 23,428 lines: all four forms as code points | 0 |
+| `tools/gen/lookupdiff.py` | 149,791 names, aliases and sequences | 0 |
+
+Two corpus fixtures record the behaviour: `unicodedata_module.nyx` (properties,
+names, aliases, sequences, defaults, error messages) and
+`unicodedata_normalization.nyx` (all four forms over the cases that separate a
+partial implementation from the real one). Both match the CPython output byte
+for byte.
+
+### Deviation
+
+52. **`unicodedata.ucd_3_2_0` is not defined.** CPython exposes the database as
+    of Unicode 3.2 as a second `UCD` object; this tier ships the current tables
+    only. Code that reaches for it gets `AttributeError` rather than a wrong
+    database, and the name is unread by the sidecar's stdlib.
+
+### Also noticed, not fixed
+
+`str.isprintable()` and therefore `repr()` of a `str` disagree with CPython for
+non-printable and format characters: this build treats U+00A0, U+200B, U+0378,
+U+E000 and U+2028 as printable and emits them raw, where CPython escapes them.
+`quote_str` in `value.rs` escapes only code points below U+0020. This is a `str`
+defect, not a `unicodedata` one - it surfaced only because the normalisation
+sweep printed `repr` - and it is a separate task.

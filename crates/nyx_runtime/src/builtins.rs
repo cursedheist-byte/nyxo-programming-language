@@ -454,6 +454,12 @@ pub fn call_builtin(
         "__dc_apply__" => return crate::dataclasses::apply(&args, interp),
         "__dc_setattr__" => return crate::dataclasses::set_frozen(&args, interp),
         "__functools_call__" => return crate::stdlib::apply_partial(&args, interp),
+        // `unicodedata` parses its name and decomposition tables on the first
+        // lookup that needs them rather than at import.
+        crate::unicode::LOAD_TABLES => {
+            crate::unicode::load_pending(interp)?;
+            return Ok(Value::Bool(true));
+        }
         "__cmp_wrap__" => return crate::stdlib::cmp_wrap(&args, interp),
         "dc_is_dataclass" => {
             let v = args.first().cloned().unwrap_or(Value::None);
@@ -6034,9 +6040,10 @@ fn register_in_sys_modules(name: &str, module: &Value, interp: &mut Interp) {
 /// It is the single answer to "is this name importable?", used by the dotted
 /// import path and by `importlib.util.find_spec`, so the two cannot disagree.
 pub fn is_native_module(name: &str) -> bool {
-    matches!(
-        name,
-        "ast"
+    crate::unicode::is_module(name)
+        || matches!(
+            name,
+            "ast"
             | "cmath"
             | "collections"
             | "dataclasses"
@@ -6059,7 +6066,7 @@ pub fn is_native_module(name: &str) -> bool {
             | "tempfile"
             | "time"
             | "types"
-    )
+        )
 }
 
 /// Build the module `name` without consulting the cache.
@@ -6408,6 +6415,9 @@ fn build_module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
         "re" => return Ok(crate::re::module()),
         // The pure-logic modules are NYXO source executed on import.
         _ if crate::pysource::source(name).is_some() => return crate::pysource::load(name, interp),
+        // `unicodedata` is NYXO source too, but its tables are generated, so
+        // they are assembled into the module at import time.
+        _ if crate::unicode::is_module(name) => return crate::unicode::module(interp),
         "pathlib" => {
             let class = crate::files::install_path_class(interp)?;
             d.insert(Value::str("Path"), class.clone());

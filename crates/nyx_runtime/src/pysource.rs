@@ -10283,12 +10283,29 @@ pub fn source(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The module dict of a body that has run in `env`.
+pub fn module_dict(interp: &mut Interp, name: &str, env: &crate::value::Env) -> Value {
+    module_value(interp, name, env)
+}
+
 /// Executes a module's source and returns its namespace as a module dict.
 pub fn load(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
     let src = source(name).expect("load is only called for a known module");
+    load_source(name, src.to_string(), interp)
+}
+
+/// Executes a module whose source is assembled at import time.
+///
+/// A module whose tables are generated from a database (`unicodedata`) hands
+/// its source over from another module instead of keeping one literal here.
+pub fn load_assembled(name: &str, src: String, interp: &mut Interp) -> Result<Value, NyxError> {
+    load_source(name, src, interp)
+}
+
+fn load_source(name: &str, src: String, interp: &mut Interp) -> Result<Value, NyxError> {
     let file = nyx_frontend::source::SourceFile::new(
         format!("<{}>", name),
-        src.to_string(),
+        src,
         nyx_frontend::Dialect::Nyxo,
     );
     let file_for_body = file.clone();
@@ -10301,6 +10318,13 @@ pub fn load(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
             name, first.message
         )));
     }
+    let env = module_scope();
+    interp.run_module_body_in(file_for_body, &output.module.body, &env)?;
+    Ok(module_value(interp, name, &env))
+}
+
+/// The scope a module body runs in, seeded with the names it can reach.
+pub fn module_scope() -> crate::value::Env {
     // A module body resolves names through its own scope, so the built-ins it
     // uses have to be present the way `self.globals` provides them to a script.
     let env = crate::value::Env::root();
@@ -10312,7 +10336,11 @@ pub fn load(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
     // would otherwise be a `NameError` inside any pure-logic module.
     env.define("Ellipsis", Value::Ellipsis);
     env.define("NotImplemented", Value::NotImplemented);
-    interp.run_module_body_in(file_for_body, &output.module.body, &env)?;
+    env
+}
+
+/// The module dict for a body that has run in `env`.
+fn module_value(interp: &mut Interp, name: &str, env: &crate::value::Env) -> Value {
     // The body ran in one root scope, so its bindings are the module's names.
     let mut dict: Dict = Dict::new();
     // A module's own names are the ones its body bound. The scope also holds
@@ -10342,7 +10370,7 @@ pub fn load(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
     interp
         .module_scopes
         .insert(Rc::as_ptr(&dict) as usize, env.clone());
-    Ok(Value::Dict(dict))
+    Value::Dict(dict)
 }
 
 /// `posixpath`: the forward-slash path flavour. The runtime's own path helpers

@@ -582,6 +582,11 @@ pub struct Interp {
     /// write such as `warnings.showwarning = f` has to reach both. Keyed by the
     /// dict's address, which is stable for as long as the `Rc` lives.
     pub module_scopes: std::collections::HashMap<usize, crate::value::Env>,
+    /// Tables a module deferred until a function needs them, with the scope
+    /// they belong to: `unicodedata` holds back its name and decomposition
+    /// tables, which are most of its bulk and which its property lookups never
+    /// read, so importing it parses only the tables those lookups use.
+    pub pending_tables: Vec<(String, crate::value::Env)>,
     pub call_depth: usize,
     pub max_depth: usize,
     pub steps: u64,
@@ -799,6 +804,7 @@ impl Interp {
             stderr: Vec::new(),
             flush_output: false,
             module_scopes: std::collections::HashMap::new(),
+            pending_tables: Vec::new(),
             call_depth: 0,
             max_depth: 900,
             steps: 0,

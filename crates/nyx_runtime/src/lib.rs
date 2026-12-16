@@ -19,6 +19,7 @@ pub mod modules;
 pub mod pysource;
 pub mod re;
 pub mod stdlib;
+pub mod unicode;
 pub mod value;
 
 use std::path::Path;
@@ -38,8 +39,8 @@ pub fn module_exists(name: &str) -> bool {
         || crate::binary::import(name).is_some()
         || crate::pysource::source(name).is_some()
         || crate::builtins::is_native_module(name)
+        || crate::unicode::is_module(name)
 }
-
 /// Exit codes shared by the CLI and the tests.
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_DIAGNOSTICS: i32 = 1;

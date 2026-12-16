@@ -1,0 +1,28 @@
+16.0.0
+Lu Lo Zs
+R L
+0 230
+1 1
+W Na
+7 2 0.5
+3 7 7.0
+None -1
+ValueError: not a decimal
+LATIN CAPITAL LETTER A
+unassigned
+a
+True
+True
+['0x31', '0xfe0f', '0x20e3']
+['0x915', '0x93c']
+True
+True
+KeyError: "undefined character name 'NO SUCH NAME'"
+0041 030A <circle> 0031
+True
+'Å'
+'Å'
+'1'
+'각'
+True False
+['0x915', '0x93c']

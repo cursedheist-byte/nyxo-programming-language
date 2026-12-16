@@ -1,0 +1,42 @@
+import unicodedata
+
+# The properties, as CPython reports them.
+print(unicodedata.unidata_version)
+print(unicodedata.category("A"), unicodedata.category("\u4e2d"), unicodedata.category(" "))
+print(unicodedata.bidirectional("\u05d0"), unicodedata.bidirectional("A"))
+print(unicodedata.combining("a"), unicodedata.combining("\u0308"))
+print(unicodedata.mirrored("("), unicodedata.mirrored(")"))
+print(unicodedata.east_asian_width("\u4e2d"), unicodedata.east_asian_width("A"))
+print(unicodedata.decimal("7"), unicodedata.digit("\u00b2"), unicodedata.numeric("\u00bd"))
+print(unicodedata.decimal("\u0663"), unicodedata.digit("7"), unicodedata.numeric("7"))
+print(unicodedata.decimal("A", None), unicodedata.digit("A", -1))
+try:
+    unicodedata.decimal("A")
+except ValueError as exc:
+    print("ValueError:", exc)
+
+# Names, aliases and named sequences.
+print(unicodedata.name("A"))
+print(unicodedata.name("\u0378", "unassigned"))
+print(unicodedata.lookup("latin small letter a"))
+print(unicodedata.lookup("BYTE ORDER MARK") == "\ufeff")
+print(unicodedata.lookup("ZWJ") == "\u200d")
+print([hex(ord(c)) for c in unicodedata.lookup("KEYCAP DIGIT ONE")])
+print([hex(ord(c)) for c in unicodedata.lookup("DEVANAGARI SEQUENCE FOR LETTER QA")])
+print(unicodedata.lookup("cjk unified ideograph-4e00") == "\u4e00")
+print(unicodedata.lookup("HANGUL SYLLABLE GA") == "\uac00")
+try:
+    unicodedata.lookup("NO SUCH NAME")
+except KeyError as exc:
+    print("KeyError:", exc)
+
+# Decompositions, and normalisation.
+print(unicodedata.decomposition("\u00c5"), unicodedata.decomposition("\u2460"))
+print(unicodedata.decomposition("A") == "")
+print(repr(unicodedata.normalize("NFC", "A\u030a")))
+print(repr(unicodedata.normalize("NFD", "\u00c5")))
+print(repr(unicodedata.normalize("NFKC", "\u2460")))
+print(repr(unicodedata.normalize("NFC", "\u1100\u1161\u11a8")))
+print(unicodedata.is_normalized("NFC", "\u00c5"), unicodedata.is_normalized("NFD", "\u00c5"))
+# A composition exclusion decomposes under NFC and is never recomposed.
+print([hex(ord(c)) for c in unicodedata.normalize("NFC", "\u0958")])
