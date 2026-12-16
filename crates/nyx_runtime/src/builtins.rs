@@ -1633,8 +1633,14 @@ pub fn call_builtin(
             let Value::Class(class) = &target else {
                 return Err(NyxError::type_error("mro() argument must be a class"));
             };
-            let mut chain: Vec<Value> = interp.mro(class).into_iter().map(Value::Class).collect();
-            chain.push(Builtin::object());
+            let chain: Vec<Value> = interp
+                .mro_named(class)
+                .into_iter()
+                .map(|item| match item {
+                    crate::interp::MroItem::Class(c) => Value::Class(c),
+                    crate::interp::MroItem::BuiltinType(t) => t,
+                })
+                .collect();
             Ok(Value::list(chain))
         }
         // `str.mro()` on a built-in type object.

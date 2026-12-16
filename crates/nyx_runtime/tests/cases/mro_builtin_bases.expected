@@ -1,0 +1,23 @@
+['L', 'list', 'object']
+['M', 'L', 'list', 'object']
+['M', 'L', 'list', 'object']
+['list']
+True True True
+None
+A.append
+A.tag A.tag
+['Ordered', 'list', 'A', 'object']
+['Reverse', 'A', 'list', 'object']
+mine ['Mine', 'list', 'object']
+['Both', 'Left', 'Right', 'list', 'Root', 'object']
+['Tail', 'Chain', 'list', 'A', 'object'] Tail+A.tag
+built
+['Sub', 'list', 'object']
+['Sub', 'dict', 'object']
+['Sub', 'tuple', 'object']
+['Sub', 'str', 'object']
+['Sub', 'bytes', 'object']
+['Sub', 'set', 'object']
+['Sub', 'frozenset', 'object']
+['Sub', 'int', 'object']
+['Sub', 'float', 'object']

@@ -1,0 +1,83 @@
+# Built-in bases in the method resolution order.
+#
+# `class L(list)` is a list underneath, so `list` is a real step in the order:
+# it appears where it falls, and a lookup that reaches it answers before any
+# Python class after it. Generated expectations are CPython's own output.
+
+class L(list):
+    pass
+
+class M(L):
+    pass
+
+print([c.__name__ for c in L.__mro__])
+print([c.__name__ for c in M.__mro__])
+print([c.__name__ for c in M.mro()])
+print([c.__name__ for c in L.__bases__])
+print(issubclass(M, list), issubclass(M, L), isinstance(M(), list))
+
+# A built-in base that comes first wins over a later Python base.
+class A:
+    def append(self, x):
+        return "A.append"
+
+    def tag(self):
+        return "A.tag"
+
+class Ordered(list, A):
+    pass
+
+class Reverse(A, list):
+    pass
+
+print(Ordered().append(1))
+print(Reverse().append(1))
+print(Ordered().tag(), Reverse().tag())
+print([c.__name__ for c in Ordered.__mro__])
+print([c.__name__ for c in Reverse.__mro__])
+
+# The subclass's own method still overrides the built-in base.
+class Mine(list):
+    def append(self, x):
+        return "mine"
+
+print(Mine().append(1), [c.__name__ for c in Mine.__mro__])
+
+# A diamond keeps C3 order with a built-in arm.
+class Root:
+    def who(self):
+        return "Root"
+
+class Left(Root):
+    pass
+
+class Right(list, Root):
+    pass
+
+class Both(Left, Right):
+    pass
+
+print([c.__name__ for c in Both.__mro__])
+
+# super() behind a built-in base continues at the right place.
+class Chain(list, A):
+    pass
+
+class Tail(Chain):
+    def tag(self):
+        return "Tail+" + super().tag()
+
+print([c.__name__ for c in Tail.__mro__], Tail().tag())
+
+# An inconsistent hierarchy is rejected at class creation, as CPython does.
+try:
+    class Bad(A, Left, Root):
+        pass
+    print("built")
+except TypeError as e:
+    print("TypeError:", str(e)[:58])
+
+# Every supported built-in base reports itself before `object`.
+for base in (list, dict, tuple, str, bytes, set, frozenset, int, float):
+    sub = type("Sub", (base,), {})
+    print([c.__name__ for c in sub.__mro__])

@@ -564,6 +564,33 @@ pub fn directive_error(code: &str, message: &str, help: &str) -> NyxError {
     err
 }
 
+/// One step in a linearisation: a Python class, or a built-in type a class
+/// inherits from.
+///
+/// The two are separate variants rather than one `Value` because a built-in
+/// base has no attribute table of its own; an instance of the subclass holds the
+/// underlying built-in value, and a lookup consults that.
+#[derive(Clone)]
+pub enum MroItem {
+    Class(Rc<Class>),
+    BuiltinType(Value),
+}
+
+impl MroItem {
+    /// Identity for classes, type name for built-in steps, so the C3 merge can
+    /// tell whether a head appears in another sequence's tail.
+    fn same(&self, other: &MroItem) -> bool {
+        match (self, other) {
+            (MroItem::Class(a), MroItem::Class(b)) => Rc::ptr_eq(a, b),
+            (
+                MroItem::BuiltinType(Value::BuiltinType(a)),
+                MroItem::BuiltinType(Value::BuiltinType(b)),
+            ) => a == b,
+            _ => false,
+        }
+    }
+}
+
 pub struct Interp {
     pub globals: Env,
     pub file: SourceFile,
@@ -2921,6 +2948,28 @@ impl Interp {
         None
     }
 
+    /// The first built-in step in the linearisation, which is the built-in base
+    /// a lookup reaches before any later Python class.
+    pub fn first_builtin_before(
+        &self,
+        class: &Rc<Class>,
+        name: &str,
+    ) -> Option<(Value, Option<Rc<Class>>)> {
+        let mut seen_python = None;
+        for item in self.mro_named(class) {
+            match item {
+                MroItem::Class(c) => {
+                    if c.attrs.borrow().contains_key(name) {
+                        return None;
+                    }
+                    seen_python = Some(c);
+                }
+                MroItem::BuiltinType(_) => return Some((Value::None, seen_python)),
+            }
+        }
+        None
+    }
+
     /// Method resolution order by C3 linearisation: the class, then a merge of
     /// its bases' linearisations and the base list itself, always taking the
     /// head of the first sequence that appears in no other sequence's tail.
@@ -3215,6 +3264,38 @@ impl Interp {
         metaclass: Option<Value>,
     ) -> Result<Value, NyxError> {
         let qualname = qualname.unwrap_or_else(|| self.qualified_name(name));
+        // CPython rejects a hierarchy whose C3 merge has no valid order at class
+        // creation, rather than producing a class whose lookup silently skips a
+        // base. `class X(A, B)` where `B` derives from `A` is the simple case:
+        // `A` must come before `B` from one base and after it from the other.
+        {
+            let probe = Rc::new(Class {
+                name: name.to_string(),
+                qualname: qualname.clone(),
+                module: RefCell::new(self.current_module(&self.globals)),
+                type_params: type_params.clone(),
+                bases: bases.clone(),
+                attrs: RefCell::new(HashMap::new()),
+                attr_order: RefCell::new(Vec::new()),
+                slots: RefCell::new(Vec::new()),
+                has_dict: RefCell::new(true),
+                metaclass: RefCell::new(None),
+            });
+            if !self.mro_is_consistent(&probe) {
+                let names: Vec<String> = bases
+                    .iter()
+                    .map(|b| match b {
+                        Value::Class(c) => c.name.clone(),
+                        Value::Builtin(b) => b.name.to_string(),
+                        other => other.type_name().to_string(),
+                    })
+                    .collect();
+                return Err(NyxError::type_error(format!(
+                    "Cannot create a consistent method resolution order (MRO) for bases {}",
+                    names.join(", ")
+                )));
+            }
+        }
         let class = Rc::new(Class {
             name: name.to_string(),
             qualname,
@@ -3272,6 +3353,68 @@ impl Interp {
         let value = Value::Class(class);
         self.call_init_subclass_with(&value, keywords)?;
         Ok(value)
+    }
+
+    /// Whether the C3 merge over `class`'s bases yields a complete order.
+    ///
+    /// `mro_c3_named` gives up when no sequence head is free, which is exactly
+    /// the inconsistent case, so a result that is missing a reachable type means
+    /// the hierarchy has no valid linearisation.
+    ///
+    /// Identity, not name, decides membership: a class may legitimately share a
+    /// name with one of its own ancestors, as `class Flag(enum.IntFlag)` does,
+    /// since `IntFlag` inherits from a different class also called `Flag`.
+    fn mro_is_consistent(&self, class: &Rc<Class>) -> bool {
+        let order = self.mro_named(class);
+        // A step emitted twice means the merge stalled or looped.
+        for i in 0..order.len() {
+            for j in (i + 1)..order.len() {
+                if order[i].same(&order[j]) {
+                    return false;
+                }
+            }
+        }
+        let mut required: Vec<Rc<Class>> = Vec::new();
+        let mut required_builtins: Vec<String> = vec!["object".to_string()];
+        fn collect(class: &Rc<Class>, out: &mut Vec<Rc<Class>>, builtins: &mut Vec<String>) {
+            for base in class.bases.iter() {
+                match base {
+                    Value::Class(c) => {
+                        if !out.iter().any(|seen| Rc::ptr_eq(seen, c)) {
+                            out.push(Rc::clone(c));
+                        }
+                        collect(c, out, builtins);
+                    }
+                    Value::Builtin(b) => {
+                        let name = b.name.to_string();
+                        if !builtins.contains(&name) {
+                            builtins.push(name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect(class, &mut required, &mut required_builtins);
+        for want in &required {
+            let found = order.iter().any(|item| match item {
+                MroItem::Class(c) => Rc::ptr_eq(c, want),
+                _ => false,
+            });
+            if !found {
+                return false;
+            }
+        }
+        for want in &required_builtins {
+            let found = order.iter().any(|item| match item {
+                MroItem::BuiltinType(Value::BuiltinType(t)) => &**t == want.as_str(),
+                _ => false,
+            });
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 
     /// Record the metaclass a finished class object was made with, so
@@ -3425,8 +3568,111 @@ impl Interp {
     }
 
     pub fn mro(&self, class: &Rc<Class>) -> Vec<Rc<Class>> {
+        self.mro_named(class)
+            .into_iter()
+            .filter_map(|item| match item {
+                MroItem::Class(c) => Some(c),
+                MroItem::BuiltinType(_) => None,
+            })
+            .collect()
+    }
+
+    /// The linearisation including built-in bases, which `mro()` drops because
+    /// most callers walk `Rc<Class>` attribute tables.
+    ///
+    /// A built-in base is a real step in the order, not decoration. In
+    /// `class C(list, A)`, CPython finds `list.append` before `A.append` and a
+    /// lookup that skipped straight to `A` would be wrong, so this sequence is
+    /// what attribute resolution walks. It ends with `object`.
+    pub fn mro_named(&self, class: &Rc<Class>) -> Vec<MroItem> {
         let mut cache = HashMap::new();
-        self.mro_c3(class, &mut cache)
+        self.mro_c3_named(class, &mut cache)
+    }
+
+    fn mro_c3_named(
+        &self,
+        class: &Rc<Class>,
+        cache: &mut HashMap<usize, Vec<MroItem>>,
+    ) -> Vec<MroItem> {
+        let key = Rc::as_ptr(class) as usize;
+        if let Some(done) = cache.get(&key) {
+            return done.clone();
+        }
+        // Each base contributes its own linearisation, and the base list is one
+        // more sequence that has to be merged in order. A built-in base has no
+        // `Class` to recurse into, so its linearisation is the fixed chain its
+        // type reports, `list, object` for `list`.
+        let mut sequences: Vec<Vec<MroItem>> = Vec::new();
+        let mut base_list: Vec<MroItem> = Vec::new();
+        for base in class.bases.iter() {
+            match base {
+                Value::Class(b) => {
+                    let item = MroItem::Class(Rc::clone(b));
+                    sequences.push(self.mro_c3_named(b, cache));
+                    base_list.push(item);
+                }
+                Value::Builtin(b) => {
+                    // The direct base is the built-in type itself; its own
+                    // linearisation, `list, object` for `list`, is a separate
+                    // sequence. Putting the whole chain in `base_list` would
+                    // claim `object` came before every later base.
+                    let mut seq: Vec<MroItem> = Vec::new();
+                    for entry in crate::value::builtin_type_mro(&b.name) {
+                        if let Value::BuiltinType(_) = entry {
+                            seq.push(MroItem::BuiltinType(entry));
+                        }
+                    }
+                    // A built-in type without a recorded chain reports only
+                    // `object`, so its own name has to be put in front; a base
+                    // must always precede what it inherits from.
+                    let own = MroItem::BuiltinType(Value::BuiltinType(Rc::from(&*b.name)));
+                    if !seq.first().is_some_and(|item| item.same(&own)) {
+                        seq.insert(0, own.clone());
+                    }
+                    sequences.push(seq);
+                    base_list.push(own);
+                }
+                _ => {}
+            }
+        }
+        if base_list.is_empty() {
+            base_list.push(MroItem::BuiltinType(Value::BuiltinType(Rc::from("object"))));
+        }
+        sequences.push(base_list);
+
+        let mut out = vec![MroItem::Class(Rc::clone(class))];
+        loop {
+            sequences.retain(|seq| !seq.is_empty());
+            if sequences.is_empty() {
+                break;
+            }
+            let mut picked: Option<MroItem> = None;
+            for seq in sequences.iter() {
+                let head = &seq[0];
+                let in_tail = sequences
+                    .iter()
+                    .any(|other| other.iter().skip(1).any(|c| c.same(head)));
+                if !in_tail {
+                    picked = Some(head.clone());
+                    break;
+                }
+            }
+            match picked {
+                Some(head) => {
+                    for seq in sequences.iter_mut() {
+                        if seq.first().is_some_and(|c| c.same(&head)) {
+                            seq.remove(0);
+                        }
+                    }
+                    out.push(head);
+                }
+                // An inconsistent hierarchy, which CPython rejects at class
+                // creation. Rendering is best effort here rather than looping.
+                None => break,
+            }
+        }
+        cache.insert(key, out.clone());
+        out
     }
 
     fn mro_c3(
@@ -3765,8 +4011,61 @@ impl Interp {
             // constructor would: `L([1, 2])` is a two-item list, `S("ab")` is
             // that text, and `D({"k": 1})` is that mapping. A `__new__` of the
             // class's own decides for itself, so it suppresses this.
-            let base = if args.len() == 1 && self.class_lookup(class, "__new__").is_none() {
+            let has_own_new = self.class_lookup(class, "__new__").is_none();
+            let base = if args.len() == 1 && has_own_new {
                 self.seed_builtin_base(&base, &args[0], 1)?
+            } else {
+                base
+            };
+            // `dict` accepts a positional mapping *and* keywords, and a
+            // subclass inherits that: `D(a=1)` is `{'a': 1}`. The generic seed
+            // above only sees one positional, so the keywords are merged into
+            // the mapping here rather than dropped.
+            let base = if let Value::Dict(_) = &base {
+                if has_own_new && (!kw.is_empty() || args.len() > 1) {
+                    let mut d = Dict::new();
+                    for source in args.iter() {
+                        match source {
+                            Value::Dict(m) => {
+                                let pairs = m.borrow().entries.clone();
+                                for (k, v) in pairs {
+                                    self.dict_insert_keyed(&mut d, k, v)?;
+                                }
+                            }
+                            // A mapping is read through its own `keys`, which is
+                            // how a class implementing only the protocol works.
+                            other if self.get_attr(other, "keys").is_ok() => {
+                                let keys = self.call_method(other, "keys", Vec::new())?;
+                                for k in self.iter_values(&keys)? {
+                                    let v =
+                                        self.call_method(other, "__getitem__", vec![k.clone()])?;
+                                    self.dict_insert_keyed(&mut d, k, v)?;
+                                }
+                            }
+                            other => {
+                                for item in self.iter_values(other)? {
+                                    let pair = self.iter_values(&item)?;
+                                    if pair.len() != 2 {
+                                        return Err(NyxError::value_error(
+                                            "dictionary update sequence element has length != 2",
+                                        ));
+                                    }
+                                    self.dict_insert_keyed(
+                                        &mut d,
+                                        pair[0].clone(),
+                                        pair[1].clone(),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    for (k, v) in kw.iter() {
+                        self.dict_insert_keyed(&mut d, Value::str(k), v.clone())?;
+                    }
+                    Value::Dict(Rc::new(RefCell::new(d)))
+                } else {
+                    base
+                }
             } else {
                 base
             };
@@ -4463,14 +4762,35 @@ impl Interp {
                     }
                 }
                 let class = Rc::clone(&inst.borrow().class);
-                let mut owner = None;
-                for candidate in self.mro(&class) {
-                    if candidate.attrs.borrow().contains_key(name) {
-                        owner = Some(candidate);
-                        break;
+                // Walk the linearisation in order, built-in steps included. A
+                // built-in base that comes before a Python class answers first,
+                // which is what `class C(list, A)` requires: CPython finds
+                // `list.append` there and never sees `A.append`.
+                let base_value = inst.borrow().builtin.clone();
+                let mut found_owner: Option<Rc<Class>> = None;
+                let mut found_builtin: Option<Value> = None;
+                for item in self.mro_named(&class) {
+                    match item {
+                        MroItem::Class(candidate) => {
+                            if candidate.attrs.borrow().contains_key(name) {
+                                found_owner = Some(candidate);
+                                break;
+                            }
+                        }
+                        MroItem::BuiltinType(_) => {
+                            if let Some(base) = &base_value {
+                                if let Ok(found) = self.get_attr(base, name) {
+                                    found_builtin = Some(found);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                if let Some(owner) = owner {
+                if let Some(found) = found_builtin {
+                    return Ok(found);
+                }
+                if let Some(owner) = found_owner {
                     let attr = self.class_lookup(&class, name).unwrap_or(Value::None);
                     // A class-body value that is not one of the runtime's own
                     // descriptors can still implement the descriptor protocol
@@ -4495,8 +4815,7 @@ impl Interp {
                 // served by the built-in value the instance holds. The bound
                 // method operates on that value, which is the instance's own
                 // storage, so `L().append` writes into the list `L()` is.
-                let base = inst.borrow().builtin.clone();
-                if let Some(base) = base {
+                if let Some(base) = base_value {
                     if let Ok(found) = self.get_attr(&base, name) {
                         return Ok(found);
                     }
@@ -4612,14 +4931,16 @@ impl Interp {
                 // The full linearisation, which callers inspect to reason
                 // about method resolution.
                 if name == "__mro__" {
-                    let mut chain: Vec<Value> = self
-                        .mro(class)
+                    // Built-in bases are real steps in the order, so they are
+                    // listed where they fall rather than appended at the end.
+                    let chain: Vec<Value> = self
+                        .mro_named(class)
                         .into_iter()
-                        .map(|c| Value::Class(c))
+                        .map(|item| match item {
+                            MroItem::Class(c) => Value::Class(c),
+                            MroItem::BuiltinType(t) => t,
+                        })
                         .collect();
-                    // `object` is a built-in type rather than a `Class`, so it
-                    // is not part of the C3 walk; every root still reaches it.
-                    chain.push(Builtin::object());
                     return Ok(Value::tuple(chain));
                 }
                 // `type.mro()` returns the same linearisation as a list, which
