@@ -4,3 +4,4 @@
 /.nyxo-cache
 __pycache__/
 *.pyc
+/.tmp/
