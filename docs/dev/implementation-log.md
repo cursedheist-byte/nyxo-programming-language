@@ -4205,13 +4205,16 @@ wrong, not the code.
 
 ### Module import inventory
 
-Importing every CPython stdlib module named in the probe: this tier imports 65
-of 99, the sidecar 99 of 99. The 34 that raise `ImportError` here are:
+Importing every CPython stdlib module named in the probe: this tier imports 66
+of 99, the sidecar 99 of 99. The 33 that raise `ImportError` here are:
 
-    array asyncio atexit builtins calendar copyreg ctypes decimal difflib dis
-    fileinput gc gzip html http imaplib keyword linecache mailbox pkgutil select
-    signal socket ssl stat stringprep subprocess tarfile threading token tokenize
-    xml zipfile zlib
+    array asyncio atexit builtins calendar copyreg ctypes difflib dis fileinput
+    gc gzip html http imaplib keyword linecache mailbox pkgutil select signal
+    socket ssl stat stringprep subprocess tarfile threading token tokenize xml
+    zipfile zlib
+
+`decimal` was on this list until Session 8 implemented it, which is the only
+change to the set since it was recorded.
 
 These are unimplemented modules, not regressions: no fixture exercises them and
 the specification's stdlib tiers are still being filled in. Recording the list
@@ -4418,3 +4421,173 @@ One incidental finding: `chr()` on a lone surrogate raises `ValueError: chr()
 arg not in range` here where CPython returns the surrogate. That is a separate
 `str` gap and the harness skips those code points; it is not exercised by
 `repr`.
+
+## Session 8 - `decimal`
+
+### Scope
+
+`decimal` was one of the modules the import inventory recorded as unimplemented.
+This session implements it as real Python source embedded in the runtime, the
+same way `fractions`, `statistics` and `email` are provided, rather than as an
+import-only stub.
+
+### No binary floating point
+
+The one rule the implementation is built around is that `Decimal` never touches
+a float. A value is a sign, a string of digit characters and an exponent -
+`(-1)**sign * int(digits) * 10**exponent` - which is the same three-part form
+CPython keeps, and every operation is carried out on that form.
+
+The digit string is the load-bearing decision. This tier's `int` is 64-bit, so
+a decimal coefficient of 30 or 40 digits cannot be an `int` at all;
+representing it as one would either wrap or force a bignum tier. The helpers
+`_add_digits`, `_sub_digits`, `_mul_digits`, `_divmod_digits`, `_div_exact`,
+`_gcd_digits`, `_mul10`, `_inc`, `_strip`, `_cmp_digits` and `_all_zeros` do
+schoolbook arithmetic over the characters directly. That is slower than a
+bignum, and it is exact for any precision, which is the property that matters:
+`Decimal("1000000000000000000000") + Decimal("1")` is exact, not wrapped.
+
+Rounding happens once, at the end, against the context. Division follows
+CPython's own algorithm - the quotient is taken to `prec + 1` digits, the last
+digit is nudged off an exact five when a remainder exists so the rounder cannot
+mistake an inexact quotient for a half, and an exact quotient is shortened back
+toward the scale the operands themselves suggest, which is why `10/4` is `2.5`
+and not a trail of zeros.
+
+### What is implemented
+
+Construction from `int`, `float` (at the float's exact binary value, so
+`Decimal(0.1)` is the long expansion), `str` with the `Infinity`/`NaN`/`sNaN`
+spellings and an optional payload, decimal tuples and lists, and other
+`Decimal`s. Arithmetic: `+`, `-`, `*`, `/`, `//`, `%`, `divmod`, `**` with an
+integral exponent, and the in-place forms. Comparison including `compare`,
+`compare_total`, `compare_total_mag` and the `__eq__`/`__lt__` family, with
+`0 == -0`. The rounding methods - `quantize`, `to_integral_value`,
+`to_integral_exact`, the eight `ROUND_*` modes - and `normalize`, `adjusted`,
+`as_tuple`, `as_integer_ratio`, `int`, `float`, `bool`, `hash`, and the
+`number_class`/`is_*` predicates. `str`, `repr` and `format` for the `f`, `e`,
+`g`, `%` and uppercase presentations, including `to_eng_string`. `Context` with
+`prec`, `rounding`, `Emin`, `Emax`, `capitals`, `clamp`, `flags`, `traps`,
+`signal`, `clear_flags`, `copy`, `create_decimal`, `create_decimal_from_float`,
+`Etiny`, `Etop`, `__enter__`/`__exit__`, plus `getcontext`, `setcontext`,
+`localcontext`, `DefaultContext`, `BasicContext` and `ExtendedContext`.
+
+The context is a real object with identity: `getcontext()` returns the same
+object across `setcontext`, so a module-level `ctx = getcontext()` keeps
+working after a `localcontext` block exits.
+
+### What is not implemented, and why
+
+These raise `NotImplementedError` naming themselves. None of them returns a
+wrong answer, and none is a stub that silently imports:
+
+| Not implemented | Why |
+| --- | --- |
+| `exp`, `ln`, `log10`, `sqrt`, `power` with a non-integral exponent | Correct rounding needs arbitrary-precision intermediate products; the digit-string representation makes that impractical to do honestly |
+| `fma` | Depends on the above |
+| `logical_and`, `logical_or`, `logical_xor`, `logical_invert` | Operate on the coefficient as a bit pattern, which a digit string does not expose |
+| `next_plus`, `next_minus`, `next_toward` | Need the full `Etiny`/`Etop` neighbourhood, including subnormal stepping |
+| `rotate`, `shift`, `scaleb`, `logb` | Coefficient bit patterns and exponent arithmetic outside the implemented range |
+| Format presentations beyond `f`, `e`, `g`, `%` | `n`, `s` and the `z`/`#`/`,` combinations are not covered |
+
+`**` with an integral exponent is implemented and exact: the exact power is
+built by repeated squaring and rounded once, so `Decimal("1.1") ** 3` is one
+rounding, not three. A result wider than 20,000 digits raises
+`NotImplementedError` rather than spending unbounded time and memory.
+
+One honest limitation is inherited from the tier rather than chosen:
+`as_integer_ratio`, `__int__` and `__float__` must raise `OverflowError` for
+values whose numerator or denominator does not fit 64 bits, because this
+tier's `int` cannot hold them. CPython returns the value. That is why 340 lines
+of the arithmetic sweep below differ from CPython, and every one of those
+differences is an `OverflowError` where CPython returns a number - there are no
+wrong values among them.
+
+### Verification
+
+Two differential harnesses compare against the CPython 3.14.7 sidecar.
+
+`tools/gen/decdiff.py` runs 3,486 cases: hand-written tables for construction,
+arithmetic, powers, precision, all eight rounding modes, `quantize`,
+comparison, `str`/`repr`, format specifiers, the special values, exceptions,
+contexts, predicates, conversions, unary operations, `normalize` and the
+integral methods, followed by a seeded sweep of 12 kinds over 250 random operand
+pairs (seed 20261207) covering add, sub, mul, div, negative powers, `quantize`,
+`compare_total`, `compare_total_mag`, `adjusted`, `as_tuple`,
+`to_integral_exact` and `format`. Result: 0 differences.
+
+Three further sweeps were run while the implementation was being driven, all
+with fixed seeds so a failure reproduces: 6,000 arithmetic cases (0
+differences), 7,000 cases of which 6,660 were identical and 340 were the
+honest `OverflowError`s above, and 4,800 mixed cases (0 differences). A second
+independent seed (424242, 500 rounds, 6,000 cases) also gave 0 differences.
+
+`crates/nyx_runtime/tests/cases/decimal_module.nyx` is the readable subset kept
+in the corpus: 92 lines of output, byte-identical to the output of the
+CPython 3.14.7 sidecar.
+
+### Defects found and fixed along the way
+
+The differential harness is the reason this list exists; every entry was a
+concrete mismatch, not a guess.
+
+- A NaN payload lost its last digit, because `_make` re-stripped a coefficient
+  that was already canonical. `_make` now skips stripping when the exponent is
+  the NaN marker.
+- `Decimal(0.1)` raised `OverflowError`; the exponent expansion is now built
+  with `_mul_digits` instead of `5 ** k`.
+- `as_integer_ratio` did not reduce, and returned `(0, 0)` for zero.
+- Tuple construction with a third element other than `F`, `n` or `N` reported
+  the wrong message and the wrong exception.
+- `_syntax_error` returned a NaN but five call sites wrote `raise` on it, so an
+  untrapped conversion failure raised a `Decimal` instead of producing `NaN`.
+  The helper is now a method that reports the signal and takes on the NaN, as
+  CPython does.
+- `number_class` reported `+Normal` for subnormals.
+- `fractional_digits` was implemented although CPython has no such attribute.
+- `__neg__`, `__pos__` and `__abs__` did not follow CPython's zero-sign rules.
+- `normalize` did not pass infinities and quiet NaNs through.
+- `to_integral_value` and `to_integral_exact` went through `quantize`, which
+  applied the context `prec` limit and could raise `IndexError`.
+- `Context` defined `__eq__` and `__hash__`, which CPython does not, so two
+  equal-valued contexts compared equal here.
+- `Context.__repr__` printed signals in alphabetical order rather than
+  libmpdec's numbering.
+- `compare_total` did not order NaN payloads by `(length, digits)` and did not
+  reverse the exponent comparison for negative numbers.
+- `_power_integer` rounded an intermediate and then rounded again;
+  `_power_reciprocal` divided by an already-rounded power.
+- Zero raised to a negative power signalled `DivisionByZero` and returned a
+  positive infinity; CPython returns the infinity with the correct sign and
+  signals nothing.
+- `_round_to_digits` padded zeros onto a zero coefficient, so
+  `format(Decimal("0E7"), ".1E")` reported `0.0E+5` instead of `0.0E+8`.
+- `_to_int_checked` silently saturated instead of raising
+  `OverflowError: Python int too large to convert to C ssize_t`.
+
+### A `str` defect the decimal work exposed
+
+`as_tuple` returns a tuple subclass with named fields, and its `repr` came out
+as a plain tuple. The cause was not in `decimal`: `str()` on a subclass of
+`list`, `tuple`, `dict` or `int` ignored an overridden `__repr__`, because
+`print_str` read the base value's `__str__` rather than the class's
+`__repr__`. CPython's `object.__str__` is literally `repr(self)`, and only
+`str`, `bytes` and `bytearray` define a `__str__` of their own, so
+`str(x) == repr(x)` for every class that never defines `__str__`. `print_str`
+now follows that rule, with two exceptions: a class implemented in Rust
+(`uuid.UUID`, `re.Match`) supplies its own `__str__`, and a subclass of `str`,
+`bytes` or `bytearray` - `email`'s `Terminal` is one - keeps the base's
+rendering.
+
+While fixing that, a second and separate gap was confirmed but not closed:
+`SomeClass.__mro__` lists only the Python classes and omits the built-in base,
+so `class L(list)` reports `[L, object]` where CPython reports
+`[L, list, object]`. Nothing in `decimal` depends on it.
+
+### Corpus additions
+
+| Behaviour | Fixture |
+| --- | --- |
+| Construction, exact arithmetic, sign, comparison, all eight rounding modes, | `decimal_module.nyx` |
+| formatting, conversions, contexts flags and traps, `create_decimal` | |
+| `str()` following an overridden `__repr__` for container and numeric bases | `str_repr.nyx` |
