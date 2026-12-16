@@ -4948,8 +4948,24 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
                 };
                 return Ok(format!("{}({})", inst_ref.class.name, args.join(", ")));
             }
+            // A user subclass of an exception prints as `Name(args)`, the
+            // same shape the built-in classes use; only `str` is the message.
             if inst_ref.inherits_exception() {
-                return Ok(inst_ref.exception_message());
+                let args: Vec<String> = match inst_ref.attrs.get("args") {
+                    Some(Value::Tuple(items)) => {
+                        let items = items.as_ref().clone();
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in &items {
+                            out.push(repr_value(interp, item)?);
+                        }
+                        out
+                    }
+                    Some(other) => vec![repr_value(interp, other)?],
+                    None => Vec::new(),
+                };
+                let name = inst_ref.class.name.clone();
+                drop(inst_ref);
+                return Ok(format!("{}({})", name, args.join(", ")));
             }
             drop(inst_ref);
             if let Ok(method) = interp.get_attr(v, "__repr__") {

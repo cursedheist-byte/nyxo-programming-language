@@ -4072,17 +4072,22 @@ impl Interp {
             inst.borrow_mut().builtin = Some(base);
         }
         let value = Value::Instance(inst);
+        // `BaseException.__new__` records the arguments before `__init__` runs,
+        // so an exception subclass sees `self.args` even when its own
+        // `__init__` never calls the base one. A subclass that does call
+        // `super().__init__(...)` overwrites this with its own arguments.
+        if inherits_builtin_exception(class) {
+            if let Value::Instance(inst) = &value {
+                inst.borrow_mut()
+                    .attrs
+                    .insert("args".to_string(), Value::tuple(args.clone()));
+            }
+        }
         if self.class_lookup(class, "__init__").is_some() {
             let bound = Value::BoundMethod(Box::new(value.clone()), "__init__".to_string());
             self.call_value(&bound, args, kw)?;
         } else if inherits_builtin_exception(class) {
-            // `Exception("why")` keeps its arguments without defining
-            // `__init__`, exactly like CPython's exception classes.
-            if let Value::Instance(inst) = &value {
-                inst.borrow_mut()
-                    .attrs
-                    .insert("args".to_string(), Value::tuple(args));
-            }
+            // Nothing more to do: the arguments are already recorded above.
         } else if !args.is_empty() && builtin_base_of(class).is_none() {
             // A subclass of a built-in takes the base's constructor arguments,
             // which were already used to seed the value; anything else takes
