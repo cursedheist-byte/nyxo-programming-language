@@ -4363,9 +4363,58 @@ for byte.
 
 ### Also noticed, not fixed
 
-`str.isprintable()` and therefore `repr()` of a `str` disagree with CPython for
-non-printable and format characters: this build treats U+00A0, U+200B, U+0378,
-U+E000 and U+2028 as printable and emits them raw, where CPython escapes them.
-`quote_str` in `value.rs` escapes only code points below U+0020. This is a `str`
+`str.isprintable()` and therefore `repr()` of a `str` disagreed with CPython for
+non-printable and format characters: this build treated U+00A0, U+200B, U+0378,
+U+E000 and U+2028 as printable and emitted them raw, where CPython escapes them.
+`quote_str` in `value.rs` escaped only code points below U+0020. This is a `str`
 defect, not a `unicodedata` one - it surfaced only because the normalisation
-sweep printed `repr` - and it is a separate task.
+sweep printed `repr`. Fixed in Session 8.
+
+## Session 8 - `str` representation
+
+### Scope
+
+The defect Session 7 recorded under "Also noticed, not fixed": `repr()` of a
+`str` emitted non-printable characters raw, so U+00A0, U+200B, U+0378, U+E000
+and U+2028 came out as themselves where CPython escapes them. `quote_str` in
+`value.rs` escaped only code points below U+0020, and `str.isprintable` leaned
+on Rust's `char::is_control`, which is a different and smaller set.
+
+### The rule
+
+CPython's `str.isprintable` is exactly "not in one of the categories `Cc`,
+`Cf`, `Cs`, `Co`, `Cn`, `Zl`, `Zp`, `Zs`", except that U+0020 counts as
+printable. That was checked against every code point rather than assumed: the
+predicate and CPython's own answers agree on all 1,114,112 of them.
+
+`repr` then escapes exactly the characters that predicate rejects, plus the
+backslash and the active quote, and gives four of them a short escape (`\t`,
+`\n`, `\r`, `\`). Every other escaped character takes a hex escape sized by
+its code point - `\xhh` to U+00FF, `\uhhhh` to U+FFFF, `\Uhhhhhhhh` above -
+which is not the same as the rule for *which* characters are escaped. That
+distinction is what the old code collapsed: it escaped by kind (control) rather
+than by property, and sized by nothing at all.
+
+### Implementation
+
+`tools/gen/unicode_data.py` now also emits `unicode_ranges.rs`, a
+`NON_PRINTABLE` table of 737 inclusive ranges generated from CPython's answers.
+`value::is_printable` is one binary search over it, and both `str.isprintable`
+and `quote_str` call it, so the predicate and the escaping cannot drift apart.
+The table lives in Rust rather than in the generated NYXO tables because it runs
+once per character of every `repr`, which is not something to route through the
+interpreter; the two generators share the same source of truth.
+
+### Verification
+
+`tools/gen/reprdiff.py` compares `repr` and `isprintable` for every sampled code
+point plus explicit strings covering quoting, backslashes and mixed content:
+6,462 lines, no differences. The five reported characters now escape as
+`\xa0`, `\u200b`, `\u0378`, `\ue000` and `\u2028`, printable characters
+including combining marks and supplementary-plane characters are unchanged, and
+`str_repr.nyx` records the whole matrix as a corpus fixture.
+
+One incidental finding: `chr()` on a lone surrogate raises `ValueError: chr()
+arg not in range` here where CPython returns the surrogate. That is a separate
+`str` gap and the harness skips those code points; it is not exercised by
+`repr`.

@@ -20,6 +20,7 @@ pub mod pysource;
 pub mod re;
 pub mod stdlib;
 pub mod unicode;
+pub mod unicode_ranges;
 pub mod value;
 
 use std::path::Path;

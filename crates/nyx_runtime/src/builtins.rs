@@ -3790,9 +3790,7 @@ fn str_method(
         // An empty string is ASCII and printable, because every character it
         // has satisfies the predicate.
         "isascii" => Ok(Value::Bool(s.chars().all(|c| c.is_ascii()))),
-        "isprintable" => Ok(Value::Bool(
-            s.chars().all(|c| !c.is_control() && c != '\u{200b}'),
-        )),
+        "isprintable" => Ok(Value::Bool(s.chars().all(crate::value::is_printable))),
         "zfill" => {
             let width = as_int(&arg(args, 0, name)?)?;
             let len = s.chars().count() as i64;
@@ -6044,28 +6042,28 @@ pub fn is_native_module(name: &str) -> bool {
         || matches!(
             name,
             "ast"
-            | "cmath"
-            | "collections"
-            | "dataclasses"
-            | "datetime"
-            | "functools"
-            | "io"
-            | "itertools"
-            | "json"
-            | "math"
-            | "ntpath"
-            | "operator"
-            | "os"
-            | "os.path"
-            | "pathlib"
-            | "posixpath"
-            | "random"
-            | "re"
-            | "string"
-            | "sys"
-            | "tempfile"
-            | "time"
-            | "types"
+                | "cmath"
+                | "collections"
+                | "dataclasses"
+                | "datetime"
+                | "functools"
+                | "io"
+                | "itertools"
+                | "json"
+                | "math"
+                | "ntpath"
+                | "operator"
+                | "os"
+                | "os.path"
+                | "pathlib"
+                | "posixpath"
+                | "random"
+                | "re"
+                | "string"
+                | "sys"
+                | "tempfile"
+                | "time"
+                | "types"
         )
 }
 

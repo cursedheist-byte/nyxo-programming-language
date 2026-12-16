@@ -1,0 +1,24 @@
+# `repr` and `isprintable` across the character classes that matter: ASCII,
+# controls, non-printable Unicode, combining marks and other planes.
+
+# Controls take the four short escapes, everything else a hex one.
+print(repr("\t"), repr("\n"), repr("\r"), repr("\\"), repr("\x00"), repr("\x1f"))
+# The reported mismatches, each escaped at the width its code point needs.
+print(repr("\u00a0"), repr("\u00ad"), repr("\u200b"), repr("\u2028"), repr("\u2029"))
+print(repr("\u0378"), repr("\ue000"), repr("\uffff"), repr("\U00010ffff"))
+# Printable characters are left alone, whatever their category or plane.
+print(repr("\u0301"), repr("\u00e9"), repr("A"), repr(" "))
+print(repr("\U0001f600"), repr("\u4e2d"), repr("\u05d0"), repr("\ufffd"))
+# A combining mark on its own and on a base character.
+print(repr("e\u0301"), repr("q\u0307\u0323"))
+
+# The quote chosen is the one the string does not contain.
+print(repr("it's"), repr('say "hi"'), repr("both ' and \""))
+# A newline inside a longer string escapes in place.
+print(repr("line\nbreak"))
+
+# isprintable says whether the string has any character repr would escape.
+for text in ["", " ", "abc", "\u0301", "\u00e9", "\u00a0", "\u200b",
+             "\u0378", "\ue000", "\u2028", "a\u00a0b", "\U0001f600",
+             "\t", "a\tb"]:
+    print(text.isprintable())

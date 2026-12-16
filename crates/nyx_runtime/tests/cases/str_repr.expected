@@ -1,0 +1,22 @@
+'\t' '\n' '\r' '\\' '\x00' '\x1f'
+'\xa0' '\xad' '\u200b' '\u2028' '\u2029'
+'\u0378' '\ue000' '\uffff' '\U00010ffff'
+'́' 'é' 'A' ' '
+'😀' '中' 'א' '�'
+'é' 'q̣̇'
+"it's" 'say "hi"' 'both \' and "'
+'line\nbreak'
+True
+True
+True
+True
+True
+False
+False
+False
+False
+False
+False
+True
+False
+False

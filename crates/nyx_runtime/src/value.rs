@@ -1486,7 +1486,26 @@ pub fn union_part(v: &Value) -> String {
     }
 }
 
+/// Whether CPython's `str.isprintable` accepts `c`.
+///
+/// A space is printable; every other `Zs`, and every `Cc`, `Cf`, `Cs`, `Co`,
+/// `Cn`, `Zl` and `Zp`, is not. The table is generated from CPython's own
+/// answers, so `isprintable` and the escaping in `quote_str` cannot disagree.
+pub fn is_printable(c: char) -> bool {
+    let cp = c as u32;
+    let ranges = crate::unicode_ranges::NON_PRINTABLE;
+    let idx = ranges.partition_point(|&(lo, _)| lo <= cp);
+    if idx == 0 {
+        return true;
+    }
+    let (_, hi) = ranges[idx - 1];
+    cp > hi
+}
+
 pub fn quote_str(s: &str) -> String {
+    // CPython picks the quote the string does not contain, preferring a single
+    // quote and switching to a double one only when a single quote is present
+    // and a double quote is not.
     let has_single = s.contains('\'');
     let has_double = s.contains('"');
     let quote = if has_single && !has_double { '"' } else { '\'' };
@@ -1495,14 +1514,29 @@ pub fn quote_str(s: &str) -> String {
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
+            // The four characters CPython gives a short escape to. Every other
+            // non-printable one takes a hex escape.
             '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             c if c == quote => {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            // Non-printable characters are escaped by position, not by kind:
+            // two hex digits up to U+00FF, four up to U+FFFF, eight above, which
+            // is what keeps `repr` ASCII for a non-printable character while
+            // leaving a printable one alone whatever its plane.
+            c if !is_printable(c) => {
+                let cp = c as u32;
+                if cp <= 0xFF {
+                    out.push_str(&format!("\\x{:02x}", cp));
+                } else if cp <= 0xFFFF {
+                    out.push_str(&format!("\\u{:04x}", cp));
+                } else {
+                    out.push_str(&format!("\\U{:08x}", cp));
+                }
+            }
             c => out.push(c),
         }
     }
