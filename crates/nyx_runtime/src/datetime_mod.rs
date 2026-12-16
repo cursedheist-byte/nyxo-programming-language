@@ -697,30 +697,51 @@ fn new_instance(class: Rc<Class>, pairs: Vec<(&str, Value)>) -> Value {
     Value::Instance(Rc::new(RefCell::new(inst)))
 }
 
-fn as_int(v: Option<&Value>) -> i64 {
-    match v {
-        Some(Value::Int(n)) => *n,
-        Some(Value::Bool(b)) => *b as i64,
-        Some(Value::Float(f)) => *f as i64,
-        _ => 0,
-    }
+/// The integer an argument stands for.
+///
+/// CPython accepts anything with `__index__` here, which is how an `IntEnum`
+/// member such as `calendar.Month.MARCH` works as a month number. A value
+/// without one contributes 0, matching the leniency this module already had.
+fn as_int(interp: &mut Interp, v: Option<&Value>) -> i64 {
+    v.map(|v| index_of(interp, v)).unwrap_or(0)
 }
 
-fn kw_or(kwargs: &[(String, Value)], name: &str, positional: i64) -> i64 {
+fn kw_or(
+    interp: &mut Interp,
+    kwargs: &[(String, Value)],
+    name: &str,
+    positional: Option<&Value>,
+) -> i64 {
     for (k, v) in kwargs {
         if k == name {
-            return as_int_match(v);
+            return index_of(interp, v);
         }
     }
-    positional
+    positional.map(|v| index_of(interp, v)).unwrap_or(0)
 }
 
-fn as_int_match(v: &Value) -> i64 {
+/// Like `kw_or`, but the positional fallback is already an integer.
+fn kw_default(interp: &mut Interp, kwargs: &[(String, Value)], name: &str, default: i64) -> i64 {
+    for (k, v) in kwargs {
+        if k == name {
+            return index_of(interp, v);
+        }
+    }
+    default
+}
+
+fn as_int_match(interp: &mut Interp, v: &Value) -> i64 {
+    index_of(interp, v)
+}
+
+fn index_of(interp: &mut Interp, v: &Value) -> i64 {
+    #[allow(clippy::needless_return)]
     match v {
         Value::Int(n) => *n,
         Value::Bool(b) => *b as i64,
         Value::Float(f) => *f as i64,
         Value::None => 0,
+        Value::Instance(_) => crate::interp::index_of_value(interp, v).unwrap_or(0),
         _ => 0,
     }
 }
@@ -1031,9 +1052,9 @@ pub fn call(
     let r = match (kind, member) {
         // ---- construction ----
         ("date", "init") => {
-            let y = kw_or(kwargs, "year", as_int(args.get(1)));
-            let mo = kw_or(kwargs, "month", as_int(args.get(2)));
-            let d = kw_or(kwargs, "day", as_int(args.get(3)));
+            let y = kw_or(interp, kwargs, "year", args.get(1));
+            let mo = kw_or(interp, kwargs, "month", args.get(2));
+            let d = kw_or(interp, kwargs, "day", args.get(3));
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1044,13 +1065,13 @@ pub fn call(
             Ok(Value::None)
         }
         ("datetime", "init") => {
-            let y = kw_or(kwargs, "year", as_int(args.get(1)));
-            let mo = kw_or(kwargs, "month", as_int(args.get(2)));
-            let d = kw_or(kwargs, "day", as_int(args.get(3)));
-            let hh = kw_or(kwargs, "hour", as_int(args.get(4)));
-            let mi = kw_or(kwargs, "minute", as_int(args.get(5)));
-            let ss = kw_or(kwargs, "second", as_int(args.get(6)));
-            let us = kw_or(kwargs, "microsecond", as_int(args.get(7)));
+            let y = kw_or(interp, kwargs, "year", args.get(1));
+            let mo = kw_or(interp, kwargs, "month", args.get(2));
+            let d = kw_or(interp, kwargs, "day", args.get(3));
+            let hh = kw_or(interp, kwargs, "hour", args.get(4));
+            let mi = kw_or(interp, kwargs, "minute", args.get(5));
+            let ss = kw_or(interp, kwargs, "second", args.get(6));
+            let us = kw_or(interp, kwargs, "microsecond", args.get(7));
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1060,7 +1081,7 @@ pub fn call(
             if let Err(e) = attach_tz(inst, kw_value(kwargs, "tzinfo")) {
                 return Some(Err(e));
             }
-            let fold = kw_or(kwargs, "fold", 0);
+            let fold = kw_default(interp, kwargs, "fold", 0);
             let mut b = inst.borrow_mut();
             b.attrs.insert("_fold".to_string(), Value::Int(fold));
             for (k, v) in [
@@ -1077,14 +1098,14 @@ pub fn call(
             Ok(Value::None)
         }
         ("time", "init") => {
-            let hh = kw_or(kwargs, "hour", as_int(args.get(1)));
-            let mi = kw_or(kwargs, "minute", as_int(args.get(2)));
-            let ss = kw_or(kwargs, "second", as_int(args.get(3)));
-            let us = kw_or(kwargs, "microsecond", as_int(args.get(4)));
+            let hh = kw_or(interp, kwargs, "hour", args.get(1));
+            let mi = kw_or(interp, kwargs, "minute", args.get(2));
+            let ss = kw_or(interp, kwargs, "second", args.get(3));
+            let us = kw_or(interp, kwargs, "microsecond", args.get(4));
             if let Err(e) = attach_tz(inst, kw_value(kwargs, "tzinfo")) {
                 return Some(Err(e));
             }
-            let fold = kw_or(kwargs, "fold", 0);
+            let fold = kw_default(interp, kwargs, "fold", 0);
             let mut b = inst.borrow_mut();
             b.attrs.insert("_fold".to_string(), Value::Int(fold));
             for (k, v) in [("_hh", hh), ("_mi", mi), ("_ss", ss), ("_us", us)] {
@@ -1098,7 +1119,7 @@ pub fn call(
             // subset of them.
             let mut total = 0i64;
             for (k, v) in kwargs {
-                let n = as_int_match(v);
+                let n = as_int_match(interp, v);
                 total += match k.as_str() {
                     "weeks" => n * 7 * US_PER_DAY,
                     "days" => n * US_PER_DAY,
@@ -1110,9 +1131,9 @@ pub fn call(
                     _ => 0,
                 };
             }
-            total += as_int(args.get(1)) * US_PER_DAY
-                + as_int(args.get(2)) * US_PER_SEC
-                + as_int(args.get(3));
+            total += as_int(interp, args.get(1)) * US_PER_DAY
+                + as_int(interp, args.get(2)) * US_PER_SEC
+                + as_int(interp, args.get(3));
 
             let mut b = inst.borrow_mut();
             b.attrs.insert("_tdus".to_string(), Value::Int(total));
@@ -1135,9 +1156,9 @@ pub fn call(
         // form has no clock, and a `datetime` overrides it to keep its own.
         ("date", "timetuple") => struct_time_from_fields(interp, &f, false),
         ("date", "replace") => {
-            let y = kw_or(kwargs, "year", f.y);
-            let mo = kw_or(kwargs, "month", f.mo);
-            let d = kw_or(kwargs, "day", f.d);
+            let y = kw_default(interp, kwargs, "year", f.y);
+            let mo = kw_default(interp, kwargs, "month", f.mo);
+            let d = kw_default(interp, kwargs, "day", f.d);
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1309,13 +1330,13 @@ pub fn call(
         ("datetime", "month") => Ok(Value::Int(f.mo)),
         ("datetime", "day") => Ok(Value::Int(f.d)),
         ("datetime", "replace") => {
-            let y = kw_or(kwargs, "year", f.y);
-            let mo = kw_or(kwargs, "month", f.mo);
-            let d = kw_or(kwargs, "day", f.d);
-            let hh = kw_or(kwargs, "hour", f.hh);
-            let mi = kw_or(kwargs, "minute", f.mi);
-            let ss = kw_or(kwargs, "second", f.ss);
-            let us = kw_or(kwargs, "microsecond", f.us);
+            let y = kw_default(interp, kwargs, "year", f.y);
+            let mo = kw_default(interp, kwargs, "month", f.mo);
+            let d = kw_default(interp, kwargs, "day", f.d);
+            let hh = kw_default(interp, kwargs, "hour", f.hh);
+            let mi = kw_default(interp, kwargs, "minute", f.mi);
+            let ss = kw_default(interp, kwargs, "second", f.ss);
+            let us = kw_default(interp, kwargs, "microsecond", f.us);
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1509,10 +1530,10 @@ pub fn call(
             _ => Err(NyxError::type_error("strftime() argument must be str")),
         },
         ("time", "replace") => {
-            let hh = kw_or(kwargs, "hour", f.hh);
-            let mi = kw_or(kwargs, "minute", f.mi);
-            let ss = kw_or(kwargs, "second", f.ss);
-            let us = kw_or(kwargs, "microsecond", f.us);
+            let hh = kw_default(interp, kwargs, "hour", f.hh);
+            let mi = kw_default(interp, kwargs, "minute", f.mi);
+            let ss = kw_default(interp, kwargs, "second", f.ss);
+            let us = kw_default(interp, kwargs, "microsecond", f.us);
             let class = time_class(interp).unwrap();
             Ok(new_instance(
                 class,
@@ -1599,7 +1620,7 @@ pub fn call(
                 Ok(Value::Float(f.us as f64 / us as f64))
             }
             Some(v) => {
-                let n = as_int_match(v);
+                let n = as_int_match(interp, v);
                 if n == 0 {
                     return Some(Err(NyxError::zero_division()));
                 }
@@ -2168,7 +2189,7 @@ pub fn module_call(
             Ok(built)
         }
         "__dt_fromordinal" => {
-            let n = as_int(args.first());
+            let n = as_int(interp, args.first());
             let (y, mo, d) = civil_from_days(n - 719_163);
             let class = match date_class(interp) {
                 Ok(c) => c,

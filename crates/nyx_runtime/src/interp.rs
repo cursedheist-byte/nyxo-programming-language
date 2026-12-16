@@ -6211,17 +6211,33 @@ impl Interp {
         }
     }
 
-    fn normalize_index(&self, index: &Value, len: usize) -> Result<usize, NyxError> {
+    fn normalize_index(&mut self, index: &Value, len: usize) -> Result<usize, NyxError> {
         self.normalize_index_in(index, len, "list")
     }
 
     /// As `normalize_index`, but names the container in the error the way
     /// CPython does: tuples and strings get their own wording, bytes and
     /// ranges get a generic one.
-    fn normalize_index_in(&self, index: &Value, len: usize, kind: &str) -> Result<usize, NyxError> {
+    fn normalize_index_in(
+        &mut self,
+        index: &Value,
+        len: usize,
+        kind: &str,
+    ) -> Result<usize, NyxError> {
+        // CPython accepts anything with `__index__` here, which is how an
+        // `IntEnum` member such as `calendar.Month.MARCH` subscripts a table.
         let raw = match index {
             Value::Int(i) => *i,
             Value::Bool(b) => *b as i64,
+            Value::Instance(_) => match index_of_value(self, index) {
+                Some(n) => n,
+                None => {
+                    return Err(NyxError::type_error(format!(
+                        "indices must be integers, not '{}'",
+                        index.type_name()
+                    )))
+                }
+            },
             _ => {
                 return Err(NyxError::type_error(format!(
                     "indices must be integers, not '{}'",
@@ -8417,9 +8433,11 @@ fn percent_format(interp: &mut Interp, fmt: &str, values: &[Value]) -> Result<St
             },
             'r' => builtins::repr_value(interp, value)?,
             'a' => builtins::ascii_value(interp, value)?,
-            'd' | 'i' => match value {
-                Value::Int(_) | Value::Bool(_) => as_int(value)?.to_string(),
-                _ => {
+            // `%d` accepts anything with `__index__`, which is how an
+            // `IntEnum` member formats as the number it holds.
+            'd' | 'i' => match int_from_index(interp, value) {
+                Some(n) => n.to_string(),
+                None => {
                     return Err(NyxError::type_error(format!(
                         "%{} format: a real number is required, not {}",
                         conversion,
@@ -8659,6 +8677,56 @@ fn bytes_percent_format(
         ));
     }
     Ok(out)
+}
+
+/// The integer a value stands for, following `__index__`.
+///
+/// `range`, `enumerate` and the repeat count of a sequence all accept an
+/// object with `__index__`, so an `IntEnum` member such as
+/// `calendar.Month.MARCH` works where a plain `int` does.
+pub fn as_index(interp: &mut Interp, v: &Value) -> Result<i64, NyxError> {
+    match as_int(v) {
+        Ok(n) => Ok(n),
+        Err(e) => match index_of_value(interp, v) {
+            Some(n) => Ok(n),
+            None => Err(e),
+        },
+    }
+}
+
+/// The integer a value stands for, following `__index__`.
+///
+/// CPython accepts anything with `__index__` wherever an integer is required,
+/// so an `IntEnum` member such as `calendar.Month.MARCH` works as a month
+/// number. `None` means the value does not provide one.
+pub fn index_of_value(interp: &mut Interp, v: &Value) -> Option<i64> {
+    int_from_index(interp, v)
+}
+
+/// The integer a value stands for, following `__index__` and `__int__`.
+///
+/// `%d` accepts anything with `__index__`, so an `IntEnum` member formats as
+/// the number it holds instead of raising.
+fn int_from_index(interp: &mut Interp, v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(_) | Value::Bool(_) => as_int(v).ok(),
+        Value::Instance(_) => {
+            for dunder in ["__index__", "__int__"] {
+                if let Ok(f) = interp.get_attr(v, dunder) {
+                    if let Ok(out) = interp.call_value(&f, Vec::new(), Vec::new()) {
+                        if let Value::Int(n) = out {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            match interp.builtin_payload_of(v) {
+                Some(Value::Int(n)) => Some(n),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 pub fn as_int(v: &Value) -> Result<i64, NyxError> {

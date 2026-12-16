@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use crate::interp::{as_complex, as_float, as_int, cmp_values, range_len, Interp};
+use crate::interp::{as_complex, as_float, as_index, as_int, cmp_values, range_len, Interp};
 use crate::value::*;
 use nyx_frontend::ast::{BinOp, CmpOp};
 
@@ -1331,9 +1331,13 @@ pub fn call_builtin(
         }
         "range" => {
             let (start, stop, step) = match args.len() {
-                1 => (0, as_int(&args[0])?, 1),
-                2 => (as_int(&args[0])?, as_int(&args[1])?, 1),
-                3 => (as_int(&args[0])?, as_int(&args[1])?, as_int(&args[2])?),
+                1 => (0, as_index(interp, &args[0])?, 1),
+                2 => (as_index(interp, &args[0])?, as_index(interp, &args[1])?, 1),
+                3 => (
+                    as_index(interp, &args[0])?,
+                    as_index(interp, &args[1])?,
+                    as_index(interp, &args[2])?,
+                ),
                 _ => return Err(arity_error(name, 3, args.len())),
             };
             if step == 0 {
@@ -1351,7 +1355,7 @@ pub fn call_builtin(
                 None => kwarg(&kwargs, "start"),
             };
             let start = match start_arg {
-                Some(ref v) => as_int(v)?,
+                Some(ref v) => as_index(interp, v)?,
                 None => 0,
             };
             let mut out = Vec::with_capacity(items.len());
