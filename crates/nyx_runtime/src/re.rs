@@ -861,55 +861,200 @@ fn rep(
 // Replacement templates
 // ---------------------------------------------------------------------------
 
-fn expand(template: &[char], source: &[char], caps: &Caps, named: &[(String, usize)]) -> String {
-    let mut out = String::new();
-    let mut i = 0;
+/// One piece of a parsed replacement template.
+enum Piece {
+    /// Literal text, already unescaped.
+    Text(String),
+    /// A reference to group `n` of the match.
+    Group(usize),
+}
+
+/// Parse a replacement template the way CPython's `re._parser.parse_template`
+/// does.
+///
+/// The rules are not obvious, and getting them wrong is visible: `\1` is a
+/// group reference, but `\0` followed by two octal digits is a character,
+/// `\100` is `@`, `\g<name>` needs its angle brackets, and any other escape of
+/// an ASCII letter is an error. `ngroups` is the pattern's group count, which
+/// is what makes `\1` against a pattern with no groups an error rather than an
+/// empty expansion.
+fn parse_template(
+    template: &[char],
+    ngroups: usize,
+    named: &[(String, usize)],
+) -> Result<Vec<Piece>, NyxError> {
+    let bad = |msg: String| NyxError::new("re.error", msg);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut literal = String::new();
+    let mut flush = |pieces: &mut Vec<Piece>, literal: &mut String| {
+        if !literal.is_empty() {
+            pieces.push(Piece::Text(std::mem::take(literal)));
+        }
+    };
+    let mut i = 0usize;
+    // `\g<name>` reads up to the closing angle bracket, so the parser needs to
+    // look ahead; everything else advances one character at a time.
+    let at = |i: usize| template.get(i).copied();
+    let is_octal = |c: char| ('0'..='7').contains(&c);
     while i < template.len() {
         let c = template[i];
         if c != '\\' {
-            out.push(c);
+            literal.push(c);
             i += 1;
             continue;
         }
-        i += 1;
-        let Some(&esc) = template.get(i) else {
-            out.push('\\');
-            break;
+        // A trailing backslash is an error in CPython, not a literal.
+        let Some(esc) = at(i + 1) else {
+            return Err(bad("bad escape (end of pattern)".to_string()));
         };
-        i += 1;
+        i += 2;
         match esc {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            '\\' => out.push('\\'),
             'g' => {
-                // `\g<name>` or `\g<1>`, the unambiguous group reference.
-                if template.get(i) == Some(&'<') {
+                if at(i) != Some('<') {
+                    return Err(bad("missing <".to_string()));
+                }
+                i += 1;
+                let start = i;
+                while i < template.len() && template[i] != '>' {
                     i += 1;
-                    let start = i;
-                    while i < template.len() && template[i] != '>' {
-                        i += 1;
+                }
+                if i >= template.len() {
+                    // `getuntil` distinguishes an empty name from an
+                    // unterminated one.
+                    let name: String = template[start..].iter().collect();
+                    return Err(bad(if name.is_empty() {
+                        "missing group name".to_string()
+                    } else {
+                        format!("missing >, unterminated name")
+                    }));
+                }
+                let name: String = template[start..i].iter().collect();
+                i += 1; // the '>'
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+                    let index: usize = name.parse().unwrap_or(usize::MAX);
+                    if index > ngroups {
+                        return Err(bad(format!("invalid group reference {}", index)));
                     }
-                    let name: String = template[start..i].iter().collect();
-                    i += 1;
-                    if let Ok(n) = name.parse::<usize>() {
-                        push_group(&mut out, source, caps, n);
-                    } else if let Some((_, n)) = named.iter().find(|(k, _)| *k == name) {
-                        push_group(&mut out, source, caps, *n);
+                    flush(&mut pieces, &mut literal);
+                    pieces.push(Piece::Group(index));
+                } else {
+                    match named.iter().find(|(k, _)| *k == name) {
+                        Some((_, index)) => {
+                            flush(&mut pieces, &mut literal);
+                            pieces.push(Piece::Group(*index));
+                        }
+                        None => {
+                            return Err(NyxError::index_error(format!(
+                                "unknown group name '{}'",
+                                name
+                            )))
+                        }
                     }
                 }
             }
-            d if d.is_ascii_digit() => {
-                let n = d.to_digit(10).unwrap() as usize;
-                push_group(&mut out, source, caps, n);
+            '0' => {
+                // An octal escape, up to three digits including the zero.
+                let start = i - 1; // the backslash
+                let mut value = String::from("0");
+                let mut taken = 1;
+                while taken < 3 {
+                    match at(i) {
+                        Some(d) if is_octal(d) => {
+                            value.push(d);
+                            i += 1;
+                            taken += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = start;
+                let code = u32::from_str_radix(&value, 8).unwrap_or(0) & 0xFF;
+                literal.push(char::from_u32(code).unwrap_or('\0'));
             }
+            d if d.is_ascii_digit() => {
+                // `\1`, `\12`, `\123`: up to three digits, but only an
+                // all-octal three-digit run is a character.
+                let first = d;
+                let mut text = String::from(d);
+                let mut isoctal = false;
+                if let Some(d2) = at(i) {
+                    if d2.is_ascii_digit() {
+                        text.push(d2);
+                        i += 1;
+                        if is_octal(first) && is_octal(d2) {
+                            if let Some(d3) = at(i) {
+                                if is_octal(d3) {
+                                    text.push(d3);
+                                    i += 1;
+                                    isoctal = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if isoctal {
+                    let code = u32::from_str_radix(&text, 8).unwrap_or(0);
+                    if code > 0o377 {
+                        return Err(bad(format!(
+                            "octal escape value {} outside of range 0-0o377",
+                            text
+                        )));
+                    }
+                    literal.push(char::from_u32(code).unwrap_or('\0'));
+                } else {
+                    let index: usize = text.parse().unwrap_or(usize::MAX);
+                    if index > ngroups {
+                        return Err(bad(format!("invalid group reference {}", index)));
+                    }
+                    flush(&mut pieces, &mut literal);
+                    pieces.push(Piece::Group(index));
+                }
+            }
+            'a' => literal.push('\x07'),
+            'b' => literal.push('\x08'),
+            'f' => literal.push('\x0c'),
+            'n' => literal.push('\n'),
+            'r' => literal.push('\r'),
+            't' => literal.push('\t'),
+            'v' => literal.push('\x0b'),
+            '\\' => literal.push('\\'),
             other => {
-                out.push('\\');
-                out.push(other);
+                // A non-alphabetic escape keeps its backslash; an ASCII
+                // letter is an error.
+                return Err(bad(format!("bad escape \\{}", other)));
+                literal.push('\\');
+                literal.push(other);
             }
         }
     }
-    out
+    flush(&mut pieces, &mut literal);
+    Ok(pieces)
+}
+
+/// Expand a replacement template against a match.
+fn expand(
+    template: &[char],
+    source: &[char],
+    caps: &Caps,
+    named: &[(String, usize)],
+    ngroups: usize,
+) -> Result<String, NyxError> {
+    let pieces = parse_template(template, ngroups, named)?;
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            Piece::Text(t) => out.push_str(&t),
+            Piece::Group(n) => push_group(&mut out, source, caps, n),
+        }
+    }
+    Ok(out)
+}
+
+/// Append group `n` of the match to a character buffer.
+fn push_group_chars(out: &mut Vec<char>, source: &[char], caps: &Caps, n: usize) {
+    if let Some(Some((a, b))) = caps.get(n) {
+        out.extend(&source[*a..*b]);
+    }
 }
 
 fn push_group(out: &mut String, source: &[char], caps: &Caps, n: usize) {
@@ -1216,7 +1361,16 @@ fn match_op(name: &str, args: &[Value], _interp: &mut Interp) -> Result<Value, N
                 }
             }
             let template_chars: Vec<char> = template.chars().collect();
-            Ok(Value::str(&expand(&template_chars, &chars, &caps, &named)))
+            // The spans list starts with the whole match, so the pattern's
+            // group count is one fewer than its length.
+            let ngroups = caps.len().saturating_sub(1);
+            Ok(Value::str(&expand(
+                &template_chars,
+                &chars,
+                &caps,
+                &named,
+                ngroups,
+            )?))
         }
         "__re_groups" => {
             let mut out = Vec::new();
@@ -1586,14 +1740,14 @@ fn list_call(
                 if groups == 0 {
                     out.push(match m.spans[0] {
                         Some((a, b)) => Value::str(&chars[a..b].iter().collect::<String>()),
-                        None => Value::None,
+                        None => Value::str(""),
                     });
                 } else if groups == 1 {
-                    out.push(group_from(&chars, &m.spans, 1));
+                    out.push(findall_group(&chars, &m.spans, 1));
                 } else {
                     out.push(Value::tuple(
                         (1..=groups)
-                            .map(|i| group_from(&chars, &m.spans, i))
+                            .map(|i| findall_group(&chars, &m.spans, i))
                             .collect(),
                     ));
                 }
@@ -1612,44 +1766,21 @@ fn list_call(
         _ => {
             // `split` keeps the pieces between matches and the captured groups.
             let limit = match args.get(consumed + 1) {
-                Some(Value::Int(n)) => Some((*n).max(0) as usize),
-                _ => None,
+                Some(v) => limit_from(Some(v)),
+                None => limit_kw(kwargs, "maxsplit"),
             };
-            let mut out = Vec::new();
-            let mut last = 0usize;
-            let mut count = 0usize;
-            let mut pos = 0usize;
-            while pos <= chars.len() {
-                if let Some(l) = limit {
-                    if count + 1 >= l {
-                        break;
-                    }
-                }
-                let Some(m) = re.search(&chars, pos) else {
-                    break;
-                };
-                let (a, b) = match m.spans[0] {
-                    Some(s) => s,
-                    None => break,
-                };
-                if b == a {
-                    pos = b + 1;
-                    continue;
-                }
-                out.push(Value::str(&chars[last..a].iter().collect::<String>()));
-                for i in 1..m.spans.len() {
-                    out.push(group_from(&chars, &m.spans, i));
-                }
-                last = b;
-                pos = b;
-                count += 1;
-            }
-            if last <= chars.len() {
-                out.push(Value::str(&chars[last..].iter().collect::<String>()));
-            }
-            let _ = limit;
-            Ok(Value::list(out))
+            Ok(Value::list(pattern_split(&re, &chars, limit)))
         }
+    }
+}
+
+/// `findall` reports a group that did not participate as the empty string,
+/// while `split` and `groups()` report `None`; CPython makes the same
+/// distinction, so the two need separate helpers.
+fn findall_group(chars: &[char], spans: &[Option<(usize, usize)>], i: usize) -> Value {
+    match spans.get(i).copied().flatten() {
+        Some((a, b)) => Value::str(&chars[a..b].iter().collect::<String>()),
+        None => Value::str(""),
     }
 }
 
@@ -1681,71 +1812,18 @@ fn sub_call(
         .cloned()
         .or_else(|| kw_get(kwargs, "repl"))
         .ok_or_else(|| NyxError::type_error("replacement must be a string or a callable"))?;
-    let template = match &repl {
-        Value::Str(t) => Some(t.chars().collect::<Vec<char>>()),
-        Value::Function(_) | Value::Builtin(_) | Value::BoundBuiltin(..) => None,
-        Value::BoundMethodOf(..) => None,
-        Value::Class(_) => None,
-        _ => {
-            return Err(NyxError::type_error(
-                "replacement must be a string or a callable",
-            ))
-        }
-    };
     let source = args
         .get(consumed + 1)
         .cloned()
         .or_else(|| kw_get(kwargs, "string"))
         .ok_or_else(|| NyxError::type_error("missing the string argument"))?;
     let chars = stringy(&source)?;
-    // `count` may be given positionally or by name; zero means every match.
+    // `count` may be given positionally or by name.
     let limit = match args.get(consumed + 2) {
-        Some(Value::Int(n)) => Some((*n).max(0) as usize),
-        _ => match kwargs.iter().find(|(k, _)| k == "count").map(|(_, v)| v) {
-            Some(Value::Int(n)) => Some((*n).max(0) as usize),
-            _ => None,
-        },
+        Some(v) => limit_from(Some(v)),
+        None => limit_kw(kwargs, "count"),
     };
-    let mut out: Vec<char> = Vec::new();
-    let mut last = 0usize;
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    // A pattern that can match nothing still has to advance, and CPython puts
-    // the replacement at every position it can match. The scan therefore walks
-    // one character beyond the end, which is what places the last empty match.
-    while pos <= chars.len() {
-        if let Some(l) = limit {
-            if count >= l {
-                break;
-            }
-        }
-        let Some(m) = re.search(&chars, pos) else {
-            break;
-        };
-        let (a, b) = match m.spans[0] {
-            Some(s) => s,
-            None => break,
-        };
-        out.extend(&chars[last..a]);
-        match &template {
-            Some(t) => out.extend(expand(t, &chars, &m.spans, &m.named).chars()),
-            None => {
-                let subject = make_match(interp, &chars, &m)?;
-                let produced = interp.call_value(&repl, vec![subject], Vec::new())?;
-                let Some(text) = stringy(&produced).ok() else {
-                    return Err(NyxError::type_error(
-                        "expected a string from the replacement callable",
-                    ));
-                };
-                out.extend(text);
-            }
-        }
-        last = b;
-        pos = if b == a { b + 1 } else { b };
-        count += 1;
-    }
-    out.extend(&chars[last..]);
-    let text: String = out.into_iter().collect();
+    let (text, count) = pattern_sub(&re, &chars, &repl, limit, interp)?;
     if name == "re_subn" {
         Ok(Value::tuple(vec![
             Value::str(&text),
@@ -1754,6 +1832,26 @@ fn sub_call(
     } else {
         Ok(Value::str(&text))
     }
+}
+
+/// `count`/`maxsplit`, which share one unusual convention.
+///
+/// A negative value allows no repetitions at all, zero means "no limit", and a
+/// positive value caps them. NYXO previously treated zero as a cap, so
+/// `re.sub(pattern, repl, string, count=0)` replaced nothing instead of
+/// everything.
+fn limit_from(value: Option<&Value>) -> Option<usize> {
+    match value {
+        Some(Value::Int(n)) if *n < 0 => Some(0),
+        Some(Value::Int(0)) => None,
+        Some(Value::Int(n)) => Some(*n as usize),
+        _ => None,
+    }
+}
+
+/// The same limit, read from a keyword argument.
+fn limit_kw(kwargs: &[(String, Value)], name: &str) -> Option<usize> {
+    limit_from(kw_get(kwargs, name).as_ref())
 }
 
 /// A keyword argument by name.
@@ -1972,14 +2070,14 @@ fn pattern_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
                 if groups == 0 {
                     out.push(match m.spans[0] {
                         Some((a, b)) => Value::str(&chars[a..b].iter().collect::<String>()),
-                        None => Value::None,
+                        None => Value::str(""),
                     });
                 } else if groups == 1 {
-                    out.push(group_from(&chars, &m.spans, 1));
+                    out.push(findall_group(&chars, &m.spans, 1));
                 } else {
                     out.push(Value::tuple(
                         (1..=groups)
-                            .map(|i| group_from(&chars, &m.spans, i))
+                            .map(|i| findall_group(&chars, &m.spans, i))
                             .collect(),
                     ));
                 }
@@ -1987,16 +2085,12 @@ fn pattern_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
             Ok(Value::list(out))
         }
         "__re_pattern_sub" => {
-            let Some(Value::Str(template)) = args.get(1) else {
-                return Err(NyxError::type_error("replacement must be a string"));
-            };
-            // A count of zero is CPython's way of asking for every match;
-            // only a positive count limits the replacements.
-            let count = match args.get(3) {
-                Some(Value::Int(n)) if *n > 0 => Some(*n as usize),
-                _ => None,
-            };
-            let replaced = pattern_sub(&re, &chars, template, count)?;
+            let repl = args
+                .get(1)
+                .cloned()
+                .ok_or_else(|| NyxError::type_error("missing the replacement"))?;
+            let count = limit_from(args.get(3));
+            let replaced = pattern_sub(&re, &chars, &repl, count, interp)?;
             if kind == 2 {
                 Ok(Value::tuple(vec![
                     Value::str(&replaced.0),
@@ -2007,25 +2101,44 @@ fn pattern_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
             }
         }
         "__re_pattern_split" => {
-            // As with `sub`, a `maxsplit` of zero means "no limit", so only a
-            // positive value caps the number of pieces.
-            let maxsplit = match args.get(2) {
-                Some(Value::Int(n)) if *n > 0 => Some(*n as usize),
-                _ => None,
-            };
+            let maxsplit = limit_from(args.get(2));
             Ok(Value::list(pattern_split(&re, &chars, maxsplit)))
         }
         _ => unreachable!(),
     }
 }
 
+/// Substitute every match of `re` in `chars`.
+///
+/// `repl` is either a template string, in which case `` and `\g<name>`
+/// expand from the match, or a callable that receives the `re.Match` and
+/// returns the text to use. `html.unescape` needs the callable form, which is
+/// why this takes the value rather than a pre-extracted template.
 fn pattern_sub(
     re: &Regex,
     chars: &[char],
-    template: &str,
+    repl: &Value,
     limit: Option<usize>,
+    interp: &mut Interp,
 ) -> Result<(String, usize), NyxError> {
-    let template: Vec<char> = template.chars().collect();
+    let template = match repl {
+        // CPython validates a template against the pattern's group count before
+        // it looks for a match, so `re.sub(",", r"\1", "a")` is an error even
+        // though the pattern never matches. Parsing here, outside the loop,
+        // reproduces that.
+        Value::Str(t) => {
+            let chars: Vec<char> = t.chars().collect();
+            Some(parse_template(&chars, re.ngroups_total, &re.named)?)
+        }
+        Value::Function(_) | Value::Builtin(_) | Value::BoundBuiltin(..) => None,
+        Value::BoundMethodOf(..) | Value::BoundMethod(..) => None,
+        Value::Class(_) => None,
+        _ => {
+            return Err(NyxError::type_error(
+                "expected a string or a callable replacement",
+            ))
+        }
+    };
     let mut out: Vec<char> = Vec::new();
     let mut last = 0usize;
     let mut count = 0usize;
@@ -2043,16 +2156,36 @@ fn pattern_sub(
             Some(s) => s,
             None => break,
         };
-        if b == a {
-            pos = b + 1;
-            continue;
-        }
+        // An empty match still counts: CPython replaces it and then moves on
+        // one character, which is why `re.sub("x*", "-", "abc")` is
+        // `"-a-b-c-"` with four matches rather than none.
         out.extend(&chars[last..a]);
-        let mut caps = m.spans.clone();
-        caps[0] = Some((a, b));
-        out.extend(expand(&template, chars, &caps, &m.named).chars());
+        match &template {
+            Some(pieces) => {
+                let mut caps = m.spans.clone();
+                caps[0] = Some((a, b));
+                for piece in pieces {
+                    match piece {
+                        Piece::Text(t) => out.extend(t.chars()),
+                        Piece::Group(n) => push_group_chars(&mut out, chars, &caps, *n),
+                    }
+                }
+            }
+            None => {
+                let subject = make_match(interp, chars, &m)?;
+                let produced = interp.call_value(repl, vec![subject], Vec::new())?;
+                let Some(text) = stringy(&produced).ok() else {
+                    return Err(NyxError::type_error(
+                        "expected a string from the replacement callable",
+                    ));
+                };
+                out.extend(text);
+            }
+        }
         last = b;
-        pos = b;
+        // Always advance past the match so a pattern that can match nothing
+        // still terminates.
+        pos = if b == a { b + 1 } else { b };
         count += 1;
     }
     out.extend(&chars[last..]);
@@ -2065,8 +2198,10 @@ fn pattern_split(re: &Regex, chars: &[char], limit: Option<usize>) -> Vec<Value>
     let mut count = 0usize;
     let mut pos = 0usize;
     while pos <= chars.len() {
+        // `maxsplit` counts the pieces removed, not the results produced, so
+        // the check is against `count` rather than `count + 1`.
         if let Some(l) = limit {
-            if count + 1 >= l {
+            if count >= l {
                 break;
             }
         }
@@ -2077,16 +2212,13 @@ fn pattern_split(re: &Regex, chars: &[char], limit: Option<usize>) -> Vec<Value>
             Some(s) => s,
             None => break,
         };
-        if b == a {
-            pos = b + 1;
-            continue;
-        }
+        // As in `sub`, an empty match splits and then advances one character.
         out.push(Value::str(&chars[last..a].iter().collect::<String>()));
         for i in 1..m.spans.len() {
             out.push(group_from(chars, &m.spans, i));
         }
         last = b;
-        pos = b;
+        pos = if b == a { b + 1 } else { b };
         count += 1;
     }
     if last <= chars.len() {
