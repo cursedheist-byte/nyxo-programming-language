@@ -1,0 +1,139 @@
+&lt;a&gt;
+&amp;
+&amp;&amp;
+&lt;&gt;&amp;
+&quot;quoted&quot;
+it&#x27;s
+a&amp;b&lt;c&gt;d&quot;e&#x27;f
+&lt;script&gt;alert(&#x27;x &amp; y&#x27;)&lt;/script&gt;
+&quot;quoted&quot;
+it&#x27;s
+&lt;a&gt;
+a&amp;b&lt;c&gt;d"e'f
+
+plain
+&amp;amp; already escaped
+é€😀
+line
+break	tab
+&
+<>"'
+© 2024 — café
+∉ ≥ ≤ ≠
+αβγ
+…—–‘’
+&&&
+&
+<
+©
+ 
+A
+A
+A
+A
+A
+A
+😀
+😀
+'\u20ac'
+'\u20ac'
+'\u2013'
+'\u2013'
+'\ufffd'
+'\ufffd'
+'\r'
+'\r'
+'\ufffd'
+'\ufffd'
+'\ufffd'
+''
+''
+''
+''
+'\x81'
+''
+''
+''
+''
+''
+'|\ufffd|\ufffd||'
+ABC
+¬it;
+¬anentity
+&x
+&x
+a ¬anentity b
+¬in
+¬inx
+∳
+&CounterClockwiseContourIntegral
+&CounterClockwiseContourIntegralX;
+Æx
+&A;
+&;
+& x
+&#
+&#;
+&#x
+&#x;
+&#-1;
+&# 65;
+A ;
+&##
+&&
+&&&
+&am&
+&ppppppppppppppppppppppppppppppppppppppp
+x&y
+&
+no ampersand at all
+
+<already> & escaped?
+2231
+252
+252
+252
+['html5', 'name2codepoint', 'codepoint2name', 'entitydefs']
+['escape', 'unescape']
+2125
+106
+True
+True
+True
+True
+'&'
+'&'
+'≂̸'
+'Á'
+'Á'
+'¾'
+38
+198
+937
+'amp'
+'AElig'
+'Omega'
+'&'
+'Æ'
+'Ω'
+'≂̸'
+None
+'=⃥'
+True
+True
+&lt;!DOCTYPE html&gt;
+&lt;html&gt;&lt;head&gt;&lt;title&gt;A &amp;amp; B&lt;/title&gt;&lt;/head&gt;&lt;body class=&quot;x&quot;&gt;
+&lt;p&gt;5 &amp;lt; 6 &amp;notin; 7 &amp;ge; 6&lt;/p&gt;
+&lt;a href=&quot;?a=1&amp;amp;b=2&quot;&gt;link&lt;/a&gt;
+&lt;p&gt;&amp;copy; 2024 &amp;mdash; café&lt;/p&gt;
+&lt;/body&gt;&lt;/html&gt;
+
+True
+&lt;!DOCTYPE html&gt;
+&lt;html&gt;&lt;head&gt;&lt;title&gt;A &amp;amp; B&lt;/title&gt;&lt;/head&gt;&lt;body class="x"&gt;
+&lt;p&gt;5 &amp;lt; 6 &amp;notin; 7 &amp;ge; 6&lt;/p&gt;
+&lt;a href="?a=1&amp;amp;b=2"&gt;link&lt;/a&gt;
+&lt;p&gt;&amp;copy; 2024 &amp;mdash; café&lt;/p&gt;
+&lt;/body&gt;&lt;/html&gt;
+
+188

@@ -1,0 +1,26 @@
+# The keyword module: the hard and soft keyword lists and their predicates.
+
+import keyword
+
+print(keyword.kwlist)
+print(len(keyword.kwlist))
+print(keyword.softkwlist)
+print(len(keyword.softkwlist))
+
+# Every listed word is a keyword, and nothing else is.
+print(all(keyword.iskeyword(w) for w in keyword.kwlist))
+print(all(not keyword.iskeyword(w) for w in keyword.softkwlist))
+
+# A sample of the individual lookups.
+for word in ["def", "class", "if", "True", "None", "lambda", "yield", "async"]:
+    print(word, keyword.iskeyword(word))
+
+# Soft keywords are names unless the parser gives them meaning.
+for word in ["match", "case", "type", "_"]:
+    print(word, keyword.iskeyword(word), keyword.issoftkeyword(word))
+
+for word in ["foo", "elsewhere", "Match", ""]:
+    print(repr(word), keyword.iskeyword(word), keyword.issoftkeyword(word))
+
+# The two lists do not overlap.
+print(set(keyword.kwlist) & set(keyword.softkwlist))

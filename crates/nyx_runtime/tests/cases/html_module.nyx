@@ -1,0 +1,189 @@
+# The html module: escape, unescape, and the entity tables. Every line here is
+# checked against CPython 3.14.7 by tools/gen/htmldiff.py, which also walks all
+# 2,231 named references and every numeric-reference rule; this file is the
+# readable subset kept in the corpus.
+
+import html
+import html.entities
+
+# --- escape -----------------------------------------------------------------
+
+print(html.escape("<a>"))
+print(html.escape("&"))
+print(html.escape("&&"))
+print(html.escape("<>&"))
+print(html.escape('"quoted"'))
+print(html.escape("it's"))
+print(html.escape("a&b<c>d\"e'f"))
+print(html.escape("<script>alert('x & y')</script>"))
+
+# Without `quote` the two quotation marks are left alone.
+print(html.escape("\"quoted\""))
+print(html.escape("it's"))
+print(html.escape("<a>", False))
+print(html.escape("a&b<c>d\"e'f", False))
+print(html.escape("", False))
+print(html.escape("plain", False))
+
+# The ampersand is replaced first, so an already-escaped sequence double-escapes
+# instead of leaving the `&` bare.
+print(html.escape("&amp; already escaped"))
+
+# Characters outside ASCII pass through untouched.
+print(html.escape("\u00e9\u20ac\U0001F600"))
+print(html.escape("line\nbreak\ttab", False))
+
+# --- named references -------------------------------------------------------
+
+print(html.unescape("&amp;"))
+print(html.unescape("&lt;&gt;&quot;&apos;"))
+print(html.unescape("&copy; 2024 &mdash; caf\u00e9"))
+print(html.unescape("&notin; &ge; &le; &ne;"))
+print(html.unescape("&alpha;&beta;&gamma;"))
+print(html.unescape("&hellip;&mdash;&ndash;&lsquo;&rsquo;"))
+print(html.unescape("&amp;&amp;&amp;"))
+
+# A name is also valid without its semicolon where the standard allows it.
+print(html.unescape("&amp"))
+print(html.unescape("&lt"))
+print(html.unescape("&copy"))
+print(html.unescape("&nbsp"))
+
+# --- numeric references -----------------------------------------------------
+
+print(html.unescape("&#65;"))
+print(html.unescape("&#65"))
+print(html.unescape("&#x41;"))
+print(html.unescape("&#x41"))
+print(html.unescape("&#X41;"))
+print(html.unescape("&#X41"))
+print(html.unescape("&#128512;"))
+print(html.unescape("&#x1F600;"))
+
+# The Windows-1252 compatibility remap: 0x80 is a euro sign, not a control.
+print(ascii(html.unescape("&#128;")))
+print(ascii(html.unescape("&#x80;")))
+print(ascii(html.unescape("&#150;")))
+print(ascii(html.unescape("&#x96;")))
+
+# 0x00 becomes the replacement character, 0x0d stays a carriage return.
+print(ascii(html.unescape("&#0;")))
+print(ascii(html.unescape("&#x0;")))
+print(ascii(html.unescape("&#13;")))
+print(ascii(html.unescape("&#xD;")))
+
+# Surrogates and out-of-range code points are replaced.
+print(ascii(html.unescape("&#xD800;")))
+print(ascii(html.unescape("&#xDFFF;")))
+print(ascii(html.unescape("&#x110000;")))
+print(ascii(html.unescape("&#x10FFFF;")))
+
+# The remaining C0 controls, the 0x7f..0x9f block and the noncharacters all
+# decode to nothing at all.
+print(ascii(html.unescape("&#1;")))
+print(ascii(html.unescape("&#xB;")))
+print(ascii(html.unescape("&#x7F;")))
+print(ascii(html.unescape("&#x81;")))
+print(ascii(html.unescape("&#xFDD0;")))
+print(ascii(html.unescape("&#xFFFE;")))
+print(ascii(html.unescape("&#x1FFFE;")))
+print(ascii(html.unescape("&#x10FFFE;")))
+print(ascii(html.unescape("&#x10FFFF;")))
+
+# A block of references, including the ones that decode to nothing.
+print(ascii(html.unescape("&#x10FFFF;|&#x110000;|&#xD800;|&#1;|&#xB;")))
+print(html.unescape("&#65;&#x42;&#67"))
+
+# --- longest-prefix matching ------------------------------------------------
+
+# `&notit;` is `&not` followed by `it;`, not an error and not `&notit;`.
+print(html.unescape("&notit;"))
+print(html.unescape("&notanentity"))
+print(html.unescape("&ampx"))
+print(html.unescape("&amp;x"))
+print(html.unescape("a &notanentity b"))
+print(html.unescape("&notin"))
+print(html.unescape("&notinx"))
+
+# The longest defined name wins even when a longer undefined one follows.
+print(html.unescape("&CounterClockwiseContourIntegral;"))
+print(html.unescape("&CounterClockwiseContourIntegral"))
+print(html.unescape("&CounterClockwiseContourIntegralX;"))
+
+# Something that is not a reference at all keeps its ampersand.
+print(html.unescape("&AEligx"))
+print(html.unescape("&A;"))
+print(html.unescape("&;"))
+print(html.unescape("& x"))
+print(html.unescape("&#"))
+print(html.unescape("&#;"))
+print(html.unescape("&#x"))
+print(html.unescape("&#x;"))
+print(html.unescape("&#-1;"))
+print(html.unescape("&# 65;"))
+print(html.unescape("&#65 ;"))
+print(html.unescape("&##"))
+print(html.unescape("&&amp;"))
+print(html.unescape("&&&"))
+print(html.unescape("&am&amp;"))
+print(html.unescape("&am" + "p" * 40))
+print(html.unescape("x&y"))
+print(html.unescape("&"))
+
+# A string with no ampersand comes straight back, which is the fast path.
+print(html.unescape("no ampersand at all"))
+print(html.unescape(""))
+print(html.unescape("<already> & escaped?"))
+
+# --- the html.entities tables ----------------------------------------------
+
+print(len(html.entities.html5))
+print(len(html.entities.name2codepoint))
+print(len(html.entities.codepoint2name))
+print(len(html.entities.entitydefs))
+print(html.entities.__all__)
+print(html.__all__)
+print(sum(1 for k in html.entities.html5 if k.endswith(";")))
+print(sum(1 for k in html.entities.html5 if not k.endswith(";")))
+print(all(isinstance(v, str) for v in html.entities.html5.values()))
+print(all(isinstance(v, int) for v in html.entities.name2codepoint.values()))
+
+# The three HTML 4 tables are consistent with each other.
+print(all(html.entities.entitydefs[k] == chr(v) for k, v in html.entities.name2codepoint.items()))
+print(all(html.entities.name2codepoint[k] == c for c, k in html.entities.codepoint2name.items()))
+
+# A sample of entries, by name, by code point, and both ways round.
+print(repr(html.entities.html5["amp"]))
+print(repr(html.entities.html5["amp;"]))
+print(repr(html.entities.html5["NotEqualTilde;"]))
+print(repr(html.entities.html5["Aacute"]))
+print(repr(html.entities.html5["Aacute;"]))
+print(repr(html.entities.html5["frac34;"]))
+print(html.entities.name2codepoint["amp"])
+print(html.entities.name2codepoint["AElig"])
+print(html.entities.name2codepoint["Omega"])
+print(repr(html.entities.codepoint2name[38]))
+print(repr(html.entities.codepoint2name[0x00C6]))
+print(repr(html.entities.codepoint2name[0x03A9]))
+print(repr(html.entities.entitydefs["amp"]))
+print(repr(html.entities.entitydefs["AElig"]))
+print(repr(html.entities.entitydefs["Omega"]))
+
+# A name defined only in HTML 5 is in `html5` but not in the HTML 4 tables.
+print(repr(html.entities.html5.get("NotEqualTilde;")))
+print(html.entities.name2codepoint.get("NotEqualTilde"))
+print(repr(html.entities.html5.get("bne;")))
+
+# Every HTML 4 name is also an HTML 5 name, with the semicolon.
+print(all((k + ";") in html.entities.html5 for k in html.entities.name2codepoint))
+
+# Every HTML 5 entry can be looked back up through `unescape`.
+print(all(html.unescape("&" + k) == v for k, v in list(html.entities.html5.items())[:400]))
+
+# --- a whole document --------------------------------------------------------
+
+doc = '<!DOCTYPE html>\n<html><head><title>A &amp; B</title></head><body class="x">\n<p>5 &lt; 6 &notin; 7 &ge; 6</p>\n<a href="?a=1&amp;b=2">link</a>\n<p>&copy; 2024 &mdash; caf\u00e9</p>\n</body></html>\n'
+print(html.escape(doc))
+print(html.unescape(html.escape(doc)) == doc)
+print(html.escape(doc, False))
+print(len(html.unescape(html.escape(doc))))

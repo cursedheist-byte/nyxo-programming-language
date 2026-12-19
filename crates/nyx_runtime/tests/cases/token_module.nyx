@@ -1,0 +1,39 @@
+# The token module: token numbers, the name table, and the classifiers.
+
+import token
+
+# The numeric constants.
+print(token.ENDMARKER, token.NAME, token.NUMBER, token.STRING)
+print(token.NEWLINE, token.INDENT, token.DEDENT, token.OP)
+print(token.NT_OFFSET)
+print(token.N_TOKENS)
+
+# The terminal/non-terminal split.
+print(token.ISTERMINAL(token.NAME))
+print(token.ISTERMINAL(token.ENDMARKER))
+print(token.ISNONTERMINAL(token.NT_OFFSET))
+print(token.ISNONTERMINAL(token.NT_OFFSET + 1))
+print(token.ISNONTERMINAL(token.NAME))
+print(token.ISTERMINAL(token.NT_OFFSET))
+print(token.ISEOF(token.ENDMARKER))
+print(token.ISEOF(token.NAME))
+
+# Every token number knows its own name.
+print(token.tok_name[token.ENDMARKER])
+print(token.tok_name[token.NAME])
+print(token.tok_name[token.NUMBER])
+print(token.tok_name[token.STRING])
+print(token.tok_name[token.NEWLINE])
+print(token.tok_name[token.INDENT])
+print(token.tok_name[token.DEDENT])
+
+# The exact operator spellings the module knows about.
+print(sorted(token.EXACT_TOKEN_TYPES)[:5])
+print(token.EXACT_TOKEN_TYPES["+"])
+print(token.EXACT_TOKEN_TYPES["**"])
+print(token.EXACT_TOKEN_TYPES["->"])
+print(len(token.EXACT_TOKEN_TYPES))
+
+# A token number that was never assigned has no name.
+print(token.tok_name.get(1000))
+print(token.tok_name.get(token.OP))
