@@ -1,0 +1,18 @@
+'hello [...]'
+'hello world'
+'a b'
+''
+'hello world...'
+ValueError
+['hello', 'world this', 'is a test']
+['goof-ball', '-- use -b']
+['abc', 'def', 'gh']
+hello world
+this is a
+test
+One.  Two.
+Three.
+['hello world', 'this is a test']
+'a\nb\n'
+'> a\n> b\n'
+['aa bb cc', 'dd']

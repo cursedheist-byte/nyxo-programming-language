@@ -1,0 +1,21 @@
+import textwrap
+
+print(repr(textwrap.shorten("hello world this is a test", 15)))
+print(repr(textwrap.shorten("hello world", 20)))
+print(repr(textwrap.shorten("  a   b  ", 5)))
+print(repr(textwrap.shorten("", 5)))
+print(repr(textwrap.shorten("hello world this", 15, placeholder="...")))
+try:
+    textwrap.shorten("abcdefghij", 4)
+except ValueError as e:
+    print("ValueError")
+
+print(textwrap.wrap("hello world this is a test", 10))
+print(textwrap.wrap("goof-ball -- use -b", 10))
+print(textwrap.wrap("abcdefgh", 3))
+print(textwrap.fill("hello world this is a test", 12))
+print(textwrap.fill("One. Two. Three.", 12, fix_sentence_endings=True))
+print(textwrap.wrap("hello world this is a test", 15, max_lines=2, placeholder="..."))
+print(repr(textwrap.dedent("    a\n    b\n")))
+print(repr(textwrap.indent("a\nb\n", "> ")))
+print(textwrap.TextWrapper(width=8).wrap("aa bb cc dd"))

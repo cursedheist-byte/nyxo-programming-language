@@ -4610,3 +4610,25 @@ so `class L(list)` reports `[L, object]` where CPython reports
 | html escape/unescape and the entity tables | `html_module.nyx` |
 | token numbers, name table and classifiers | `token_module.nyx` |
 | keyword lists and predicates | `keyword_module.nyx` |
+
+### textwrap (session 11)
+
+- `textwrap` was rewritten around a real `TextWrapper`: `wrap`, `fill`,
+  `shorten`, `dedent`, `indent` and every option (`initial_indent`,
+  `subsequent_indent`, `expand_tabs`, `tabsize`, `replace_whitespace`,
+  `fix_sentence_endings`, `break_long_words`, `drop_whitespace`,
+  `break_on_hyphens`, `max_lines`, `placeholder`) now share one engine.
+- `shorten` truncates by whole words through `TextWrapper(max_lines=1)`
+  instead of by characters, so `shorten("hello world this is a test", 15)`
+  is `'hello [...]'`, not `'hello wor [...]'`. A placeholder too large for
+  the width raises `ValueError`, as in CPython.
+- Word splitting mirrors `wordsep_re`: whitespace runs, hyphenated words
+  (`goof-ball` -> `goof-`, `ball`) and word-wrapping em dashes; with
+  `break_on_hyphens=False` a hyphenated word stays whole.
+- `_fix_sentence_endings` uses CPython's `[a-z][.?!]["']?\Z` rule.
+- `tools/gen/textwrapdiff.py` compares 45 cases against CPython 3.14.7:
+  0 differences.
+
+| Behaviour | Fixture |
+| --- | --- |
+| shorten by words, wrap/fill options, dedent, indent, TextWrapper | `textwrap_module.nyx` |
