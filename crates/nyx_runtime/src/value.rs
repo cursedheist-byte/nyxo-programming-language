@@ -1369,10 +1369,19 @@ impl Value {
                 format!("<bound method {}>", name)
             }
             Value::BoundBuiltin(_, name) => format!("<built-in method {}>", name),
-            // CPython qualifies a class by its defining module, and this tier
-            // runs one file per process, so the module is always `__main__`.
+            // CPython qualifies a class by its defining module. A built-in
+            // exception's stand-in class reports the bare name, as CPython
+            // does (`<class 'ValueError'>`), while a class defined in code is
+            // qualified by the module it was defined in.
             // A nested class keeps its dotted `__qualname__`.
-            Value::Class(c) => format!("<class '__main__{}'>", dot_qualname(&c.qualname)),
+            Value::Class(c) => {
+                let module = c.module.borrow();
+                if module.is_empty() || &*module == "builtins" {
+                    format!("<class '{}'>", dot_qualname(&c.qualname).trim_start_matches('.'))
+                } else {
+                    format!("<class '{}{}'>", module, dot_qualname(&c.qualname))
+                }
+            }
             Value::Instance(i_rc) => {
                 let i = i_rc.borrow();
                 // A `__repr__` defined by the class is run by the interpreter

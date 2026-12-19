@@ -1,0 +1,46 @@
+# Exception classes are type objects, and chaining metadata is exposed.
+
+# A built-in exception class is an instance of `type`, like any class.
+print(type(ValueError) is type)
+print(type(Exception) is type)
+print(repr(type(ValueError)))
+
+# Class metadata.
+print(ValueError.__name__, ValueError.__qualname__, ValueError.__module__)
+print(Exception.__name__)
+
+# Inheritance queries.
+print(issubclass(ValueError, Exception), issubclass(ValueError, BaseException))
+print(issubclass(KeyError, LookupError), issubclass(IndexError, LookupError))
+print(isinstance(ValueError("x"), Exception))
+
+# Implicit chaining records the cause as context.
+try:
+    try:
+        raise ValueError("inner")
+    except ValueError:
+        raise RuntimeError("outer")
+except RuntimeError as e:
+    print(type(e.__context__) is ValueError, e.__cause__ is None)
+    print(e.__suppress_context__)
+
+# Explicit `from` sets the cause and suppresses the context.
+try:
+    raise RuntimeError("x") from ValueError("y")
+except RuntimeError as e:
+    print(type(e.__cause__) is ValueError, str(e.__cause__))
+    print(e.__suppress_context__)
+
+# Notes accumulate in order.
+err = ValueError("note")
+err.add_note("first")
+err.add_note("second")
+print(err.__notes__)
+
+# An exception subclass keeps working.
+class MyError(ValueError):
+    pass
+try:
+    raise MyError("boom")
+except ValueError as e:
+    print(type(e).__name__, str(e), isinstance(e, MyError))

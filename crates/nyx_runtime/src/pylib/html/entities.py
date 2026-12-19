@@ -1,4 +1,10 @@
+"""HTML character entity references.
 
+`html5` is the WHATWG named character reference table, which is the one
+`html.unescape` uses. `name2codepoint`, `codepoint2name` and `entitydefs`
+are the smaller HTML 4 tables kept for compatibility, and they are
+generated from the same reference implementation rather than written out.
+"""
 
 __all__ = [
     "html5",

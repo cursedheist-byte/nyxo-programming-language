@@ -1802,7 +1802,12 @@ pub fn call_builtin(
                 Some(Value::BuiltinType(n)) => Ok(Value::str(&format!("<class '{}'>", n))),
                 // A built-in type object such as `str` is an instance of
                 // `type`, so `type(str).__mro__` is `type`'s.
-                Some(Value::Builtin(b)) if crate::interp::is_builtin_type_name(b.name) => {
+                // Exception classes are built-in type objects too, so
+                // `type(ValueError)` is `type`, not a function.
+                Some(Value::Builtin(b))
+                    if crate::interp::is_builtin_type_name(b.name)
+                        || crate::value::BUILTIN_EXCEPTIONS.contains(&b.name) =>
+                {
                     Ok(Value::Builtin(Rc::new(Builtin { name: "type" })))
                 }
                 // A built-in value reports the class its type name denotes, so
