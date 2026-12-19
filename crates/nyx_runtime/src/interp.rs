@@ -4431,7 +4431,13 @@ impl Interp {
             if self.class_lookup(&class, "__eq__").is_some() {
                 return Err(NyxError::type_error(usage.message(&class.name)));
             }
-            return Ok(Rc::as_ptr(inst) as *const u8 as i64);
+            // A subclass of a hashable built-in hashes as the value it holds,
+            // so `hash(MyStr("x")) == hash("x")`. Only an ordinary object
+            // falls back to its identity.
+            return match builtin_hash(v, usage)? {
+                Some(h) => Ok(h),
+                None => Ok(Rc::as_ptr(inst) as *const u8 as i64),
+            };
         }
         match builtin_hash(v, usage)? {
             Some(h) => Ok(h),

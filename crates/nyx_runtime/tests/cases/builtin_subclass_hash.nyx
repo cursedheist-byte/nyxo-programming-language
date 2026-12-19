@@ -1,0 +1,38 @@
+# A subclass of a hashable built-in hashes as the value it holds.
+
+class S(str):
+    pass
+
+class I(int):
+    pass
+
+class T(tuple):
+    pass
+
+s = S("hello")
+print(hash(s) == hash("hello"))
+print(hash(S("ab")) == hash("ab"))
+print({s: 1}["hello"], {"hello": 2}[s])
+
+i = I(42)
+print(hash(i) == hash(42), {i: "x"}[42])
+
+t = T((1, 2))
+print(hash(t) == hash((1, 2)), {t: "y"}[(1, 2)])
+
+print(len({S("a"), S("a"), "a"}))
+
+# An ordinary object keeps identity hashing.
+class Plain:
+    pass
+p = Plain()
+print(hash(p) == hash(p), p in {p})
+
+# Defining __eq__ without __hash__ drops hashability.
+class Eq:
+    def __eq__(self, other):
+        return True
+try:
+    hash(Eq())
+except TypeError as e:
+    print("TypeError")
