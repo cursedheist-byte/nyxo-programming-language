@@ -94,15 +94,6 @@ const EMAIL_HEADERRECISTRY: &str = include_str!("pylib/email/headerregistry.py")
 
 const EMAIL_CONTENTMANAGER: &str = include_str!("pylib/email/contentmanager.py");
 
-
-
-
-
-
-
-
-
-
 const TOKEN: &str = include_str!("pylib/token.py");
 
 const KEYWORD: &str = include_str!("pylib/keyword.py");
@@ -205,10 +196,6 @@ pub fn source(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
-
-
-
 
 /// The module dict of a body that has run in `env`.
 pub fn module_dict(interp: &mut Interp, name: &str, env: &crate::value::Env) -> Value {

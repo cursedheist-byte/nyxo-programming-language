@@ -747,4 +747,3 @@ pub static NON_PRINTABLE: &[(u32, u32)] = &[
     (0x323B0, 0xE00FF),
     (0xE01F0, 0x10FFFF),
 ];
-

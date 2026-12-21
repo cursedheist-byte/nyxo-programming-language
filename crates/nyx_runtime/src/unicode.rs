@@ -488,7 +488,9 @@ pub fn module(interp: &mut Interp) -> Result<Value, NyxError> {
     }
     env.define(
         "__load_tables__",
-        Value::Builtin(std::rc::Rc::new(crate::value::Builtin { name: LOAD_TABLES })),
+        Value::Builtin(std::rc::Rc::new(crate::value::Builtin {
+            name: LOAD_TABLES,
+        })),
     );
     let code = SourceFile::new(
         "<unicodedata>".to_string(),

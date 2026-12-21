@@ -1377,7 +1377,10 @@ impl Value {
             Value::Class(c) => {
                 let module = c.module.borrow();
                 if module.is_empty() || &*module == "builtins" {
-                    format!("<class '{}'>", dot_qualname(&c.qualname).trim_start_matches('.'))
+                    format!(
+                        "<class '{}'>",
+                        dot_qualname(&c.qualname).trim_start_matches('.')
+                    )
                 } else {
                     format!("<class '{}{}'>", module, dot_qualname(&c.qualname))
                 }

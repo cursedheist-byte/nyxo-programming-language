@@ -147,25 +147,28 @@ pub fn reset() {
 /// reassignment binds a different object and is therefore rejected with
 /// `NYX1004`.
 pub fn make_display() -> Value {
-    let attrs = directive_attrs(DISPLAY, &[
-        "__enter__",
-        "__exit__",
-        "__call__",
-        "__str__",
-        "__repr__",
-        "write",
-        "markdown",
-        "table",
-        "image",
-        "progress",
-        "flush",
-        "capture",
-        "capabilities",
-        "records",
-        "discarded",
-        "mode",
-        "configure",
-    ]);
+    let attrs = directive_attrs(
+        DISPLAY,
+        &[
+            "__enter__",
+            "__exit__",
+            "__call__",
+            "__str__",
+            "__repr__",
+            "write",
+            "markdown",
+            "table",
+            "image",
+            "progress",
+            "flush",
+            "capture",
+            "capabilities",
+            "records",
+            "discarded",
+            "mode",
+            "configure",
+        ],
+    );
     let class = directive_class(DISPLAY, attrs);
     let mut inst = Instance::new(class);
     inst.builtin = Some(Value::str(DISPLAY));
@@ -349,10 +352,7 @@ fn display_member(
                 )),
                 other => Err(NyxError::new(
                     "DirectiveError",
-                    format!(
-                        "display() expected a callable, got '{}'",
-                        other.type_name()
-                    ),
+                    format!("display() expected a callable, got '{}'", other.type_name()),
                 )),
             }
         }
@@ -469,7 +469,9 @@ fn display_member(
         "mode" => Ok(Value::str(configured_mode().as_str())),
         "configure" => {
             let mode = kwarg_text(kwargs, "mode").or_else(|| {
-                args.first().filter(|v| !matches!(v, Value::None)).map(|v| v.to_display())
+                args.first()
+                    .filter(|v| !matches!(v, Value::None))
+                    .map(|v| v.to_display())
             });
             let mode = match mode {
                 Some(text) => match Mode::parse(&text) {
@@ -815,7 +817,8 @@ pub fn directive_error(code: &str, message: &str, help: &str) -> NyxError {
 
 /// The AST expression a directive's `def` form applies to, exposed so the
 /// interpreter can hand the wrapper the original function value.
-pub fn is_display_wrapper(v: &Value) -> bool {    match v {
+pub fn is_display_wrapper(v: &Value) -> bool {
+    match v {
         Value::Function(f) => f.attrs.borrow().contains_key("__nyx_display_wrapper__"),
         _ => false,
     }
