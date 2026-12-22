@@ -3535,25 +3535,54 @@ fn bytes_method(
             }
             Ok(Value::str(&out))
         }
-        // A bytes translation table is always 256 bytes long, so a decode
-        // failure here is a table of the wrong size rather than bad data.
+        // `bytes.translate(table, /, delete=b'...')`: the table is the
+        // positional argument (None means identity), and `delete` names
+        // byte values to drop before the table is applied.
         "translate" => {
-            let table = args.first().ok_or_else(|| {
-                NyxError::type_error("translate() takes exactly one argument".to_string())
-            })?;
-            let Value::Bytes(map) = table else {
-                return Err(NyxError::type_error(
-                    "a bytes-like object is required".to_string(),
-                ));
+            let table = match args.first() {
+                None => {
+                    return Err(NyxError::type_error(
+                        "translate() takes exactly one argument".to_string(),
+                    ))
+                }
+                Some(v) => v.clone(),
             };
-            if map.len() != 256 {
-                return Err(NyxError::value_error(
-                    "translation table must be 256 characters long".to_string(),
-                ));
+            let delete = match kw.iter().find(|(k, _)| k == "delete") {
+                Some((_, v)) => v.clone(),
+                None => Value::Bytes(Vec::new()),
+            };
+            let mut del = vec![false; 256];
+            if let Value::Bytes(d) = &delete {
+                for &b in d {
+                    del[b as usize] = true;
+                }
+            }
+            let mut map: Option<Vec<u8>> = None;
+            match &table {
+                Value::Bytes(m) => {
+                    if m.len() != 256 {
+                        return Err(NyxError::value_error(
+                            "translation table must be 256 characters long".to_string(),
+                        ));
+                    }
+                    map = Some(m.clone());
+                }
+                Value::None => {}
+                _ => {
+                    return Err(NyxError::type_error(
+                        "a bytes-like object is required".to_string(),
+                    ))
+                }
             }
             let mut out = Vec::with_capacity(raw.len());
             for &b in raw {
-                out.push(map[b as usize]);
+                if del[b as usize] {
+                    continue;
+                }
+                out.push(match &map {
+                    Some(m) => m[b as usize],
+                    None => b,
+                });
             }
             Ok(Value::bytes(out))
         }

@@ -122,6 +122,91 @@ fn b64_decode(data: &[u8], alphabet: &[u8; 64], validate: bool) -> Result<Vec<u8
     Ok(out)
 }
 
+// Standard Base64 alphabet, as used by binascii.a2b_base64.
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_index(c: u8) -> Option<u8> {
+    B64_ALPHABET.iter().position(|&a| a == c).map(|i| i as u8)
+}
+
+// Faithful port of CPython's binascii_a2b_base64_impl: in non-strict mode
+// characters outside the standard alphabet are ignored, while strict_mode
+// rejects them and enforces padding placement.
+fn a2b_base64_impl(data: &[u8], strict_mode: bool) -> Result<Vec<u8>, NyxError> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut quad_pos: u8 = 0;
+    let mut leftchar: u8 = 0;
+    let mut pads: u8 = 0;
+    for (i, &ch) in data.iter().enumerate() {
+        if ch == b'=' {
+            pads += 1;
+            if quad_pos >= 2 && quad_pos + pads <= 4 {
+                continue;
+            }
+            if !strict_mode {
+                continue;
+            }
+            if quad_pos == 1 {
+                // Deferred: the loop below reports the bad length.
+                break;
+            }
+            return Err(binascii_error(if quad_pos == 0 && i == 0 {
+                "Leading padding not allowed"
+            } else {
+                "Excess padding not allowed"
+            }));
+        }
+        let Some(idx) = b64_index(ch) else {
+            if strict_mode {
+                return Err(binascii_error("Only base64 data is allowed"));
+            }
+            continue;
+        };
+        if pads > 0 && strict_mode {
+            return Err(binascii_error(
+                if quad_pos + pads == 4 {
+                    "Excess data after padding"
+                } else {
+                    "Discontinuous padding not allowed"
+                },
+            ));
+        }
+        pads = 0;
+        match quad_pos {
+            0 => {
+                quad_pos = 1;
+                leftchar = idx;
+            }
+            1 => {
+                quad_pos = 2;
+                out.push(((leftchar << 2) | (idx >> 4)) as u8);
+                leftchar = idx & 0x0f;
+            }
+            2 => {
+                quad_pos = 3;
+                out.push(((leftchar << 4) | (idx >> 2)) as u8);
+                leftchar = idx & 0x03;
+            }
+            _ => {
+                quad_pos = 0;
+                out.push(((leftchar << 6) | idx) as u8);
+                leftchar = 0;
+            }
+        }
+    }
+    if quad_pos == 1 {
+        let n = out.len() * 4 + 1;
+        return Err(binascii_error(&format!(
+            "Invalid base64-encoded string: number of data characters ({}) cannot be 1 more than a multiple of 4",
+            n
+        )));
+    }
+    if quad_pos != 0 && quad_pos + pads < 4 {
+        return Err(binascii_error("Incorrect padding"));
+    }
+    Ok(out)
+}
+
 fn binascii_error(msg: &str) -> NyxError {
     NyxError::new("binascii.Error", msg.to_string())
 }
@@ -768,13 +853,26 @@ fn binascii_call(
         }
         "b2a_base64" => {
             let data = want_bytes(&first, "b2a_base64")?;
-            let mut out = b64_encode(data, B64, true);
-            out.push(b'\n');
+            let newline = flag_of(args, kwargs, 1, "newline").unwrap_or(true);
+            let encoded = b64_encode(data, B64, true);
+            if !newline {
+                return Ok(Value::bytes(encoded));
+            }
+            // Each line holds at most 76 characters and ends with a newline.
+            let mut out = Vec::new();
+            if encoded.is_empty() {
+                out.push(b'\n');
+            }
+            for chunk in encoded.chunks(76) {
+                out.extend_from_slice(chunk);
+                out.push(b'\n');
+            }
             Ok(Value::bytes(out))
         }
         "a2b_base64" => {
-            let raw = strip_ws(want_bytes(&first, "a2b_base64")?);
-            Ok(Value::bytes(b64_decode(&raw, B64, false)?))
+            let raw = want_bytes(&first, "a2b_base64")?;
+            let strict_mode = flag_of(args, kwargs, 1, "strict_mode").unwrap_or(false);
+            Ok(Value::bytes(a2b_base64_impl(raw, strict_mode)?))
         }
         "b2a_qp" => {
             let data = want_bytes(&first, "b2a_qp")?;
@@ -806,7 +904,8 @@ fn binascii_call(
                     crc = (crc >> 1) ^ (0xedb8_8320 & mask);
                 }
             }
-            Ok(Value::Int(!crc as i64))
+            let crc = crc ^ 0xffff_ffff;
+            Ok(Value::Int(crc as i64))
         }
         _ => Err(NyxError::attribute_error(format!(
             "module 'binascii' has no attribute '{}'",
