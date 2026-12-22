@@ -3549,11 +3549,11 @@ fn bytes_method(
             };
             let delete = match kw.iter().find(|(k, _)| k == "delete") {
                 Some((_, v)) => v.clone(),
-                None => Value::Bytes(Vec::new()),
+                None => Value::Bytes(Rc::new(Vec::new())),
             };
             let mut del = vec![false; 256];
             if let Value::Bytes(d) = &delete {
-                for &b in d {
+                for &b in d.iter() {
                     del[b as usize] = true;
                 }
             }
@@ -3565,7 +3565,7 @@ fn bytes_method(
                             "translation table must be 256 characters long".to_string(),
                         ));
                     }
-                    map = Some(m.clone());
+                    map = Some(m.as_ref().clone());
                 }
                 Value::None => {}
                 _ => {
