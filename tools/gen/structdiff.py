@@ -80,15 +80,33 @@ CASES = [
     "struct.unpack('>2h', struct.pack('>2h', 1000, -1000))",
 
     # --- unpack_from / offset -----------------------------------------
-    "struct.unpack_from('>H', b'\x00\x01\x02\x03', 1)",
-    "struct.unpack_from('>H', b'\x00\x01\x02\x03', 2)",
+    "struct.unpack_from('>H', bytes([0,1,2,3]), 1)",
+    "struct.unpack_from('>H', bytes([0,1,2,3]), 2)",
 
     # --- Struct object -------------------------------------------------
     "struct.Struct('>h').size",
     "struct.Struct('>h').format",
     "struct.Struct('>h').pack(42)",
-    "struct.Struct('>h').unpack(b'\x00*')",
+    "struct.Struct('>h').unpack(bytes([0, 42]))",
     "struct.Struct('<2i').unpack(struct.Struct('<2i').pack(10, 20))",
+
+    # --- whitespace in formats ----------------------------------------
+    "struct.calcsize('> I')",
+    "struct.calcsize('> 2h')",
+    "struct.unpack('> h', struct.pack('> h', 42))",
+
+    # --- range / type errors (type compared, not message) ------------
+    "struct.pack('>B', 256)",
+    "struct.pack('>B', -1)",
+    "struct.pack('>b', 128)",
+    "struct.pack('>b', -129)",
+    "struct.pack('>H', 65536)",
+    "struct.pack('>h', 32768)",
+    "struct.pack('>I', 4294967296)",
+    "struct.pack('>i', 2147483648)",
+    "struct.pack('>Q', -1)",
+    "struct.pack('>q', 1.5)",
+    "struct.calcsize('x3')",
 
     # --- error cases (type compared, not message) ---------------------
     "struct.pack('>h', 1, 2)",

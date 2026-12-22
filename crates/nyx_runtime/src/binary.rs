@@ -163,13 +163,11 @@ fn a2b_base64_impl(data: &[u8], strict_mode: bool) -> Result<Vec<u8>, NyxError> 
             continue;
         };
         if pads > 0 && strict_mode {
-            return Err(binascii_error(
-                if quad_pos + pads == 4 {
-                    "Excess data after padding"
-                } else {
-                    "Discontinuous padding not allowed"
-                },
-            ));
+            return Err(binascii_error(if quad_pos + pads == 4 {
+                "Excess data after padding"
+            } else {
+                "Discontinuous padding not allowed"
+            }));
         }
         pads = 0;
         match quad_pos {
@@ -260,28 +258,15 @@ fn parse_format(spec: &str) -> Result<(ByteOrder, Vec<Field>), NyxError> {
     let mut fields = Vec::new();
     let mut chars = spec.chars().peekable();
     // The default count is one, and a bare integer sets the count for the code
-    // that follows it.
+    // that follows it. Whitespace between formats is ignored.
     while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
         match c {
             '@' | '=' => order = ByteOrder::Native,
             '<' => order = ByteOrder::Little,
             '>' | '!' => order = ByteOrder::Big,
-            'x' | 'X' => {
-                let mut count = String::new();
-                while let Some(d) = chars.peek() {
-                    if d.is_ascii_digit() {
-                        count.push(*d);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let n = count.parse::<usize>().unwrap_or(1);
-                fields.push(Field {
-                    code: b'x',
-                    count: n,
-                });
-            }
             d if d.is_ascii_digit() => {
                 let mut count = String::from(d);
                 while let Some(d2) = chars.peek() {
@@ -294,13 +279,13 @@ fn parse_format(spec: &str) -> Result<(ByteOrder, Vec<Field>), NyxError> {
                 }
                 let n = count
                     .parse::<usize>()
-                    .map_err(|_| NyxError::new("struct.error", "bad count in struct format"))?;
+                    .map_err(|_| struct_error("bad count in struct format"))?;
                 let Some(code) = chars.next() else {
-                    return Err(NyxError::new(
-                        "struct.error",
-                        "repeat count given without format specifier",
-                    ));
+                    return Err(struct_error("repeat count given without format specifier"));
                 };
+                if code.is_ascii_whitespace() {
+                    return Err(unknown_code(code as u8));
+                }
                 fields.push(Field {
                     code: code as u8,
                     count: n,
@@ -358,6 +343,82 @@ fn struct_error(msg: &str) -> NyxError {
 
 fn unknown_code(_code: u8) -> NyxError {
     struct_error("bad char in struct format")
+}
+
+fn check_int_range(code: u8, n: i64) -> Result<u64, NyxError> {
+    match code {
+        b'b' => {
+            if n < i8::MIN as i64 || n > i8::MAX as i64 {
+                return Err(struct_error(&format!(
+                    "'b' format requires {} <= number <= {}",
+                    i8::MIN,
+                    i8::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        b'B' => {
+            if n < 0 || n > u8::MAX as i64 {
+                return Err(struct_error(&format!(
+                    "'B' format requires 0 <= number <= {}",
+                    u8::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        b'h' => {
+            if n < i16::MIN as i64 || n > i16::MAX as i64 {
+                return Err(struct_error(&format!(
+                    "'h' format requires {} <= number <= {}",
+                    i16::MIN,
+                    i16::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        b'H' => {
+            if n < 0 || n > u16::MAX as i64 {
+                return Err(struct_error(&format!(
+                    "'H' format requires 0 <= number <= {}",
+                    u16::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        b'i' | b'l' => {
+            if n < i32::MIN as i64 || n > i32::MAX as i64 {
+                return Err(struct_error(&format!(
+                    "'{}' format requires {} <= number <= {}",
+                    code as char,
+                    i32::MIN,
+                    i32::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        b'I' | b'L' => {
+            if n < 0 || n > u32::MAX as i64 {
+                return Err(struct_error(&format!(
+                    "'{}' format requires 0 <= number <= {}",
+                    code as char,
+                    u32::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        b'q' | b'n' => Ok(n as u64),
+        b'Q' | b'N' | b'P' => {
+            if n < 0 {
+                return Err(struct_error(&format!(
+                    "'{}' format requires 0 <= number <= {}",
+                    code as char,
+                    u64::MAX
+                )));
+            }
+            Ok(n as u64)
+        }
+        _ => Ok(n as u64),
+    }
 }
 
 /// `struct.calcsize`. Variable-length codes need their count.
@@ -481,7 +542,16 @@ fn pack(
                             }
                         }
                         _ => {
-                            let n = as_int(arg)? as u64;
+                            let n = match arg {
+                                Value::Int(i) => *i,
+                                Value::Bool(b) => *b as i64,
+                                _ => {
+                                    return Err(struct_error(
+                                        "required argument is not an integer",
+                                    ));
+                                }
+                            };
+                            let n = check_int_range(f.code, n)?;
                             put_int(&mut out, n, size, order);
                         }
                     }
@@ -827,39 +897,28 @@ fn a85_decode(data: &[u8]) -> Result<Vec<u8>, NyxError> {
 /// `binascii.<name>(...)`.
 // CRC-16/XMODEM (CCITT) table, as used by binascii.crc_hqx.
 const CRC_HQX_TABLE: [u16; 256] = [
-    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7,
-    0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef,
-    0x1231, 0x0210, 0x3273, 0x2252, 0x52b5, 0x4294, 0x72f7, 0x62d6,
-    0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de,
-    0x2462, 0x3443, 0x0420, 0x1401, 0x64e6, 0x74c7, 0x44a4, 0x5485,
-    0xa56a, 0xb54b, 0x8528, 0x9509, 0xe5ee, 0xf5cf, 0xc5ac, 0xd58d,
-    0x3653, 0x2672, 0x1611, 0x0630, 0x76d7, 0x66f6, 0x5695, 0x46b4,
-    0xb75b, 0xa77a, 0x9719, 0x8738, 0xf7df, 0xe7fe, 0xd79d, 0xc7bc,
-    0x48c4, 0x58e5, 0x6886, 0x78a7, 0x0840, 0x1861, 0x2802, 0x3823,
-    0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948, 0x9969, 0xa90a, 0xb92b,
-    0x5af5, 0x4ad4, 0x7ab7, 0x6a96, 0x1a71, 0x0a50, 0x3a33, 0x2a12,
-    0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a,
-    0x6ca6, 0x7c87, 0x4ce4, 0x5cc5, 0x2c22, 0x3c03, 0x0c60, 0x1c41,
-    0xedae, 0xfd8f, 0xcdec, 0xddcd, 0xad2a, 0xbd0b, 0x8d68, 0x9d49,
-    0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51, 0x0e70,
-    0xff9f, 0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78,
-    0x9188, 0x81a9, 0xb1ca, 0xa1eb, 0xd10c, 0xc12d, 0xf14e, 0xe16f,
-    0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046, 0x6067,
-    0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e,
-    0x02b1, 0x1290, 0x22f3, 0x32d2, 0x4235, 0x5214, 0x6277, 0x7256,
-    0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e, 0xe54f, 0xd52c, 0xc50d,
-    0x34e2, 0x24c3, 0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405,
-    0xa7db, 0xb7fa, 0x8799, 0x97b8, 0xe75f, 0xf77e, 0xc71d, 0xd73c,
-    0x26d3, 0x36f2, 0x0691, 0x16b0, 0x6657, 0x7676, 0x4615, 0x5634,
-    0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9, 0xb98a, 0xa9ab,
-    0x5844, 0x4865, 0x7806, 0x6827, 0x18c0, 0x08e1, 0x3882, 0x28a3,
-    0xcb7d, 0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a,
-    0x4a75, 0x5a54, 0x6a37, 0x7a16, 0x0af1, 0x1ad0, 0x2ab3, 0x3a92,
-    0xfd2e, 0xed0f, 0xdd6c, 0xcd4d, 0xbdaa, 0xad8b, 0x9de8, 0x8dc9,
-    0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83, 0x1ce0, 0x0cc1,
-    0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8,
-    0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1, 0x1ef0,
-
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7, 0x8108, 0x9129, 0xa14a, 0xb16b,
+    0xc18c, 0xd1ad, 0xe1ce, 0xf1ef, 0x1231, 0x0210, 0x3273, 0x2252, 0x52b5, 0x4294, 0x72f7, 0x62d6,
+    0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de, 0x2462, 0x3443, 0x0420, 0x1401,
+    0x64e6, 0x74c7, 0x44a4, 0x5485, 0xa56a, 0xb54b, 0x8528, 0x9509, 0xe5ee, 0xf5cf, 0xc5ac, 0xd58d,
+    0x3653, 0x2672, 0x1611, 0x0630, 0x76d7, 0x66f6, 0x5695, 0x46b4, 0xb75b, 0xa77a, 0x9719, 0x8738,
+    0xf7df, 0xe7fe, 0xd79d, 0xc7bc, 0x48c4, 0x58e5, 0x6886, 0x78a7, 0x0840, 0x1861, 0x2802, 0x3823,
+    0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948, 0x9969, 0xa90a, 0xb92b, 0x5af5, 0x4ad4, 0x7ab7, 0x6a96,
+    0x1a71, 0x0a50, 0x3a33, 0x2a12, 0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a,
+    0x6ca6, 0x7c87, 0x4ce4, 0x5cc5, 0x2c22, 0x3c03, 0x0c60, 0x1c41, 0xedae, 0xfd8f, 0xcdec, 0xddcd,
+    0xad2a, 0xbd0b, 0x8d68, 0x9d49, 0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51, 0x0e70,
+    0xff9f, 0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78, 0x9188, 0x81a9, 0xb1ca, 0xa1eb,
+    0xd10c, 0xc12d, 0xf14e, 0xe16f, 0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046, 0x6067,
+    0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e, 0x02b1, 0x1290, 0x22f3, 0x32d2,
+    0x4235, 0x5214, 0x6277, 0x7256, 0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e, 0xe54f, 0xd52c, 0xc50d,
+    0x34e2, 0x24c3, 0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405, 0xa7db, 0xb7fa, 0x8799, 0x97b8,
+    0xe75f, 0xf77e, 0xc71d, 0xd73c, 0x26d3, 0x36f2, 0x0691, 0x16b0, 0x6657, 0x7676, 0x4615, 0x5634,
+    0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9, 0xb98a, 0xa9ab, 0x5844, 0x4865, 0x7806, 0x6827,
+    0x18c0, 0x08e1, 0x3882, 0x28a3, 0xcb7d, 0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a,
+    0x4a75, 0x5a54, 0x6a37, 0x7a16, 0x0af1, 0x1ad0, 0x2ab3, 0x3a92, 0xfd2e, 0xed0f, 0xdd6c, 0xcd4d,
+    0xbdaa, 0xad8b, 0x9de8, 0x8dc9, 0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83, 0x1ce0, 0x0cc1,
+    0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8, 0x6e17, 0x7e36, 0x4e55, 0x5e74,
+    0x2e93, 0x3eb2, 0x0ed1, 0x1ef0,
 ];
 
 fn crc_hqx_table() -> &'static [u16; 256] {
@@ -907,8 +966,10 @@ fn binascii_a2b_uu(data: &[u8]) -> Result<Vec<u8>, NyxError> {
             bin_pos += 1;
             bin_len -= 1;
         }
-        i += 1;
-        r -= 1;
+        if r > 0 {
+            i += 1;
+            r -= 1;
+        }
     }
     // Whatever is left must be whitespace.
     while r > 0 {
@@ -941,11 +1002,11 @@ fn binascii_b2a_uu(data: &[u8], backtick: bool) -> Result<Vec<u8>, NyxError> {
     while remaining > 0 || leftbits != 0 {
         if remaining > 0 {
             leftchar = ((leftchar << 8) | data[idx] as u32) & 0xffff_ffff;
+            idx += 1;
+            remaining -= 1;
         } else {
             leftchar = (leftchar << 8) & 0xffff_ffff;
         }
-        idx += 1;
-        remaining -= 1;
         leftbits += 8;
         while leftbits >= 6 {
             let this_ch = ((leftchar >> (leftbits - 6)) & 0x3f) as u8;
