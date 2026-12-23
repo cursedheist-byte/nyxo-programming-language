@@ -430,8 +430,7 @@ fn display_member(
                 )),
             };
             if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "capture_stderr") {
-                inst.attrs
-                    .insert("__capture_stderr__".to_string(), v.clone());
+                inst.attrs.borrow_mut().insert_str("__capture_stderr__", v.clone());
             }
             inst.builtin = Some(Value::str(DISPLAY));
             Ok(Value::Instance(Rc::new(RefCell::new(inst))))

@@ -814,15 +814,14 @@ fn digest_sized(name: &str, data: &[u8], size: Option<usize>) -> Result<Vec<u8>,
 fn hash_instance(class_name: &str, algorithm: &str, seed: Vec<u8>) -> Value {
     let class = crate::interp::builtin_exception_class(class_name);
     let mut inst = Instance::new(class);
-    inst.attrs
-        .insert("_algorithm".to_string(), Value::str(algorithm));
-    inst.attrs.insert("_data".to_string(), Value::bytes(seed));
+    inst.attrs.borrow_mut().insert_str("_algorithm", Value::str(algorithm));
+    inst.attrs.borrow_mut().insert_str("_data", Value::bytes(seed));
     Value::Instance(Rc::new(RefCell::new(inst)))
 }
 
 fn hash_attr(recv: &Value, name: &str) -> Option<String> {
     match recv {
-        Value::Instance(inst) => match inst.borrow().attrs.get(name) {
+        Value::Instance(inst) => match inst.borrow().attrs.borrow().get_name(&name) {
             Some(Value::Str(s)) => Some(s.to_string()),
             _ => None,
         },
@@ -832,7 +831,7 @@ fn hash_attr(recv: &Value, name: &str) -> Option<String> {
 
 fn hash_data(recv: &Value) -> Vec<u8> {
     if let Value::Instance(inst) = recv {
-        if let Some(Value::Bytes(b)) = inst.borrow().attrs.get("_data") {
+        if let Some(Value::Bytes(b)) = inst.borrow().attrs.borrow().get_str("_data") {
             return b.as_ref().clone();
         }
     }
@@ -859,8 +858,8 @@ fn hash_output(recv: &Value, algo: &str, arg: Option<&Value>) -> Result<Vec<u8>,
     let size = match arg {
         Some(Value::Int(n)) if algo.starts_with("blake2") => Some(*n as usize),
         _ => match recv {
-            Value::Instance(inst) => match inst.borrow().attrs.get("_digest_size") {
-                Some(Value::Int(n)) => Some(*n as usize),
+            Value::Instance(inst) => match inst.borrow().attrs.borrow().get_str("_digest_size") {
+                Some(Value::Int(n)) => Some(n as usize),
                 _ => None,
             },
             _ => None,
@@ -876,12 +875,12 @@ fn hash_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
             let extra = want_bytes(args.first().unwrap_or(&Value::None), "update")?;
             if let Value::Instance(inst) = recv {
                 let mut inst = inst.borrow_mut();
-                let mut data = match inst.attrs.get("_data") {
+                let mut data = match inst.attrs.borrow().get_str("_data") {
                     Some(Value::Bytes(b)) => b.as_ref().clone(),
                     _ => Vec::new(),
                 };
                 data.extend_from_slice(extra);
-                inst.attrs.insert("_data".to_string(), Value::bytes(data));
+                inst.attrs.borrow_mut().insert_str("_data", Value::bytes(data));
             }
             Ok(Value::None)
         }
@@ -957,10 +956,9 @@ fn new_hmac(args: &[Value], kwargs: &[(String, Value)]) -> Result<Value, NyxErro
     };
     let class = crate::interp::builtin_exception_class("hmac.HMAC");
     let mut inst = Instance::new(class);
-    inst.attrs
-        .insert("_algorithm".to_string(), Value::str(&algo));
-    inst.attrs.insert("_key".to_string(), Value::bytes(key));
-    inst.attrs.insert("_data".to_string(), Value::bytes(msg));
+    inst.attrs.borrow_mut().insert_str("_algorithm", Value::str(&algo));
+    inst.attrs.borrow_mut().insert_str("_key", Value::bytes(key));
+    inst.attrs.borrow_mut().insert_str("_data", Value::bytes(msg));
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
 
@@ -968,11 +966,11 @@ fn hmac_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
     let (algo, key) = match recv {
         Value::Instance(inst) => {
             let inst = inst.borrow();
-            let algo = match inst.attrs.get("_algorithm") {
+            let algo = match inst.attrs.borrow().get_str("_algorithm") {
                 Some(Value::Str(s)) => s.to_string(),
                 _ => "sha256".to_string(),
             };
-            let key = match inst.attrs.get("_key") {
+            let key = match inst.attrs.borrow().get_str("_key") {
                 Some(Value::Bytes(b)) => b.as_ref().clone(),
                 _ => Vec::new(),
             };
@@ -985,12 +983,12 @@ fn hmac_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
             let extra = want_bytes(args.first().unwrap_or(&Value::None), "update")?;
             if let Value::Instance(inst) = recv {
                 let mut inst = inst.borrow_mut();
-                let mut data = match inst.attrs.get("_data") {
+                let mut data = match inst.attrs.borrow().get_str("_data") {
                     Some(Value::Bytes(b)) => b.as_ref().clone(),
                     _ => Vec::new(),
                 };
                 data.extend_from_slice(extra);
-                inst.attrs.insert("_data".to_string(), Value::bytes(data));
+                inst.attrs.borrow_mut().insert_str("_data", Value::bytes(data));
             }
             Ok(Value::None)
         }
@@ -1009,8 +1007,7 @@ fn hmac_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
                 let data = hash_data(recv);
                 let _ = src;
                 dst.borrow_mut()
-                    .attrs
-                    .insert("_data".to_string(), Value::bytes(data));
+                    .attrs.borrow_mut().insert_str("_data", Value::bytes(data));
             }
             Ok(built)
         }
@@ -1055,14 +1052,13 @@ fn uuid_instance(bytes: [u8; 16]) -> Value {
         class.attr_order.borrow_mut().push("__index__".to_string());
     }
     let mut inst = Instance::new(class);
-    inst.attrs
-        .insert("_bytes".to_string(), Value::bytes(bytes.to_vec()));
+    inst.attrs.borrow_mut().insert_str("_bytes", Value::bytes(bytes.to_vec()));
     Value::Instance(Rc::new(RefCell::new(inst)))
 }
 
 fn uuid_bytes(recv: &Value) -> Option<[u8; 16]> {
     match recv {
-        Value::Instance(inst) => match inst.borrow().attrs.get("_bytes") {
+        Value::Instance(inst) => match inst.borrow().attrs.borrow().get_str("_bytes") {
             Some(Value::Bytes(b)) => b.as_ref().clone().try_into().ok(),
             _ => None,
         },
@@ -1410,8 +1406,7 @@ fn hashlib_call(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Resul
         // CPython exposes it as a constructor keyword.
         if let (Some(Value::Int(n)), Value::Instance(i)) = (kwarg(kwargs, "digest_size"), &inst) {
             i.borrow_mut()
-                .attrs
-                .insert("_digest_size".to_string(), Value::Int(n));
+                .attrs.borrow_mut().insert_str("_digest_size", Value::Int(n));
         }
         return Ok(inst);
     }
@@ -1728,8 +1723,8 @@ pub fn attr_or_error(recv: &Value, name: &str) -> Option<Result<Value, NyxError>
         // A BLAKE2 object built with `digest_size=` reports the shorter length.
         "digest_size" => {
             if let Value::Instance(inst) = recv {
-                if let Some(Value::Int(n)) = inst.borrow().attrs.get("_digest_size") {
-                    return Some(Ok(Value::Int(*n)));
+                if let Some(Value::Int(n)) = inst.borrow().attrs.borrow().get_str("_digest_size") {
+                    return Some(Ok(Value::Int(n)));
                 }
             }
             Value::Int(digest_size(&algo)? as i64)

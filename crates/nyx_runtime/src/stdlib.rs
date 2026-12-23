@@ -886,7 +886,9 @@ fn counter(
         class.attrs.borrow().get("_counts").cloned().unwrap(),
     );
     let mut inst = crate::value::Instance::new(Rc::clone(&class));
-    inst.attrs = map;
+    for (k, v) in map {
+        inst.attrs.borrow_mut().insert_str(&k, v);
+    }
     inst.attr_order.push("_counts".to_string());
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
@@ -914,9 +916,8 @@ fn defaultdict(
     }
     let class = defaultdict_class(interp)?;
     let mut inst = crate::value::Instance::new(class);
-    inst.attrs
-        .insert("_data".to_string(), Value::Dict(Rc::new(RefCell::new(d))));
-    inst.attrs.insert("default_factory".to_string(), factory);
+    inst.attrs.borrow_mut().insert_str("_data", Value::Dict(Rc::new(RefCell::new(d))));
+    inst.attrs.borrow_mut().insert_str("default_factory", factory);
     inst.attr_order.push("_data".to_string());
     inst.attr_order.push("default_factory".to_string());
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
@@ -1076,7 +1077,7 @@ pub fn defaultdict_helper(
 ) -> Option<Result<Value, NyxError>> {
     fn data(args: &[Value]) -> Result<Rc<RefCell<Dict>>, NyxError> {
         match args.first() {
-            Some(Value::Instance(inst)) => match inst.borrow().attrs.get("_data").cloned() {
+            Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_data") {
                 Some(Value::Dict(d)) => Ok(d),
                 _ => Err(NyxError::type_error("defaultdict has no data")),
             },
@@ -1229,7 +1230,7 @@ fn counter_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
             let counts = counter_counts(args, interp)?;
             let other = args.get(1).cloned().unwrap_or(Value::None);
             let their = match &other {
-                Value::Instance(inst) => match inst.borrow().attrs.get("_counts") {
+                Value::Instance(inst) => match inst.borrow().attrs.borrow().get_str("_counts") {
                     Some(Value::Dict(d)) => d.clone(),
                     _ => return Ok(Value::NotImplemented),
                 },
@@ -1369,7 +1370,7 @@ fn counter_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
                     }
                 }
                 Some(Value::Instance(inst)) => {
-                    if let Some(Value::Dict(d)) = inst.borrow().attrs.get("_counts") {
+                    if let Some(Value::Dict(d)) = inst.borrow().attrs.borrow().get_str("_counts") {
                         for (k, v) in d.borrow().entries.iter() {
                             if let Value::Int(n) = v {
                                 add.push((k.clone(), *n));
@@ -1423,7 +1424,7 @@ fn counter_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
                 _ => "+".to_string(),
             };
             let right = match args.get(1) {
-                Some(Value::Instance(inst)) => match inst.borrow().attrs.get("_counts") {
+                Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_counts") {
                     Some(Value::Dict(d)) => d.borrow().entries.clone(),
                     _ => Vec::new(),
                 },
@@ -1465,9 +1466,7 @@ fn counter_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
                 _ => return Err(NyxError::type_error("Counter arithmetic needs a Counter")),
             };
             let mut inst = crate::value::Instance::new(class);
-            inst.attrs.insert(
-                "_counts".to_string(),
-                Value::Dict(Rc::new(RefCell::new(out))),
+            inst.attrs.borrow_mut().insert_str("_counts", Value::Dict(Rc::new(RefCell::new(out))),
             );
             inst.attr_order.push("_counts".to_string());
             Ok(Value::Instance(Rc::new(RefCell::new(inst))))

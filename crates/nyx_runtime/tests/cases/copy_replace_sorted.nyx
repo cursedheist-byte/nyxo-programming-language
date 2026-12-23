@@ -1,0 +1,192 @@
+# `copy.replace`, the `__replace__` hook it reaches, `sorted()`'s failure on an
+# unorderable pair, `repr()`'s arity, the `__module__`-qualified instance repr,
+# an overriding `__reduce__`, and `tuple.__new__(cls, iterable)`.
+
+import copy, dataclasses
+
+
+@dataclasses.dataclass
+class Point:
+    x: int
+    y: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Frozen:
+    a: int
+    b: int = 2
+
+
+@dataclasses.dataclass
+class NoInit:
+    a: int
+    b: int = dataclasses.field(default=0, init=False)
+
+
+# `dataclasses.replace` and `copy.replace` both leave the unmentioned fields
+# alone, including a frozen one, which is rebuilt rather than mutated.
+print(copy.replace(Point(1, 2), x=5))
+print(copy.replace(Point(1, 2), y=9))
+print(copy.replace(Point(1), y=7))
+print(copy.replace(Frozen(1), b=9))
+print(dataclasses.replace(Point(1, 2), x=3))
+print(dataclasses.replace(Point(1), y=8))
+
+# Changing a field the `__init__` does not take, or naming a field that does
+# not exist, is refused rather than silently ignored.
+for _exc in (1, 2):
+    try:
+        if _exc == 1:
+            print(copy.replace(Point(1), nope=2))
+        else:
+            print(copy.replace(NoInit(1), b=2))
+    except TypeError:
+        print("TypeError")
+    except ValueError:
+        print("ValueError")
+
+# `copy.replace` reads `__replace__`, so a class that defines one decides.
+class Repl:
+    def __init__(self, v):
+        self.v = v
+
+    def __replace__(self, **changes):
+        return Repl(changes.get("v", self.v))
+
+    def __repr__(self):
+        return "Repl(%r)" % self.v
+
+
+print(copy.replace(Repl(1), v=2))
+
+# `sorted` raises when two elements have no ordering, instead of leaving the
+# list in input order.
+try:
+    print(sorted([1, "a"]))
+except TypeError:
+    print("TypeError")
+print(sorted([3, 1, 2]), sorted([3, 1, 2], reverse=True))
+
+
+class ByValue:
+    def __init__(self, v):
+        self.v = v
+
+    def __lt__(self, other):
+        return self.v < other.v
+
+    def __repr__(self):
+        return "ByValue(%r)" % self.v
+
+
+print(sorted([ByValue(2), ByValue(1)]))
+try:
+    print(sorted(["a", 1]))
+except TypeError:
+    print("TypeError")
+
+# `repr()` takes exactly one argument.
+try:
+    print(repr(1, 2))
+except TypeError:
+    print("TypeError")
+try:
+    print(repr())
+except TypeError:
+    print("TypeError")
+print(repr([1, "a"]))
+
+# An instance repr names the class the way CPython does: module-qualified, with
+# the nested qualname, while the address itself is not compared.
+class Outer:
+    class Inner:
+        pass
+
+
+def local_class():
+    class Local:
+        pass
+
+    return Local
+
+
+print(repr(Point(1)).split(" at ")[0])
+print(repr(Outer.Inner()).split(" at ")[0])
+print(repr(local_class()()).split(" at ")[0])
+print(repr(object()).split(" at ")[0])
+
+# A class's own `__reduce__` wins over the generic reduce shapes, for an
+# ordinary class and for one derived from a built-in.
+class Custom:
+    def __init__(self, v):
+        self.v = v
+
+    # A tuple naming a different callable proves the override was run rather
+    # than the generic `(__newobj__, ...)` shape.
+    def __reduce__(self):
+        return (Custom, (self.v + 10,))
+
+    def __repr__(self):
+        return "Custom(%r)" % self.v
+
+
+print(repr(Custom(3).__reduce_ex__(2)))
+print(repr(Custom(3).__reduce__()))
+print(repr(copy.copy(Custom(4))))
+print(repr(copy.deepcopy(Custom(5))))
+
+
+class CustomList(list):
+    def __reduce__(self):
+        return (list, (list(self),))
+
+
+print(repr(CustomList([1, 2]).__reduce_ex__(2)))
+
+# `tuple.__new__(cls, iterable)` seeds the instance, and passing the type again
+# is the explicit class rather than a value.
+class Row(tuple):
+    def __new__(cls, items):
+        return tuple.__new__(cls, items)
+
+
+r = Row([1, 2])
+print(repr(r), type(r).__name__, len(r))
+print(repr(tuple.__new__(tuple, [1, 2])))
+print(repr(tuple.__new__(tuple)))
+print(repr(str.__new__(str, "ab")))
+
+# The mutable containers allocate empty and seed in `__init__`, so `__new__`
+# alone ignores the argument while the inherited initializer still uses it.
+print(repr(list.__new__(list, [1, 2])))
+print(repr(dict.__new__(dict, {"a": 1})))
+print(repr(set.__new__(set, [1, 2])))
+
+
+class L(list):
+    def __new__(cls, items):
+        return list.__new__(cls, items)
+
+
+class S(set):
+    def __new__(cls, items):
+        return set.__new__(cls, items)
+
+
+class FrozenSetSub(frozenset):
+    def __new__(cls, items):
+        return frozenset.__new__(cls, items)
+
+
+print(repr(L([1, 2])), repr(S([1, 2])))
+# Scalar bases convert through their own constructor, which `__new__` shares.
+print(repr(str.__new__(str, 5)), repr(int.__new__(int, "17")))
+print(repr(float.__new__(float, "1.5")), repr(complex.__new__(complex, "1+2j")))
+print(repr(bytes.__new__(bytes, [65, 66])))
+print(repr(frozenset.__new__(frozenset, [1, 2])))
+
+# `set.__repr__` and `frozenset.__repr__` are the two built-in reprs that name
+# the subclass they run for.
+print(repr(S([1])), str(S([1])), format(S([1])))
+print(repr(frozenset.__new__(frozenset)))
+print(repr(S([1, 2])), repr(FrozenSetSub([1])))

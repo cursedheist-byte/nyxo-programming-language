@@ -419,6 +419,83 @@ impl Dict {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    /// Attribute-table access by plain name, for an instance's `attrs`.
+    ///
+    /// Instance attributes are stored in a real `Dict` so `self.__dict__` is a
+    /// live mapping: it is the very table the interpreter reads, which is what
+    /// CPython guarantees and what `copy`/`pickle`/`vars()` rely on.
+    pub fn get_name(&self, name: &str) -> Option<Value> {
+        self.entries
+            .iter()
+            .find(|(k, _)| matches!(k, Value::Str(s) if &**s == name))
+            .map(|(_, v)| v.clone())
+    }
+    pub fn contains_name(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(k, _)| matches!(k, Value::Str(s) if &**s == name))
+    }
+    pub fn insert_name(&mut self, name: &str, value: Value) {
+        for entry in self.entries.iter_mut() {
+            if matches!(&entry.0, Value::Str(s) if &**s == name) {
+                entry.1 = value;
+                return;
+            }
+        }
+        self.entries.push((Value::str(name), value));
+    }
+    pub fn remove_name(&mut self, name: &str) -> Option<Value> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(k, _)| matches!(k, Value::Str(s) if &**s == name))?;
+        Some(self.entries.remove(pos).1)
+    }
+    /// Attribute-style shorthand for the three common name-keyed operations.
+    /// Instance tables are keyed by `Value::Str`, so these spare every caller
+    /// from building a `Value` just to read one field.
+    pub fn get_str(&self, name: &str) -> Option<Value> {
+        self.get_name(name)
+    }
+    pub fn insert_str(&mut self, name: &str, value: Value) {
+        self.insert_name(name, value);
+    }
+    pub fn contains_str(&self, name: &str) -> bool {
+        self.contains_name(name)
+    }
+    pub fn remove_str(&mut self, name: &str) -> Option<Value> {
+        self.remove_name(name)
+    }
+    /// A plain `HashMap` snapshot, for callers that flatten an attribute table
+    /// into another map.
+    pub fn to_hash_map(&self) -> std::collections::HashMap<String, Value> {
+        self.entries
+            .iter()
+            .filter_map(|(k, v)| match k {
+                Value::Str(s) => Some((s.to_string(), v.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn from_hash_map(map: std::collections::HashMap<String, Value>) -> Dict {
+        let mut out = Dict::new();
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for k in keys {
+            out.insert_str(k, map[k].clone());
+        }
+        out
+    }
+    /// The attribute names, in insertion order.
+    pub fn names(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|(k, _)| match k {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 pub struct Function {
@@ -577,9 +654,12 @@ pub struct GenFrame {
 
 pub struct Instance {
     pub class: Rc<Class>,
-    pub attrs: HashMap<String, Value>,
-    /// Insertion order of `attrs`, so `__dict__` lists attributes the way
-    /// CPython does instead of in hash order.
+    /// The instance attribute table, shared so `instance.__dict__` hands back
+    /// this very mapping rather than a snapshot: writing through the returned
+    /// dict sets the attribute, and `a.__dict__ is a.__dict__` holds.
+    pub attrs: Rc<RefCell<Dict>>,
+    /// Insertion order of `attrs`, kept in step with the mapping's own order so
+    /// code that needs the names alone does not have to build them.
     pub attr_order: Vec<String>,
     /// The built-in value this instance *is*, when the class inherits from one.
     ///
@@ -595,23 +675,29 @@ impl Instance {
     pub fn new(class: Rc<Class>) -> Instance {
         Instance {
             class,
-            attrs: HashMap::new(),
+            attrs: Rc::new(RefCell::new(Dict::new())),
             attr_order: Vec::new(),
             builtin: None,
         }
     }
 
+    /// The attribute table, for a call that already holds the instance.
+    pub fn attrs(&self) -> &Rc<RefCell<Dict>> {
+        &self.attrs
+    }
+
     /// Store an attribute, recording first-time insertion order.
     pub fn set_attr(&mut self, name: &str, value: Value) {
-        if !self.attrs.contains_key(name) {
+        let mut table = self.attrs.borrow_mut();
+        if !table.contains_name(name) {
             self.attr_order.push(name.to_string());
         }
-        self.attrs.insert(name.to_string(), value);
+        table.insert_name(name, value);
     }
 
     /// Remove an attribute, dropping it from the recorded order too.
     pub fn remove_attr(&mut self, name: &str) -> Option<Value> {
-        let removed = self.attrs.remove(name);
+        let removed = self.attrs.borrow_mut().remove_name(name);
         if removed.is_some() {
             self.attr_order.retain(|n| n != name);
         }
@@ -717,12 +803,12 @@ impl Instance {
         // raw argument tuple: `str(ExceptionGroup('m', [a, b]))` is
         // `m (2 sub-exceptions)`.
         if self.is_exception_group() {
-            let message = match self.attrs.get("message") {
+            let message = match self.attrs.borrow().get_name("message") {
                 Some(Value::Str(s)) => s.to_string(),
                 Some(other) => other.to_display(),
                 None => String::new(),
             };
-            let count = match self.attrs.get("exceptions") {
+            let count = match self.attrs.borrow().get_name("exceptions") {
                 Some(Value::Tuple(items)) => items.len(),
                 Some(Value::List(items)) => items.borrow().len(),
                 _ => 0,
@@ -730,7 +816,7 @@ impl Instance {
             let plural = if count > 1 { "s" } else { "" };
             return format!("{} ({} sub-exception{})", message, count, plural);
         }
-        let args: Vec<Value> = match self.attrs.get("args") {
+        let args: Vec<Value> = match self.attrs.borrow().get_name("args") {
             Some(Value::Tuple(items)) => items.as_ref().clone(),
             Some(other) => vec![other.clone()],
             None => Vec::new(),
@@ -1086,6 +1172,7 @@ impl Value {
             "frozenset" => Value::frozen_set(Vec::new()),
             "int" => Value::Int(0),
             "float" => Value::Float(0.0),
+            "complex" => Value::Complex(0.0, 0.0),
             _ => Value::None,
         }
     }
@@ -1455,9 +1542,9 @@ impl Value {
                 // A `__repr__` defined by the class is run by the interpreter
                 // (or by `repr()` / `print`), which can call into Nyxo code.
                 // Here the best a pure formatter can do is report the class.
-                debug_assert!(i.attrs.get("__repr__").is_none());
+                debug_assert!(i.attrs.borrow().get_name("__repr__").is_none());
                 if i.inherits_exception() {
-                    let args: Vec<String> = match i.attrs.get("args") {
+                    let args: Vec<String> = match i.attrs.borrow().get_name("args") {
                         Some(Value::Tuple(items)) => items.iter().map(|v| v.repr()).collect(),
                         Some(other) => vec![other.repr()],
                         None => Vec::new(),
@@ -1469,13 +1556,17 @@ impl Value {
                 // as stable for the lifetime of the object and just as
                 // unreproducible across runs, so a test that prints one cannot
                 // compare it byte-for-byte either interpreter.
-                // A class defined in a module is prefixed with it, so
-                // `<email.header.Header object at ...>` matches CPython.
+                // CPython builds this from `type(obj).__module__` and
+                // `__qualname__`, so a class defined in a script prints as
+                // `<__main__.P object at ...>` and a nested one keeps its dots.
                 let module = i.class.module.borrow();
-                let qualified = if module.is_empty() || *module == *"__main__" {
-                    i.class.name.clone()
+                let qualname = dot_qualname(&i.class.qualname)
+                    .trim_start_matches('.')
+                    .to_string();
+                let qualified = if module.is_empty() || *module == *"builtins" {
+                    qualname
                 } else {
-                    format!("{}.{}", *module, i.class.name)
+                    format!("{}.{}", *module, qualname)
                 };
                 format!(
                     "<{} object at 0x{:012X}>",
@@ -1939,16 +2030,17 @@ pub fn value_dataclass_fields(class: &Rc<Class>) -> Option<Vec<DcField>> {
             for item in items.borrow().iter() {
                 let Value::Instance(f) = item else { continue };
                 let f = f.borrow();
-                let name = match f.attrs.get("name") {
+                let attrs = f.attrs.borrow();
+                let name = match attrs.get_name("name") {
                     Some(Value::Str(n)) => n.to_string(),
                     _ => continue,
                 };
-                let default = match f.attrs.get("default") {
+                let default = match attrs.get_name("default") {
                     Some(Value::Builtin(b)) if b.name == "dataclasses.MISSING" => None,
                     Some(v) => Some(v.clone()),
                     None => None,
                 };
-                let factory = match f.attrs.get("default_factory") {
+                let factory = match attrs.get_name("default_factory") {
                     Some(Value::Builtin(b)) if b.name == "dataclasses.MISSING" => None,
                     Some(v) => Some(v.clone()),
                     None => None,
@@ -1957,10 +2049,10 @@ pub fn value_dataclass_fields(class: &Rc<Class>) -> Option<Vec<DcField>> {
                     name,
                     default,
                     factory,
-                    init: !matches!(f.attrs.get("init"), Some(Value::Bool(false))),
-                    repr: !matches!(f.attrs.get("repr"), Some(Value::Bool(false))),
-                    compare: !matches!(f.attrs.get("compare"), Some(Value::Bool(false))),
-                    kw_only: matches!(f.attrs.get("kw_only"), Some(Value::Bool(true))),
+                    init: !matches!(attrs.get_name("init"), Some(Value::Bool(false))),
+                    repr: !matches!(attrs.get_name("repr"), Some(Value::Bool(false))),
+                    compare: !matches!(attrs.get_name("compare"), Some(Value::Bool(false))),
+                    kw_only: matches!(attrs.get_name("kw_only"), Some(Value::Bool(true))),
                 });
             }
             Some(out)

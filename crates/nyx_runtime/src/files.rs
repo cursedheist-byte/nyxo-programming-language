@@ -638,7 +638,7 @@ const FILE_METHODS: &[(&str, &str)] = &[
 fn file_instance(interp: &mut Interp, id: i64) -> Result<Value, NyxError> {
     let class = file_class(interp)?;
     let mut inst = Instance::new(Rc::clone(&class));
-    inst.attrs.insert("_id".to_string(), Value::Int(id));
+    inst.attrs.borrow_mut().insert_str("_id", Value::Int(id));
     inst.attr_order.push("_id".to_string());
     // `name`, `mode`, `text` and `closed` are class properties, not instance
     // attributes. A per-instance copy would shadow the property and freeze the
@@ -649,8 +649,7 @@ fn file_instance(interp: &mut Interp, id: i64) -> Result<Value, NyxError> {
 fn path_value(interp: &mut Interp, p: &Path) -> Result<Value, NyxError> {
     let class = path_class(interp)?;
     let mut inst = Instance::new(class);
-    inst.attrs
-        .insert("_path".to_string(), Value::str(&p.to_string_lossy()));
+    inst.attrs.borrow_mut().insert_str("_path", Value::str(&p.to_string_lossy()));
     inst.attr_order.push("_path".to_string());
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
@@ -754,8 +753,8 @@ fn dir_entry_class(interp: &mut Interp) -> Result<Rc<Class>, NyxError> {
 fn path_of(v: &Value) -> Result<PathBuf, NyxError> {
     match v {
         Value::Str(s) => Ok(PathBuf::from(&**s)),
-        Value::Instance(i) => match i.borrow().attrs.get("_path") {
-            Some(Value::Str(s)) => Ok(PathBuf::from(&**s)),
+        Value::Instance(i) => match i.borrow().attrs.borrow().get_str("_path") {
+            Some(Value::Str(s)) => Ok(PathBuf::from(&*s)),
             _ => Err(NyxError::type_error(format!(
                 "expected str, bytes or os.PathLike object, not {}",
                 v.type_name()
@@ -848,8 +847,8 @@ pub fn file_helper(
     let Some(Value::Instance(inst)) = args.first().cloned() else {
         return None;
     };
-    let id = match inst.borrow().attrs.get("_id") {
-        Some(Value::Int(n)) => *n,
+    let id = match inst.borrow().attrs.borrow().get_str("_id") {
+        Some(Value::Int(n)) => n,
         _ => return None,
     };
     let r = match name {
@@ -1329,7 +1328,8 @@ pub fn call(
                 Value::Instance(i) => i
                     .borrow()
                     .attrs
-                    .get("name")
+                    .borrow()
+                    .get_str("name")
                     .map(|n| n.to_display())
                     .unwrap_or_default(),
                 _ => String::new(),
@@ -1757,7 +1757,7 @@ pub fn pathlib_member(
             }
         }
         let mut inst = recv.borrow_mut();
-        inst.attrs.insert("_path".to_string(), Value::str(&p));
+        inst.attrs.borrow_mut().insert_str("_path", Value::str(&p));
         inst.attr_order.push("_path".to_string());
         return Some(Ok(Value::None));
     }

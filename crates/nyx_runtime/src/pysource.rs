@@ -107,6 +107,7 @@ pub fn source(name: &str) -> Option<&'static str> {
         "textwrap" => Some(TEXTWRAP),
         "contextlib" => Some(CONTEXTLIB),
         "copy" => Some(COPY),
+        "copyreg" => Some(COPYREG),
         "abc" => Some(ABC),
         "enum" => Some(ENUM),
         "typing" => Some(TYPING),
@@ -385,6 +386,9 @@ const CONTEXTLIB: &str = include_str!("pylib/contextlib.py");
 
 /// `copy`, following the shallow/deep distinction CPython documents.
 const COPY: &str = include_str!("pylib/copy.py");
+
+/// `copyreg`, the reduction registry `pickle` and `copy` share.
+const COPYREG: &str = include_str!("pylib/copyreg.py");
 
 /// `abc`, enough for `abstractmethod`, `ABCMeta` and `ABC`.
 const ABC: &str = include_str!("pylib/abc.py");

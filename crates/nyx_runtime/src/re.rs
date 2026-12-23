@@ -1176,7 +1176,7 @@ fn make_match(
     for name in class.attr_order.borrow().iter() {
         if let Some(v) = class.attrs.borrow().get(name) {
             if name.starts_with('_') {
-                inst.attrs.insert(name.clone(), v.clone());
+                inst.attrs.borrow_mut().insert_name(&name, v.clone());
                 inst.attr_order.push(name.clone());
             }
         }
@@ -1185,7 +1185,7 @@ fn make_match(
 }
 
 fn get_span(inst: &Instance, n: i64) -> Option<(usize, usize)> {
-    let Some(Value::List(spans)) = inst.attrs.get("_spans") else {
+    let Some(Value::List(spans)) = inst.attrs.borrow().get_str("_spans") else {
         return None;
     };
     let spans = spans.borrow();
@@ -1202,10 +1202,12 @@ fn get_span(inst: &Instance, n: i64) -> Option<(usize, usize)> {
 }
 
 fn group_name_index(inst: &Instance, name: &str) -> Option<i64> {
-    let Some(Value::Dict(d)) = inst.attrs.get("_named") else {
+    let named = inst.attrs.borrow().get_str("_named");
+    let Some(Value::Dict(d)) = named else {
         return None;
     };
-    match d.borrow().get(&Value::str(name)) {
+    let hit = d.borrow().get(&Value::str(name));
+    match hit {
         Some(Value::Int(i)) => Some(i),
         _ => None,
     }
@@ -1234,7 +1236,7 @@ fn as_index(v: Option<&Value>, inst: &Instance) -> i64 {
 }
 
 fn group_text(inst: &Instance, n: i64) -> Value {
-    let Some(Value::Str(s)) = inst.attrs.get("_s").cloned() else {
+    let Some(Value::Str(s)) = inst.attrs.borrow().get_str("_s") else {
         return Value::None;
     };
     let chars: Vec<char> = s.chars().collect();
@@ -1271,7 +1273,7 @@ fn match_op(name: &str, args: &[Value], _interp: &mut Interp) -> Result<Value, N
             }
             // A group that does not exist is an error even when the match
             // succeeded, which is what `m[5]` reports.
-            let count = match inst.attrs.get("_spans") {
+            let count = match inst.attrs.borrow().get_str("_spans") {
                 Some(Value::List(l)) => l.borrow().len() as i64,
                 _ => 0,
             };
@@ -1308,8 +1310,8 @@ fn match_op(name: &str, args: &[Value], _interp: &mut Interp) -> Result<Value, N
             let mut out = Dict::new();
             let Value::Dict(named) = inst
                 .attrs
-                .get("_named")
-                .cloned()
+                .borrow()
+                .get_str("_named")
                 .unwrap_or_else(|| Value::Dict(Rc::new(RefCell::new(Dict::new()))))
             else {
                 return Ok(Value::Dict(Rc::new(RefCell::new(Dict::new()))));
@@ -1334,14 +1336,14 @@ fn match_op(name: &str, args: &[Value], _interp: &mut Interp) -> Result<Value, N
             let Some(Value::Str(template)) = args.get(1) else {
                 return Err(NyxError::type_error("template must be a string"));
             };
-            let Value::Str(text) = inst.attrs.get("_s").cloned().unwrap_or(Value::None) else {
+            let Value::Str(text) = inst.attrs.borrow().get_str("_s").unwrap_or(Value::None) else {
                 return Ok(Value::str(""));
             };
             let chars: Vec<char> = text.chars().collect();
             // The spans and the named map are what `sub` expands against, so the
             // same helper produces the result here.
             let mut caps: Caps = Vec::new();
-            if let Some(Value::List(spans)) = inst.attrs.get("_spans") {
+            if let Some(Value::List(spans)) = inst.attrs.borrow().get_str("_spans") {
                 for span in spans.borrow().iter() {
                     caps.push(match span {
                         Value::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
@@ -1353,7 +1355,7 @@ fn match_op(name: &str, args: &[Value], _interp: &mut Interp) -> Result<Value, N
                 }
             }
             let mut named: Vec<(String, usize)> = Vec::new();
-            if let Some(Value::Dict(d)) = inst.attrs.get("_named") {
+            if let Some(Value::Dict(d)) = inst.attrs.borrow().get_str("_named") {
                 for (k, v) in d.borrow().entries.iter() {
                     if let (Value::Str(name), Value::Int(i)) = (k, v) {
                         named.push((name.to_string(), *i as usize));
@@ -1374,7 +1376,7 @@ fn match_op(name: &str, args: &[Value], _interp: &mut Interp) -> Result<Value, N
         }
         "__re_groups" => {
             let mut out = Vec::new();
-            let count = match inst.attrs.get("_spans") {
+            let count = match inst.attrs.borrow().get_str("_spans") {
                 Some(Value::List(l)) => l.borrow().len(),
                 _ => 0,
             };
@@ -1623,7 +1625,7 @@ fn pattern_value(interp: &mut Interp, pattern: &str, flags_bits: i64) -> Result<
     let mut inst = Instance::new(Rc::clone(&class));
     for name in class.attr_order.borrow().iter() {
         if let Some(v) = class.attrs.borrow().get(name) {
-            inst.attrs.insert(name.clone(), v.clone());
+            inst.attrs.borrow_mut().insert_name(&name, v.clone());
             inst.attr_order.push(name.clone());
         }
     }
@@ -1642,7 +1644,7 @@ fn resolve_pattern(
         Some(Value::Str(s)) => (s.to_string(), 1),
         // A `re.Pattern` instance carries its own source, so a pattern passed
         // in already-compiled compiles to the same engine.
-        Some(Value::Instance(inst)) => match inst.borrow().attrs.get("pattern") {
+        Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("pattern") {
             Some(Value::Str(s)) => (s.to_string(), 1),
             _ => {
                 return Err(NyxError::type_error(
@@ -1984,12 +1986,12 @@ fn pattern_source(args: &[Value]) -> Result<(String, i64), NyxError> {
         return Err(NyxError::type_error("a Pattern method needs its receiver"));
     };
     let inst = inst.borrow();
-    let pattern = match inst.attrs.get("pattern") {
+    let pattern = match inst.attrs.borrow().get_str("pattern") {
         Some(Value::Str(s)) => s.to_string(),
         _ => return Err(NyxError::type_error("Pattern has no source")),
     };
-    let flags = match inst.attrs.get("flags") {
-        Some(Value::Int(n)) => *n,
+    let flags = match inst.attrs.borrow().get_str("flags") {
+        Some(Value::Int(n)) => n,
         _ => 0,
     };
     Ok((pattern, flags))

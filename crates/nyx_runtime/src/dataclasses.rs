@@ -61,21 +61,13 @@ pub fn field(
     let missing = missing_value(interp)?;
     {
         let mut b = inst.borrow_mut();
-        b.attrs
-            .insert("default".to_string(), pick(0, "default", missing.clone()));
-        b.attrs.insert(
-            "default_factory".to_string(),
-            pick(1, "default_factory", missing),
+        b.attrs.borrow_mut().insert_str("default", pick(0, "default", missing.clone()));
+        b.attrs.borrow_mut().insert_str("default_factory", pick(1, "default_factory", missing),
         );
-        b.attrs
-            .insert("init".to_string(), pick(2, "init", Value::Bool(true)));
-        b.attrs
-            .insert("repr".to_string(), pick(3, "repr", Value::Bool(true)));
-        b.attrs
-            .insert("compare".to_string(), pick(4, "compare", Value::Bool(true)));
-        b.attrs.insert(
-            "kw_only".to_string(),
-            pick(5, "kw_only", Value::Bool(false)),
+        b.attrs.borrow_mut().insert_str("init", pick(2, "init", Value::Bool(true)));
+        b.attrs.borrow_mut().insert_str("repr", pick(3, "repr", Value::Bool(true)));
+        b.attrs.borrow_mut().insert_str("compare", pick(4, "compare", Value::Bool(true)));
+        b.attrs.borrow_mut().insert_str("kw_only", pick(5, "kw_only", Value::Bool(false)),
         );
     }
     Ok(Value::Instance(inst))
@@ -169,6 +161,26 @@ pub fn replace(
             "replace() should be called on dataclass instances",
         ));
     };
+    // CPython rejects a change to a field that is not part of `__init__` and
+    // an unknown keyword, naming the class and the offending name.
+    for (k, _) in kwargs {
+        match list.iter().find(|f| &f.name == k) {
+            None => {
+                return Err(NyxError::type_error(format!(
+                    "{}.__init__() got an unexpected keyword argument {:?}",
+                    class.name, k
+                )))
+            }
+            // CPython raises `TypeError` here, not `ValueError`.
+            Some(f) if !f.init => {
+                return Err(NyxError::type_error(format!(
+                    "field {} is declared with init=False, it cannot be specified with replace()",
+                    f.name
+                )))
+            }
+            Some(_) => {}
+        }
+    }
     let mut positional = Vec::new();
     let mut keyword = Vec::new();
     for f in list {
@@ -262,24 +274,17 @@ pub fn decorate(
         let field = if let Some(Value::Instance(inst)) = class_value.clone().filter(|_| from_field)
         {
             let inst = inst.borrow();
-            let default = inst
-                .attrs
-                .get("default")
-                .cloned()
-                .filter(|v| !is_missing(v));
-            let factory = inst
-                .attrs
-                .get("default_factory")
-                .cloned()
-                .filter(|v| !is_missing(v));
+            let table = inst.attrs.borrow();
+            let default = table.get_str("default").filter(|v| !is_missing(v));
+            let factory = table.get_str("default_factory").filter(|v| !is_missing(v));
             DcField {
                 name: name.clone(),
                 default,
                 factory,
-                init: !matches!(inst.attrs.get("init"), Some(Value::Bool(false))),
-                repr: !matches!(inst.attrs.get("repr"), Some(Value::Bool(false))),
-                compare: !matches!(inst.attrs.get("compare"), Some(Value::Bool(false))),
-                kw_only: matches!(inst.attrs.get("kw_only"), Some(Value::Bool(true))),
+                init: !matches!(table.get_str("init"), Some(Value::Bool(false))),
+                repr: !matches!(table.get_str("repr"), Some(Value::Bool(false))),
+                compare: !matches!(table.get_str("compare"), Some(Value::Bool(false))),
+                kw_only: matches!(table.get_str("kw_only"), Some(Value::Bool(true))),
             }
         } else {
             // A plain annotation: a class-body value is the default, otherwise
@@ -299,24 +304,22 @@ pub fn decorate(
         let obj = Rc::new(RefCell::new(Instance::new(Rc::clone(&marker))));
         {
             let mut b = obj.borrow_mut();
-            b.attrs.insert("name".to_string(), Value::str(&field.name));
-            b.attrs.insert("type".to_string(), annotation.clone());
-            b.attrs.insert("repr".to_string(), Value::Bool(field.repr));
-            b.attrs
-                .insert("compare".to_string(), Value::Bool(field.compare));
-            b.attrs.insert("init".to_string(), Value::Bool(field.init));
-            b.attrs
-                .insert("kw_only".to_string(), Value::Bool(field.kw_only));
+            b.attrs.borrow_mut().insert_str("name", Value::str(&field.name));
+            b.attrs.borrow_mut().insert_str("type", annotation.clone());
+            b.attrs.borrow_mut().insert_str("repr", Value::Bool(field.repr));
+            b.attrs.borrow_mut().insert_str("compare", Value::Bool(field.compare));
+            b.attrs.borrow_mut().insert_str("init", Value::Bool(field.init));
+            b.attrs.borrow_mut().insert_str("kw_only", Value::Bool(field.kw_only));
             let dflt = match &field.default {
                 Some(d) => d.clone(),
                 None => missing_value(interp)?,
             };
-            b.attrs.insert("default".to_string(), dflt);
+            b.attrs.borrow_mut().insert_str("default", dflt);
             let fact = match &field.factory {
                 Some(f) => f.clone(),
                 None => missing_value(interp)?,
             };
-            b.attrs.insert("default_factory".to_string(), fact);
+            b.attrs.borrow_mut().insert_str("default_factory", fact);
         }
         field_objs.push(Value::Instance(obj));
         field_list.push(field);
@@ -364,6 +367,20 @@ pub fn decorate(
         "__nyx_init_defaults__".to_string(),
         Value::Dict(Rc::new(RefCell::new(defaults))),
     );
+
+    // `copy.replace(obj, **changes)` and `dataclasses.replace` both delegate
+    // to the class's `__replace__`, which CPython installs on every dataclass.
+    if opt("init", true) {
+        let src = "def __replace__(self, **changes):
+    return _DC_REPLACE(self, **changes)
+";
+        if let Ok(f) = compile(src, "__replace__") {
+            class
+                .attrs
+                .borrow_mut()
+                .insert("__replace__".to_string(), f);
+        }
+    }
 
     let init = compile(&init_source(&positional, &keyword, frozen), "__init__")?;
     class
@@ -554,6 +571,9 @@ pub fn compile(source: &str, name: &str) -> Result<Value, NyxError> {
             closure.define("_DC_MISSING", sentinel.clone());
             closure.define("_dc_default", crate::builtins::builtin("__dc_default__"));
             closure.define("_DC_SETATTR", crate::builtins::builtin("__dc_setattr__"));
+            // `copy.replace` (and `dataclasses.replace`) reach the class's own
+            // `__replace__` hook, so the generated body forwards to it.
+            closure.define("_DC_REPLACE", crate::builtins::builtin("dc_replace"));
             // The generated bodies also use the ordinary built-ins, and a
             // synthesized closure has no globals to fall back on.
             for name in crate::interp::BUILTIN_NAMES {

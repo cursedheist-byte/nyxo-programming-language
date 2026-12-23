@@ -1,0 +1,40 @@
+Point(x=5, y=2)
+Point(x=1, y=9)
+Point(x=1, y=7)
+Frozen(a=1, b=9)
+Point(x=3, y=2)
+Point(x=1, y=8)
+TypeError
+TypeError
+Repl(2)
+TypeError
+[1, 2, 3] [3, 2, 1]
+[ByValue(1), ByValue(2)]
+TypeError
+TypeError
+TypeError
+[1, 'a']
+Point(x=1, y=0)
+<__main__.Outer.Inner object
+<__main__.local_class.<locals>.Local object
+<object object
+(<class '__main__.Custom'>, (13,))
+(<class '__main__.Custom'>, (13,))
+Custom(14)
+Custom(15)
+(<class 'list'>, ([1, 2],))
+(1, 2) Row 2
+(1, 2)
+()
+'ab'
+[]
+{}
+set()
+[1, 2] S({1, 2})
+'5' 17
+1.5 (1+2j)
+b'AB'
+frozenset({1, 2})
+S({1}) S({1}) S({1})
+frozenset()
+S({1, 2}) FrozenSetSub({1})

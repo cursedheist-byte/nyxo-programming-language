@@ -662,7 +662,7 @@ fn template_call(args: &[Value], _interp: &mut Interp) -> Result<Value, NyxError
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     };
-    let template = match inst.borrow().attrs.get("template") {
+    let template = match inst.borrow().attrs.borrow().get_str("template") {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     };
@@ -673,8 +673,7 @@ fn template_call(args: &[Value], _interp: &mut Interp) -> Result<Value, NyxError
                 _ => String::new(),
             };
             inst.borrow_mut()
-                .attrs
-                .insert("template".to_string(), Value::str(&text));
+                .attrs.borrow_mut().insert_str("template", Value::str(&text));
             Ok(Value::None)
         }
         "get_identifiers" | "substitute" | "safe_substitute" => {
@@ -778,7 +777,7 @@ fn render_template(template: &str, mapping: &Value, keep_missing: bool) -> (Stri
 fn lookup(mapping: &Value, name: &str) -> Option<Value> {
     match mapping {
         Value::Dict(d) => d.borrow().get(&Value::str(name)),
-        Value::Instance(inst) => inst.borrow().attrs.get(name).cloned(),
+        Value::Instance(inst) => inst.borrow().attrs.borrow().get_name(&name),
         _ => None,
     }
 }

@@ -273,8 +273,7 @@ pub fn struct_time(interp: &mut Interp, secs: f64, local: bool) -> Result<Value,
     let instance = new_instance(class, pairs);
     if let Value::Instance(inst) = &instance {
         inst.borrow_mut()
-            .attrs
-            .insert("_values".to_string(), Value::tuple(fields));
+            .attrs.borrow_mut().insert_str("_values", Value::tuple(fields));
     }
     Ok(instance)
 }
@@ -288,11 +287,11 @@ fn tz_fields(v: Option<&Value>) -> (i64, Option<String>) {
         return (0, None);
     };
     let b = inst.borrow();
-    let offset = match b.attrs.get("_offset") {
-        Some(Value::Int(o)) => *o,
+    let offset = match b.attrs.borrow().get_str("_offset") {
+        Some(Value::Int(o)) => o,
         _ => 0,
     };
-    let name = match b.attrs.get("_name") {
+    let name = match b.attrs.borrow().get_str("_name") {
         Some(Value::Str(s)) => Some(s.to_string()),
         _ => None,
     };
@@ -356,8 +355,7 @@ fn struct_time_from_fields(
     let instance = new_instance(class, pairs);
     if let Value::Instance(inst) = &instance {
         inst.borrow_mut()
-            .attrs
-            .insert("_values".to_string(), Value::tuple(fields));
+            .attrs.borrow_mut().insert_str("_values", Value::tuple(fields));
     }
     Ok(instance)
 }
@@ -542,9 +540,9 @@ const MONTH_NAMES: [&str; 12] = [
 // field access
 // ---------------------------------------------------------------------------
 
-fn int_field(attrs: &std::collections::HashMap<String, Value>, key: &str) -> i64 {
-    match attrs.get(key) {
-        Some(Value::Int(n)) => *n,
+fn int_field(attrs: &Rc<RefCell<Dict>>, key: &str) -> i64 {
+    match attrs.borrow().get_str(key) {
+        Some(Value::Int(n)) => n,
         _ => 0,
     }
 }
@@ -567,10 +565,11 @@ struct Fields {
 
 fn fields(inst: &Instance) -> Fields {
     let a = &inst.attrs;
+    let table = a.borrow();
     // A `timedelta` keeps one signed microsecond count under `_tdus`; every
     // other type keeps a `_us` microsecond field. Reading the count here lets
     // the arithmetic arms share one accessor.
-    if let Some(Value::Int(total)) = a.get("_tdus") {
+    if let Some(Value::Int(total)) = table.get_str("_tdus") {
         return Fields {
             fold: 0,
             y: 0,
@@ -579,7 +578,7 @@ fn fields(inst: &Instance) -> Fields {
             hh: 0,
             mi: 0,
             ss: 0,
-            us: *total,
+            us: total,
             off: None,
             tz: None,
         };
@@ -593,11 +592,11 @@ fn fields(inst: &Instance) -> Fields {
         mi: int_field(a, "_mi"),
         ss: int_field(a, "_ss"),
         us: int_field(a, "_us"),
-        off: match a.get("_off") {
-            Some(Value::Int(n)) => Some(*n),
+        off: match table.get_str("_off") {
+            Some(Value::Int(n)) => Some(n),
             _ => None,
         },
-        tz: a.get("_tzinfo").cloned(),
+        tz: table.get_str("_tzinfo"),
     }
 }
 
@@ -691,7 +690,7 @@ fn strftime(f: &Fields, fmt: &str) -> String {
 fn new_instance(class: Rc<Class>, pairs: Vec<(&str, Value)>) -> Value {
     let mut inst = Instance::new(class);
     for (k, v) in pairs {
-        inst.attrs.insert(k.to_string(), v);
+        inst.attrs.borrow_mut().insert_name(&k, v);
         inst.attr_order.push(k.to_string());
     }
     Value::Instance(Rc::new(RefCell::new(inst)))
@@ -1059,9 +1058,9 @@ pub fn call(
                 return Some(Err(e));
             }
             let mut b = inst.borrow_mut();
-            b.attrs.insert("_y".to_string(), Value::Int(y));
-            b.attrs.insert("_mo".to_string(), Value::Int(mo));
-            b.attrs.insert("_d".to_string(), Value::Int(d));
+            b.attrs.borrow_mut().insert_str("_y", Value::Int(y));
+            b.attrs.borrow_mut().insert_str("_mo", Value::Int(mo));
+            b.attrs.borrow_mut().insert_str("_d", Value::Int(d));
             Ok(Value::None)
         }
         ("datetime", "init") => {
@@ -1083,7 +1082,7 @@ pub fn call(
             }
             let fold = kw_default(interp, kwargs, "fold", 0);
             let mut b = inst.borrow_mut();
-            b.attrs.insert("_fold".to_string(), Value::Int(fold));
+            b.attrs.borrow_mut().insert_str("_fold", Value::Int(fold));
             for (k, v) in [
                 ("_y", y),
                 ("_mo", mo),
@@ -1093,7 +1092,7 @@ pub fn call(
                 ("_ss", ss),
                 ("_us", us),
             ] {
-                b.attrs.insert(k.to_string(), Value::Int(v));
+                b.attrs.borrow_mut().insert_name(&k, Value::Int(v));
             }
             Ok(Value::None)
         }
@@ -1107,9 +1106,9 @@ pub fn call(
             }
             let fold = kw_default(interp, kwargs, "fold", 0);
             let mut b = inst.borrow_mut();
-            b.attrs.insert("_fold".to_string(), Value::Int(fold));
+            b.attrs.borrow_mut().insert_str("_fold", Value::Int(fold));
             for (k, v) in [("_hh", hh), ("_mi", mi), ("_ss", ss), ("_us", us)] {
-                b.attrs.insert(k.to_string(), Value::Int(v));
+                b.attrs.borrow_mut().insert_name(&k, Value::Int(v));
             }
             Ok(Value::None)
         }
@@ -1136,7 +1135,7 @@ pub fn call(
                 + as_int(interp, args.get(3));
 
             let mut b = inst.borrow_mut();
-            b.attrs.insert("_tdus".to_string(), Value::Int(total));
+            b.attrs.borrow_mut().insert_str("_tdus", Value::Int(total));
             Ok(Value::None)
         }
         // ---- date ----
@@ -1174,8 +1173,8 @@ pub fn call(
         }
         ("date", "add") => match args.get(1) {
             Some(Value::Instance(d)) => {
-                let us = match d.borrow().attrs.get("_tdus") {
-                    Some(Value::Int(n)) => *n,
+                let us = match d.borrow().attrs.borrow().get_str("_tdus") {
+                    Some(Value::Int(n)) => n,
                     _ => return Some(Err(NyxError::type_error("can only add timedelta"))),
                 };
                 let total = ordinal(&f) * US_PER_DAY + us;
@@ -1196,7 +1195,7 @@ pub fn call(
         ("date", "sub") => match args.get(1) {
             Some(Value::Instance(d)) => {
                 let t = d.borrow();
-                if let Some(Value::Int(us)) = t.attrs.get("_tdus") {
+                if let Some(Value::Int(us)) = t.attrs.borrow().get_str("_tdus") {
                     let total = ordinal(&f) * US_PER_DAY - us;
                     let day = total.div_euclid(US_PER_DAY);
                     let (y, mo, dd) = civil_from_days(day);
@@ -1372,8 +1371,8 @@ pub fn call(
         ("datetime", "astimezone") => {
             let target = args.get(1).cloned();
             let off = match &target {
-                Some(Value::Instance(obj)) => match obj.borrow().attrs.get("_offset") {
-                    Some(Value::Int(n)) => *n,
+                Some(Value::Instance(obj)) => match obj.borrow().attrs.borrow().get_str("_offset") {
+                    Some(Value::Int(n)) => n,
                     _ => local_offset(0.0) as i64,
                 },
                 Some(Value::None) | None => local_offset(0.0) as i64,
@@ -1425,8 +1424,8 @@ pub fn call(
         }
         ("datetime", "add") => match args.get(1) {
             Some(Value::Instance(d)) => {
-                let us = match d.borrow().attrs.get("_tdus") {
-                    Some(Value::Int(n)) => *n,
+                let us = match d.borrow().attrs.borrow().get_str("_tdus") {
+                    Some(Value::Int(n)) => n,
                     _ => return Some(Err(NyxError::type_error("can only add timedelta"))),
                 };
                 let total = (ordinal(&f) * US_PER_DAY
@@ -1442,7 +1441,7 @@ pub fn call(
         ("datetime", "sub") => match args.get(1) {
             Some(Value::Instance(d)) => {
                 let t = d.borrow();
-                if let Some(Value::Int(us)) = t.attrs.get("_tdus") {
+                if let Some(Value::Int(us)) = t.attrs.borrow().get_str("_tdus") {
                     let total = (ordinal(&f) * US_PER_DAY
                         + f.hh * 3600 * US_PER_SEC
                         + f.mi * 60 * US_PER_SEC
@@ -1575,8 +1574,8 @@ pub fn call(
         ("timedelta", "total_seconds") => Ok(Value::Float(f.us as f64 / 1_000_000.0)),
         ("timedelta", "add" | "sub") => match args.get(1) {
             Some(Value::Instance(o)) => {
-                let us = match o.borrow().attrs.get("_tdus") {
-                    Some(Value::Int(n)) => *n,
+                let us = match o.borrow().attrs.borrow().get_str("_tdus") {
+                    Some(Value::Int(n)) => n,
                     _ => return Some(Err(NyxError::type_error("expected timedelta"))),
                 };
                 let class = timedelta_class(interp).unwrap();
@@ -1610,8 +1609,8 @@ pub fn call(
         }
         ("timedelta", "truediv") => match args.get(1) {
             Some(Value::Instance(o)) => {
-                let us = match o.borrow().attrs.get("_tdus") {
-                    Some(Value::Int(n)) => *n,
+                let us = match o.borrow().attrs.borrow().get_str("_tdus") {
+                    Some(Value::Int(n)) => n,
                     _ => return Some(Err(NyxError::type_error("expected timedelta"))),
                 };
                 if us == 0 {
@@ -1630,19 +1629,19 @@ pub fn call(
             None => Err(NyxError::type_error("expected a number")),
         },
         ("timedelta", "eq") => Ok(Value::Bool(match args.get(1) {
-            Some(Value::Instance(o)) => match o.borrow().attrs.get("_tdus") {
-                Some(Value::Int(n)) => *n == f.us,
+            Some(Value::Instance(o)) => match o.borrow().attrs.borrow().get_str("_tdus") {
+                Some(Value::Int(n)) => n == f.us,
                 _ => false,
             },
             _ => false,
         })),
         ("timedelta", "lt" | "le" | "gt" | "ge") => Ok(Value::Bool(match args.get(1) {
-            Some(Value::Instance(o)) => match o.borrow().attrs.get("_tdus") {
+            Some(Value::Instance(o)) => match o.borrow().attrs.borrow().get_str("_tdus") {
                 Some(Value::Int(n)) => match member {
-                    "lt" => f.us < *n,
-                    "le" => f.us <= *n,
-                    "gt" => f.us > *n,
-                    _ => f.us >= *n,
+                    "lt" => f.us < n,
+                    "le" => f.us <= n,
+                    "gt" => f.us > n,
+                    _ => f.us >= n,
                 },
                 _ => false,
             },
@@ -1674,20 +1673,20 @@ fn attach_tz(inst: &std::cell::RefCell<Instance>, tz: Option<Value>) -> Result<(
     let mut b = inst.borrow_mut();
     match tz {
         None | Some(Value::None) => {
-            b.attrs.remove("_tzinfo");
-            b.attrs.remove("_off");
+            b.attrs.borrow_mut().remove_str("_tzinfo");
+            b.attrs.borrow_mut().remove_str("_off");
         }
         Some(Value::Instance(obj)) => {
-            let off = match obj.borrow().attrs.get("_offset") {
-                Some(Value::Int(n)) => *n,
+            let off = match obj.borrow().attrs.borrow().get_str("_offset") {
+                Some(Value::Int(n)) => n,
                 _ => {
                     return Err(NyxError::type_error(
                         "tzinfo argument must be None or of a tzinfo subclass".to_string(),
                     ))
                 }
             };
-            b.attrs.insert("_tzinfo".to_string(), Value::Instance(obj));
-            b.attrs.insert("_off".to_string(), Value::Int(off));
+            b.attrs.borrow_mut().insert_str("_tzinfo", Value::Instance(obj));
+            b.attrs.borrow_mut().insert_str("_off", Value::Int(off));
         }
         Some(other) => {
             return Err(NyxError::type_error(format!(
@@ -1715,8 +1714,8 @@ fn new_timedelta(interp: &mut Interp, us: i64) -> Value {
 /// without a known offset.
 fn tz_offset_of(v: Option<&Value>) -> Option<i64> {
     match v {
-        Some(Value::Instance(inst)) => match inst.borrow().attrs.get("_offset") {
-            Some(Value::Int(n)) => Some(*n),
+        Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_offset") {
+            Some(Value::Int(n)) => Some(n),
             _ => None,
         },
         _ => None,
@@ -1789,9 +1788,9 @@ fn from_epoch(interp: &mut Interp, secs: i64, tz: Option<&Value>) -> Result<Valu
     if let Some(offset) = tz.and_then(tz_offset) {
         if let Value::Instance(inst) = &mut instance {
             let mut b = inst.borrow_mut();
-            b.attrs.insert("_off".to_string(), Value::Int(offset));
+            b.attrs.borrow_mut().insert_str("_off", Value::Int(offset));
             if let Some(z) = tz {
-                b.attrs.insert("_tzinfo".to_string(), z.clone());
+                b.attrs.borrow_mut().insert_str("_tzinfo", z.clone());
             }
         }
     }
@@ -1801,8 +1800,8 @@ fn from_epoch(interp: &mut Interp, secs: i64, tz: Option<&Value>) -> Result<Valu
 /// The UTC offset a timezone argument records, in seconds.
 fn tz_offset(tz: &Value) -> Option<i64> {
     match tz {
-        Value::Instance(inst) => match inst.borrow().attrs.get("_offset") {
-            Some(Value::Int(off)) => Some(*off),
+        Value::Instance(inst) => match inst.borrow().attrs.borrow().get_str("_offset") {
+            Some(Value::Int(off)) => Some(off),
             _ => None,
         },
 
@@ -1857,11 +1856,11 @@ fn tz_repr(interp: &mut Interp, tz: &Value) -> String {
     let utc = interp.timezone_class.borrow().clone();
     if let (Some(class), Value::Instance(inst)) = (utc, tz) {
         if inst.borrow().class.name == class.name {
-            let off = match inst.borrow().attrs.get("_offset") {
-                Some(Value::Int(n)) => *n,
+            let off = match inst.borrow().attrs.borrow().get_str("_offset") {
+                Some(Value::Int(n)) => n,
                 _ => 0,
             };
-            let named = inst.borrow().attrs.get("_name").cloned();
+            let named = inst.borrow().attrs.borrow().get_str("_name");
             let named = match named {
                 Some(Value::Str(s)) => Some(s.to_string()),
                 _ => None,
@@ -1978,7 +1977,7 @@ pub fn module_call(
             let Some(Value::Instance(inst)) = args.first() else {
                 return Some(Err(NyxError::type_error("struct_time needs an instance")));
             };
-            let Some(Value::Tuple(values)) = inst.borrow().attrs.get("_values").cloned() else {
+            let Some(Value::Tuple(values)) = inst.borrow().attrs.borrow().get_str("_values") else {
                 return Some(Err(NyxError::type_error("struct_time has no values")));
             };
             let index = match args.get(1) {
@@ -2012,7 +2011,7 @@ pub fn module_call(
             let Some(Value::Instance(inst)) = args.first() else {
                 return Some(Err(NyxError::type_error("struct_time needs an instance")));
             };
-            let n = match inst.borrow().attrs.get("_values") {
+            let n = match inst.borrow().attrs.borrow().get_str("_values") {
                 Some(Value::Tuple(values)) => values.len() as i64,
                 _ => 0,
             };
@@ -2022,9 +2021,9 @@ pub fn module_call(
             let (Some(Value::Instance(a)), Some(other)) = (args.first(), args.get(1)) else {
                 return Some(Ok(Value::Bool(false)));
             };
-            let left = a.borrow().attrs.get("_values").cloned();
+            let left = a.borrow().attrs.borrow().get_str("_values");
             let right = match other {
-                Value::Instance(b) => b.borrow().attrs.get("_values").cloned(),
+                Value::Instance(b) => b.borrow().attrs.borrow().get_str("_values"),
                 Value::Tuple(t) => Some(Value::Tuple(t.clone())),
                 _ => None,
             };
@@ -2104,8 +2103,8 @@ pub fn module_call(
                     }
                 ))));
             };
-            let total = match td.borrow().attrs.get("_tdus") {
-                Some(Value::Int(n)) => *n,
+            let total = match td.borrow().attrs.borrow().get_str("_tdus") {
+                Some(Value::Int(n)) => n,
                 _ => 0,
             };
             // `timedelta` stores microseconds; the zone offset is whole minutes.
@@ -2137,8 +2136,8 @@ pub fn module_call(
                 None => Value::None,
             };
             let mut b = inst.borrow_mut();
-            b.attrs.insert("_offset".to_string(), Value::Int(secs));
-            b.attrs.insert("_name".to_string(), name);
+            b.attrs.borrow_mut().insert_str("_offset", Value::Int(secs));
+            b.attrs.borrow_mut().insert_str("_name", name);
             Ok(Value::None)
         }
         "__dt_fromtimestamp" => {
@@ -2293,8 +2292,8 @@ pub fn module_call(
             };
             let read = |v: Option<&Value>, name: &str| -> Option<i64> {
                 match v {
-                    Some(Value::Instance(inst)) => match inst.borrow().attrs.get(name) {
-                        Some(Value::Int(n)) => Some(*n),
+                    Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_name(&name) {
+                        Some(Value::Int(n)) => Some(n),
                         _ => None,
                     },
                     _ => None,
@@ -2311,8 +2310,8 @@ pub fn module_call(
                 Value::Instance(inst) => inst.borrow().attrs.clone(),
                 _ => return Some(Err(NyxError::type_error("combine() expected a time"))),
             };
-            let read_t = |name: &str| match clock.get(name) {
-                Some(Value::Int(n)) => *n,
+            let read_t = |name: &str| match clock.borrow().get_str(name) {
+                Some(Value::Int(n)) => n,
                 _ => 0,
             };
             let class = match datetime_class(interp) {

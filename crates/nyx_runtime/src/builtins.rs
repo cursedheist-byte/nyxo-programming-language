@@ -39,6 +39,14 @@ pub fn has_method(value: &Value, name: &str) -> bool {
         if matches!(name, "__str__" | "__repr__") {
             return true;
         }
+        // The `object` reduce protocol lives on every type, so a class object
+        // offers the unbound form and `list.__reduce__` is a descriptor.
+        if matches!(
+            name,
+            "__reduce__" | "__reduce_ex__" | "__getstate__"
+        ) {
+            return true;
+        }
         let sized = matches!(
             value,
             Value::Str(_)
@@ -260,6 +268,59 @@ pub fn has_method(value: &Value, name: &str) -> bool {
     }
 }
 
+/// A throwaway value of a built-in type, used to ask `has_method` which
+/// methods a type object exposes as unbound methods.
+pub fn type_probe(name: &str) -> Option<Value> {
+    Some(match name {
+        "str" => Value::str(""),
+        "bytes" => Value::bytes(Vec::new()),
+        "list" => Value::list(Vec::new()),
+        "dict" => Value::dict(),
+        "set" => Value::set(Vec::new()),
+        "frozenset" => Value::frozen_set(Vec::new()),
+        "tuple" => Value::tuple(Vec::new()),
+        "int" | "bool" => Value::Int(0),
+        "float" => Value::Float(0.0),
+        "complex" => Value::Complex(0.0, 0.0),
+        _ => return None,
+    })
+}
+
+/// Split a `<type>.<method>` name that stands for an unbound built-in method
+/// (`list.append`, `dict.copy`) into the type name and the method name.
+pub fn unbound_method(name: &str) -> Option<(&str, &str)> {
+    let (ty, method) = name.split_once('.')?;
+    let probe = type_probe(ty)?;
+    if has_method(&probe, method) || method == "__len__" {
+        Some((ty, method))
+    } else {
+        None
+    }
+}
+
+/// True when a receiver can answer an unbound built-in method of `ty`, which
+/// CPython's method descriptors check before dispatching.
+fn receiver_matches(recv: &Value, ty: &str) -> bool {
+    match recv {
+        // A subclass of a built-in is an instance, and CPython accepts it.
+        Value::Instance(_) => true,
+        other => other.type_name() == ty,
+    }
+}
+
+/// Is this value a type object, so an unbound descriptor call sees the
+/// receiver in the second argument rather than the first?
+fn is_type_object(v: &Value) -> bool {
+    match v {
+        Value::Class(_) | Value::BuiltinType(_) => true,
+        Value::Builtin(b) => {
+            crate::interp::is_builtin_type_name(b.name)
+                || crate::value::BUILTIN_EXCEPTIONS.contains(&b.name)
+        }
+        _ => false,
+    }
+}
+
 /// Calls a dunder alias (`__len__`, `__str__`, `__repr__`, `__contains__`) on a
 /// built-in value, so every container answers them consistently.
 fn dunder_method(
@@ -433,6 +494,43 @@ fn bad_kw(name: &str, kwargs: &[(String, Value)]) -> NyxError {
         name,
         kwargs.first().map(|(n, _)| n.as_str()).unwrap_or("")
     ))
+}
+
+/// Call a built-in type object as a constructor, which is what a value of
+/// `Value::BuiltinType` stands for.
+pub fn call_builtin_type_name(
+    name: &str,
+    args: Vec<Value>,
+    kwargs: Vec<(String, Value)>,
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    let key: &'static str = match name {
+        "int" => "int",
+        "float" => "float",
+        "bool" => "bool",
+        "str" => "str",
+        "bytes" => "bytes",
+        "list" => "list",
+        "dict" => "dict",
+        "set" => "set",
+        "tuple" => "tuple",
+        "frozenset" => "frozenset",
+        "complex" => "complex",
+        "range" => "range",
+        "object" => "object",
+        "type" => "type",
+        "slice" => "slice",
+        "property" => "property",
+        "super" => "super",
+        // A `types.*` or `NoneType`-style name has no constructor here.
+        _ => {
+            return Err(NyxError::type_error(format!(
+                "'{}' object is not callable",
+                name
+            )))
+        }
+    };
+    call_builtin(key, args, kwargs, interp)
 }
 
 pub fn call_builtin(
@@ -804,6 +902,30 @@ pub fn call_builtin(
             let rest: Vec<Value> = args.get(2..).unwrap_or(&[]).to_vec();
             str_method(&recv, method, &rest, &kwargs, interp)
         }
+        // An unbound built-in method such as `list.copy(seq)` or
+        // `dict.get(mapping, key)`: the bound built-in prepends the type
+        // object, so the receiver is the argument after it and the rest are the
+        // method's own arguments, exactly what the descriptor receives.
+        name if unbound_method(name).is_some() => {
+            let (ty, method) = unbound_method(name).unwrap();
+            let Some(recv) = args.get(1) else {
+                return Err(NyxError::type_error(format!(
+                    "unbound method {}.{}() needs an argument",
+                    ty, method
+                )));
+            };
+            if !receiver_matches(recv, ty) {
+                return Err(NyxError::type_error(format!(
+                    "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+                    method,
+                    ty,
+                    recv.type_name()
+                )));
+            }
+            let recv = recv.clone();
+            let rest: Vec<Value> = args.get(2..).unwrap_or(&[]).to_vec();
+            call_method(&recv, method, rest, kwargs, interp)
+        }
         // `bytes.fromhex` arrives through `Value::BoundBuiltin`, which prepends
         // the `bytes` class as the first argument. CPython ignores ASCII
         // whitespace between pairs.
@@ -1097,6 +1219,14 @@ pub fn call_builtin(
             Ok(Value::str(&ascii_value(interp, &v)?))
         }
         "repr" => {
+            // `repr()` is a one-argument function: an extra positional or any
+            // keyword is a `TypeError`, not a silently ignored argument.
+            if args.len() != 1 || !kwargs.is_empty() {
+                return Err(NyxError::type_error(format!(
+                    "repr() takes exactly one argument ({} given)",
+                    args.len()
+                )));
+            }
             let Some(value) = args.first() else {
                 return Ok(Value::str(""));
             };
@@ -1489,7 +1619,7 @@ pub fn call_builtin(
                 keyed.push((k, item));
             }
             let mut keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();
-            sort_values(interp, &mut keys, reverse);
+            sort_values(interp, &mut keys, reverse)?;
             // Place the pairs by the key order just decided.
             let mut placed: Vec<(Value, Value)> = Vec::with_capacity(keyed.len());
             let mut used = vec![false; keyed.len()];
@@ -1665,8 +1795,7 @@ pub fn call_builtin(
             if let Value::Instance(inst) = &instance {
                 let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
                 inst.borrow_mut()
-                    .attrs
-                    .insert("args".to_string(), Value::tuple(rest));
+                    .attrs.borrow_mut().insert_str("args", Value::tuple(rest));
             }
             Ok(Value::None)
         }
@@ -1707,11 +1836,171 @@ pub fn call_builtin(
             let value = arg(&args, 0, name)?;
             Ok(Value::str(&repr_value(interp, &value)?))
         }
+        // The `object` reduce protocol. `__getstate__` and `__setstate__`
+        // back the default attribute serialisation; `__reduce__` and
+        // `__reduce_ex__` build the tuple `pickle` and `copy` consume.
+        "__object_getstate__" => {
+            let value = arg(&args, 0, name)?;
+            crate::reduce::getstate(interp, &value)
+        }
+        "__object_setstate__" => {
+            let value = arg(&args, 0, name)?;
+            let state = arg(&args, 1, name)?;
+            crate::reduce::setstate(interp, &value, &state)
+        }
+        "__object_reduce__" => {
+            let value = arg(&args, 0, name)?;
+            crate::reduce::reduce(interp, &value)
+        }
+        "__object_reduce_ex__" => {
+            let value = arg(&args, 0, name)?;
+            // The protocol is optional because `object.__reduce__()` takes no
+            // argument while `__reduce_ex__` requires one; the bound method a
+            // class-level lookup returns is the `__reduce_ex__` spelling.
+            let proto = match args.get(1) {
+                Some(Value::Int(n)) => *n,
+                Some(_) => return Err(NyxError::type_error("protocol must be an integer")),
+                None => 0,
+            };
+            crate::reduce::reduce_ex(interp, &value, proto)
+        }
+        // The same protocol read off a type object. `A.__reduce__` is the
+        // unbound `object` descriptor, so the receiver is the argument that
+        // follows the type object the bound form prepends. An instance path
+        // (`a.__reduce__()`) has the receiver first instead, so the split is
+        // made on whether the first argument is itself a type object.
+        "object.__reduce__" | "object.__getstate__" | "object.__reduce_ex__" => {
+            let (method, class_form) = match name.rsplit_once('.') {
+                Some((_, m)) => (m, args.first().map(is_type_object).unwrap_or(false)),
+                None => (name, false),
+            };
+            let (recv, extras) = if class_form {
+                (args.get(1).cloned(), args.get(2..).unwrap_or(&[]).to_vec())
+            } else {
+                (args.first().cloned(), args.get(1..).unwrap_or(&[]).to_vec())
+            };
+            let Some(recv) = recv else {
+                return Err(NyxError::type_error(format!(
+                    "descriptor '{}' of 'object' object needs an argument",
+                    method
+                )));
+            };
+            match method {
+                "__reduce__" => {
+                    if !extras.is_empty() {
+                        return Err(NyxError::type_error(format!(
+                            "object.__reduce__() takes no arguments ({} given)",
+                            extras.len()
+                        )));
+                    }
+                    crate::reduce::reduce(interp, &recv)
+                }
+                "__getstate__" => {
+                    if !extras.is_empty() {
+                        return Err(NyxError::type_error(format!(
+                            "object.__getstate__() takes no arguments ({} given)",
+                            extras.len()
+                        )));
+                    }
+                    crate::reduce::getstate(interp, &recv)
+                }
+                _ => {
+                    let proto = match extras.first() {
+                        Some(Value::Int(n)) => *n,
+                        Some(other) => {
+                            return Err(NyxError::type_error(format!(
+                                "'{}' object cannot be interpreted as an integer",
+                                other.type_name()
+                            )))
+                        }
+                        None => 0,
+                    };
+                    crate::reduce::reduce_ex(interp, &recv, proto)
+                }
+            }
+        }
+        // `BaseException.__reduce__` is the exception protocol: the type, the
+        // `args` tuple and the attribute dict when there is one.
+        "BaseException.__reduce__" | "BaseException.__getstate__"
+        | "BaseException.__reduce_ex__" | "BaseException.__setstate__" => {
+            let method = name.rsplit_once('.').map(|(_, m)| m).unwrap_or(name);
+            let one = |i: usize| -> Result<Value, NyxError> {
+                args.get(i).cloned().ok_or_else(|| {
+                    NyxError::type_error(format!(
+                        "descriptor '{}' of 'BaseException' object needs an argument",
+                        method
+                    ))
+                })
+            };
+            let class_form = args.first().map(is_type_object).unwrap_or(false);
+            let (recv, extras) = if class_form {
+                (one(1)?, args.get(2..).unwrap_or(&[]).to_vec())
+            } else {
+                (one(0)?, args.get(1..).unwrap_or(&[]).to_vec())
+            };
+            match method {
+                "__reduce__" => crate::reduce::reduce(interp, &recv),
+                "__getstate__" => crate::reduce::getstate(interp, &recv),
+                "__setstate__" => {
+                    let state = extras.first().cloned().unwrap_or(Value::None);
+                    crate::reduce::setstate(interp, &recv, &state)
+                }
+                _ => {
+                    let proto = match extras.first() {
+                        Some(Value::Int(n)) => *n,
+                        Some(other) => {
+                            return Err(NyxError::type_error(format!(
+                                "'{}' object cannot be interpreted as an integer",
+                                other.type_name()
+                            )))
+                        }
+                        None => 0,
+                    };
+                    crate::reduce::reduce_ex(interp, &recv, proto)
+                }
+            }
+        }
         // `super().__new__(cls, ...)` inside a subclass of a built-in: allocate
         // an instance of `cls` carrying the base's initial value, as
         // `str.__new__(cls, "abc")` does.
         "__builtin_base_new__" => {
             let target = arg(&args, 0, name)?;
+            // `tuple.__new__(T, iterable)` allocates a `T` when `T` is a
+            // subclass, so the explicit class decides the result's type and
+            // only the arguments after it seed the value.
+            if let (Value::BuiltinType(_), Some(Value::Class(class))) =
+                (&target, args.get(1))
+            {
+                let rest: Vec<Value> = args.iter().skip(2).cloned().collect();
+                let empty = crate::interp::builtin_base_of(class).unwrap_or(Value::None);
+                let seeded = match rest.first() {
+                    Some(arg0) => interp.allocate_builtin_base(&empty, arg0, rest.len())?,
+                    None => crate::interp::seed_empty(&empty),
+                };
+                let inst = Rc::new(RefCell::new(Instance::new(Rc::clone(class))));
+                inst.borrow_mut().builtin = Some(seeded);
+                return Ok(Value::Instance(inst));
+            }
+            // An unbound `list.__new__(list)` passes the built-in type object
+            // itself and CPython returns a plain built-in value seeded by the
+            // arguments after it.
+            if let Value::BuiltinType(t) = &target {
+                let base = Value::builtin_base(t);
+                let mut given = args.get(1..).unwrap_or(&[]);
+                // The same type repeated is the explicit `cls` an unbound
+                // `tuple.__new__(tuple, seq)` passes, not a value to seed.
+                if matches!(
+                    given.first().and_then(builtin_type_value),
+                    Some(Value::BuiltinType(c)) if c == *t
+                ) {
+                    given = &given[1..];
+                }
+                let seeded = match given.first() {
+                    Some(arg0) => interp.allocate_builtin_base(&base, arg0, given.len())?,
+                    None => crate::interp::seed_empty(&base),
+                };
+                return Ok(seeded);
+            }
             // `super().__new__(cls, value)` passes the class again, so the
             // receiver class and the explicit one have to agree and only the
             // remaining arguments seed the value.
@@ -1728,7 +2017,7 @@ pub fn call_builtin(
                 };
                 let empty = crate::interp::builtin_base_of(class).unwrap_or(Value::None);
                 let seeded = match rest.first() {
-                    Some(arg0) => interp.construct_builtin_base(&empty, arg0, rest.len())?,
+                    Some(arg0) => interp.allocate_builtin_base(&empty, arg0, rest.len())?,
                     None => crate::interp::seed_empty(&empty),
                 };
                 let inst = Rc::new(RefCell::new(Instance::new(Rc::clone(class))));
@@ -1741,12 +2030,18 @@ pub fn call_builtin(
             }
             let empty = crate::interp::builtin_base_of(class).unwrap_or(Value::None);
             let seeded = match rest.first() {
-                Some(arg0) => interp.construct_builtin_base(&empty, arg0, rest.len())?,
+                Some(arg0) => interp.allocate_builtin_base(&empty, arg0, rest.len())?,
                 None => crate::interp::seed_empty(&empty),
             };
             let inst = Rc::new(RefCell::new(Instance::new(Rc::clone(class))));
             inst.borrow_mut().builtin = Some(seeded);
             Ok(Value::Instance(inst))
+        }
+        // `set.__repr__` and `frozenset.__repr__` name the subclass they were
+        // asked through, and `str()` and `format()` share that spelling.
+        "__set_subclass_repr__" | "__set_subclass_str__" => {
+            let instance = arg(&args, 0, name)?;
+            crate::builtins::subclass_set_repr(interp, &instance)
         }
         // `super().__init__(...)` inside a subclass of a built-in: the base's
         // own initializer replaces the value the instance holds, exactly as
@@ -1975,6 +2270,9 @@ pub fn call_builtin(
                     | Value::BoundMethodOf(_, _, _)
                     | Value::BoundBuiltin(_, _)
                     | Value::Class(_)
+                    // A built-in type object such as the one `type([])` returns
+                    // constructs an instance, so it is callable.
+                    | Value::BuiltinType(_)
             );
             // An instance is callable when its class defines `__call__`, which
             // is the only way a user object becomes an operator.
@@ -2022,15 +2320,11 @@ pub fn call_builtin(
         "globals" | "locals" => Ok(Value::Dict(Rc::new(RefCell::new(interp.globals.to_dict())))),
         "vars" => match args.first() {
             None => Ok(Value::Dict(Rc::new(RefCell::new(interp.globals.to_dict())))),
+            // `vars(obj)` hands back the instance's own attribute table, so it
+            // is the same object `obj.__dict__` returns and stays live.
             Some(Value::Instance(inst)) => {
-                let mut out = Dict::new();
-                let inst = inst.borrow();
-                for k in inst.attr_order.iter() {
-                    if let Some(v) = inst.attrs.get(k) {
-                        out.insert(Value::str(k), v.clone());
-                    }
-                }
-                Ok(Value::Dict(Rc::new(RefCell::new(out))))
+                let table = Rc::clone(inst.borrow().attrs());
+                Ok(Value::Dict(table))
             }
             Some(Value::Dict(d)) => Ok(Value::Dict(Rc::clone(d))),
             Some(_) => Err(NyxError::type_error(
@@ -2167,16 +2461,31 @@ pub fn call_builtin(
             }
             if is_exception_class(name) {
                 let class = crate::interp::builtin_exception_class(name);
-                let mut attrs = std::collections::HashMap::new();
-                attrs.insert("args".to_string(), Value::tuple(args));
-                attrs.insert("__cause__".to_string(), Value::None);
-                attrs.insert("__context__".to_string(), Value::None);
-                attrs.insert("__traceback__".to_string(), Value::None);
-                attrs.insert("__suppress_context__".to_string(), Value::Bool(false));
-                let order: Vec<String> = attrs.keys().cloned().collect();
+                // Insertion order matters: `__dict__` lists these in the order
+                // CPython creates them, not in hash order.
+                let order: Vec<String> = [
+                    "args",
+                    "__cause__",
+                    "__context__",
+                    "__traceback__",
+                    "__suppress_context__",
+                ]
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+                let mut table = crate::value::Dict::new();
+                for (attr, value) in [
+                    ("args", Value::tuple(args)),
+                    ("__cause__", Value::None),
+                    ("__context__", Value::None),
+                    ("__traceback__", Value::None),
+                    ("__suppress_context__", Value::Bool(false)),
+                ] {
+                    table.insert_str(attr, value);
+                }
                 let inst = Rc::new(RefCell::new(Instance {
                     class,
-                    attrs,
+                    attrs: Rc::new(RefCell::new(table)),
                     attr_order: order,
                     builtin: None,
                 }));
@@ -2252,13 +2561,12 @@ fn exception_group_method(
                 return Ok(None);
             };
             let mut inst = inst.borrow_mut();
-            let mut notes = match inst.attrs.get("__notes__") {
+            let mut notes = match inst.attrs.borrow().get_str("__notes__") {
                 Some(Value::List(l)) => l.borrow().clone(),
                 _ => Vec::new(),
             };
             notes.push(note.clone());
-            inst.attrs
-                .insert("__notes__".to_string(), Value::list(notes));
+            inst.attrs.borrow_mut().insert_str("__notes__", Value::list(notes));
             Ok(Some(Value::None))
         }
         _ => Ok(None),
@@ -2342,8 +2650,7 @@ fn construct_exception_group(name: &str, args: Vec<Value>) -> Result<Value, NyxE
     let mut value = crate::interp::make_exception_group(&message, items, as_list);
     if let Value::Instance(inst) = &value {
         inst.borrow_mut()
-            .attrs
-            .insert("args".to_string(), Value::tuple(args));
+            .attrs.borrow_mut().insert_str("args", Value::tuple(args));
     }
     if name == "ExceptionGroup" {
         if let Value::Instance(inst) = &mut value {
@@ -2359,6 +2666,34 @@ pub fn call_method(
     _kwargs: Vec<(String, Value)>,
     interp: &mut Interp,
 ) -> Result<Value, NyxError> {
+    // The `object` reduce protocol, which every value answers; a class that
+    // defines its own `__reduce__` is reached through `get_attr` instead.
+    if matches!(
+        name,
+        "__reduce__" | "__reduce_ex__" | "__getstate__" | "__setstate__"
+    ) {
+        return match name {
+            "__reduce__" => crate::reduce::reduce(interp, recv),
+            "__getstate__" => crate::reduce::getstate(interp, recv),
+            "__setstate__" => {
+                let state = args.first().cloned().unwrap_or(Value::None);
+                crate::reduce::setstate(interp, recv, &state)
+            }
+            _ => {
+                let proto = match args.first() {
+                    Some(Value::Int(n)) => *n,
+                    Some(other) => {
+                        return Err(NyxError::type_error(format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            other.type_name()
+                        )))
+                    }
+                    None => 0,
+                };
+                crate::reduce::reduce_ex(interp, recv, proto)
+            }
+        };
+    }
     if name.starts_with("__") {
         if let Some(result) = dunder_method(recv, name, &args, interp) {
             return result;
@@ -4387,7 +4722,7 @@ fn sort_with(
         keyed.push((k, i, item.clone()));
     }
     let mut keys: Vec<Value> = keyed.iter().map(|(k, _, _)| k.clone()).collect();
-    sort_values(interp, &mut keys, reverse);
+    sort_values(interp, &mut keys, reverse)?;
     // Re-order the triples by the key order just decided, keeping the original
     // position as the tie-break so a stable sort stays stable.
     let mut placed: Vec<(Value, usize, Value)> = Vec::with_capacity(keyed.len());
@@ -4418,10 +4753,14 @@ fn sort_with(
 /// back to the builtin ordering. Comparisons cannot be made inside
 /// `sort_by`, because a comparison may call back into the interpreter, so the
 /// ordering is decided first and the items are then placed by index.
-fn sort_values(interp: &mut Interp, values: &mut Vec<Value>, reverse: bool) {
+fn sort_values(
+    interp: &mut Interp,
+    values: &mut Vec<Value>,
+    reverse: bool,
+) -> Result<(), NyxError> {
     let n = values.len();
     if n < 2 {
-        return;
+        return Ok(());
     }
     // An insertion sort keeps every comparison outside the closure; it is
     // quadratic, but the alternative is to run user code with two elements
@@ -4429,10 +4768,9 @@ fn sort_values(interp: &mut Interp, values: &mut Vec<Value>, reverse: bool) {
     for i in 1..n {
         let mut j = i;
         while j > 0 {
-            let less = matches!(
-                interp.compare(nyx_frontend::ast::CmpOp::Lt, &values[j], &values[j - 1]),
-                Ok(true)
-            );
+            // A pair with no ordering (`1 < "a"`) raises in CPython, so the
+            // error is passed on rather than read as "not less".
+            let less = interp.compare(nyx_frontend::ast::CmpOp::Lt, &values[j], &values[j - 1])?;
             // `reverse` flips only the placement, never the predicate, so a
             // user `__lt__` is asked the same question either way.
             let move_up = if reverse { !less } else { less };
@@ -4444,6 +4782,7 @@ fn sort_values(interp: &mut Interp, values: &mut Vec<Value>, reverse: bool) {
             }
         }
     }
+    Ok(())
 }
 
 /// Sets are printed in insertion order; binary operators sort first so that
@@ -5018,7 +5357,7 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
             let builtin_exception = inst_ref.class.name != "object"
                 && crate::value::BUILTIN_EXCEPTIONS.contains(&inst_ref.class.name.as_str());
             if builtin_exception {
-                let args: Vec<String> = match inst_ref.attrs.get("args") {
+                let args: Vec<String> = match inst_ref.attrs.borrow().get_str("args") {
                     Some(Value::Tuple(items)) => {
                         let items = items.as_ref().clone();
                         let mut out = Vec::with_capacity(items.len());
@@ -5027,7 +5366,7 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
                         }
                         out
                     }
-                    Some(other) => vec![repr_value(interp, other)?],
+                    Some(other) => vec![repr_value(interp, &other)?],
                     None => Vec::new(),
                 };
                 return Ok(format!("{}({})", inst_ref.class.name, args.join(", ")));
@@ -5035,7 +5374,7 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
             // A user subclass of an exception prints as `Name(args)`, the
             // same shape the built-in classes use; only `str` is the message.
             if inst_ref.inherits_exception() {
-                let args: Vec<String> = match inst_ref.attrs.get("args") {
+                let args: Vec<String> = match inst_ref.attrs.borrow().get_str("args") {
                     Some(Value::Tuple(items)) => {
                         let items = items.as_ref().clone();
                         let mut out = Vec::with_capacity(items.len());
@@ -5044,7 +5383,7 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
                         }
                         out
                     }
-                    Some(other) => vec![repr_value(interp, other)?],
+                    Some(other) => vec![repr_value(interp, &other)?],
                     None => Vec::new(),
                 };
                 let name = inst_ref.class.name.clone();
@@ -5112,6 +5451,57 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
         }
         _ => Ok(v.repr()),
     }
+}
+
+/// `repr()` of a `set` or `frozenset` subclass: the base spelling with the
+/// instance's own class name in front, as CPython prints `S4({1, 2})`.
+pub fn subclass_set_repr(interp: &mut Interp, v: &Value) -> Result<Value, NyxError> {
+    let Value::Instance(inst) = v else {
+        return Err(NyxError::type_error(
+            "descriptor is for 'set' or 'frozenset' objects",
+        ));
+    };
+    let payload = inst.borrow().builtin.clone();
+    let text = match payload {
+        Some(Value::FrozenSet(items)) => {
+            let body = if items.is_empty() {
+                "frozenset()".to_string()
+            } else {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    parts.push(repr_value(interp, item)?);
+                }
+                format!("frozenset({{{}}})", parts.join(", "))
+            };
+            body
+        }
+        Some(Value::Set(items)) => {
+            let snapshot = items.borrow().clone();
+            if snapshot.is_empty() {
+                "set()".to_string()
+            } else {
+                let mut parts = Vec::with_capacity(snapshot.len());
+                for item in &snapshot {
+                    parts.push(repr_value(interp, item)?);
+                }
+                format!("{{{}}}", parts.join(", "))
+            }
+        }
+        _ => return Ok(Value::str(&repr_value(interp, v)?)),
+    };
+    // An empty subclass prints the call form CPython gives: `S4()` rather
+    // than `S4(set())`.
+    let class = inst.borrow().class.name.clone();
+    let rendered = if text == "set()" || text == "frozenset()" {
+        format!("{}()", class)
+    } else {
+        let inner = text
+            .strip_prefix("frozenset(")
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or(&text);
+        format!("{}({})", class, inner)
+    };
+    Ok(Value::str(&rendered))
 }
 
 /// `ascii(v)`: `repr(v)` with every non-ASCII character escaped.
@@ -6763,20 +7153,16 @@ pub(crate) fn record(
     let mut inst = Instance::new(Rc::clone(&class));
     let values: Vec<Value> = fields.iter().map(|(_, v)| v.clone()).collect();
     for (field, value) in fields {
-        inst.attrs.insert(field.to_string(), value.clone());
+        inst.attrs.borrow_mut().insert_name(&field, value.clone());
         inst.attr_order.push(field.to_string());
     }
-    inst.attrs
-        .insert("_values".to_string(), Value::tuple(values.clone()));
+    inst.attrs.borrow_mut().insert_str("_values", Value::tuple(values.clone()));
     // `_fields` holds the field names, which is what a `namedtuple` reports.
-    inst.attrs.insert(
-        "_fields".to_string(),
-        Value::tuple(fields.iter().map(|(k, _)| Value::str(*k)).collect()),
+    inst.attrs.borrow_mut().insert_str("_fields", Value::tuple(fields.iter().map(|(k, _)| Value::str(*k)).collect()),
     );
     // The qualified name is what `repr` prints, matching CPython's
     // `sys.version_info(...)`.
-    inst.attrs
-        .insert("_name".to_string(), Value::str(&format!("sys.{}", name)));
+    inst.attrs.borrow_mut().insert_str("_name", Value::str(&format!("sys.{}", name)));
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
 
@@ -7204,7 +7590,7 @@ fn special_builtin(
                 // `asctime` reads a nine-field record rather than a count.
                 let stamp = match args.first() {
                     Some(Value::Tuple(items)) => items.clone(),
-                    Some(Value::Instance(inst)) => match inst.borrow().attrs.get("_values") {
+                    Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_values") {
                         Some(Value::Tuple(items)) => items.clone(),
                         _ => {
                             return Some(Err(NyxError::type_error("asctime() needs a time tuple")))
@@ -7220,7 +7606,7 @@ fn special_builtin(
                 Err(e) => return Some(Err(e)),
             };
             let fields = match &stamp {
-                Value::Instance(inst) => match inst.borrow().attrs.get("_values") {
+                Value::Instance(inst) => match inst.borrow().attrs.borrow().get_str("_values") {
                     Some(Value::Tuple(items)) => items.as_ref().clone(),
                     _ => Vec::new(),
                 },
@@ -7249,7 +7635,7 @@ fn special_builtin(
             // record and a plain nine-tuple are accepted.
             let stamp = match args.get(1) {
                 Some(Value::Tuple(items)) => items.clone(),
-                Some(Value::Instance(inst)) => match inst.borrow().attrs.get("_values") {
+                Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_values") {
                     Some(Value::Tuple(items)) => items.clone(),
                     _ => return Some(Err(NyxError::type_error("strftime() needs a time tuple"))),
                 },

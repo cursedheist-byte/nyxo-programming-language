@@ -357,11 +357,9 @@ impl Interp {
         let class = builtin_iterator_class(kind);
         let inst = Rc::new(RefCell::new(Instance::new(class)));
         inst.borrow_mut()
-            .attrs
-            .insert("__nyx_items__".to_string(), Value::list(items));
+            .attrs.borrow_mut().insert_str("__nyx_items__", Value::list(items));
         inst.borrow_mut()
-            .attrs
-            .insert("__nyx_pos__".to_string(), Value::Int(0));
+            .attrs.borrow_mut().insert_str("__nyx_pos__", Value::Int(0));
         Value::Instance(inst)
     }
 }
@@ -468,8 +466,9 @@ impl Interp {
             "__next__" => {
                 let (items, pos) = {
                     let b = inst.borrow();
-                    match (b.attrs.get("__nyx_items__"), b.attrs.get("__nyx_pos__")) {
-                        (Some(Value::List(items)), Some(Value::Int(pos))) => (items.clone(), *pos),
+                    let slots = b.attrs.borrow();
+                    match (slots.get_str("__nyx_items__"), slots.get_str("__nyx_pos__")) {
+                        (Some(Value::List(items)), Some(Value::Int(pos))) => (items.clone(), pos),
                         _ => return Some(Err(NyxError::runtime_error("corrupt iterator"))),
                     }
                 };
@@ -479,8 +478,7 @@ impl Interp {
                 }
                 let item = items.borrow()[pos as usize].clone();
                 inst.borrow_mut()
-                    .attrs
-                    .insert("__nyx_pos__".to_string(), Value::Int(pos + 1));
+                    .attrs.borrow_mut().insert_str("__nyx_pos__", Value::Int(pos + 1));
                 Ok(item)
             }
             _ => return None,
@@ -2885,6 +2883,12 @@ impl Interp {
             Value::TypeAlias(_) => Err(NyxError::type_error(
                 "'typing.TypeAliasType' object is not callable",
             )),
+            // A built-in type object is a constructor: `set([1])` and
+            // `list(x)` reach the same implementation whether the name was
+            // written in the source or obtained from `type(x)`.
+            Value::BuiltinType(name) => {
+                builtins::call_builtin_type_name(name, args, kw, self)
+            }
             _ => Err(NyxError::type_error(format!(
                 "'{}' object is not callable",
                 f.type_name()
@@ -4006,6 +4010,25 @@ impl Interp {
             if self.class_lookup(class, "__init__").is_some() {
                 let bound = Value::BoundMethod(Box::new(made.clone()), "__init__".to_string());
                 self.call_value(&bound, args, kw)?;
+            } else if let (Value::Instance(inst), Some(base)) =
+                (&made, builtin_base_of(class))
+            {
+                // `type.__call__` still runs the base's initializer after a
+                // class-defined `__new__`. For the mutable containers that is
+                // where the argument lands: `list.__new__` only allocates, so
+                // `list.__init__` is what makes `L2([1, 2])` two items long
+                // even though `list.__new__(L2, [1, 2])` alone is empty. An
+                // immutable base already seeded itself in `__new__`.
+                if matches!(base, Value::List(_) | Value::Dict(_) | Value::Set(_)) {
+                    let current = inst.borrow().builtin.clone().unwrap_or(base);
+                    let seeded = match args.first() {
+                        Some(arg0) => {
+                            self.construct_builtin_base(&current, arg0, args.len())?
+                        }
+                        None => crate::interp::seed_empty(&current),
+                    };
+                    inst.borrow_mut().builtin = Some(seeded);
+                }
             }
             return Ok(made);
         }
@@ -4086,8 +4109,7 @@ impl Interp {
         if inherits_builtin_exception(class) {
             if let Value::Instance(inst) = &value {
                 inst.borrow_mut()
-                    .attrs
-                    .insert("args".to_string(), Value::tuple(args.clone()));
+                    .attrs.borrow_mut().insert_str("args", Value::tuple(args.clone()));
             }
         }
         if self.class_lookup(class, "__init__").is_some() {
@@ -4534,6 +4556,26 @@ impl Interp {
         {
             return Ok(Value::None);
         }
+        // The `object` reduce protocol, reachable from every plain value: a
+        // list, dict or int reduces through the type it reports. A user
+        // instance answers in its own arm and a class through its metaclass,
+        // so only the non-instance values are handled here.
+        let type_object = match value {
+            Value::Builtin(b) => {
+                is_builtin_type_name(b.name) || crate::value::BUILTIN_EXCEPTIONS.contains(&b.name)
+            }
+            Value::BuiltinType(_) => true,
+            _ => false,
+        };
+        if !type_object
+            && !matches!(value, Value::Instance(_) | Value::Class(_))
+            && matches!(name, "__getstate__" | "__reduce__" | "__reduce_ex__")
+        {
+            return Ok(Value::BoundBuiltin(
+                Box::new(value.clone()),
+                format!("__object_{}__", &name[2..name.len() - 2]),
+            ));
+        }
         match value {
             // A PEP 695 alias exposes only `__name__`, `__module__`,
             // `__value__` (evaluated on first read) and `__type_params__`.
@@ -4590,6 +4632,10 @@ impl Interp {
             // A built-in type name stands in for the type object itself, so it
             // reports the attributes `list[int].__origin__` needs.
             Value::BuiltinType(b) => match name {
+                // A built-in type's namespace is not modelled, but the mapping
+                // exists: `copyreg._slotnames` walks the linearisation and
+                // reads `__slots__` from each step.
+                "__dict__" => Ok(Value::Dict(Rc::new(RefCell::new(Dict::new())))),
                 // A module-qualified name such as `dataclasses.InitVar` reports
                 // the leaf as its name and qualified name, and the module as the
                 // prefix, which is what its repr is built from.
@@ -4609,6 +4655,12 @@ impl Interp {
                     Box::new(Value::BuiltinType(Rc::clone(b))),
                     "__builtin_type_mro__".to_string(),
                 )),
+                m if builtins::unbound_method(&format!("{}.{}", b, m)).is_some() => {
+                    Ok(Value::BoundBuiltin(
+                        Box::new(value.clone()),
+                        format!("{}.{}", b, m),
+                    ))
+                }
                 _ => Err(NyxError::attribute_error(format!(
                     "type object '{}' has no attribute '{}'",
                     b, name
@@ -4721,11 +4773,10 @@ impl Interp {
                         name.to_string(),
                     ));
                 }
-                // `__dict__` is the instance's own attribute table. It is a
-                // snapshot rather than a live mapping because attribute
-                // storage is a plain `HashMap` here; reading it matches
-                // CPython, and a write through it does not carry back to the
-                // instance, which is recorded as a deviation.
+                // `__dict__` is the instance's own attribute table: the very
+                // `Dict` the interpreter reads, so `a.__dict__ is a.__dict__`,
+                // `vars(a) is a.__dict__`, and a write through the returned
+                // mapping sets the attribute (all CPython guarantees).
                 if name == "__dict__" {
                     let class = Rc::clone(&inst.borrow().class);
                     if !self.class_has_dict(&class) {
@@ -4734,16 +4785,10 @@ impl Interp {
                             class.name
                         )));
                     }
-                    let mut out = Dict::new();
-                    let inst = inst.borrow();
-                    for k in inst.attr_order.iter() {
-                        if let Some(v) = inst.attrs.get(k) {
-                            out.insert(Value::str(k), v.clone());
-                        }
-                    }
-                    return Ok(Value::Dict(Rc::new(RefCell::new(out))));
+                    let table = Rc::clone(inst.borrow().attrs());
+                    return Ok(Value::Dict(table));
                 }
-                let attr = inst.borrow().attrs.get(name).cloned();
+                let attr = inst.borrow().attrs.borrow().get_name(&name);
                 if let Some(v) = attr {
                     return Ok(v);
                 }
@@ -4796,7 +4841,33 @@ impl Interp {
                             }
                         }
                         MroItem::BuiltinType(_) => {
+                            // The `object` reduce protocol is not inherited
+                            // from a built-in container: CPython defines
+                            // `list.__reduce__` but inherits `__reduce_ex__`
+                            // from `object`, which reports the subclass. The
+                            // block below answers those names for the
+                            // instance's own class.
+                            if matches!(
+                                name,
+                                "__reduce__" | "__reduce_ex__" | "__getstate__" | "__setstate__"
+                            ) {
+                                continue;
+                            }
                             if let Some(base) = &base_value {
+                                // `set.__repr__` and `frozenset.__repr__` name
+                                // the subclass they run for, so they are bound
+                                // to the instance rather than to the plain
+                                // value it holds. Every other built-in repr
+                                // spells the value alone.
+                                if matches!(name, "__repr__" | "__str__")
+                                    && matches!(base, Value::Set(_) | Value::FrozenSet(_))
+                                {
+                                    found_builtin = Some(Value::BoundBuiltin(
+                                        Box::new(value.clone()),
+                                        format!("__set_subclass_{}__", &name[2..name.len() - 2]),
+                                    ));
+                                    break;
+                                }
                                 if let Ok(found) = self.get_attr(base, name) {
                                     found_builtin = Some(found);
                                     break;
@@ -4828,12 +4899,45 @@ impl Interp {
                     }
                     return self.bind_member(&owner, value, attr, name);
                 }
+                // The `object` reduce protocol. `__getstate__`,
+                // `__reduce__` and `__reduce_ex__` are inherited by every
+                // class from `object`. `__setstate__` is not, so it only
+                // exists on an exception (which `BaseException` defines) or
+                // on a class that defines one itself; the class lookup below
+                // has already had its chance at that.
+                if matches!(
+                    name,
+                    "__getstate__" | "__reduce__" | "__reduce_ex__"
+                ) {
+                    return Ok(Value::BoundBuiltin(
+                        Box::new(value.clone()),
+                        format!("__object_{}__", &name[2..name.len() - 2]),
+                    ));
+                }
+                if name == "__setstate__" && inst.borrow().inherits_exception() {
+                    return Ok(Value::BoundBuiltin(
+                        Box::new(value.clone()),
+                        "__object_setstate__".to_string(),
+                    ));
+                }
                 // A subclass of a built-in inherits the base's attributes, so
                 // a lookup the class body and its Python bases do not answer is
                 // served by the built-in value the instance holds. The bound
                 // method operates on that value, which is the instance's own
                 // storage, so `L().append` writes into the list `L()` is.
                 if let Some(base) = base_value {
+                    // `set.__repr__` and `frozenset.__repr__` are the two
+                    // built-in reprs that name the subclass
+                    // (`S4({1, 2})`, not `{1, 2}`), so they are bound to the
+                    // instance rather than to the plain value it holds.
+                    if matches!(name, "__repr__" | "__str__")
+                        && matches!(base, Value::Set(_) | Value::FrozenSet(_))
+                    {
+                        return Ok(Value::BoundBuiltin(
+                            Box::new(value.clone()),
+                            format!("__set_subclass_{}__", &name[2..name.len() - 2]),
+                        ));
+                    }
                     if let Ok(found) = self.get_attr(&base, name) {
                         return Ok(found);
                     }
@@ -4965,6 +5069,22 @@ impl Interp {
                 if name == "__bases__" {
                     return Ok(Value::tuple(class.bases.clone()));
                 }
+                // `__new__` is inherited from the nearest built-in step:
+                // `object.__new__` for a plain class, `list.__new__` for a
+                // subclass of `list`. `copyreg.__newobj__` and unpickling
+                // depend on it producing an instance with the base's storage.
+                if name == "__new__" {
+                    if builtin_base_of(class).is_some() {
+                        return Ok(Value::BoundBuiltin(
+                            Box::new(Value::Class(Rc::clone(class))),
+                            "__builtin_base_new__".to_string(),
+                        ));
+                    }
+                    return Ok(Value::BoundBuiltin(
+                        Box::new(Value::Builtin(Rc::new(Builtin { name: "object" }))),
+                        "__object_new__".to_string(),
+                    ));
+                }
                 // The full linearisation, which callers inspect to reason
                 // about method resolution.
                 if name == "__mro__" {
@@ -4991,6 +5111,9 @@ impl Interp {
                 // The class body as a mapping, without the implicit `__name__`
                 // binding the class environment carries.
                 if name == "__dict__" {
+                    // `object.__dict__` has no entries but is a mapping, which
+                    // is what `copyreg._slotnames` reads to find the slots of
+                    // each step in the linearisation.
                     let mut out = Dict::new();
                     for (k, v) in class.attrs.borrow().iter() {
                         out.insert(Value::str(k), v.clone());
@@ -5070,6 +5193,26 @@ impl Interp {
                         }
                         other => Ok(other),
                     };
+                }
+                // The `object` reduce protocol is inherited by every class,
+                // so `A.__reduce__` is the unbound `object` descriptor and
+                // `A.__reduce__(a)` reduces `a`. An exception class reports the
+                // `BaseException` spelling, and `__setstate__` exists there
+                // too but not on `object`.
+                let owner = if inherits_builtin_exception(class) {
+                    "BaseException"
+                } else {
+                    "object"
+                };
+                let known = matches!(
+                    name,
+                    "__reduce__" | "__reduce_ex__" | "__getstate__" | "__setstate__"
+                );
+                if known && (owner == "BaseException" || name != "__setstate__") {
+                    return Ok(Value::BoundBuiltin(
+                        Box::new(value.clone()),
+                        format!("{}.{}", owner, name),
+                    ));
                 }
                 Err(NyxError::attribute_error(format!(
                     "type object '{}' has no attribute '{}'",
@@ -5310,6 +5453,25 @@ impl Interp {
                     }
                     Ok(Value::tuple(chain))
                 }
+                // A built-in exception class reports the `BaseException`
+                // reduce protocol, so `ValueError.__reduce__` and
+                // `ValueError.__setstate__` are the descriptors CPython has.
+                (n, m) if crate::value::BUILTIN_EXCEPTIONS.contains(&n)
+                    && matches!(
+                        m,
+                        "__reduce__" | "__reduce_ex__" | "__getstate__" | "__setstate__"
+                    ) =>
+                {
+                    let owner = if n == "BaseException" || n == "Exception" {
+                        n
+                    } else {
+                        "BaseException"
+                    };
+                    Ok(Value::BoundBuiltin(
+                        Box::new(value.clone()),
+                        format!("{}.{}", owner, m),
+                    ))
+                }
                 ("int", "from_bytes") => Ok(Value::BoundBuiltin(
                     Box::new(value.clone()),
                     "int.from_bytes".to_string(),
@@ -5371,6 +5533,16 @@ impl Interp {
                     Box::new(Value::BuiltinType(Rc::from(t))),
                     "__builtin_type_mro__".to_string(),
                 )),
+                // The unbound built-in methods, so `list.copy(seq)` and
+                // `dict.get(mapping, key)` reach the same implementation the
+                // bound form does. CPython exposes them as method descriptors
+                // on the type object.
+                (t, m) if builtins::unbound_method(&format!("{}.{}", t, m)).is_some() => {
+                    Ok(Value::BoundBuiltin(
+                        Box::new(value.clone()),
+                        format!("{}.{}", t, m),
+                    ))
+                }
                 // A type object reports a different message from an instance.
                 _ => Err(NyxError::attribute_error(format!(
                     "type object '{}' has no attribute '{}'",
@@ -5688,7 +5860,7 @@ impl Interp {
         match value {
             Value::Instance(inst) => {
                 let class = Rc::clone(&inst.borrow().class);
-                self.class_lookup(&class, name).is_some() || inst.borrow().attrs.contains_key(name)
+                self.class_lookup(&class, name).is_some() || inst.borrow().attrs.borrow().contains_name(name)
             }
             _ => false,
         }
@@ -6905,20 +7077,48 @@ impl Interp {
         self.seed_builtin_base(current, arg0, count)
     }
 
+    /// The value `T.__new__(T, arg)` allocates for a built-in `T`.
+    ///
+    /// `__new__` differs from `__init__` for the mutable containers: CPython's
+    /// `list_new`, `dict_new` and `set_new` only allocate an empty container
+    /// and hand the argument to the initializer, so `list.__new__(list, [1, 2])`
+    /// is `[]` even though `list([1, 2])` is `[1, 2]`. Every immutable base
+    /// seeds its value right there, because it has no `__init__` to do it.
+    pub fn allocate_builtin_base(
+        &mut self,
+        current: &Value,
+        arg0: &Value,
+        count: usize,
+    ) -> Result<Value, NyxError> {
+        if matches!(current, Value::List(_) | Value::Dict(_) | Value::Set(_)) {
+            return Ok(seed_empty(current));
+        }
+        self.construct_builtin_base(current, arg0, count)
+    }
+
     fn seed_builtin_base(
         &mut self,
         base: &Value,
         arg0: &Value,
         _count: usize,
     ) -> Result<Value, NyxError> {
+        // A scalar base has no `__init__` to convert its argument, so its
+        // `__new__` runs the type's own constructor. Delegating there keeps
+        // every conversion and every error `T(arg)` gives, which is what
+        // `float.__new__(float, "1.5")` and `int.__new__(int, "17")` do.
+        let scalar = match base {
+            Value::Str(_) => Some("str"),
+            Value::Bytes(_) => Some("bytes"),
+            Value::Int(_) => Some("int"),
+            Value::Float(_) => Some("float"),
+            Value::Complex(_, _) => Some("complex"),
+            _ => None,
+        };
+        if let Some(name) = scalar {
+            return crate::builtins::call_builtin(name, vec![arg0.clone()], Vec::new(), self);
+        }
         let direct = match (base, arg0) {
             (Value::Dict(_), Value::Dict(_)) => Some(arg0.clone()),
-            (Value::Str(_), Value::Str(_)) => Some(arg0.clone()),
-            (Value::Bytes(_), Value::Bytes(_)) => Some(arg0.clone()),
-            (Value::Int(_), Value::Int(_)) => Some(arg0.clone()),
-            (Value::Float(_), Value::Float(_)) => Some(arg0.clone()),
-            (Value::Int(_), Value::Float(f)) => Some(Value::Float(*f)),
-            (Value::Float(_), Value::Int(n)) => Some(Value::Float(*n as f64)),
             _ => None,
         };
         if let Some(v) = direct {
@@ -8004,8 +8204,7 @@ impl Interp {
                                     ]));
                                 }
                                 inst.borrow_mut()
-                                    .attrs
-                                    .insert("__frames__".to_string(), Value::list(frames));
+                                    .attrs.borrow_mut().insert_str("__frames__", Value::list(frames));
                             }
                         }
                         if let Some(name) = &h.name {
@@ -8274,15 +8473,14 @@ impl Interp {
             // Never chain an exception to itself: CPython leaves
             // `__context__` alone in that case.
             if !is_identical(value, &ctx) {
-                inst.attrs.insert("__context__".to_string(), ctx);
+                inst.attrs.borrow_mut().insert_str("__context__", ctx);
             }
         }
         // An explicit cause, including `from None`, always suppresses the
         // context in a printed traceback.
         if let Some(c) = cause {
-            inst.attrs.insert("__cause__".to_string(), c.clone());
-            inst.attrs
-                .insert("__suppress_context__".to_string(), Value::Bool(true));
+            inst.attrs.borrow_mut().insert_str("__cause__", c.clone());
+            inst.attrs.borrow_mut().insert_str("__suppress_context__", Value::Bool(true));
         }
     }
 
@@ -8308,11 +8506,8 @@ impl Interp {
                     let inst = inst.borrow();
                     let mut chain = Vec::new();
                     collect_class_names(&inst.class, &mut chain);
-                    (
-                        inst.class.name.clone(),
-                        inst.attrs.get("args").cloned(),
-                        chain,
-                    )
+                    let args = inst.attrs.borrow().get_str("args");
+                    (inst.class.name.clone(), args, chain)
                 };
                 let mut err = NyxError::new(&class, exception_message(args));
                 err.chain = chain;
@@ -8345,8 +8540,8 @@ impl Interp {
             .attrs
             .borrow_mut()
             .insert("args".to_string(), args.clone());
-        let mut attrs = std::collections::HashMap::new();
-        attrs.insert("args".to_string(), args.clone());
+        let mut attrs = crate::value::Dict::new();
+        attrs.insert_str("args", args.clone());
         // `StopIteration.value` is the first constructor argument (the value a
         // generator body returned), matching CPython.
         if e.class == "StopIteration" {
@@ -8354,24 +8549,24 @@ impl Interp {
                 Value::Tuple(items) if items.len() == 1 => items[0].clone(),
                 _ => Value::None,
             };
-            attrs.insert("value".to_string(), value);
+            attrs.insert_str("value", value);
         }
         // `ModuleNotFoundError` adds `name` (the module that was missing) and
         // `msg` (the message without it), and leaves `path` as `None`.
         if e.class == "ModuleNotFoundError" {
             if let Some(name) = e.missing_module.as_ref() {
-                attrs.insert("name".to_string(), Value::str(name));
-                attrs.insert(
-                    "msg".to_string(),
+                attrs.insert_str("name", Value::str(name));
+                attrs.insert_str(
+                    "msg",
                     Value::str(format!("No module named '{}'", name).as_str()),
                 );
-                attrs.insert("path".to_string(), Value::None);
+                attrs.insert_str("path", Value::None);
             }
         }
-        let attr_order: Vec<String> = attrs.keys().cloned().collect();
+        let attr_order = attrs.names();
         Value::Instance(Rc::new(RefCell::new(Instance {
             class,
-            attrs,
+            attrs: Rc::new(RefCell::new(attrs)),
             attr_order,
             builtin: None,
         })))
@@ -9379,7 +9574,8 @@ pub fn group_members(v: &Value) -> Option<Vec<Value>> {
     if !inst.is_exception_group() {
         return None;
     }
-    match inst.attrs.get("exceptions") {
+    let found = inst.attrs.borrow().get_str("exceptions");
+    match found {
         Some(Value::Tuple(items)) => Some(items.as_ref().clone()),
         Some(Value::List(items)) => Some(items.borrow().clone()),
         _ => Some(Vec::new()),
@@ -9406,21 +9602,21 @@ pub fn make_exception_group(message: &str, members: Vec<Value>, as_list: bool) -
     } else {
         Value::tuple(members.clone())
     };
-    let mut attrs = std::collections::HashMap::new();
-    attrs.insert(
-        "args".to_string(),
+    let mut attrs = crate::value::Dict::new();
+    attrs.insert_str(
+        "args",
         Value::tuple(vec![Value::str(message), arg1]),
     );
-    attrs.insert("message".to_string(), Value::str(message));
-    attrs.insert("exceptions".to_string(), Value::tuple(members));
-    attrs.insert("__cause__".to_string(), Value::None);
-    attrs.insert("__context__".to_string(), Value::None);
-    attrs.insert("__traceback__".to_string(), Value::None);
-    attrs.insert("__suppress_context__".to_string(), Value::Bool(false));
-    let attr_order: Vec<String> = attrs.keys().cloned().collect();
+    attrs.insert_str("message", Value::str(message));
+    attrs.insert_str("exceptions", Value::tuple(members));
+    attrs.insert_str("__cause__", Value::None);
+    attrs.insert_str("__context__", Value::None);
+    attrs.insert_str("__traceback__", Value::None);
+    attrs.insert_str("__suppress_context__", Value::Bool(false));
+    let attr_order = attrs.names();
     Value::Instance(Rc::new(RefCell::new(Instance {
         class,
-        attrs,
+        attrs: Rc::new(RefCell::new(attrs)),
         attr_order,
         builtin: None,
     })))
@@ -9509,7 +9705,8 @@ fn group_message(v: &Value) -> String {
         return String::new();
     };
     let inst = inst.borrow();
-    match inst.attrs.get("message") {
+    let found = inst.attrs.borrow().get_str("message");
+    match found {
         Some(Value::Str(s)) => s.to_string(),
         Some(other) => other.to_display(),
         None => String::new(),
@@ -9629,6 +9826,7 @@ pub const BUILTIN_SUBCLASSABLE: &[&str] = &[
     "frozenset",
     "int",
     "float",
+    "complex",
 ];
 
 /// The built-in value a class inherits from, if it inherits from one.

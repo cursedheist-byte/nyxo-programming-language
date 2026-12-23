@@ -18,6 +18,7 @@ pub mod json;
 pub mod modules;
 pub mod pysource;
 pub mod re;
+pub mod reduce;
 pub mod stdlib;
 pub mod unicode;
 pub mod unicode_ranges;
