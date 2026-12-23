@@ -254,7 +254,11 @@ fn strip_ws(data: &[u8]) -> Vec<u8> {
 /// itself. Repeats are kept separate so a count of zero still consumes nothing.
 #[derive(Clone, Copy, PartialEq)]
 enum ByteOrder {
+    /// `@`, the default: native sizes and alignment, native byte order.
     Native,
+    /// `=` or a byte-order prefix: standard sizes with no alignment. `=`
+    /// itself is native byte order, the prefixes are explicit.
+    Standard,
     Little,
     Big,
 }
@@ -266,19 +270,42 @@ struct Field {
 }
 
 fn parse_format(spec: &str) -> Result<(ByteOrder, Vec<Field>), NyxError> {
+    // Native mode is CPython's `@` and is the default; `=` is the standard
+    // size with no alignment, so the two are distinct modes, not one.
     let mut order = ByteOrder::Native;
-    let mut fields = Vec::new();
+    let mut fields: Vec<Field> = Vec::new();
+    // A count only applies to the code that immediately follows it, so it is
+    // parsed as its own token and carried forward.
+    let mut pending: Option<usize> = None;
+    let mut seen_order = false;
     let mut chars = spec.chars().peekable();
-    // The default count is one, and a bare integer sets the count for the code
-    // that follows it. Whitespace between formats is ignored.
+    // Whitespace is a separator only between tokens: it may not precede the
+    // first token or split a count from the code it belongs to.
+    let mut at_start = true;
     while let Some(c) = chars.next() {
         if c.is_ascii_whitespace() {
+            if at_start || pending.is_some() {
+                return Err(unknown_code(c as u8));
+            }
             continue;
         }
+        at_start = false;
         match c {
-            '@' | '=' => order = ByteOrder::Native,
-            '<' => order = ByteOrder::Little,
-            '>' | '!' => order = ByteOrder::Big,
+            // Exactly one order character may appear, and only as the first
+            // token: a second one anywhere is a bad char, which is what
+            // CPython reports for `'<@b'` and `'b='` alike.
+            '@' | '=' | '<' | '>' | '!'
+                if !seen_order && fields.is_empty() && pending.is_none() =>
+            {
+                seen_order = true;
+                order = match c {
+                    '@' => ByteOrder::Native,
+                    '=' => ByteOrder::Standard,
+                    '<' => ByteOrder::Little,
+                    _ => ByteOrder::Big,
+                }
+            }
+            '@' | '=' | '<' | '>' | '!' => return Err(unknown_code(c as u8)),
             d if d.is_ascii_digit() => {
                 let mut count = String::from(d);
                 while let Some(d2) = chars.peek() {
@@ -292,21 +319,30 @@ fn parse_format(spec: &str) -> Result<(ByteOrder, Vec<Field>), NyxError> {
                 let n = count
                     .parse::<usize>()
                     .map_err(|_| struct_error("bad count in struct format"))?;
-                let Some(code) = chars.next() else {
+                // The count is held until the code behind it is known, so that
+                // "2 b" can be rejected as a bad char.
+                pending = Some(n);
+                if chars.peek().is_none() {
                     return Err(struct_error("repeat count given without format specifier"));
-                };
-                if code.is_ascii_whitespace() {
-                    return Err(unknown_code(code as u8));
                 }
+            }
+            _ => {
+                let count = pending.take().unwrap_or(1);
                 fields.push(Field {
-                    code: code as u8,
-                    count: n,
+                    code: c as u8,
+                    count,
                 });
             }
-            _ => fields.push(Field {
-                code: c as u8,
-                count: 1,
-            }),
+        }
+    }
+    if let Some(_) = pending {
+        return Err(struct_error("repeat count given without format specifier"));
+    }
+    // Reject unknown or wrong-mode codes now, so a bad format fails before any
+    // argument is inspected.
+    for f in fields.iter() {
+        if !matches!(f.code, b's' | b'p') {
+            code_size_for(f.code, order)?;
         }
     }
     Ok((order, fields))
@@ -344,8 +380,32 @@ fn code_size(code: u8) -> Option<usize> {
         b'h' | b'H' | b'e' => Some(2),
         b'i' | b'I' | b'l' | b'L' | b'f' => Some(4),
         b'q' | b'Q' | b'd' => Some(8),
-        b'n' | b'N' | b'P' => Some(8),
+        // `n`, `N` and `P` are the pointer-sized codes. They have no standard
+        // size, so they exist only in native mode; `code_size_for` rejects
+        // them in every other mode.
+        b'n' | b'N' | b'P' => Some(std::mem::size_of::<usize>()),
         _ => None,
+    }
+}
+
+/// `code_size`, but also rejects the native-only codes outside native mode.
+fn code_size_for(code: u8, order: ByteOrder) -> Result<usize, NyxError> {
+    if !matches!(order, ByteOrder::Native) && matches!(code, b'n' | b'N' | b'P') {
+        return Err(unknown_code(code));
+    }
+    code_size(code).ok_or_else(|| unknown_code(code))
+}
+
+/// The alignment CPython gives a code in native mode: the smaller of its size
+/// and the platform's `max_align_t`, except that byte-sized codes and the
+/// `s`/`p` groups never introduce padding.
+fn code_align(code: u8, order: ByteOrder) -> usize {
+    if !matches!(order, ByteOrder::Native) {
+        return 1;
+    }
+    match code {
+        b's' | b'p' | b'x' => 1,
+        _ => code_size(code).unwrap_or(1).min(8),
     }
 }
 
@@ -418,6 +478,8 @@ fn check_int_range(code: u8, n: i64) -> Result<u64, NyxError> {
             }
             Ok(n as u64)
         }
+        // `n` is a signed size_t and `q` a signed 64-bit integer, so both
+        // take the whole i64 range and pack as two's complement.
         b'q' | b'n' => Ok(n as u64),
         b'Q' | b'N' | b'P' => {
             if n < 0 {
@@ -433,26 +495,45 @@ fn check_int_range(code: u8, n: i64) -> Result<u64, NyxError> {
     }
 }
 
-/// `struct.calcsize`. Variable-length codes need their count.
-fn calcsize(order: ByteOrder, fields: &[Field]) -> Result<usize, NyxError> {
-    let mut total = 0;
+/// The byte offset of each field, plus the total size of the struct.
+///
+/// `x` fields occupy space but produce no argument, so the caller walks this
+/// list alongside the format's fields. Offsets are computed from the *start* of
+/// the struct, which is what makes `@bhd` 16 bytes rather than 11: `d` must
+/// start at an 8-byte boundary.
+fn layout(order: ByteOrder, fields: &[Field]) -> Result<(Vec<usize>, usize), NyxError> {
+    let mut offsets = Vec::with_capacity(fields.len());
+    let mut pos = 0usize;
     for f in fields {
-        match f.code {
-            b'p' | b's' => total += f.count,
+        let (size, align) = match f.code {
+            // `s` and `p` are byte groups: they never align their own start
+            // beyond one byte.
+            b'p' | b's' => (f.count, 1),
             _ => {
-                let size = code_size(f.code).ok_or_else(|| unknown_code(f.code))?;
-                total += size * f.count;
+                let size = code_size_for(f.code, order)?;
+                (size * f.count, code_align(f.code, order))
             }
-        }
+        };
+        // Native mode pads *before* a field to its alignment; the total is
+        // never rounded up afterwards, so `@qqb` is 17 and not 24.
+        let pad = (align - pos % align) % align;
+        pos += pad;
+        offsets.push(pos);
+        pos += size;
     }
-    let _ = order;
-    Ok(total)
+    Ok((offsets, pos))
+}
+
+fn calcsize(order: ByteOrder, fields: &[Field]) -> Result<usize, NyxError> {
+    Ok(layout(order, fields)?.1)
 }
 
 fn put_int(out: &mut Vec<u8>, value: u64, size: usize, order: ByteOrder) {
     let bytes = value.to_le_bytes();
     match order {
-        ByteOrder::Little | ByteOrder::Native => out.extend_from_slice(&bytes[..size]),
+        ByteOrder::Little | ByteOrder::Native | ByteOrder::Standard => {
+            out.extend_from_slice(&bytes[..size])
+        }
         ByteOrder::Big => out.extend(bytes[..size].iter().rev()),
     }
 }
@@ -460,7 +541,9 @@ fn put_int(out: &mut Vec<u8>, value: u64, size: usize, order: ByteOrder) {
 fn get_int(data: &[u8], size: usize, order: ByteOrder) -> u64 {
     let mut buf = [0u8; 8];
     match order {
-        ByteOrder::Little | ByteOrder::Native => buf[..size].copy_from_slice(&data[..size]),
+        ByteOrder::Little | ByteOrder::Native | ByteOrder::Standard => {
+            buf[..size].copy_from_slice(&data[..size])
+        }
         ByteOrder::Big => {
             for (i, &b) in data[..size].iter().rev().enumerate() {
                 buf[i] = b;
@@ -485,13 +568,17 @@ fn pack(
             args.len()
         )));
     }
-    let mut out = Vec::new();
+    // Native mode pads between fields, so each field is written at the offset
+    // the layout gives it rather than simply appended.
+    let (offsets, total) = layout(order, fields)?;
+    let mut out: Vec<u8> = Vec::with_capacity(total);
     let mut args = args.iter();
-    for f in fields.iter() {
+    for (index, f) in fields.iter().enumerate() {
         if f.code == b'x' {
-            out.resize(out.len() + f.count, 0);
+            out.resize(offsets[index] + f.count, 0);
             continue;
         }
+        out.resize(offsets[index], 0);
         let Some(arg) = args.next() else {
             return Err(struct_error("pack ran out of arguments"));
         };
@@ -586,6 +673,9 @@ fn pack(
             _ => return Err(unknown_code(f.code)),
         }
     }
+    // Every field was written in place, so the buffer is the struct and the
+    // padding between fields is already zeroed.
+    out.resize(total, 0);
     let _ = interp;
     Ok(Value::bytes(out))
 }
@@ -700,33 +790,32 @@ fn unpack(
         )));
     }
     let data = &data[start..start + size];
-    let mut pos = 0;
+    // Fields sit at the offsets the layout assigns, so native padding is
+    // skipped rather than read as data.
+    let (offsets, _) = layout(order, fields)?;
     let mut out = Vec::new();
-    for f in fields {
+    for (index, f) in fields.iter().enumerate() {
+        let pos = offsets[index];
         match f.code {
-            b'x' => pos += f.count,
+            b'x' => {}
             b'c' => {
-                for _ in 0..f.count {
-                    out.push(Value::bytes(vec![data[pos]]));
-                    pos += 1;
+                for i in 0..f.count {
+                    out.push(Value::bytes(vec![data[pos + i]]));
                 }
             }
             b's' => {
                 out.push(Value::bytes(data[pos..pos + f.count].to_vec()));
-                pos += f.count;
             }
             b'p' => {
                 // A Pascal string carries its own length in the first byte.
                 let n = data[pos] as usize;
                 let n = n.min(f.count.saturating_sub(1));
                 out.push(Value::bytes(data[pos + 1..pos + 1 + n].to_vec()));
-                pos += f.count;
             }
             _ => {
-                let sz = code_size(f.code).ok_or_else(|| unknown_code(f.code))?;
-                for _ in 0..f.count {
-                    let raw = get_int(&data[pos..], sz, order);
-                    pos += sz;
+                let sz = code_size_for(f.code, order)?;
+                for i in 0..f.count {
+                    let raw = get_int(&data[pos + i * sz..], sz, order);
                     out.push(match f.code {
                         b'?' => Value::Bool(raw != 0),
                         b'e' => Value::Float(f16_bits_to_f64(raw as u16)),
@@ -735,9 +824,23 @@ fn unpack(
                         // Signed codes are sign-extended from their width.
                         b'b' => Value::Int((raw as u8 as i8) as i64),
                         b'h' => Value::Int((raw as u16 as i16) as i64),
-                        b'i' | b'l' | b'n' => Value::Int((raw as u32 as i32) as i64),
+                        b'i' | b'l' => Value::Int((raw as u32 as i32) as i64),
+                        // `n` is a signed size_t, so its width is the pointer
+                        // size: eight bytes here, sign-extended.
+                        b'n' => Value::Int(raw as i64),
                         b'q' => Value::Int(raw as i64),
-                        _ => Value::Int(raw as i64),
+                        // `Q`, `N` and `P` are unsigned. A value with the high
+                        // bit set does not fit the runtime's i64 integers, so
+                        // it overflows instead of turning negative.
+                        _ => {
+                            if raw > i64::MAX as u64 {
+                                return Err(NyxError::new(
+                                    "OverflowError",
+                                    "unsigned 64-bit value does not fit in an integer",
+                                ));
+                            }
+                            Value::Int(raw as i64)
+                        }
                     });
                 }
             }

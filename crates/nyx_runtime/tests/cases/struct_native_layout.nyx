@@ -1,0 +1,59 @@
+# `struct` native-mode layout: alignment padding between fields, the
+# pointer-sized codes `n`/`N`/`P` that only exist in native mode, and `n`'s
+# sign extension.
+#
+# CPython's `@` format (the default) pads before a field to that field's
+# alignment, so `@bq` is 16 bytes and not 9. `=` and the explicit byte-order
+# prefixes use standard sizes with no padding at all.
+
+import struct
+
+# Native alignment: a byte never aligns, and the total is not rounded up.
+print(struct.calcsize("@b"), struct.calcsize("@bh"), struct.calcsize("@bi"))
+print(struct.calcsize("@bq"), struct.calcsize("@qb"), struct.calcsize("@qqb"))
+print(struct.calcsize("@bhd"), struct.calcsize("@qbq"), struct.calcsize("@3bi"))
+print(struct.calcsize("@b3i"), struct.calcsize("@xq"), struct.calcsize("@qx"))
+
+# `s` and `p` never align their own start.
+print(struct.calcsize("@sb"), struct.calcsize("@sd"), struct.calcsize("@pd"))
+
+# Standard mode has no alignment, whatever the prefix.
+print(struct.calcsize("=bh"), struct.calcsize("=bq"), struct.calcsize("<bhd"))
+print(struct.calcsize(">bq"), struct.calcsize("=xq"))
+
+# Packing leaves the padding between fields rather than after them.
+print(struct.pack("@bq", 1, 2))
+print(struct.pack("@qb", 1, 2))
+print(struct.pack("@bh", 1, 2))
+print(struct.unpack("@bq", struct.pack("@bq", 1, 2)))
+print(struct.unpack("@bhd", struct.pack("@bhd", 1, 2, 3.0)))
+print(struct.unpack("@3bi", struct.pack("@3bi", 1, 2, 3, 4)))
+
+# The pointer-sized codes exist only in native mode, so a prefixed format is
+# a bad char rather than a silent eight bytes.
+for spec in ("=n", "<n", ">n", "=N", "<P", ">P"):
+    try:
+        struct.calcsize(spec)
+        print("no error")
+    except struct.error:
+        print("struct.error", spec)
+
+# `n` is a signed size_t: eight bytes here, and sign-extended.
+print(struct.calcsize("n"), struct.calcsize("N"), struct.calcsize("P"))
+print(struct.pack("n", -1), struct.unpack("n", struct.pack("n", -1)))
+print(struct.unpack("n", struct.pack("n", -(2 ** 40))))
+print(struct.unpack("n", struct.pack("n", 2 ** 40)))
+print(struct.unpack("q", struct.pack("q", -1)))
+
+# Only one byte-order character may appear, and only as the first token.
+for spec in ("<@b", "=@b", "=@", "b=", "@<b", " @b", "=2 b", "@t", "@+i"):
+    try:
+        struct.calcsize(spec)
+        print("no error")
+    except struct.error:
+        print("struct.error", spec)
+
+# `Q` is unsigned, so its top byte stays zero here to keep the value inside
+# the i64 range the runtime represents.
+print(struct.unpack(">Q", bytes(7) + bytes([127])))
+print(struct.pack(">Q", 9223372036854775807))

@@ -1,0 +1,35 @@
+1 4 8
+16 9 17
+16 24 8
+16 16 9
+2 16 16
+3 9 11
+9 9
+b'\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00'
+b'\x01\x00\x00\x00\x00\x00\x00\x00\x02'
+b'\x01\x00\x02\x00'
+(1, 2)
+(1, 2, 3.0)
+(1, 2, 3, 4)
+struct.error =n
+struct.error <n
+struct.error >n
+struct.error =N
+struct.error <P
+struct.error >P
+8 8 8
+b'\xff\xff\xff\xff\xff\xff\xff\xff' (-1,)
+(-1099511627776,)
+(1099511627776,)
+(-1,)
+struct.error <@b
+struct.error =@b
+struct.error =@
+struct.error b=
+struct.error @<b
+struct.error  @b
+struct.error =2 b
+struct.error @t
+struct.error @+i
+(127,)
+b'\x7f\xff\xff\xff\xff\xff\xff\xff'
