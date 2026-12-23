@@ -117,3 +117,137 @@ Fixes:
   `difflib` 333/0, `calendar` 86/0, `html` 3380/0, `unicodedata.names` 149791/0,
   `normalization` 23428/0, `json` 393/0, `mro` 57/0, `repr` 6462/0,
   `textwrap` 45/0, `unicode` 112/0.
+
+## Phase 6 — struct native layout closed (153 cases, 1 documented difference)
+
+Case 36 (`struct.unpack('>Q', struct.pack('>Q', 2**63))`) was investigated to
+ground. The format string is not the problem: integers are `Value::Int(i64)`
+throughout the runtime, so `2**63` cannot be constructed at all. `print(2**63)`
+raises `OverflowError`, and the literal `123456789012345678901234567890` is
+rejected at compile time with `NYX1207: integer literal is outside the
+supported range`. The probe is therefore unreachable rather than mis-parsed,
+and it is recorded as an architectural limit.
+
+Probing around it exposed four genuine defects, all now fixed:
+
+1. **Native alignment was never implemented.** `@` was aliased onto `=`, so
+   `calcsize` did `let _ = order;` and every format was standard-sized. `@` is
+   now its own mode: it pads *before* a field to that field's alignment (the
+   smaller of its size and `max_align_t`), while `s`/`p`/`x`/`c`/`b`/`B`/`?`
+   never align and the total is not rounded up. `@bq` goes 9 → 16, `@bhd`
+   11 → 16, `@bi` 5 → 8, `@cl` 5 → 8, while `@qqb` stays 17.
+2. **`pack`/`unpack` appended fields contiguously**, so even with a correct
+   size the bytes landed in the wrong places. Both now read and write at the
+   offsets `layout` returns, which puts the padding between fields.
+3. **`n`, `N` and `P` were accepted with every prefix.** They are
+   pointer-sized and have no standard size, so `=n`, `<n`, `>n`, `=N`, `<P`
+   and the rest are now `struct.error: bad char in struct format`.
+4. **`unpack('n', ...)` sign-extended from 32 bits**, sharing `i`/`l`'s arm
+   although `n` is a signed `size_t`. `-1` now unpacks as `-1` rather than 0.
+   `unpack('@n', pack('@n', -(2**40)))` round-trips as well.
+
+Also fixed while there: exactly one byte-order character may appear and only
+as the first token (`'<@b'`, `'=@'`, `'b='` are bad chars), and an unsigned
+`Q`/`N`/`P` above `i64::MAX` now raises `OverflowError` instead of silently
+unpacking to a negative integer.
+
+`tools/gen/structdiff.py` grew from 78 to 153 probes covering native and
+standard layout, `s`/`p` alignment, the pointer-sized codes, sign extension,
+order-character placement, and the padding-only cases `@xq`, `@qx`, `@0q`.
+`crates/nyx_runtime/tests/cases/struct_native_layout.{nyx,expected}` is the
+corpus regression (35 lines, byte-identical to CPython).
+
+## Phase 7 — copy/copyreg and the reduce protocol
+
+The `copy`/`copyreg` work from the previous stretch is committed with its
+dependencies:
+
+- `crates/nyx_runtime/src/pylib/copyreg.py` — the CPython 3.14 source.
+- `crates/nyx_runtime/src/reduce.rs` — the object reduce protocol.
+- Instance attributes now live in a real `Dict` (`Dict::get_name`,
+  `insert_name`, `remove_name`), so `self.__dict__` is the table the
+  interpreter reads rather than a copy. `vars()` mutations now take effect,
+  which `copy`/`pickle` depend on.
+- `__reduce_ex__` checks a class-defined `__reduce__` *before* the
+  `inherits_exception()` branch; otherwise an exception that defines its own
+  reducer round-trips through the exception path.
+- Mutable built-in bases (`list`, `dict`, `set`, `bytearray`) ignore the seed
+  in `__new__` and seed in `__init__`, while `tuple`, `frozenset`, `str`,
+  `bytes`, `int`, `float` and `complex` seed in `__new__`. `L2([1, 2])` is
+  two items.
+- `set`/`frozenset` subclasses name themselves in `repr` (`S4({1, 2})`) —
+  the only two built-in reprs that do.
+- `dataclasses.replace` raises `TypeError` (not `ValueError`) for an
+  `init=False` field.
+
+`tools/gen/copydiff.py` covers 95 probes with no differences, and
+`copy_replace_sorted.{nyx,expected}` locks it into the corpus.
+
+## Phase 8 — full regression run (all executed)
+
+`cargo test --offline` — 5 corpus binaries, 318 cases, all pass.
+
+Differential harnesses against `nyxo.exe`, each run to completion:
+
+| suite | size | differences |
+|---|---|---|
+| `base64diff` | 470 cases | 0 |
+| `binasciidiff` | 86 cases | 0 |
+| `bisectdiff` | 58 cases | 0 |
+| `caldiff` | 86 cases | 0 |
+| `copydiff` | 95 cases | 0 |
+| `decdiff` | — | 0 |
+| `difflibdiff` | 333 cases / 1567 lines | 0 |
+| `heapqdiff` | 70 cases | 0 |
+| `htmldiff` | 3380 cases | 0 |
+| `justdiff` | 393 lines | 0 |
+| `lookupdiff` | 149791 names | 0 |
+| `mrodiff` | 57 cases / 115 lines | 0 |
+| `normdiff` | 23428 cases | 0 |
+| `rediff` | 45942 cases | 0 |
+| `reprdiff` | 6462 lines | 0 |
+| `structdiff` | 153 cases | 1 (documented i64 limit) |
+| `textwrapdiff` | 45 cases | 0 |
+| `ucdiff` | 112 cases | 0 |
+
+`normdiff` previously hit a 300 s timeout and was reported as unfinished; with
+a 2400 s budget it completes with 0 differences.
+
+## Phase 9 — integer overflow stops lying
+
+While documenting the `struct` limit the audit checked the assumption behind
+it ("`2**63` is simply unreachable"). It is reachable in spirit: several
+operations produced **silently wrong** integers instead of refusing.
+
+Probed against CPython 3.14.7 (`s43.py`/`s45.py` in the scratch directory):
+
+| expression | before | CPython |
+|---|---|---|
+| `abs(i64::MIN)` | `-9223372036854775808` | `9223372036854775808` |
+| `-i64::MIN` | `-9223372036854775808` | `9223372036854775808` |
+| `int(2.0**63)` | `9223372036854775807` (saturated) | `9223372036854775808` |
+| `int(float('inf'))` | `9223372036854775807` | `OverflowError` |
+| `int(float('nan'))` | `0` | `ValueError` |
+| `int(1e30)` | `9223372036854775807` | `1000000000000000019884624838656` |
+
+`abs`, unary minus (`interp.rs` and `modules.rs`) and `int(float)` now report
+`OverflowError`, and `int(nan)` reports `ValueError`. One `float_to_int`
+helper owns the conversion rule so a built-in subclass payload converts the
+same way. Operations that already failed loudly (`max + 1`, `2 ** 63`,
+`sum`) are unchanged, and the exact ones (`~min`, `min % -1`, `hex`, `bin`,
+`str`) are untouched.
+
+`int_overflow.nyx` is added to the corpus as a **deviation lock**: the
+`OverflowError` lines print exact numbers under CPython, and the test asserts
+this runtime refuses them out loud. A regression to wrapping or saturating
+would print a number and fail.
+
+## Phase 10 — spec status for the integer representation
+
+`docs/spec/04-runtime-and-memory.md` §2.1 tagged `BIGINT` as a payload of
+`OBJECT`, and `03-type-system.md` §8 requires promotion "never wrap". Neither
+is implemented, and nothing said so. The value-representation table now
+carries an explicit **current implementation status** note: integers are
+`Value::Int(i64)`, a literal outside `i64` is `NYX1207` at compile time,
+promotion cannot be honoured yet, and the `struct` `Q`/`N`/`P` limit is the
+same gap, closing together when `BIGINT` lands.

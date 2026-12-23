@@ -37,6 +37,17 @@ The generic runtime value is a 16-byte tagged union:
 | `BOOL` | 0/1 | Distinct from `INT` so `repr` and identity rules remain correct |
 | `OBJECT` | aligned pointer | All heap objects: strings, big integers, containers, instances, types, modules, exceptions, frames |
 
+**Current implementation status.** The `BIGINT` payload does not exist yet:
+`crates/nyx_runtime` represents every integer as `Value::Int(i64)`, which is
+also why an integer literal outside `i64` is a compile-time error (`NYX1207`)
+rather than a boxed value. Until `BIGINT` lands, the promotion rule in
+[03-type-system.md](03-type-system.md) §8 ("promote to arbitrary precision;
+never wrap") cannot be honoured, and the runtime raises `OverflowError`
+instead of returning a wrong number. `struct`'s `Q`/`N`/`P` codes share the
+limit: an unsigned 64-bit value above `i64::MAX` is unrepresentable, so
+`unpack` reports `OverflowError` where CPython returns the full value. Both
+are the same gap and close together.
+
 Why 16 bytes instead of the common 8-byte NaN-boxed representation: NaN-boxing must steal bit patterns from doubles. Python can observe a double's exact bits through `struct.pack`, `float.hex`-adjacent tooling, and serialization. Changing NaN payloads to encode tags creates a compatibility bug in exchange for cache density. NYXO chooses a transparent tagged union for the generic path and unboxed registers for specialized code. The cost is acceptable because specialized code does not use `Value` for hot arithmetic; the correctness benefit is not negotiable.
 
 `Value` is `#[repr(C)]` and is the ABI type at the native boundary. Rust layout optimizations are not allowed to change it. Immediate values have no destructor and no reference count; only the `OBJECT` tag participates in reference counting.
