@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 
 use nyx_frontend::ast::*;
 use nyx_frontend::source::{SourceFile, Span};
@@ -5624,6 +5624,16 @@ impl Interp {
                     name
                 ))),
             },
+            // A range beyond the machine word keeps every digit of its bounds.
+            Value::WideRange(r) => match name {
+                "start" => Ok(crate::value::int_value(r.start.clone())),
+                "stop" => Ok(crate::value::int_value(r.stop.clone())),
+                "step" => Ok(crate::value::int_value(r.step.clone())),
+                _ => Err(NyxError::attribute_error(format!(
+                    "'range' object has no attribute '{}'",
+                    name
+                ))),
+            },
             // A bound method is a thin pair of a receiver and a function name,
             // so it reports `__self__` and `__func__` and delegates every other
             // attribute to the function it wraps. Without the delegation a
@@ -6365,6 +6375,28 @@ impl Interp {
                 }
                 Ok(out)
             }
+            // A range beyond the machine word is walked at arbitrary
+            // precision; only the materialised buffer is bounded.
+            Value::WideRange(r) => {
+                let n = r.length();
+                if n > BigInt::from(50_000_000) {
+                    return Err(NyxError::runtime_error("range is too large to materialise"));
+                }
+                let mut out = Vec::with_capacity(n.to_usize().unwrap_or(0));
+                let mut cur = r.start.clone();
+                if r.step > BigInt::zero() {
+                    while cur < r.stop {
+                        out.push(crate::value::int_value(cur.clone()));
+                        cur += &r.step;
+                    }
+                } else if r.step < BigInt::zero() {
+                    while cur > r.stop {
+                        out.push(crate::value::int_value(cur.clone()));
+                        cur += &r.step;
+                    }
+                }
+                Ok(out)
+            }
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(&c.to_string())).collect()),
             Value::Bytes(b) => Ok(b.iter().map(|&x| Value::Int(x as i64)).collect()),
             Value::ByteArray(b) => Ok(b
@@ -6507,9 +6539,17 @@ impl Interp {
     ) -> Result<usize, NyxError> {
         // CPython accepts anything with `__index__` here, which is how an
         // `IntEnum` member such as `calendar.Month.MARCH` subscripts a table.
+        // A value beyond the indexing type's range is an `IndexError` that
+        // names the failure, not a `TypeError`: the object *is* an integer, it
+        // just cannot be an index.
         let raw = match index {
             Value::Int(i) => *i,
             Value::Bool(b) => *b as i64,
+            Value::Big(_) => {
+                return Err(NyxError::index_error(
+                    "cannot fit 'int' into an index-sized integer".to_string(),
+                ))
+            }
             Value::Instance(_) => match index_of_value(self, index) {
                 Some(n) => n,
                 None => {
@@ -6613,6 +6653,11 @@ impl Interp {
                 let index = match index {
                     Value::Bool(b) => *b as i64,
                     Value::Int(i) => *i,
+                    Value::Big(_) => {
+                        return Err(NyxError::index_error(
+                            "range object index out of range",
+                        ))
+                    }
                     other => {
                         return Err(NyxError::type_error(format!(
                             "range indices must be integers, not '{}'",
@@ -6625,6 +6670,29 @@ impl Interp {
                     return Err(NyxError::index_error("range object index out of range"));
                 }
                 Ok(Value::Int(*start + idx * *step))
+            }
+            Value::WideRange(r) => {
+                let len = r.length();
+                let index = match index {
+                    Value::Bool(b) => BigInt::from(*b as i64),
+                    Value::Int(i) => BigInt::from(*i),
+                    Value::Big(b) => b.clone(),
+                    other => {
+                        return Err(NyxError::type_error(format!(
+                            "range indices must be integers, not '{}'",
+                            other.type_name()
+                        )))
+                    }
+                };
+                let idx = if index < BigInt::zero() {
+                    index + &len
+                } else {
+                    index
+                };
+                if idx < BigInt::zero() || idx >= len {
+                    return Err(NyxError::index_error("range object index out of range"));
+                }
+                Ok(crate::value::int_value(r.start.clone() + idx * &r.step))
             }
             Value::Dict(d) => {
                 // Snapshot the pairs so a user `__eq__` can run; the borrow is
@@ -6833,6 +6901,13 @@ impl Interp {
                     match v {
                         Some(Value::Int(i)) => Some(*i),
                         Some(Value::Bool(b)) => Some(*b as i64),
+                        // `__getitem__` receives the slice CPython would build,
+                        // which for an oversized bound is the saturated value.
+                        Some(Value::Big(b)) => Some(if b.sign() == num_bigint::Sign::Minus {
+                            i64::MIN
+                        } else {
+                            i64::MAX
+                        }),
                         _ => None,
                     }
                 };
@@ -6848,6 +6923,19 @@ impl Interp {
                 }
                 i
             }
+            // A step too large for the machine word still selects one element,
+            // because the clamp below and the stride only ever compare it with
+            // the sequence length; saturating preserves that.
+            Some(Value::Big(b)) => {
+                if b.is_zero() {
+                    return Err(NyxError::value_error("slice step cannot be zero"));
+                }
+                if b.sign() == num_bigint::Sign::Minus {
+                    i64::MIN + 1
+                } else {
+                    i64::MAX
+                }
+            }
             Some(v) => {
                 return Err(NyxError::type_error(format!(
                     "slice indices must be integers, not '{}'",
@@ -6860,9 +6948,24 @@ impl Interp {
             match v {
                 Value::Int(i) => Ok(*i),
                 Value::Bool(b) => Ok(*b as i64),
+                // A bound beyond the indexing range behaves exactly like the
+                // largest (or smallest) bound, because it is clamped to the
+                // sequence length anyway: `[1, 2, 3][2**70:3]` is empty and
+                // `[1, 2, 3][-(2**70):]` is the whole list.
+                Value::Big(b) => Ok(if b.sign() == num_bigint::Sign::Minus {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }),
                 _ => Err(NyxError::type_error("slice indices must be integers")),
             }
         };
+        // A range slice is rebuilt from its bounds, so it must be recognised
+        // before the item buffer is built: a range longer than the machine word
+        // has no buffer to build.
+        if let Some(v) = self.slice_range(obj, &lower, &upper, &step_raw) {
+            return Ok(v);
+        }
         let (items, is_str, is_tuple, is_bytes) = match obj {
             Value::List(items) => (items.borrow().clone(), false, false, false),
             Value::Tuple(items) => (items.as_ref().clone(), false, true, false),
@@ -6998,21 +7101,102 @@ impl Interp {
         upper: &Option<Value>,
         step: &Option<Value>,
     ) -> Option<Value> {
-        let Value::Range(start, stop, range_step) = obj else {
-            return None;
-        };
-        // Destructure to plain integers; the arithmetic below is signed and
-        // must not mix `i64` with `&i64`.
-        let (range_start, range_step) = (*start, *range_step);
-        let len = range_len(range_start, *stop, range_step);
-        let (lo, hi, stride) = self.slice_bounds(len, lower, upper, step).ok()?;
+        let r = crate::value::range_parts(obj)?;
+        let len = r.length();
+        let (lo, hi, stride) = self.wide_slice_bounds(&len, lower, upper, step).ok()?;
         // CPython maps the adjusted indices back through the original range:
         // `range(a, b, s)[i:j:k]` is `range(a + i*s, a + j*s, s*k)`, so
         // `range(10)[::2]` is `range(0, 10, 2)` and `range(10)[1:8:3]` is
-        // `range(1, 8, 3)`. Items are never materialised.
-        let new_start = range_start + lo * range_step;
-        let new_stop = range_start + hi * range_step;
-        Some(Value::Range(new_start, new_stop, range_step * stride))
+        // `range(1, 8, 3)`. Items are never materialised, and the arithmetic is
+        // exact past the machine word.
+        let new_start = &r.start + lo * &r.step;
+        let new_stop = &r.start + hi * &r.step;
+        Some(crate::value::range_value(new_start, new_stop, r.step * stride))
+    }
+
+    /// Normalised `(start, stop, step)` for a slice over `n` items, at
+    /// arbitrary precision, so a range longer than the machine word can be
+    /// sliced without an overflow.
+    fn wide_slice_bounds(
+        &self,
+        n: &BigInt,
+        lower: &Option<Value>,
+        upper: &Option<Value>,
+        step: &Option<Value>,
+    ) -> Result<(BigInt, BigInt, BigInt), NyxError> {
+        let as_big = |v: &Value| -> Result<BigInt, NyxError> {
+            match v {
+                Value::Int(i) => Ok(BigInt::from(*i)),
+                Value::Bool(b) => Ok(BigInt::from(*b as i64)),
+                Value::Big(b) => Ok(b.clone()),
+                // A bound beyond the range of the index type is clamped to the
+                // sequence anyway, so its exact value does not matter here.
+                _ => Err(NyxError::type_error("slice indices must be integers")),
+            }
+        };
+        let zero = BigInt::zero();
+        let one = BigInt::from(1);
+        let step = match step {
+            Some(v) => {
+                let s = as_big(v)?;
+                if s.is_zero() {
+                    return Err(NyxError::value_error("slice step cannot be zero"));
+                }
+                s
+            }
+            None => one.clone(),
+        };
+        let clamp = |i: &BigInt, low: &BigInt, high: &BigInt| -> BigInt {
+            let mut i = i.clone();
+            if i.is_negative() {
+                i += n;
+            }
+            if i < *low {
+                i = low.clone();
+            }
+            if i > *high {
+                i = high.clone();
+            }
+            i
+        };
+        let (lo_raw, hi_raw) = if step > zero {
+            (
+                match lower {
+                    Some(v) => as_big(v)?,
+                    None => zero.clone(),
+                },
+                match upper {
+                    Some(v) => as_big(v)?,
+                    None => n.clone(),
+                },
+            )
+        } else {
+            (
+                match lower {
+                    Some(v) => as_big(v)?,
+                    None => n - &one,
+                },
+                match upper {
+                    Some(v) => as_big(v)?,
+                    None => -n - &one,
+                },
+            )
+        };
+        if step > zero {
+            Ok((clamp(&lo_raw, &zero, n), clamp(&hi_raw, &zero, n), step))
+        } else {
+            // A negative step runs from the last index down to -1.
+            let high = n - &one;
+            let mut start = if lo_raw.is_negative() { lo_raw + n } else { lo_raw };
+            if start > high {
+                start = high.clone();
+            }
+            let mut stop = if hi_raw.is_negative() { hi_raw + n } else { hi_raw };
+            if stop < -&one {
+                stop = -one.clone();
+            }
+            Ok((start, stop, step))
+        }
     }
 
     /// Normalised `(start, stop, step)` for a slice over a sequence of `n` items.
@@ -7027,6 +7211,12 @@ impl Interp {
             match v {
                 Value::Int(i) => Ok(*i),
                 Value::Bool(b) => Ok(*b as i64),
+                // Saturated the same way as in `index_get`.
+                Value::Big(b) => Ok(if b.sign() == num_bigint::Sign::Minus {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }),
                 _ => Err(NyxError::type_error("slice indices must be integers")),
             }
         };
@@ -7591,9 +7781,11 @@ impl Interp {
         }
         match op {
             BinOp::Add => match (l, r) {
+                // Small integers add in the machine word; a sum that leaves it
+                // widens to arbitrary precision rather than failing.
                 (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
                     Some(v) => Ok(Value::Int(v)),
-                    None => Err(NyxError::new("OverflowError", "integer overflow")),
+                    None => numeric(op, l, r),
                 },
                 (Value::Str(a), Value::Str(b)) => {
                     let mut s = String::with_capacity(a.len() + b.len());
@@ -7692,22 +7884,22 @@ impl Interp {
                     return Ok(Value::set(members));
                 }
                 if let BinOp::Mul = op {
-                    if let (Value::Str(s), Value::Int(n)) = (l, r) {
-                        return Ok(Value::str(&s.repeat((*n).max(0) as usize)));
+                    if let (Value::Str(s), Some(n)) = (l, repeat_count(r)?) {
+                        return Ok(Value::str(&s.repeat(n.max(0) as usize)));
                     }
-                    if let (Value::Int(n), Value::Str(s)) = (l, r) {
-                        return Ok(Value::str(&s.repeat((*n).max(0) as usize)));
+                    if let (Some(n), Value::Str(s)) = (repeat_count(l)?, r) {
+                        return Ok(Value::str(&s.repeat(n.max(0) as usize)));
                     }
-                    if let (Value::Bytes(s), Value::Int(n)) = (l, r) {
-                        let mut v = Vec::with_capacity(s.len() * (*n).max(0) as usize);
-                        for _ in 0..(*n).max(0) {
+                    if let (Value::Bytes(s), Some(n)) = (l, repeat_count(r)?) {
+                        let mut v = Vec::with_capacity((s.len() as i64 * n.max(0)) as usize);
+                        for _ in 0..n.max(0) {
                             v.extend_from_slice(s);
                         }
                         return Ok(Value::bytes(v));
                     }
-                    if let (Value::Int(n), Value::Bytes(s)) = (l, r) {
-                        let mut v = Vec::with_capacity(s.len() * (*n).max(0) as usize);
-                        for _ in 0..(*n).max(0) {
+                    if let (Some(n), Value::Bytes(s)) = (repeat_count(l)?, r) {
+                        let mut v = Vec::with_capacity((s.len() as i64 * n.max(0)) as usize);
+                        for _ in 0..n.max(0) {
                             v.extend_from_slice(s);
                         }
                         return Ok(Value::bytes(v));
@@ -7735,25 +7927,25 @@ impl Interp {
                         return Ok(Value::bytearray(v));
                     }
                     // Sequence repetition is symmetric: `[1] * 2` and `2 * [1]`.
-                    let repeat = |l: &Value, r: &Value| -> Option<(Vec<Value>, i64, bool)> {
-                        let (seq, n, is_tuple) = match (l, r) {
-                            (Value::List(items), Value::Int(n)) => {
-                                (items.borrow().clone(), *n, false)
+                    let repeat = |l: &Value, r: &Value| -> Result<Option<(Vec<Value>, i64, bool)>, NyxError> {
+                        let found = match (l, r) {
+                            (Value::List(items), r) => {
+                                repeat_count(r)?.map(|n| (items.borrow().clone(), n, false))
                             }
-                            (Value::Int(n), Value::List(items)) => {
-                                (items.borrow().clone(), *n, false)
+                            (l, Value::List(items)) => {
+                                repeat_count(l)?.map(|n| (items.borrow().clone(), n, false))
                             }
-                            (Value::Tuple(items), Value::Int(n)) => {
-                                (items.as_ref().clone(), *n, true)
+                            (Value::Tuple(items), r) => {
+                                repeat_count(r)?.map(|n| (items.as_ref().clone(), n, true))
                             }
-                            (Value::Int(n), Value::Tuple(items)) => {
-                                (items.as_ref().clone(), *n, true)
+                            (l, Value::Tuple(items)) => {
+                                repeat_count(l)?.map(|n| (items.as_ref().clone(), n, true))
                             }
-                            _ => return None,
+                            _ => None,
                         };
-                        Some((seq, n, is_tuple))
+                        Ok(found)
                     };
-                    if let Some((base, n, is_tuple)) = repeat(l, r) {
+                    if let Some((base, n, is_tuple)) = repeat(l, r)? {
                         let mut out = Vec::new();
                         for _ in 0..n.max(0) {
                             out.extend(base.iter().cloned());
@@ -8120,15 +8312,19 @@ impl Interp {
                 }
                 Ok(false)
             }
-            Value::Range(start, stop, step) => match item {
-                Value::Int(i) => {
-                    if *step > 0 {
-                        Ok(*i >= *start && *i < *stop && (*i - *start) % *step == 0)
+            // `x in range(a, b, s)` is exact arithmetic on the bounds, so a
+            // member beyond the machine word is found (or not) exactly.
+            Value::Range(..) | Value::WideRange(_) => match crate::value::as_bigint(item) {
+                Some(x) => {
+                    let r = crate::value::range_parts(container).expect("matched a range");
+                    let zero = BigInt::zero();
+                    if r.step > zero {
+                        Ok(x >= r.start && x < r.stop && (&x - &r.start) % &r.step == zero)
                     } else {
-                        Ok(*i <= *start && *i > *stop && (*start - *i) % (-*step) == 0)
+                        Ok(x <= r.start && x > r.stop && (&x - &r.start) % &r.step == zero)
                     }
                 }
-                _ => Ok(false),
+                None => Ok(false),
             },
             _ => Err(NyxError::type_error(format!(
                 "argument of type '{}' is not iterable",
@@ -9268,9 +9464,45 @@ fn bytes_percent_format(
 
 /// The integer a value stands for, following `__index__`.
 ///
+/// The count a sequence repetition uses.
+///
+/// A count that does not fit the machine word cannot size a buffer, and CPython
+/// raises rather than truncating it: the integer is real, the allocation is not.
+fn repeat_count(v: &Value) -> Result<Option<i64>, NyxError> {
+    match v {
+        Value::Bool(b) => Ok(Some(*b as i64)),
+        Value::Int(n) => Ok(Some(*n)),
+        Value::Big(b) => match b.to_i64() {
+            Some(n) => Ok(Some(n)),
+            None => Err(NyxError::new(
+                "OverflowError",
+                "cannot fit 'int' into an index-sized integer",
+            )),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// `range`, `enumerate` and the repeat count of a sequence all accept an
 /// object with `__index__`, so an `IntEnum` member such as
 /// `calendar.Month.MARCH` works where a plain `int` does.
+/// The exact integer a value stands for, following `__index__`.
+///
+/// `range` bounds and other places that only need an integer, not an index into
+/// a machine-sized container, use this so an arbitrarily large bound survives.
+pub fn as_index_value(interp: &mut Interp, v: &Value) -> Result<Value, NyxError> {
+    if let Some(b) = crate::value::as_bigint(v) {
+        return Ok(crate::value::int_value(b));
+    }
+    match index_of_value(interp, v) {
+        Some(n) => Ok(Value::Int(n)),
+        None => Err(NyxError::type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            v.type_name()
+        ))),
+    }
+}
+
 pub fn as_index(interp: &mut Interp, v: &Value) -> Result<i64, NyxError> {
     match as_int(v) {
         Ok(n) => Ok(n),
@@ -10005,7 +10237,7 @@ fn builtin_type_matches(name: &str, subject: &Value) -> Option<bool> {
         "dict" => matches!(subject, Value::Dict(_)),
         "set" => matches!(subject, Value::Set(_)),
         "frozenset" => matches!(subject, Value::FrozenSet(_)),
-        "range" => matches!(subject, Value::Range(..)),
+        "range" => matches!(subject, Value::Range(..) | Value::WideRange(_)),
         "type" => matches!(subject, Value::Class(_)),
         _ => return None,
     };

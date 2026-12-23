@@ -267,14 +267,20 @@ fn container_reduce(
             },
         ]),
         "range" => {
-            let (start, stop, step) = match &items {
-                Value::Range(a, b, c) => (*a, *b, *c),
-                _ => (0, 0, 1),
+            // Every bound travels at its exact width, so pickling a range
+            // beyond the machine word reproduces it unchanged.
+            let parts = match &items {
+                Value::Range(..) | Value::WideRange(_) => {
+                    let r = crate::value::range_parts(&items).expect("matched a range");
+                    vec![
+                        crate::value::int_value(r.start),
+                        crate::value::int_value(r.stop),
+                        crate::value::int_value(r.step),
+                    ]
+                }
+                _ => vec![Value::Int(0), Value::Int(0), Value::Int(1)],
             };
-            Value::tuple(vec![
-                ty.to_value(),
-                Value::tuple(vec![Value::Int(start), Value::Int(stop), Value::Int(step)]),
-            ])
+            Value::tuple(vec![ty.to_value(), Value::tuple(parts)])
         }
         "bytearray" => {
             let bytes = match &items {

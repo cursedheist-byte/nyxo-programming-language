@@ -9,7 +9,9 @@ use std::rc::Rc;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
-use crate::interp::{as_complex, as_float, as_index, as_int, cmp_values, range_len, Interp};
+use crate::interp::{
+    as_complex, as_float, as_index, as_index_value, as_int, cmp_values, range_len, Interp,
+};
 use crate::value::*;
 use nyx_frontend::ast::{BinOp, CmpOp};
 
@@ -1250,6 +1252,21 @@ pub fn call_builtin(
                 Value::Set(s) => s.borrow().len() as i64,
                 Value::FrozenSet(s) => s.len() as i64,
                 Value::Range(a, b, step) => range_len(*a, *b, *step),
+                // A range longer than the machine word has a length CPython
+                // cannot hand back as a `len`, but `range(2**70)` itself is
+                // still a valid range, so the count is returned exactly.
+                Value::WideRange(r) => {
+                    let n = r.length();
+                    match n.to_i64() {
+                        Some(v) => v,
+                        None => {
+                            return Err(NyxError::new(
+                                "OverflowError",
+                                "Python int too large to convert to C ssize_t",
+                            ))
+                        }
+                    }
+                }
                 Value::DictView(d, _) => d.borrow().len() as i64,
                 Value::Instance(_) => {
                     let method = interp.get_attr(&args[0], "__len__")?;
@@ -1581,20 +1598,34 @@ pub fn call_builtin(
             Ok(Value::Instance(inst))
         }
         "range" => {
-            let (start, stop, step) = match args.len() {
-                1 => (0, as_index(interp, &args[0])?, 1),
-                2 => (as_index(interp, &args[0])?, as_index(interp, &args[1])?, 1),
-                3 => (
-                    as_index(interp, &args[0])?,
-                    as_index(interp, &args[1])?,
-                    as_index(interp, &args[2])?,
+            // The bounds are arbitrary precision, so `range(2**70)` is an
+            // ordinary (if enormous) range rather than an overflow.
+            let mut bounds: Vec<BigInt> = Vec::with_capacity(3);
+            for v in args.iter().take(3) {
+                match as_bigint(&as_index_value(interp, v)?) {
+                    Some(b) => bounds.push(b),
+                    None => {
+                        return Err(NyxError::type_error(format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            v.type_name()
+                        )))
+                    }
+                }
+            }
+            let (start, stop, step) = match bounds.len() {
+                1 => (
+                    BigInt::zero(),
+                    bounds.remove(0),
+                    BigInt::from(1),
                 ),
+                2 => (bounds.remove(0), bounds.remove(0), BigInt::from(1)),
+                3 => (bounds.remove(0), bounds.remove(0), bounds.remove(0)),
                 _ => return Err(arity_error(name, 3, args.len())),
             };
-            if step == 0 {
+            if step.is_zero() {
                 return Err(NyxError::value_error("range() arg 3 must not be zero"));
             }
-            Ok(Value::Range(start, stop, step))
+            Ok(crate::value::range_value(start, stop, step))
         }
         "enumerate" => {
             let items = match args.first() {
@@ -2508,10 +2539,18 @@ pub fn call_builtin(
             _ => Err(NyxError::type_error("ord() expected a character")),
         },
         "chr" => {
-            let i = as_int(args.first().ok_or_else(|| arity_error(name, 1, 0))?)?;
-            match char::from_u32(i as u32) {
-                Some(c) => Ok(Value::str(&c.to_string())),
-                None => Err(NyxError::value_error("chr() arg not in range")),
+            // The argument is an arbitrary-precision integer, so a value past
+            // the code-point space is out of range, not a machine-word overflow.
+            let arg = args.first().ok_or_else(|| arity_error(name, 1, 0))?;
+            match crate::value::as_bigint(arg) {
+                Some(b) => match b.to_u32().and_then(char::from_u32) {
+                    Some(c) => Ok(Value::str(&c.to_string())),
+                    None => Err(NyxError::value_error("chr() arg not in range(0x110000)")),
+                },
+                None => Err(NyxError::type_error(format!(
+                    "an integer is required (got type {})",
+                    arg.type_name()
+                ))),
             }
         }
         "round" => {
@@ -2904,6 +2943,15 @@ pub fn call_method(
             "start" => Ok(Value::Int(*start)),
             "stop" => Ok(Value::Int(*stop)),
             "step" => Ok(Value::Int(*step)),
+            _ => Err(NyxError::attribute_error(format!(
+                "'range' object has no attribute '{}'",
+                name
+            ))),
+        },
+        Value::WideRange(r) => match name {
+            "start" => Ok(crate::value::int_value(r.start.clone())),
+            "stop" => Ok(crate::value::int_value(r.stop.clone())),
+            "step" => Ok(crate::value::int_value(r.step.clone())),
             _ => Err(NyxError::attribute_error(format!(
                 "'range' object has no attribute '{}'",
                 name
@@ -3309,6 +3357,12 @@ fn construct_bytes(
             }
             Ok(Value::bytes(vec![0u8; *n as usize]))
         }
+        // The count is a real integer but cannot size a buffer, which CPython
+        // reports as an overflow rather than silently truncating it.
+        Value::Big(_) => Err(NyxError::new(
+            "OverflowError",
+            "cannot fit 'int' into an index-sized integer",
+        )),
         Value::Bool(b) => Ok(Value::bytes(vec![0u8; *b as usize])),
         Value::Str(s) => {
             let enc = match args.get(1) {
@@ -3376,6 +3430,10 @@ fn construct_bytearray(
     let seed = match args.first() {
         Some(Value::ByteArray(b)) => b.borrow().clone(),
         Some(Value::Bytes(b)) => b.as_ref().clone(),
+        // A count past the machine word is reported the same way `bytes` does.
+        Some(Value::Big(_)) => {
+            return construct_bytes(args, kwargs, interp);
+        }
         Some(first) => match construct_bytes(std::slice::from_ref(first), kwargs, interp)? {
             Value::Bytes(b) => b.as_ref().clone(),
             _ => Vec::new(),
@@ -5555,7 +5613,14 @@ fn number_method(
                     out.push(bytes.get(i).copied().unwrap_or(0));
                 }
             } else {
-                let bytes = n.to_bytes_le().1;
+                // Zero has a zero-length magnitude, not the single zero byte
+                // `BigInt::to_bytes_le` reports for it, so `(0).to_bytes(0)` is
+                // the empty byte string rather than an overflow.
+                let bytes = if n.is_zero() {
+                    Vec::new()
+                } else {
+                    n.magnitude().to_bytes_le()
+                };
                 if bytes.len() > width {
                     return Err(NyxError::new("OverflowError", "int too big to convert"));
                 }

@@ -1,16 +1,16 @@
-# Integer overflow is reported, never wrapped.
+# Integer overflow is promoted, never wrapped.
 #
-# Integers are `i64`, so an exact result outside that range cannot be
-# represented. The specification calls for promoting to arbitrary precision
+# Integers are arbitrary precision, so an exact result outside the machine
+# word keeps every digit. The specification calls for exactly this
 # (docs/spec/03-type-system.md, "Integer overflow | Promote to arbitrary
-# precision; never wrap"), which this runtime does not implement yet.
+# precision; never wrap"), and every line below matches CPython 3.14 exactly.
 #
-# This case is therefore a *deviation lock*, not a parity claim: every line
-# below that prints `OverflowError` prints an exact number in CPython. The
-# point is that the answer is refused out loud. The earlier behaviour wrapped
-# silently, so `abs(N)` returned a negative number and `int(2.0**63)`
-# saturated to `max`; a regression to either would print a number here and
-# fail this test. All other lines match CPython exactly.
+# This case began as a *deviation lock* while the runtime still used `i64`:
+# it asserted that an overflow was refused out loud rather than wrapped
+# silently. The promotion it was waiting for now exists, so the same script
+# asserts the promoted values instead. `int(inf)` still overflows and
+# `int(nan)` is still a `ValueError`, because those are CPython's answers and
+# no amount of precision changes them.
 
 M = 9223372036854775807
 N = -M - 1
@@ -25,7 +25,7 @@ def show(label, thunk):
         print(label, "ValueError")
 
 
-# Unary minus cannot negate the smallest integer.
+# Unary minus promotes one past the machine word.
 show("-max", lambda: -M)
 show("-min", lambda: -N)
 
@@ -63,7 +63,7 @@ print(~N, ~M, ~0)
 show("min%-1", lambda: N % -1)
 print(hex(N), bin(N), str(N))
 
-# Arithmetic that overflows reports rather than wrapping.
+# Arithmetic that leaves the machine word promotes.
 show("max+1", lambda: M + 1)
 show("max*2", lambda: M * 2)
 show("2**63", lambda: 2 ** 63)

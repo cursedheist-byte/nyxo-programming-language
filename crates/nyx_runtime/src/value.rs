@@ -45,28 +45,96 @@ pub fn modular_inverse(base: i64, m: i64) -> Option<i64> {
     Some(old_s.rem_euclid(modulus) as i64)
 }
 
-/// Number of items `range(start, stop, step)` produces.
-pub fn range_length(start: i64, stop: i64, step: i64) -> i64 {
-    if step > 0 {
+/// Number of items `range(start, stop, step)` produces, exactly.
+///
+/// A range can be longer than a machine word (`range(2**70)` is an ordinary
+/// range in CPython), so the count is computed at arbitrary precision.
+pub fn range_length(start: &BigInt, stop: &BigInt, step: &BigInt) -> BigInt {
+    if step > &BigInt::zero() {
         if stop > start {
-            (stop - start + step - 1) / step
+            (stop - start + step - BigInt::from(1)) / step
         } else {
-            0
+            BigInt::zero()
         }
-    } else if step < 0 {
+    } else if step < &BigInt::zero() {
         if start > stop {
-            (start - stop + (-step) - 1) / (-step)
+            (start - stop + (-step) - BigInt::from(1)) / (-step)
         } else {
-            0
+            BigInt::zero()
         }
     } else {
-        0
+        BigInt::zero()
     }
 }
 
+/// Number of items, saturated into `i64` for the paths that can only build that
+/// many (`len()` of a range is itself arbitrary precision, but materialising
+/// one is bounded to what the machine can hold).
+pub fn range_length_i64(start: &BigInt, stop: &BigInt, step: &BigInt) -> i64 {
+    range_length(start, stop, step)
+        .to_i64()
+        .unwrap_or(i64::MAX)
+}
+
 /// Last item of a range of `len` items, used by range equality.
-fn range_last(start: i64, len: i64, step: i64) -> i64 {
-    start + (len - 1) * step
+fn range_last(start: &BigInt, len: &BigInt, step: &BigInt) -> BigInt {
+    start + (len - BigInt::from(1)) * step
+}
+
+/// The exact bounds of a `range`.
+///
+/// A range is three integers and nothing else, so it can be longer than the
+/// machine word without holding a single item: `range(2**70)` is an ordinary
+/// range in CPython whose `len` is an `OverflowError` but whose bounds, indexing
+/// and containment are all exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WideRange {
+    pub start: BigInt,
+    pub stop: BigInt,
+    pub step: BigInt,
+}
+
+impl WideRange {
+    pub fn length(&self) -> BigInt {
+        range_length(&self.start, &self.stop, &self.step)
+    }
+
+    /// The bounds as a `Value` each, for the `start`/`stop`/`step` attributes.
+    pub fn parts(&self) -> [Value; 3] {
+        [
+            int_value(self.start.clone()),
+            int_value(self.stop.clone()),
+            int_value(self.step.clone()),
+        ]
+    }
+}
+
+/// Build a `range` value, using the machine-word form when every bound fits.
+///
+/// Keeping the narrow form for the overwhelmingly common case means an ordinary
+/// loop pays nothing for the arbitrary-precision one.
+pub fn range_value(start: BigInt, stop: BigInt, step: BigInt) -> Value {
+    match (
+        start.to_i64(),
+        stop.to_i64(),
+        step.to_i64(),
+    ) {
+        (Some(a), Some(b), Some(c)) => Value::Range(a, b, c),
+        _ => Value::WideRange(Rc::new(WideRange { start, stop, step })),
+    }
+}
+
+/// The exact bounds of a range value.
+pub fn range_parts(v: &Value) -> Option<WideRange> {
+    match v {
+        Value::Range(a, b, c) => Some(WideRange {
+            start: BigInt::from(*a),
+            stop: BigInt::from(*b),
+            step: BigInt::from(*c),
+        }),
+        Value::WideRange(r) => Some((**r).clone()),
+        _ => None,
+    }
 }
 
 /// Where an unhashable value was used, because CPython words the two cases
@@ -325,17 +393,18 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
         // A `range` hashes by the sequence it stands for, so two ranges that
         // compare equal - `range(0)` and `range(1, 1)` - hash alike. The exact
         // number differs from CPython's, as it does for `str` here.
-        Value::Range(start, stop, step) => {
-            let n = range_length(*start, *stop, *step);
-            if n == 0 {
+        Value::Range(_, _, _) | Value::WideRange(_) => {
+            let r = range_parts(v).expect("matched a range");
+            let n = r.length();
+            if n.is_zero() {
                 // Every empty range compares equal, so they share one hash;
                 // the start they were written with is not observable.
                 0x345678
             } else {
-                let last = *start + (n - 1) * *step;
+                let last = range_last(&r.start, &n, &r.step);
                 let mut h: i64 = 0x345678;
-                for part in [n, *start, last, *step] {
-                    h = h.wrapping_mul(1000003) ^ part;
+                for part in [n, r.start, last, r.step] {
+                    h = h.wrapping_mul(1000003) ^ (int_hash(&part) as i64);
                 }
                 h
             }
@@ -1180,7 +1249,10 @@ pub enum Value {
     /// An immutable set (`frozenset`). It shares `set`'s members and lookups
     /// but has no in-place methods, and its own type name.
     FrozenSet(Rc<Vec<Value>>),
+    /// A `range` whose bounds all fit a machine word: the ordinary case.
     Range(i64, i64, i64),
+    /// A `range` with at least one bound outside the machine word.
+    WideRange(Rc<WideRange>),
     Function(Rc<Function>),
     Builtin(Rc<Builtin>),
     BoundMethod(Box<Value>, String),
@@ -1489,7 +1561,7 @@ impl Value {
             Value::Dict(_) => "dict",
             Value::Set(_) => "set",
             Value::FrozenSet(_) => "frozenset",
-            Value::Range(_, _, _) => "range",
+            Value::Range(_, _, _) | Value::WideRange(_) => "range",
             Value::Function(_) => "function",
             Value::Builtin(_) => "builtin_function_or_method",
             Value::BoundMethod(_, _)
@@ -1538,6 +1610,9 @@ impl Value {
                     false
                 }
             }
+            // A range is truthy exactly when it has an item, which the exact
+            // length answers without any overflow.
+            Value::WideRange(r) => !r.length().is_zero(),
             // A subclass of a built-in is as truthy as the value it holds, so
             // `bool(I(0))` is false for the same reason `bool(0)` is.
             Value::Instance(inst) => match inst.borrow().builtin.clone() {
@@ -1675,23 +1750,25 @@ impl Value {
             (Value::Builtin(a), Value::Builtin(b)) => a.name == b.name,
             // CPython compares the sequences two non-empty ranges generate, so
             // `range(0) == range(2, 2)`. Empty ranges are all equal.
-            (Value::Range(a1, b1, c1), Value::Range(a2, b2, c2)) => {
-                let n1 = range_length(*a1, *b1, *c1);
-                let n2 = range_length(*a2, *b2, *c2);
-                if n1 == 0 || n2 == 0 {
+            (ra @ (Value::Range(..) | Value::WideRange(_)), rb @ (Value::Range(..) | Value::WideRange(_))) => {
+                let r1 = range_parts(ra).expect("matched a range");
+                let r2 = range_parts(rb).expect("matched a range");
+                let n1 = r1.length();
+                let n2 = r2.length();
+                if n1.is_zero() || n2.is_zero() {
                     return n1 == n2;
                 }
                 if n1 != n2 {
                     return false;
                 }
-                if n1 == 1 {
-                    return a1 == a2;
+                if n1 == BigInt::from(1) {
+                    return r1.start == r2.start;
                 }
                 // Same length, same first and last element, and equally sized
                 // steps in the same direction.
-                c1.abs() == c2.abs()
-                    && c1.signum() == c2.signum()
-                    && range_last(*a1, n1, *c1) == range_last(*a2, n2, *c2)
+                r1.step.magnitude() == r2.step.magnitude()
+                    && r1.step.signum() == r2.step.signum()
+                    && range_last(&r1.start, &n1, &r1.step) == range_last(&r2.start, &n2, &r2.step)
             }
             (Value::Ellipsis, Value::Ellipsis) => true,
             (Value::NotImplemented, Value::NotImplemented) => true,
@@ -1789,6 +1866,13 @@ impl Value {
                     format!("range({}, {})", a, b)
                 } else {
                     format!("range({}, {}, {})", a, b, step)
+                }
+            }
+            Value::WideRange(r) => {
+                if r.step == BigInt::from(1) {
+                    format!("range({}, {})", r.start, r.stop)
+                } else {
+                    format!("range({}, {}, {})", r.start, r.stop, r.step)
                 }
             }
             Value::Function(f) => format!("<function {}>", f.name),
