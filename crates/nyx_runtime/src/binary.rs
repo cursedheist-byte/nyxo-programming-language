@@ -776,6 +776,7 @@ fn unpack(
     fields: &[Field],
     data: &[u8],
     offset: i64,
+    from: bool,
 ) -> Result<Vec<Value>, NyxError> {
     let size = calcsize(order, fields)?;
     let start = if offset < 0 {
@@ -784,10 +785,41 @@ fn unpack(
         offset as usize
     };
     if start + size > data.len() {
-        return Err(struct_error(&format!(
-            "unpack requires a buffer of {} bytes",
-            size
-        )));
+        // `unpack` needs the whole buffer and says so; `unpack_from` reports
+        // the offset and the actual size.
+        if !from {
+            return Err(struct_error(&format!(
+                "unpack requires a buffer of {} bytes",
+                size
+            )));
+        }
+        // A negative offset is measured from the end, and CPython reports the
+        // two failures differently: a far-out offset is out of range, a
+        // near-out one simply lacks the data.
+        let msg = if offset < 0 {
+            if start == 0 && size > data.len() {
+                format!(
+                    "offset {} out of range for {}-byte buffer",
+                    offset,
+                    data.len()
+                )
+            } else {
+                format!(
+                    "not enough data to unpack {} bytes at offset {}",
+                    size, offset
+                )
+            }
+        } else {
+            format!(
+                "unpack_from requires a buffer of at least {} bytes for unpacking {} bytes \
+                 at offset {} (actual buffer size is {})",
+                start + size,
+                size,
+                start,
+                data.len()
+            )
+        };
+        return Err(struct_error(&msg));
     }
     let data = &data[start..start + size];
     // Fields sit at the offsets the layout assigns, so native padding is
@@ -1567,12 +1599,46 @@ fn struct_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value,
             };
             let packed = pack(order, &flat, &rest, interp)?;
             if name == "pack_into" {
-                // Only `pack` is exposed; `pack_into` needs a writable buffer
-                // abstraction the runtime does not have.
-                return Err(NyxError::new(
-                    "NotImplementedError",
-                    "struct.pack_into needs a writable buffer",
-                ));
+                // `pack_into(fmt, buffer, offset, ...)` writes the packed bytes
+                // over the caller's buffer, which only a bytearray can accept.
+                let buffer = match args.get(1) {
+                    Some(v) => v,
+                    None => return Err(struct_error("pack_into() requires a buffer")),
+                };
+                let offset = match args.get(2) {
+                    Some(v) => as_int(v)?,
+                    None => return Err(struct_error("pack_into() requires an offset")),
+                };
+                let Value::ByteArray(buf) = buffer else {
+                    return Err(NyxError::type_error(format!(
+                        "argument must be read-write bytes-like object, not {}",
+                        buffer.type_name()
+                    )));
+                };
+                let bytes = match &packed {
+                    Value::Bytes(b) => b.as_ref().clone(),
+                    other => return Ok(other.clone()),
+                };
+                let mut target = buf.borrow_mut();
+                let start = if offset < 0 {
+                    (target.len() as i64 + offset).max(0) as usize
+                } else {
+                    offset as usize
+                };
+                // CPython refuses a buffer that is too short rather than
+                // growing it, and reports all three sizes.
+                if start + bytes.len() > target.len() {
+                    return Err(struct_error(&format!(
+                        "pack_into requires a buffer of at least {} bytes \
+                         for packing {} bytes at offset {} (actual buffer size is {})",
+                        start + bytes.len(),
+                        bytes.len(),
+                        start,
+                        target.len()
+                    )));
+                }
+                target[start..start + bytes.len()].copy_from_slice(&bytes);
+                return Ok(Value::None);
             }
             Ok(packed)
         }
@@ -1581,7 +1647,12 @@ fn struct_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value,
                 Some(Value::Str(s)) => s.to_string(),
                 _ => return Err(struct_error("unpack() argument 1 must be str")),
             };
+            let owned;
             let data = match args.get(1) {
+                Some(Value::ByteArray(b)) => {
+                    owned = b.borrow().clone();
+                    &owned[..]
+                }
                 Some(v) => want_bytes(v, "unpack")?,
                 None => return Err(struct_error("unpack() requires a buffer")),
             };
@@ -1591,14 +1662,19 @@ fn struct_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value,
                 Some(v) => as_int(v)?,
                 None => 0,
             };
-            Ok(Value::tuple(unpack(order, &flat, data, offset)?))
+            Ok(Value::tuple(unpack(order, &flat, data, offset, false)?))
         }
         "unpack_from" => {
             let spec = match args.first() {
                 Some(Value::Str(s)) => s.to_string(),
                 _ => return Err(struct_error("unpack_from() argument 1 must be str")),
             };
+            let owned;
             let data = match args.get(1) {
+                Some(Value::ByteArray(b)) => {
+                    owned = b.borrow().clone();
+                    &owned[..]
+                }
                 Some(v) => want_bytes(v, "unpack_from")?,
                 None => return Err(struct_error("unpack_from() requires a buffer")),
             };
@@ -1608,7 +1684,7 @@ fn struct_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value,
                 Some(v) => as_int(v)?,
                 None => 0,
             };
-            Ok(Value::tuple(unpack(order, &flat, data, offset)?))
+            Ok(Value::tuple(unpack(order, &flat, data, offset, true)?))
         }
         _ => Err(NyxError::attribute_error(format!(
             "module 'struct' has no attribute '{}'",
@@ -1720,7 +1796,13 @@ pub fn import(name: &str) -> Option<Value> {
         )),
         "struct" => Some(module(
             "struct",
-            ["calcsize", "pack", "unpack", "unpack_from"]
+            [
+                "calcsize",
+                "pack",
+                "pack_into",
+                "unpack",
+                "unpack_from",
+            ]
                 .iter()
                 .map(|n| (*n, qualified("struct", n)))
                 .chain(std::iter::once((
