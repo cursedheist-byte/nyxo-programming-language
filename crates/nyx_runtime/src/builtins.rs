@@ -4129,11 +4129,14 @@ fn str_method(
             // the reported index stays relative to the whole string.
             let (lo, hi) = char_bounds(s, args.get(1), args.get(2))?;
             let window: String = s.chars().skip(lo).take(hi - lo).collect();
+            // `str::find` reports a byte offset while `lo` counts characters,
+            // so the offset has to be converted before the two are added.
             let found = if name.starts_with('r') {
                 window.rfind(&*needle)
             } else {
                 window.find(&*needle)
-            };
+            }
+            .map(|offset| window[..offset].chars().count());
             match found {
                 Some(offset) => Ok(Value::Int((lo + offset) as i64)),
                 None => {
