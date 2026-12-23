@@ -41,6 +41,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "frozenset",
     "slice",
     "bytes",
+    "bytearray",
     "type",
     "isinstance",
     "hasattr",
@@ -336,6 +337,7 @@ impl Interp {
         let kind = match v {
             Value::Str(_) => "str_ascii_iterator",
             Value::Bytes(_) => "bytes_iterator",
+            Value::ByteArray(_) => "bytearray_iterator",
             Value::List(_) => "list_iterator",
             Value::Tuple(_) => "tuple_iterator",
             Value::Set(_) | Value::FrozenSet(_) => "set_iterator",
@@ -2095,6 +2097,7 @@ pub(crate) fn is_builtin_type_name(name: &str) -> bool {
             | "bool"
             | "str"
             | "bytes"
+            | "bytearray"
             | "list"
             | "dict"
             | "set"
@@ -2599,6 +2602,41 @@ impl Interp {
                         builtins::repr_value(self, index)?,
                     ))
                 }
+            }
+            // `del b[i]` removes one byte; `del b[a:b:c]` removes the slice.
+            Value::ByteArray(b) => {
+                if let Value::Slice(..) = index {
+                    let (lo, hi, step) = {
+                        let mut buf = b.borrow_mut();
+                        self.slice_bounds_tuple(&mut buf, index)?
+                    };
+                    let mut targets: Vec<usize> = Vec::new();
+                    {
+                        let buf = b.borrow();
+                        let n = buf.len() as i64;
+                        let mut i = lo;
+                        if step > 0 {
+                            while i < hi && i < n {
+                                targets.push(i as usize);
+                                i += step;
+                            }
+                        } else {
+                            while i > hi && i >= 0 {
+                                targets.push(i as usize);
+                                i += step;
+                            }
+                        }
+                    }
+                    targets.sort_unstable();
+                    let mut buf = b.borrow_mut();
+                    for index in targets.into_iter().rev() {
+                        buf.remove(index);
+                    }
+                    return Ok(());
+                }
+                let i = self.normalize_index_in(index, b.borrow().len(), "bytearray")?;
+                b.borrow_mut().remove(i);
+                Ok(())
             }
             _ => Err(NyxError::type_error(format!(
                 "'{}' object does not support item deletion",
@@ -4546,6 +4584,7 @@ impl Interp {
                 value,
                 Value::Str(_)
                     | Value::Bytes(_)
+                    | Value::ByteArray(_)
                     | Value::Int(_)
                     | Value::Float(_)
                     | Value::Bool(_)
@@ -5478,13 +5517,17 @@ impl Interp {
                 )),
                 // `str.maketrans` and `bytes.maketrans` build a translation
                 // table, so they are classmethods rather than instance methods.
-                ("str", "maketrans") | ("bytes", "maketrans") => Ok(Value::BoundBuiltin(
+                ("str", "maketrans")
+                | ("bytes", "maketrans")
+                | ("bytearray", "maketrans") => Ok(Value::BoundBuiltin(
                     Box::new(value.clone()),
                     format!("{}.maketrans", b.name),
                 )),
-                ("bytes", "fromhex") => Ok(Value::BoundBuiltin(
+                // `bytes.fromhex` and `bytearray.fromhex` are the same parser;
+                // only the constructor of the result differs.
+                ("bytes", "fromhex") | ("bytearray", "fromhex") => Ok(Value::BoundBuiltin(
                     Box::new(value.clone()),
-                    "bytes.fromhex".to_string(),
+                    format!("{}.fromhex", b.name),
                 )),
                 ("object", "__new__") => Ok(Value::BoundBuiltin(
                     Box::new(value.clone()),
@@ -6320,6 +6363,11 @@ impl Interp {
             }
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(&c.to_string())).collect()),
             Value::Bytes(b) => Ok(b.iter().map(|&x| Value::Int(x as i64)).collect()),
+            Value::ByteArray(b) => Ok(b
+                .borrow()
+                .iter()
+                .map(|&x| Value::Int(x as i64))
+                .collect()),
             // A metaclass can make a class iterable, which is how `enum.Enum`
             // yields its members. The lookup starts at the metaclass because
             // the class's own attributes are its members, not its protocol.
@@ -6550,6 +6598,11 @@ impl Interp {
                 let i = self.normalize_index_in(index, b.len(), "")?;
                 Ok(Value::Int(b[i] as i64))
             }
+            Value::ByteArray(b) => {
+                let b = b.borrow();
+                let i = self.normalize_index_in(index, b.len(), "bytearray")?;
+                Ok(Value::Int(b[i] as i64))
+            }
             // `range(0, 10, 2)[3]` indexes the sequence without building it.
             Value::Range(start, stop, step) => {
                 let len = range_len(*start, *stop, *step);
@@ -6651,11 +6704,114 @@ impl Interp {
                 }
                 Ok(())
             }
+            // A bytearray assigns a byte, or a byte-like value over a slice.
+            Value::ByteArray(b) => {
+                let mut buf = b.borrow_mut();
+                match index {
+                    Value::Slice(..) => {
+                        let slice = self.slice_bounds_tuple(&mut buf, index)?;
+                        drop(buf);
+                        self.bytearray_slice_set(b, slice, value)
+                    }
+                    _ => {
+                        let i = self.normalize_index_in(index, buf.len(), "bytearray")?;
+                        buf[i] = self.want_byte(&value)?;
+                        Ok(())
+                    }
+                }
+            }
             _ => Err(NyxError::type_error(format!(
                 "'{}' object does not support item assignment",
                 obj.type_name()
             ))),
         }
+    }
+
+    /// The byte an assignment into a bytearray must be, refusing everything
+    /// CPython refuses with a `TypeError`.
+    fn want_byte(&mut self, value: &Value) -> Result<u8, NyxError> {
+        let n = crate::interp::as_int(value)?;
+        if (0..=255).contains(&n) {
+            Ok(n as u8)
+        } else {
+            Err(NyxError::value_error("byte must be in range(0, 256)"))
+        }
+    }
+
+    /// `(lo, hi, step)` for a slice index over `buf`, in CPython's adjusted
+    /// form, so the slice-assignment paths share it.
+    fn slice_bounds_tuple(
+        &mut self,
+        buf: &mut Vec<u8>,
+        index: &Value,
+    ) -> Result<(i64, i64, i64), NyxError> {
+        let (lower, upper, step) = match index {
+            Value::Slice(a, b, c) => (
+                a.map(|v| Value::Int(v)),
+                b.map(|v| Value::Int(v)),
+                c.map(|v| Value::Int(v)),
+            ),
+            _ => (None, None, None),
+        };
+        let n = buf.len() as i64;
+        self.slice_bounds(n, &lower, &upper, &step)
+    }
+
+    /// Assign a byte-like value to a bytearray slice, matching CPython's
+    /// contiguous and extended-slice rules.
+    fn bytearray_slice_set(
+        &mut self,
+        b: &Rc<RefCell<Vec<u8>>>,
+        (lo, hi, step): (i64, i64, i64),
+        value: Value,
+    ) -> Result<(), NyxError> {
+        let mut replacement: Vec<u8> = Vec::new();
+        match &value {
+            Value::Bytes(x) => replacement.extend_from_slice(x),
+            Value::ByteArray(x) => replacement.extend_from_slice(&x.borrow()),
+            other => {
+                for item in self.iter_values(other)? {
+                    replacement.push(self.want_byte(&item)?);
+                }
+            }
+        }
+        let mut buf = b.borrow_mut();
+        let n = buf.len() as i64;
+        // A step of one replaces the whole span; a larger step requires an
+        // exact-length value and writes each target in place.
+        if step == 1 {
+            let start = hi.min(lo);
+            buf.splice(start as usize..hi as usize, replacement);
+            return Ok(());
+        }
+        let indices: Vec<usize> = if step > 0 {
+            let mut out = Vec::new();
+            let mut i = lo;
+            while i < hi && i < n {
+                out.push(i as usize);
+                i += step;
+            }
+            out
+        } else {
+            let mut out = Vec::new();
+            let mut i = lo;
+            while i > hi && i >= 0 {
+                out.push(i as usize);
+                i += step;
+            }
+            out
+        };
+        if indices.len() != replacement.len() {
+            return Err(NyxError::value_error(format!(
+                "attempt to assign bytes of size {} to extended slice of size {}",
+                replacement.len(),
+                indices.len()
+            )));
+        }
+        for (index, byte) in indices.iter().zip(replacement.iter()) {
+            buf[*index] = *byte;
+        }
+        Ok(())
     }
 
     pub fn slice_value(
@@ -6712,6 +6868,16 @@ impl Interp {
             }
             Value::Bytes(b) => {
                 let bytes: Vec<Value> = b.iter().map(|&x| Value::Int(x as i64)).collect();
+                (bytes, false, false, true)
+            }
+            // A bytearray slice is a bytearray, so it shares the byte path and
+            // only the rebuilt type differs.
+            Value::ByteArray(b) => {
+                let bytes: Vec<Value> = b
+                    .borrow()
+                    .iter()
+                    .map(|&x| Value::Int(x as i64))
+                    .collect();
                 (bytes, false, false, true)
             }
             // The items are only used for the length and the non-range path;
@@ -6809,7 +6975,10 @@ impl Interp {
                     _ => 0,
                 })
                 .collect();
-            return Ok(Value::bytes(bytes));
+            return Ok(match obj {
+                Value::ByteArray(_) => Value::bytearray(bytes),
+                _ => Value::bytes(bytes),
+            });
         }
         if is_tuple {
             return Ok(Value::tuple(out));
@@ -6962,6 +7131,15 @@ impl Interp {
                     )))
                 }
             },
+            // A bytearray slice takes a byte-like value and its own
+            // contiguous/extended-slice rules rather than a list splice.
+            Value::ByteArray(b) => {
+                let (lo, hi, step_value) = {
+                    let n = b.borrow().len() as i64;
+                    self.slice_bounds(n, &lower, &upper, &step)?
+                };
+                return self.bytearray_slice_set(b, (lo, hi, step_value), value);
+            }
             _ => {
                 return Err(NyxError::type_error(format!(
                     "'{}' object does not support slice assignment",
@@ -7004,6 +7182,36 @@ impl Interp {
     ) -> Result<(), NyxError> {
         let items = match obj {
             Value::List(items) => items,
+            // `del b[a:b:c]` removes bytes from the mutable buffer.
+            Value::ByteArray(b) => {
+                let (lo, hi, step_value) = {
+                    let n = b.borrow().len() as i64;
+                    self.slice_bounds(n, &lower, &upper, &step)?
+                };
+                let mut targets: Vec<usize> = Vec::new();
+                {
+                    let buf = b.borrow();
+                    let n = buf.len() as i64;
+                    let mut i = lo;
+                    if step_value > 0 {
+                        while i < hi && i < n {
+                            targets.push(i as usize);
+                            i += step_value;
+                        }
+                    } else {
+                        while i > hi && i >= 0 {
+                            targets.push(i as usize);
+                            i += step_value;
+                        }
+                    }
+                }
+                targets.sort_unstable();
+                let mut buf = b.borrow_mut();
+                for index in targets.into_iter().rev() {
+                    buf.remove(index);
+                }
+                return Ok(());
+            }
             _ => {
                 return Err(NyxError::type_error(format!(
                     "'{}' object does not support item deletion",
@@ -7114,6 +7322,7 @@ impl Interp {
         let scalar = match base {
             Value::Str(_) => Some("str"),
             Value::Bytes(_) => Some("bytes"),
+            Value::ByteArray(_) => Some("bytearray"),
             Value::Int(_) => Some("int"),
             Value::Float(_) => Some("float"),
             Value::Complex(_, _) => Some("complex"),
@@ -7201,6 +7410,42 @@ impl Interp {
     /// back to the binary operator and rebinds, which is what CPython does for
     /// an immutable left operand and for a class without an in-place method.
     pub fn aug_binop(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
+        // `bytearray += bytes-like` extends the same object, so an alias sees
+        // the change and `id` does not move.
+        if let (BinOp::Add, Value::ByteArray(b)) = (&op, l) {
+            let extra = match r {
+                Value::ByteArray(o) => o.borrow().clone(),
+                Value::Bytes(o) => o.as_ref().clone(),
+                other => {
+                    return Err(NyxError::type_error(format!(
+                        "can't concat {} to bytearray",
+                        other.type_name()
+                    )))
+                }
+            };
+            b.borrow_mut().extend_from_slice(&extra);
+            return Ok(Value::ByteArray(Rc::clone(b)));
+        }
+        if let (BinOp::Mul, Value::ByteArray(b)) = (&op, l) {
+            let n = match r {
+                Value::Int(n) => *n,
+                Value::Bool(v) => *v as i64,
+                other => {
+                    return Err(NyxError::type_error(format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        other.type_name()
+                    )))
+                }
+            };
+            let base = b.borrow().clone();
+            let mut target = b.borrow_mut();
+            target.clear();
+            for _ in 0..n.max(0) {
+                target.extend_from_slice(&base);
+            }
+            drop(target);
+            return Ok(Value::ByteArray(Rc::clone(b)));
+        }
         // `list += iterable` is `list.extend`, so it accepts a tuple or any
         // other iterable, not just another list.
         if let (BinOp::Add, Value::List(items)) = (&op, l) {
@@ -7353,10 +7598,34 @@ impl Interp {
                     v.extend_from_slice(b);
                     Ok(Value::bytes(v))
                 }
+                // A bytearray on the right is a buffer too, so `bytes + bytearray`
+                // is a `bytes` concatenation rather than a refusal.
+                (Value::Bytes(a), Value::ByteArray(b)) => {
+                    let mut v = a.as_ref().clone();
+                    v.extend_from_slice(&b.borrow());
+                    Ok(Value::bytes(v))
+                }
                 (Value::Bytes(_), other) => Err(NyxError::type_error(format!(
                     "can't concat {} to bytes",
                     other.type_name()
                 ))),
+                // `bytearray + bytes-like` extends the bytearray and returns a
+                // bytearray; `bytes + bytearray` returns a `bytes` value.
+                (Value::ByteArray(a), b_right) => {
+                    let extra = match b_right {
+                        Value::ByteArray(b) => b.borrow().clone(),
+                        Value::Bytes(b) => b.as_ref().clone(),
+                        other => {
+                            return Err(NyxError::type_error(format!(
+                                "can't concat {} to bytearray",
+                                other.type_name()
+                            )))
+                        }
+                    };
+                    let mut v = a.borrow().clone();
+                    v.extend_from_slice(&extra);
+                    Ok(Value::bytearray(v))
+                }
                 (Value::List(a), Value::List(b)) => {
                     let mut v = a.borrow().clone();
                     v.extend(b.borrow().iter().cloned());
@@ -7388,6 +7657,17 @@ impl Interp {
                         single => vec![single.clone()],
                     };
                     return Ok(Value::bytes(bytes_percent_format(self, fmt, &values)?));
+                }
+                // A bytearray formats like bytes and keeps its own type.
+                if let (Value::ByteArray(fmt), other) = (l, r) {
+                    let values = match other {
+                        Value::Tuple(items) => items.as_ref().clone(),
+                        single => vec![single.clone()],
+                    };
+                    let fmt = fmt.borrow().clone();
+                    return Ok(Value::bytearray(bytes_percent_format(
+                        self, &fmt, &values,
+                    )?));
                 }
                 numeric(op, l, r)
             }
@@ -7422,6 +7702,28 @@ impl Interp {
                             v.extend_from_slice(s);
                         }
                         return Ok(Value::bytes(v));
+                    }
+                    // A bytearray repeats like bytes and keeps its own type.
+                    let count = |v: &Value| match v {
+                        Value::Int(n) => Some(*n),
+                        Value::Bool(b) => Some(*b as i64),
+                        _ => None,
+                    };
+                    if let (Value::ByteArray(s), Some(n)) = (l, count(r)) {
+                        let base = s.borrow().clone();
+                        let mut v = Vec::with_capacity(base.len() * n.max(0) as usize);
+                        for _ in 0..n.max(0) {
+                            v.extend_from_slice(&base);
+                        }
+                        return Ok(Value::bytearray(v));
+                    }
+                    if let (Some(n), Value::ByteArray(s)) = (count(l), r) {
+                        let base = s.borrow().clone();
+                        let mut v = Vec::with_capacity(base.len() * n.max(0) as usize);
+                        for _ in 0..n.max(0) {
+                            v.extend_from_slice(&base);
+                        }
+                        return Ok(Value::bytearray(v));
                     }
                     // Sequence repetition is symmetric: `[1] * 2` and `2 * [1]`.
                     let repeat = |l: &Value, r: &Value| -> Option<(Vec<Value>, i64, bool)> {
@@ -7743,6 +8045,33 @@ impl Interp {
                     "a bytes-like object is required, not a non-bytes value",
                 )),
             },
+            // `in` on a bytearray accepts the same needle types as bytes, and
+            // reports the type name CPython 3.14 uses in the refusal.
+            Value::ByteArray(b) => {
+                let b = b.borrow();
+                match item {
+                    Value::Bytes(needle) => {
+                        Ok(needle.is_empty() || b.windows(needle.len()).any(|w| w == &needle[..]))
+                    }
+                    Value::ByteArray(needle) => {
+                        let needle = needle.borrow();
+                        Ok(needle.is_empty()
+                            || b.windows(needle.len()).any(|w| w == needle.as_slice()))
+                    }
+                    Value::Int(i) => {
+                        // CPython raises rather than answering `False` for a
+                        // byte outside 0..=255, matching `bytes`.
+                        if !(0..=255).contains(i) {
+                            return Err(NyxError::value_error("byte must be in range(0, 256)"));
+                        }
+                        Ok(b.contains(&(*i as u8)))
+                    }
+                    other => Err(NyxError::type_error(format!(
+                        "a bytes-like object is required, not '{}'",
+                        other.type_name()
+                    ))),
+                }
+            }
             // Sequence and set membership compares every element, so a user
             // `__eq__` is honoured the way `==` would be.
             Value::List(items) => {
@@ -8897,8 +9226,11 @@ fn bytes_percent_format(
             }
         };
         let text: Vec<u8> = match conv {
+            // A `bytearray` inserts its bytes under `%s`/`%b` like `bytes`
+            // does, rather than its `repr`.
             b's' | b'b' => match value {
                 Value::Bytes(b) => b.as_ref().clone(),
+                Value::ByteArray(b) => b.borrow().clone(),
                 other => other.to_display().into_bytes(),
             },
             b'c' => match value {
@@ -8909,6 +9241,7 @@ fn bytes_percent_format(
                     vec![*n as u8]
                 }
                 Value::Bytes(b) if b.len() == 1 => b.as_ref().clone(),
+                Value::ByteArray(b) if b.borrow().len() == 1 => b.borrow().clone(),
                 _ => {
                     return Err(NyxError::type_error(
                         "%c requires an integer in range(256) or a single byte",
@@ -9023,6 +9356,9 @@ pub fn is_identical(a: &Value, b: &Value) -> bool {
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
+        // Two bytearrays are two objects even with equal contents, as with
+        // every mutable built-in.
+        (Value::ByteArray(x), Value::ByteArray(y)) => Rc::ptr_eq(x, y),
         (Value::Range(x1, x2, x3), Value::Range(y1, y2, y3)) => x1 == y1 && x2 == y2 && x3 == y3,
         (Value::Function(x), Value::Function(y)) => Rc::ptr_eq(x, y),
         (Value::Builtin(x), Value::Builtin(y)) => x.name == y.name,
@@ -9084,6 +9420,11 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Float(x), Value::Bool(y)) => x.partial_cmp(&(*y as i64 as f64)),
         (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Some(x.cmp(y)),
+        // A bytearray orders by its contents, and compares to a `bytes` with
+        // the same bytes, which is what CPython's buffer comparison does.
+        (Value::ByteArray(x), Value::ByteArray(y)) => Some(x.borrow().cmp(&y.borrow())),
+        (Value::ByteArray(x), Value::Bytes(y)) => Some(x.borrow().as_slice().cmp(y.as_slice())),
+        (Value::Bytes(x), Value::ByteArray(y)) => Some(x.as_slice().cmp(y.borrow().as_slice())),
         (Value::List(x), Value::List(y)) => {
             let x = x.borrow();
             let y = y.borrow();

@@ -45,6 +45,7 @@ fn map_len(v: &Value) -> Option<usize> {
     match v {
         Value::Str(s) => Some(s.chars().count()),
         Value::Bytes(b) => Some(b.len()),
+        Value::ByteArray(b) => Some(b.borrow().len()),
         Value::List(items) => Some(items.borrow().len()),
         Value::Tuple(items) => Some(items.len()),
         Value::Dict(d) => Some(d.borrow().len()),

@@ -51,6 +51,7 @@ pub fn has_method(value: &Value, name: &str) -> bool {
             value,
             Value::Str(_)
                 | Value::Bytes(_)
+                | Value::ByteArray(_)
                 | Value::List(_)
                 | Value::Tuple(_)
                 | Value::Dict(_)
@@ -66,6 +67,7 @@ pub fn has_method(value: &Value, name: &str) -> bool {
             value,
             Value::Str(_)
                 | Value::Bytes(_)
+                | Value::ByteArray(_)
                 | Value::List(_)
                 | Value::Tuple(_)
                 | Value::Dict(_)
@@ -76,8 +78,11 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 subscriptable || matches!(value, Value::Set(_) | Value::FrozenSet(_))
             }
             "__setitem__" | "__delitem__" => {
-                matches!(value, Value::List(_) | Value::Dict(_))
+                matches!(value, Value::List(_) | Value::Dict(_) | Value::ByteArray(_))
             }
+            // Only a mutable buffer can extend itself in place; CPython has no
+            // `bytes.__iadd__`, which is why `b"a" += b"b"` rebinds instead.
+            "__iadd__" | "__imul__" => matches!(value, Value::ByteArray(_)),
             _ => false,
         };
     }
@@ -172,6 +177,23 @@ pub fn has_method(value: &Value, name: &str) -> bool {
                 | "hex"
                 | "translate"
         ),
+        // A bytearray has the `bytes` methods plus the ones that mutate in
+        // place, which is its whole reason to exist.
+        Value::ByteArray(_) => {
+            matches!(
+                name,
+                "append"
+                    | "extend"
+                    | "insert"
+                    | "pop"
+                    | "remove"
+                    | "clear"
+                    | "copy"
+                    | "resize"
+                    | "reverse"
+                    | "maketrans"
+            ) || has_method(&Value::bytes(Vec::new()), name)
+        }
         Value::List(_) => matches!(
             name,
             "append"
@@ -274,6 +296,7 @@ pub fn type_probe(name: &str) -> Option<Value> {
     Some(match name {
         "str" => Value::str(""),
         "bytes" => Value::bytes(Vec::new()),
+        "bytearray" => Value::bytearray(Vec::new()),
         "list" => Value::list(Vec::new()),
         "dict" => Value::dict(),
         "set" => Value::set(Vec::new()),
@@ -467,6 +490,60 @@ fn dunder_method(
             }
             Some(interp.del_item(recv, &args[0]).map(|_| Value::None))
         }
+        // The in-place operators mutate the buffer and return the same object,
+        // so `x += y` keeps `x`'s identity as CPython does.
+        "__iadd__" => {
+            if let Some(e) = arity(1) {
+                return Some(e);
+            }
+            let Value::ByteArray(b) = recv else {
+                return Some(Err(NyxError::type_error(format!(
+                    "descriptor '__iadd__' for 'bytearray' objects doesn't apply to a '{}' object",
+                    recv.type_name()
+                ))));
+            };
+            let extra = match &args[0] {
+                Value::ByteArray(o) => o.borrow().clone(),
+                Value::Bytes(o) => o.as_ref().clone(),
+                other => {
+                    return Some(Err(NyxError::type_error(format!(
+                        "can't concat {} to bytearray",
+                        other.type_name()
+                    ))))
+                }
+            };
+            b.borrow_mut().extend_from_slice(&extra);
+            Some(Ok(recv.clone()))
+        }
+        "__imul__" => {
+            if let Some(e) = arity(1) {
+                return Some(e);
+            }
+            let Value::ByteArray(b) = recv else {
+                return Some(Err(NyxError::type_error(format!(
+                    "descriptor '__imul__' for 'bytearray' objects doesn't apply to a '{}' object",
+                    recv.type_name()
+                ))));
+            };
+            let n = match &args[0] {
+                Value::Int(n) => *n,
+                Value::Bool(v) => *v as i64,
+                other => {
+                    return Some(Err(NyxError::type_error(format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        other.type_name()
+                    ))))
+                }
+            };
+            let mut buf = b.borrow_mut();
+            let base = buf.clone();
+            buf.clear();
+            for _ in 0..n.max(0) {
+                buf.extend_from_slice(&base);
+            }
+            drop(buf);
+            Some(Ok(recv.clone()))
+        }
         // `==` and `!=` go through the interpreter's comparison so a
         // container compares by value rather than by identity.
         "__eq__" | "__ne__" => {
@@ -510,6 +587,7 @@ pub fn call_builtin_type_name(
         "bool" => "bool",
         "str" => "str",
         "bytes" => "bytes",
+        "bytearray" => "bytearray",
         "list" => "list",
         "dict" => "dict",
         "set" => "set",
@@ -857,7 +935,10 @@ pub fn call_builtin(
         }
         // The `bytes` table is the 256-byte lookup `bytes.translate` needs, so
         // every byte maps to itself unless the two strings say otherwise.
-        "bytes.maketrans" => {
+        // A `bytearray` makes the same table; CPython returns `bytes` from it
+        // for both types, which is why `bytearray.maketrans(b"a", b"x")` is a
+        // `bytes` value.
+        "bytes.maketrans" | "bytearray.maketrans" => {
             let rest = args.get(1..).unwrap_or(&[]);
             if rest.len() != 2 {
                 return Err(NyxError::type_error(format!(
@@ -928,8 +1009,10 @@ pub fn call_builtin(
         }
         // `bytes.fromhex` arrives through `Value::BoundBuiltin`, which prepends
         // the `bytes` class as the first argument. CPython ignores ASCII
-        // whitespace between pairs.
-        "bytes.fromhex" => {
+        // whitespace between pairs. `bytearray.fromhex` is the same parser and
+        // differs only in the constructor of the result.
+        "bytes.fromhex" | "bytearray.fromhex" => {
+            let as_array = name.starts_with("bytearray");
             let rest = args.get(1..).unwrap_or(&[]);
             let text = match rest.first() {
                 Some(v) => want_str(v, "fromhex argument")?.to_string(),
@@ -975,7 +1058,11 @@ pub fn call_builtin(
                 out.push(((high << 4) | low) as u8);
                 i += 2;
             }
-            Ok(Value::bytes(out))
+            Ok(if as_array {
+                Value::bytearray(out)
+            } else {
+                Value::bytes(out)
+            })
         }
         // -- generators ------------------------------------------------------
         // `iter(v)` returns an iterator. A generator is already one; a
@@ -1147,6 +1234,7 @@ pub fn call_builtin(
             let n = match &args[0] {
                 Value::Str(s) => s.chars().count() as i64,
                 Value::Bytes(b) => b.len() as i64,
+                Value::ByteArray(b) => b.borrow().len() as i64,
                 Value::List(items) => items.borrow().len() as i64,
                 Value::Tuple(items) => items.len() as i64,
                 Value::Dict(d) => d.borrow().len() as i64,
@@ -1214,6 +1302,7 @@ pub fn call_builtin(
             Ok(Value::str(&print_str(interp, value)?))
         }
         "bytes" => construct_bytes(&args, &kwargs, interp),
+        "bytearray" => construct_bytearray(&args, &kwargs, interp),
         "ascii" => {
             let v = arg(&args, 0, name)?;
             Ok(Value::str(&ascii_value(interp, &v)?))
@@ -2344,6 +2433,9 @@ pub fn call_builtin(
                 Value::Dict(rc) => Rc::as_ptr(rc) as usize,
                 Value::Set(rc) => Rc::as_ptr(rc) as usize,
                 Value::FrozenSet(rc) => Rc::as_ptr(rc) as usize,
+                // A mutable class's identity is its allocation, so `x += y`
+                // on an alias does not appear to create a new object.
+                Value::ByteArray(rc) => Rc::as_ptr(rc) as usize,
                 Value::Instance(rc) => Rc::as_ptr(rc) as usize,
                 Value::Class(rc) => Rc::as_ptr(rc) as usize,
                 Value::Function(rc) => Rc::as_ptr(rc) as usize,
@@ -2736,6 +2828,7 @@ pub fn call_method(
         }
         Value::Str(s) => str_method(s, name, &args, &_kwargs, interp),
         Value::Bytes(b) => bytes_method(b, name, &args, &_kwargs, interp),
+        Value::ByteArray(b) => bytearray_method(b, name, &args, &_kwargs, interp),
         Value::List(items) => list_method(items, name, &args, &_kwargs, interp),
         Value::Dict(d) => dict_method(d, name, &args, &_kwargs, interp),
         Value::Set(items) => set_method(items, name, &args, &_kwargs, interp),
@@ -3214,6 +3307,42 @@ fn construct_bytes(
     }
 }
 
+/// `bytearray(...)`. The accepted seeds are exactly `bytes`' seeds, so the
+/// conversion is shared and only the mutability of the result differs.
+fn construct_bytearray(
+    args: &[Value],
+    kwargs: &[(String, Value)],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    // A second argument is the encoding, which CPython refuses unless the
+    // source is a `str`; passing one with bytes is an error, not a no-op.
+    if args.len() > 2 {
+        return Err(arity_error("bytearray", 3, args.len()));
+    }
+    if args.len() == 2 {
+        let Value::Str(s) = &args[0] else {
+            return Err(NyxError::type_error(
+                "encoding without a string argument",
+            ));
+        };
+        // The encoded bytes are the seed, so `bytearray("ab", "utf-8")` is the
+        // two-byte buffer rather than a refused call.
+        let encoding = want_str(&args[1], "encoding")?;
+        let encoded = encode_text(s, &encoding, "strict")?;
+        return Ok(Value::bytearray(encoded));
+    }
+    let seed = match args.first() {
+        Some(Value::ByteArray(b)) => b.borrow().clone(),
+        Some(Value::Bytes(b)) => b.as_ref().clone(),
+        Some(first) => match construct_bytes(std::slice::from_ref(first), kwargs, interp)? {
+            Value::Bytes(b) => b.as_ref().clone(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    Ok(Value::bytearray(seed))
+}
+
 fn arg(args: &[Value], i: usize, name: &str) -> Result<Value, NyxError> {
     args.get(i)
         .cloned()
@@ -3476,16 +3605,204 @@ fn bytes_method(
     kw: &[(String, Value)],
     interp: &mut Interp,
 ) -> Result<Value, NyxError> {
-    let raw: &[u8] = b;
+    bytes_method_as(b, name, args, kw, interp, false)
+}
+
+/// The `bytearray` methods that mutate in place, or share `bytes` otherwise.
+///
+/// Every read-only method is the `bytes` table with a `bytearray` result; the
+/// rest change the buffer the value holds, which is what `bytearray` adds.
+fn bytearray_method(
+    b: &Rc<RefCell<Vec<u8>>>,
+    name: &str,
+    args: &[Value],
+    kw: &[(String, Value)],
+    interp: &mut Interp,
+) -> Result<Value, NyxError> {
+    // An in-place method reports how many arguments it takes, even when none
+    // were given, so the message names the receiver rather than the type.
+    let exact = |n: usize| -> Result<(), NyxError> {
+        if args.len() == n {
+            Ok(())
+        } else {
+            Err(NyxError::type_error(format!(
+                "bytearray.{}() takes exactly {} argument{} ({} given)",
+                name,
+                n,
+                if n == 1 { "" } else { "s" },
+                args.len()
+            )))
+        }
+    };
+    let none = || -> Result<(), NyxError> {
+        if args.is_empty() {
+            Ok(())
+        } else {
+            Err(NyxError::type_error(format!(
+                "bytearray.{}() takes no arguments ({} given)",
+                name,
+                args.len()
+            )))
+        }
+    };
+    // An element is an integer in the byte range; CPython words the out-of-
+    // range case differently for `append` than for a `bytes` seed.
+    let byte = |v: &Value| -> Result<u8, NyxError> {
+        let n = crate::interp::as_int(v)?;
+        if (0..=255).contains(&n) {
+            Ok(n as u8)
+        } else {
+            Err(NyxError::value_error("byte must be in range(0, 256)"))
+        }
+    };
     match name {
-        "upper" => Ok(Value::bytes(raw.to_ascii_uppercase())),
-        "lower" => Ok(Value::bytes(raw.to_ascii_lowercase())),
+        "append" => {
+            exact(1)?;
+            let v = byte(&args[0])?;
+            b.borrow_mut().push(v);
+            Ok(Value::None)
+        }
+        "extend" => {
+            exact(1)?;
+            // `b.extend(b)` is legal and must not alias the borrow, so the
+            // appended bytes are gathered before the buffer is taken.
+            let extra = match &args[0] {
+                Value::ByteArray(o) => o.borrow().clone(),
+                Value::Bytes(o) => o.as_ref().clone(),
+                other => {
+                    let items = interp.iter_values(other).map_err(|_| {
+                        NyxError::type_error(format!(
+                            "can't extend bytearray with {}",
+                            other.type_name()
+                        ))
+                    })?;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in &items {
+                        out.push(byte(item)?);
+                    }
+                    out
+                }
+            };
+            b.borrow_mut().extend_from_slice(&extra);
+            Ok(Value::None)
+        }
+        "insert" => {
+            exact(2)?;
+            let at = crate::interp::as_int(&args[0])?;
+            let v = byte(&args[1])?;
+            let mut buf = b.borrow_mut();
+            let len = buf.len() as i64;
+            // An index below zero counts from the end, and anything outside
+            // the buffer clamps to an end rather than raising.
+            let at = if at < 0 { (len + at).max(0) } else { at.min(len) };
+            buf.insert(at as usize, v);
+            Ok(Value::None)
+        }
+        "pop" => {
+            if args.len() > 1 {
+                return Err(NyxError::type_error(format!(
+                    "bytearray.pop() takes at most 1 argument ({} given)",
+                    args.len()
+                )));
+            }
+            let mut buf = b.borrow_mut();
+            if buf.is_empty() {
+                return Err(NyxError::new(
+                    "IndexError",
+                    "pop from empty bytearray".to_string(),
+                ));
+            }
+            let len = buf.len() as i64;
+            let at = match args.first() {
+                Some(v) => crate::interp::as_int(v)?,
+                None => -1,
+            };
+            let at = if at < 0 { len + at } else { at };
+            if !(0..len).contains(&at) {
+                return Err(NyxError::new("IndexError", "pop index out of range"));
+            }
+            Ok(Value::Int(buf.remove(at as usize) as i64))
+        }
+        "remove" => {
+            exact(1)?;
+            let v = byte(&args[0])?;
+            let mut buf = b.borrow_mut();
+            match buf.iter().position(|&x| x == v) {
+                Some(i) => {
+                    buf.remove(i);
+                    Ok(Value::None)
+                }
+                None => Err(NyxError::value_error("value not found in bytearray")),
+            }
+        }
+        "clear" => {
+            none()?;
+            b.borrow_mut().clear();
+            Ok(Value::None)
+        }
+        "copy" => {
+            none()?;
+            Ok(Value::bytearray(b.borrow().clone()))
+        }
+        "resize" => {
+            exact(1)?;
+            let n = crate::interp::as_int(&args[0])?;
+            if n < 0 {
+                return Err(NyxError::value_error("negative count"));
+            }
+            b.borrow_mut().resize(n as usize, 0);
+            Ok(Value::None)
+        }
+        "reverse" => {
+            none()?;
+            b.borrow_mut().reverse();
+            Ok(Value::None)
+        }
+        // The table `maketrans` builds is the `bytes` one; CPython returns
+        // `bytes` from it even when reached through `bytearray`.
+        "maketrans" => call_builtin(
+            "bytes.maketrans",
+            std::iter::once(Value::bytearray(Vec::new()))
+                .chain(args.iter().cloned())
+                .collect(),
+            kw.to_vec(),
+            interp,
+        ),
+        _ => {
+            let raw = b.borrow();
+            bytes_method_as(&Rc::new(raw.clone()), name, args, kw, interp, true)
+        }
+    }
+}
+
+/// The `bytes` table with the result type chosen by the receiver.
+///
+/// A `bytearray` shares every read-only method with `bytes`; CPython has the
+/// same code serve both and only the returned type differs. `mutable` selects
+/// the constructor, so one implementation keeps the two in step.
+fn bytes_method_as(
+    b: &Rc<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    kw: &[(String, Value)],
+    interp: &mut Interp,
+    mutable: bool,
+) -> Result<Value, NyxError> {
+    let raw: &[u8] = b;
+    let mk: fn(Vec<u8>) -> Value = if mutable {
+        Value::bytearray
+    } else {
+        Value::bytes
+    };
+    match name {
+        "upper" => Ok(mk(raw.to_ascii_uppercase())),
+        "lower" => Ok(mk(raw.to_ascii_lowercase())),
         "capitalize" => {
             let mut out = raw.to_ascii_lowercase();
             if let Some(first) = out.first_mut() {
                 *first = first.to_ascii_uppercase();
             }
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "swapcase" => {
             let out: Vec<u8> = raw
@@ -3500,7 +3817,7 @@ fn bytes_method(
                     }
                 })
                 .collect();
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "title" => {
             let mut out = Vec::with_capacity(raw.len());
@@ -3518,7 +3835,7 @@ fn bytes_method(
                     start = true;
                 }
             }
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "strip" | "lstrip" | "rstrip" => {
             let cut = match args.first() {
@@ -3541,7 +3858,7 @@ fn bytes_method(
                     .rposition(|&c| !is_cut(c))
                     .map_or(start, |i| i + 1)
             };
-            Ok(Value::bytes(raw[start..end.max(start)].to_vec()))
+            Ok(mk(raw[start..end.max(start)].to_vec()))
         }
         "split" | "rsplit" => {
             let limit = match args.get(1) {
@@ -3558,7 +3875,7 @@ fn bytes_method(
                 None | Some(Value::None) => Ok(Value::list(
                     bytes_ws_split(raw, limit.map(|n| n as usize), name == "rsplit")
                         .into_iter()
-                        .map(Value::bytes)
+                        .map(mk)
                         .collect(),
                 )),
                 Some(v) => {
@@ -3578,7 +3895,7 @@ fn bytes_method(
                         return Ok(Value::list(
                             pieces
                                 .into_iter()
-                                .map(|p| Value::bytes(p.to_vec()))
+                                .map(|p| mk(p.to_vec()))
                                 .collect(),
                         ));
                     };
@@ -3597,7 +3914,7 @@ fn bytes_method(
                         }
                         out.push(raw[..end].to_vec());
                         out.reverse();
-                        return Ok(Value::list(out.into_iter().map(Value::bytes).collect()));
+                        return Ok(Value::list(out.into_iter().map(mk).collect()));
                     }
                     let mut out: Vec<Value> = Vec::new();
                     let mut rest = raw;
@@ -3606,11 +3923,11 @@ fn bytes_method(
                         let Some(at) = bytes_find(rest, sep) else {
                             break;
                         };
-                        out.push(Value::bytes(rest[..at].to_vec()));
+                        out.push(mk(rest[..at].to_vec()));
                         rest = &rest[at + sep.len()..];
                         remaining -= 1;
                     }
-                    out.push(Value::bytes(rest.to_vec()));
+                    out.push(mk(rest.to_vec()));
                     Ok(Value::list(out))
                 }
             }
@@ -3619,7 +3936,12 @@ fn bytes_method(
             let items = interp.iter_values(&arg(args, 0, name)?)?;
             let mut parts: Vec<Vec<u8>> = Vec::with_capacity(items.len());
             for item in items {
-                parts.push(want_bytes(&item, "sequence item")?.as_ref().clone());
+                // `join` accepts either byte string, as CPython's buffer check
+                // does, but still refuses a `str`.
+                match &item {
+                    Value::ByteArray(x) => parts.push(x.borrow().clone()),
+                    other => parts.push(want_bytes(other, "sequence item")?.as_ref().clone()),
+                }
             }
             let mut out = Vec::new();
             for (i, part) in parts.iter().enumerate() {
@@ -3628,7 +3950,7 @@ fn bytes_method(
                 }
                 out.extend_from_slice(part);
             }
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "replace" => {
             let old = want_bytes(&arg(args, 0, name)?, "replace argument")?;
@@ -3637,7 +3959,7 @@ fn bytes_method(
                 Some(v) => as_int(v)?,
                 None => -1,
             };
-            Ok(Value::bytes(bytes_replace(raw, &old, &new, count)))
+            Ok(mk(bytes_replace(raw, &old, &new, count)))
         }
         "startswith" | "endswith" => {
             let target = arg(args, 0, name)?;
@@ -3751,7 +4073,7 @@ fn bytes_method(
         "zfill" => {
             let width = as_int(&arg(args, 0, name)?)?;
             if raw.len() as i64 >= width {
-                return Ok(Value::bytes(raw.to_vec()));
+                return Ok(mk(raw.to_vec()));
             }
             let pad = (width - raw.len() as i64) as usize;
             let mut out = Vec::new();
@@ -3760,12 +4082,12 @@ fn bytes_method(
                     out.push(sign);
                     out.extend(std::iter::repeat(b'0').take(pad));
                     out.extend_from_slice(&raw[1..]);
-                    return Ok(Value::bytes(out));
+                    return Ok(mk(out));
                 }
             }
             out.extend(std::iter::repeat(b'0').take(pad));
             out.extend_from_slice(raw);
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "center" | "ljust" | "rjust" => {
             let width = as_int(&arg(args, 0, name)?)?;
@@ -3782,7 +4104,7 @@ fn bytes_method(
                 }
             };
             if raw.len() as i64 >= width {
-                return Ok(Value::bytes(raw.to_vec()));
+                return Ok(mk(raw.to_vec()));
             }
             let marg = width - raw.len() as i64;
             // Same parity rule as `str.center`, so bytes centre identically.
@@ -3798,7 +4120,7 @@ fn bytes_method(
             out.extend(std::iter::repeat(fill).take(left.max(0) as usize));
             out.extend_from_slice(raw);
             out.extend(std::iter::repeat(fill).take(right.max(0) as usize));
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "expandtabs" => {
             let size = match args.first() {
@@ -3826,7 +4148,7 @@ fn bytes_method(
                     }
                 }
             }
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         "partition" | "rpartition" => {
             let sep = want_bytes(&arg(args, 0, name)?, "separator")?;
@@ -3840,19 +4162,19 @@ fn bytes_method(
             };
             let parts = match found {
                 Some(at) => vec![
-                    Value::bytes(raw[..at].to_vec()),
-                    Value::bytes(sep.as_ref().clone()),
-                    Value::bytes(raw[at + sep.len()..].to_vec()),
+                    mk(raw[..at].to_vec()),
+                    mk(sep.as_ref().clone()),
+                    mk(raw[at + sep.len()..].to_vec()),
                 ],
                 None if name == "rpartition" => vec![
-                    Value::bytes(Vec::new()),
-                    Value::bytes(Vec::new()),
-                    Value::bytes(raw.to_vec()),
+                    mk(Vec::new()),
+                    mk(Vec::new()),
+                    mk(raw.to_vec()),
                 ],
                 None => vec![
-                    Value::bytes(raw.to_vec()),
-                    Value::bytes(Vec::new()),
-                    Value::bytes(Vec::new()),
+                    mk(raw.to_vec()),
+                    mk(Vec::new()),
+                    mk(Vec::new()),
                 ],
             };
             Ok(Value::tuple(parts))
@@ -3864,7 +4186,7 @@ fn bytes_method(
             } else {
                 raw.strip_suffix(&affix[..]).unwrap_or(raw)
             };
-            Ok(Value::bytes(kept.to_vec()))
+            Ok(mk(kept.to_vec()))
         }
         "splitlines" => {
             let keepends = args.first().map(|v| v.is_truthy()).unwrap_or(false);
@@ -3882,7 +4204,7 @@ fn bytes_method(
                         if keepends {
                             current.extend_from_slice(&raw[i..end]);
                         }
-                        lines.push(Value::bytes(std::mem::take(&mut current)));
+                        lines.push(mk(std::mem::take(&mut current)));
                         i = end;
                     }
                     c => {
@@ -3892,7 +4214,7 @@ fn bytes_method(
                 }
             }
             if !current.is_empty() {
-                lines.push(Value::bytes(current));
+                lines.push(mk(current));
             }
             Ok(Value::list(lines))
         }
@@ -3969,7 +4291,7 @@ fn bytes_method(
                     None => b,
                 });
             }
-            Ok(Value::bytes(out))
+            Ok(mk(out))
         }
         _ => Err(NyxError::attribute_error(format!(
             "'bytes' object has no attribute '{}'",
@@ -4129,8 +4451,8 @@ fn str_method(
             // the reported index stays relative to the whole string.
             let (lo, hi) = char_bounds(s, args.get(1), args.get(2))?;
             let window: String = s.chars().skip(lo).take(hi - lo).collect();
-            // `str::find` reports a byte offset while `lo` counts characters,
-            // so the offset has to be converted before the two are added.
+            // `str::find` reports a byte offset while `lo` counts characters, so
+            // the offset has to be converted before the two are added.
             let found = if name.starts_with('r') {
                 window.rfind(&*needle)
             } else {
@@ -7277,6 +7599,73 @@ pub fn instance_dunders(v: &Value) -> Vec<String> {
                 "startswith",
                 "strip",
                 "upper",
+            ],
+        ),
+        // A bytearray has the `bytes` slots plus the two that mutate and the
+        // in-place methods only a mutable buffer can offer.
+        Value::ByteArray(_) => (
+            &[
+                "__len__",
+                "__getitem__",
+                "__setitem__",
+                "__delitem__",
+                "__contains__",
+                "__iter__",
+                "__add__",
+                "__mul__",
+                "__iadd__",
+                "__imul__",
+            ],
+            &[
+                "append",
+                "capitalize",
+                "center",
+                "clear",
+                "copy",
+                "count",
+                "decode",
+                "endswith",
+                "expandtabs",
+                "extend",
+                "find",
+                "fromhex",
+                "hex",
+                "index",
+                "insert",
+                "isdigit",
+                "isalpha",
+                "isalnum",
+                "isspace",
+                "isupper",
+                "islower",
+                "istitle",
+                "join",
+                "ljust",
+                "lower",
+                "maketrans",
+                "partition",
+                "pop",
+                "remove",
+                "removeprefix",
+                "removesuffix",
+                "replace",
+                "resize",
+                "reverse",
+                "rfind",
+                "rindex",
+                "rjust",
+                "rpartition",
+                "rsplit",
+                "rstrip",
+                "split",
+                "splitlines",
+                "startswith",
+                "strip",
+                "swapcase",
+                "title",
+                "translate",
+                "upper",
+                "zfill",
             ],
         ),
         Value::List(_) => (

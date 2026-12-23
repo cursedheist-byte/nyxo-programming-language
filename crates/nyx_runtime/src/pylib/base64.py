@@ -26,15 +26,7 @@ __all__ = [
     ]
 
 
-# NYXO adaptation: `bytearray` is not yet a runtime builtin. The fallback is
-# module-private so it does not show up in `dir(base64)`, which CPython keeps
-# free of it.
-try:
-    bytes_types = (bytes, bytearray)  # Types acceptable as binary data
-    _bytearray = bytearray
-except NameError:
-    _bytearray = list  # mutable byte buffer fallback for encode/decode paths
-    bytes_types = (bytes,)
+bytes_types = (bytes, bytearray)  # Types acceptable as binary data
 
 def _bytes_from_decode_data(s):
     if isinstance(s, str):
@@ -183,7 +175,7 @@ def _b32encode(alphabet, s):
     # Pad the last quantum with zero bits if necessary
     if leftover:
         s = s + b'\0' * (5 - leftover)  # Don't use += !
-    encoded = _bytearray()
+    encoded = bytearray()
     from_bytes = int.from_bytes
     b32tab2 = _b32tab2[alphabet]
     for i in range(0, len(s), 5):
@@ -228,7 +220,7 @@ def _b32decode(alphabet, s, casefold=False, map01=None):
     s = s.rstrip(b'=')
     padchars = l - len(s)
     # Now decode the full quanta
-    decoded = _bytearray()
+    decoded = bytearray()
     b32rev = _b32rev[alphabet]
     for i in range(0, len(s), 8):
         quanta = s[i: i + 8]

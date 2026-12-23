@@ -158,6 +158,7 @@ pub fn builtin_type_mro(name: &str) -> Vec<Value> {
         "complex" => &["complex", "object"],
         "str" => &["str", "object"],
         "bytes" => &["bytes", "object"],
+        "bytearray" => &["bytearray", "object"],
         "list" => &["list", "object"],
         "tuple" => &["tuple", "object"],
         "dict" => &["dict", "object"],
@@ -923,6 +924,10 @@ pub enum Value {
     Str(RcStr),
     /// An immutable byte string (`b"..."`).
     Bytes(Rc<Vec<u8>>),
+    /// A mutable byte string (`bytearray`). Mutability is the only semantic
+    /// difference from `Bytes`, so the two share the whole bytes method table
+    /// and differ in which methods they expose and what mutations return.
+    ByteArray(Rc<RefCell<Vec<u8>>>),
     List(Rc<RefCell<Vec<Value>>>),
     Tuple(Rc<Vec<Value>>),
     Dict(Rc<RefCell<Dict>>),
@@ -1146,6 +1151,9 @@ impl Value {
     pub fn bytes(bytes: Vec<u8>) -> Value {
         Value::Bytes(Rc::new(bytes))
     }
+    pub fn bytearray(bytes: Vec<u8>) -> Value {
+        Value::ByteArray(Rc::new(RefCell::new(bytes)))
+    }
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(items)))
     }
@@ -1167,6 +1175,10 @@ impl Value {
             "dict" => Value::dict(),
             "str" => Value::str(""),
             "bytes" => Value::bytes(Vec::new()),
+            // A bytearray base allocates an empty buffer, so `__new__` seeds it
+            // through the bytearray constructor rather than iterating the
+            // argument into a list of ints.
+            "bytearray" => Value::bytearray(Vec::new()),
             "tuple" => Value::tuple(Vec::new()),
             "set" => Value::set(Vec::new()),
             "frozenset" => Value::frozen_set(Vec::new()),
@@ -1226,6 +1238,7 @@ impl Value {
             Value::Complex(_, _) => "complex",
             Value::Str(_) => "str",
             Value::Bytes(_) => "bytes",
+            Value::ByteArray(_) => "bytearray",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
             Value::Dict(_) => "dict",
@@ -1264,6 +1277,7 @@ impl Value {
             Value::Complex(re, im) => *re != 0.0 || *im != 0.0,
             Value::Str(s) => !s.is_empty(),
             Value::Bytes(b) => !b.is_empty(),
+            Value::ByteArray(b) => !b.borrow().is_empty(),
             Value::List(l) => !l.borrow().is_empty(),
             Value::Tuple(t) => !t.is_empty(),
             Value::Dict(d) => d.borrow().len() > 0,
@@ -1313,6 +1327,11 @@ impl Value {
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
+            // A bytearray compares equal to a `bytes` with the same contents,
+            // which is the buffer comparison CPython uses for the two.
+            (Value::ByteArray(a), Value::ByteArray(b)) => *a.borrow() == *b.borrow(),
+            (Value::Bytes(a), Value::ByteArray(b)) => a.as_slice() == b.borrow().as_slice(),
+            (Value::ByteArray(a), Value::Bytes(b)) => a.borrow().as_slice() == b.as_slice(),
             (Value::List(a), Value::List(b)) => {
                 let a = a.borrow();
                 let b = b.borrow();
@@ -1460,6 +1479,11 @@ impl Value {
             Value::Complex(re, im) => format_complex(*re, *im),
             Value::Str(s) => quote_str(s),
             Value::Bytes(b) => quote_bytes(b),
+            // A bytearray prints with its own constructor around the same
+            // escaped body bytes uses.
+            Value::ByteArray(b) => {
+                format!("bytearray({})", quote_bytes(&b.borrow()))
+            }
             Value::List(items) => {
                 let items = items.borrow();
                 let parts: Vec<String> = items.iter().map(|v| v.repr()).collect();
