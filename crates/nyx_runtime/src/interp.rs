@@ -5608,7 +5608,8 @@ impl Interp {
                 Ok(builtins::complex_member(value, name)
                     .expect("complex_member covers real and imag"))
             }
-            Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::Complex(_, _)
+            Value::Int(_) | Value::Big(_) | Value::Bool(_) | Value::Float(_)
+            | Value::Complex(_, _)
                 if matches!(name, "numerator" | "denominator" | "real" | "imag") =>
             {
                 builtins::call_method(value, name, Vec::new(), Vec::new(), self)
@@ -7257,7 +7258,8 @@ impl Interp {
                 ))),
             },
             UnaryOp::Pos => match v {
-                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Complex(_, _) => Ok(v),
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Complex(_, _)
+                | Value::Big(_) => Ok(v),
                 _ => Err(NyxError::type_error(format!(
                     "bad operand type for unary +: '{}'",
                     v.type_name()

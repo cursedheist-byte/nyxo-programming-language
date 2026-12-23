@@ -16,6 +16,9 @@ use std::rc::Rc;
 use crate::interp::Interp;
 use crate::value::{Builtin, Dict, NyxError, Value};
 
+use num_bigint::BigInt;
+use num_traits::{Signed, ToPrimitive};
+
 /// A builtin keyed by its qualified `module.member` name, which is how the
 /// call table finds it. The name has to be static, so it is interned once.
 fn qualified(module: &str, member: &str) -> Value {
@@ -52,6 +55,12 @@ fn as_int(v: &Value) -> Result<i64, NyxError> {
     match v {
         Value::Int(n) => Ok(*n),
         Value::Bool(b) => Ok(*b as i64),
+        Value::Big(b) => i64::try_from(b).map_err(|_| {
+            NyxError::new(
+                "OverflowError",
+                "Python int too large to convert to C ssize_t",
+            )
+        }),
         other => Err(NyxError::type_error(format!(
             "an integer is required, not '{}'",
             other.type_name()
@@ -417,84 +426,62 @@ fn unknown_code(_code: u8) -> NyxError {
     struct_error("bad char in struct format")
 }
 
-fn check_int_range(code: u8, n: i64) -> Result<u64, NyxError> {
+/// Convert an exact integer argument to the packed bit pattern of its field.
+///
+/// The range check stays: `struct.pack('B', -1)` is a `struct.error` and must
+/// remain one however wide the runtime's integers are. The check is now made
+/// against the arbitrary-precision value, so `struct.pack('>Q', 2**64)` is still
+/// rejected while `2**63` packs and unpacks as the positive value it denotes.
+fn check_int_range(code: u8, n: &BigInt) -> Result<u64, NyxError> {
+    let out_of_range_signed = |lo: &BigInt, hi: &BigInt| -> NyxError {
+        struct_error(&format!(
+            "'{}' format requires {} <= number <= {}",
+            code as char, lo, hi
+        ))
+    };
+    let out_of_range_unsigned = |hi: &BigInt| -> NyxError {
+        struct_error(&format!(
+            "'{}' format requires 0 <= number <= {}",
+            code as char, hi
+        ))
+    };
+    let check = |lo: Option<i64>, hi: BigInt, signed: bool| -> Result<u64, NyxError> {
+        if signed {
+            let lo = BigInt::from(lo.unwrap_or(0));
+            if n < &lo || n > &hi {
+                return Err(out_of_range_signed(&lo, &hi));
+            }
+            // A negative value packs as its two's-complement bit pattern over
+            // the field's own width, so widening it to u64 is what `put_int`
+            // expects.
+            n.to_i64()
+                .map(|v| v as u64)
+                .ok_or_else(|| struct_error("integer does not fit in the field"))
+        } else {
+            if n.is_negative() || n > &hi {
+                return Err(out_of_range_unsigned(&hi));
+            }
+            n.to_u64()
+                .ok_or_else(|| struct_error("integer does not fit in the field"))
+        }
+    };
     match code {
-        b'b' => {
-            if n < i8::MIN as i64 || n > i8::MAX as i64 {
-                return Err(struct_error(&format!(
-                    "'b' format requires {} <= number <= {}",
-                    i8::MIN,
-                    i8::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        b'B' => {
-            if n < 0 || n > u8::MAX as i64 {
-                return Err(struct_error(&format!(
-                    "'B' format requires 0 <= number <= {}",
-                    u8::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        b'h' => {
-            if n < i16::MIN as i64 || n > i16::MAX as i64 {
-                return Err(struct_error(&format!(
-                    "'h' format requires {} <= number <= {}",
-                    i16::MIN,
-                    i16::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        b'H' => {
-            if n < 0 || n > u16::MAX as i64 {
-                return Err(struct_error(&format!(
-                    "'H' format requires 0 <= number <= {}",
-                    u16::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        b'i' | b'l' => {
-            if n < i32::MIN as i64 || n > i32::MAX as i64 {
-                return Err(struct_error(&format!(
-                    "'{}' format requires {} <= number <= {}",
-                    code as char,
-                    i32::MIN,
-                    i32::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        b'I' | b'L' => {
-            if n < 0 || n > u32::MAX as i64 {
-                return Err(struct_error(&format!(
-                    "'{}' format requires 0 <= number <= {}",
-                    code as char,
-                    u32::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        // `n` is a signed size_t and `q` a signed 64-bit integer, so both
-        // take the whole i64 range and pack as two's complement.
-        b'q' | b'n' => Ok(n as u64),
-        b'Q' | b'N' | b'P' => {
-            if n < 0 {
-                return Err(struct_error(&format!(
-                    "'{}' format requires 0 <= number <= {}",
-                    code as char,
-                    u64::MAX
-                )));
-            }
-            Ok(n as u64)
-        }
-        _ => Ok(n as u64),
+        b'b' => check(Some(i8::MIN as i64), BigInt::from(i8::MAX), true),
+        b'B' => check(None, BigInt::from(u8::MAX), false),
+        b'h' => check(Some(i16::MIN as i64), BigInt::from(i16::MAX), true),
+        b'H' => check(None, BigInt::from(u16::MAX), false),
+        b'i' | b'l' => check(Some(i32::MIN as i64), BigInt::from(i32::MAX), true),
+        b'I' | b'L' => check(None, BigInt::from(u32::MAX), false),
+        // `n` is a signed size_t and `q` a signed 64-bit integer, so both take
+        // the whole i64 range and pack as two's complement.
+        b'q' | b'n' => check(Some(i64::MIN), BigInt::from(i64::MAX), true),
+        b'Q' | b'N' | b'P' => check(None, BigInt::from(u64::MAX), false),
+        // A shorter code than any of these, used for an internal field.
+        _ => n
+            .to_u64()
+            .ok_or_else(|| struct_error("integer does not fit in the field")),
     }
 }
-
 /// The byte offset of each field, plus the total size of the struct.
 ///
 /// `x` fields occupy space but produce no argument, so the caller walks this
@@ -656,15 +643,16 @@ fn pack(
                         }
                         _ => {
                             let n = match arg {
-                                Value::Int(i) => *i,
-                                Value::Bool(b) => *b as i64,
+                                Value::Int(i) => BigInt::from(*i),
+                                Value::Big(b) => b.clone(),
+                                Value::Bool(b) => BigInt::from(*b as i64),
                                 _ => {
                                     return Err(struct_error(
                                         "required argument is not an integer",
                                     ));
                                 }
                             };
-                            let n = check_int_range(f.code, n)?;
+                            let n = check_int_range(f.code, &n)?;
                             put_int(&mut out, n, size, order);
                         }
                     }
@@ -861,18 +849,10 @@ fn unpack(
                         // size: eight bytes here, sign-extended.
                         b'n' => Value::Int(raw as i64),
                         b'q' => Value::Int(raw as i64),
-                        // `Q`, `N` and `P` are unsigned. A value with the high
-                        // bit set does not fit the runtime's i64 integers, so
-                        // it overflows instead of turning negative.
-                        _ => {
-                            if raw > i64::MAX as u64 {
-                                return Err(NyxError::new(
-                                    "OverflowError",
-                                    "unsigned 64-bit value does not fit in an integer",
-                                ));
-                            }
-                            Value::Int(raw as i64)
-                        }
+                        // `Q`, `N` and `P` are unsigned, so a value with the
+                        // high bit set is the positive integer it denotes
+                        // rather than a negative one or an overflow.
+                        _ => crate::value::int_value(BigInt::from(raw)),
                     });
                 }
             }

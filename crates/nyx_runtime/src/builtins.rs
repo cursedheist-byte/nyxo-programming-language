@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+use num_traits::{Signed, ToPrimitive, Zero};
+
 use crate::interp::{as_complex, as_float, as_index, as_int, cmp_values, range_len, Interp};
 use crate::value::*;
 use nyx_frontend::ast::{BinOp, CmpOp};
@@ -269,9 +272,10 @@ pub fn has_method(value: &Value, name: &str) -> bool {
         Value::Tuple(_) => matches!(name, "count" | "index"),
         // Integer methods and the read-only numeric attributes CPython's `int`
         // and `float` expose. `from_bytes` is a class method on `int`.
-        Value::Int(_) | Value::Bool(_) => matches!(
+        Value::Int(_) | Value::Big(_) | Value::Bool(_) => matches!(
             name,
             "bit_length"
+                | "bit_count"
                 | "to_bytes"
                 | "as_integer_ratio"
                 | "conjugate"
@@ -799,32 +803,37 @@ pub fn call_builtin(
                     .map(|v| v.is_truthy())
                     .unwrap_or(false),
             };
-            let mut acc: i64 = match order.as_str() {
-                "big" => 0,
-                "little" => 0,
+            let big = match order.as_str() {
+                "big" => true,
+                "little" => false,
                 _ => {
                     return Err(NyxError::value_error(
                         "byteorder must be either 'little' or 'big'",
                     ))
                 }
             };
-            let big = order == "big";
+            // Accumulate the whole buffer into an arbitrary-precision value, so
+            // a long `from_bytes` result is exact rather than truncated at the
+            // machine word.
+            let bytes: Vec<u8> = if big {
+                bytes.iter().rev().copied().collect()
+            } else {
+                bytes.to_vec()
+            };
+            let magnitude = BigInt::from_bytes_le(num_bigint::Sign::Plus, &bytes);
             let width = bytes.len();
-            for (i, byte) in bytes.iter().enumerate() {
-                let shift = if big { width - 1 - i } else { i };
-                acc |= i64::from(*byte) << (shift * 8).min(63);
-            }
-            if signed && width > 0 {
-                let sign_bit = if big { bytes[0] } else { bytes[width - 1] };
-                if sign_bit & 0x80 != 0 {
-                    // Sign-extend from the top of the parsed width.
-                    let shift = (width * 8).min(64);
-                    if shift < 64 {
-                        acc |= -1i64 << shift;
-                    }
-                }
-            }
-            Ok(Value::Int(acc))
+            let negative = signed
+                && width > 0
+                && bytes[width - 1] & 0x80 != 0;
+            let value = if negative {
+                // The top bit is the sign, so the magnitude is the two's
+                // complement of the parsed width, negated.
+                let modulus = BigInt::from(1u8) << (width * 8);
+                magnitude - modulus
+            } else {
+                magnitude
+            };
+            Ok(crate::value::int_value(value))
         }
         // `dict.fromkeys(seq, value)` binds the `dict` class first. CPython
         // keeps first-seen order, so the entries follow `seq`.
@@ -1336,16 +1345,34 @@ pub fn call_builtin(
             match args.first() {
                 None => Ok(Value::Int(0)),
                 Some(Value::Int(i)) => Ok(Value::Int(*i)),
+                Some(Value::Big(b)) => Ok(Value::Big(b.clone())),
                 Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
-                Some(Value::Float(f)) => Ok(Value::Int(float_to_int(*f)?)),
+                Some(Value::Float(f)) => Ok(float_to_int_value(*f)?),
                 Some(Value::Str(s)) => {
                     let parsed = parse_int_text(s, base);
                     match parsed {
-                        Some(v) => Ok(Value::Int(v)),
+                        Some(v) => Ok(v),
                         None => Err(NyxError::value_error(format!(
                             "invalid literal for int() with base {}: {}",
                             base,
                             Value::str(s).repr()
+                        ))),
+                    }
+                }
+                // `int(b"123")` reads the bytes as ASCII text, exactly as the
+                // string form does.
+                Some(v @ (Value::Bytes(_) | Value::ByteArray(_))) => {
+                    let raw: Vec<u8> = match v {
+                        Value::Bytes(b) => b.to_vec(),
+                        Value::ByteArray(b) => b.borrow().clone(),
+                        _ => unreachable!(),
+                    };
+                    match String::from_utf8(raw).ok().and_then(|t| parse_int_text(&t, base)) {
+                        Some(v) => Ok(v),
+                        None => Err(NyxError::value_error(format!(
+                            "invalid literal for int() with base {}: {}",
+                            base,
+                            v.repr()
                         ))),
                     }
                 }
@@ -1356,7 +1383,7 @@ pub fn call_builtin(
                         if let Ok(f) = interp.get_attr(other, dunder) {
                             let value = interp.call_value(&f, Vec::new(), Vec::new())?;
                             return match value {
-                                Value::Int(_) => Ok(value),
+                                Value::Int(_) | Value::Big(_) => Ok(value),
                                 bad => Err(NyxError::type_error(format!(
                                     "{} returned non-int (type {})",
                                     dunder,
@@ -1369,7 +1396,8 @@ pub fn call_builtin(
                     // holds, without needing an `__int__` of its own.
                     match interp.builtin_payload_of(other) {
                         Some(Value::Int(i)) => Ok(Value::Int(i)),
-                        Some(Value::Float(f)) => Ok(Value::Int(float_to_int(f)?)),
+                        Some(Value::Big(b)) => Ok(Value::Big(b)),
+                        Some(Value::Float(f)) => Ok(float_to_int_value(f)?),
                         _ => Err(NyxError::type_error(format!(
                             "int() argument must be a string, a bytes-like object or a \
                              real number, not '{}'",
@@ -1461,13 +1489,10 @@ pub fn call_builtin(
             other => Ok(Value::Bool(other.map(|v| v.is_truthy()).unwrap_or(false))),
         },
         "abs" => match args.first() {
-            // `abs(i64::MIN)` has no i64 answer. The spec wants promotion to
-            // arbitrary precision, which this runtime cannot represent yet, so
-            // it must not silently return a negative number.
-            Some(Value::Int(i)) => match i.checked_abs() {
-                Some(v) => Ok(Value::Int(v)),
-                None => Err(overflow_error()),
-            },
+            // `abs(i64::MIN)` promotes to arbitrary precision rather than
+            // overflowing, exactly as the specification requires.
+            Some(Value::Int(i)) => Ok(crate::value::int_value(BigInt::from(*i).abs())),
+            Some(Value::Big(b)) => Ok(crate::value::int_value(b.abs())),
             Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
             Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
             Some(Value::Complex(re, im)) => Ok(Value::Float(re.hypot(*im))),
@@ -1479,7 +1504,8 @@ pub fn call_builtin(
                 // A subclass of a numeric built-in has no `__abs__` of its own
                 // but still answers with the absolute value it holds.
                 Err(_) => match interp.builtin_payload_of(other) {
-                    Some(Value::Int(i)) => Ok(Value::Int(i.wrapping_abs())),
+                    Some(Value::Int(i)) => Ok(crate::value::int_value(BigInt::from(i).abs())),
+                    Some(Value::Big(b)) => Ok(crate::value::int_value(b.abs())),
                     Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
                     _ => Err(NyxError::type_error(format!(
                         "bad operand type for abs(): '{}'",
@@ -1839,13 +1865,28 @@ pub fn call_builtin(
             }
         }
         "hex" | "oct" | "bin" => {
-            let n = as_int(&arg(&args, 0, name)?)?;
-            let (prefix, digits) = match name {
-                "hex" => ("0x", format!("{:x}", n.unsigned_abs())),
-                "oct" => ("0o", format!("{:o}", n.unsigned_abs())),
-                _ => ("0b", format!("{:b}", n.unsigned_abs())),
+            let argument = arg(&args, 0, name)?;
+            let n = match as_bigint(&argument) {
+                Some(v) => v,
+                None => {
+                    return Err(NyxError::type_error(format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        argument.type_name()
+                    )))
+                }
             };
-            let sign = if n < 0 { "-" } else { "" };
+            let radix = match name {
+                "hex" => 16,
+                "oct" => 8,
+                _ => 2,
+            };
+            let digits = n.magnitude().to_str_radix(radix);
+            let (prefix, digits) = match name {
+                "hex" => ("0x", digits),
+                "oct" => ("0o", digits),
+                _ => ("0b", digits),
+            };
+            let sign = if n.is_negative() { "-" } else { "" };
             Ok(Value::str(&format!("{}{}{}", sign, prefix, digits)))
         }
         "__type_call__" => {
@@ -2844,6 +2885,7 @@ pub fn call_method(
         }
         Value::Tuple(items) => tuple_method(items, name, &args, &_kwargs, interp),
         Value::Int(n) => number_method(Value::Int(*n), name, &args, &_kwargs),
+        Value::Big(n) => number_method(Value::Big(n.clone()), name, &args, &_kwargs),
         Value::Bool(b) => number_method(Value::Bool(*b), name, &args, &_kwargs),
         Value::Float(f) => number_method(Value::Float(*f), name, &args, &_kwargs),
         Value::Complex(re, im) => match name {
@@ -5418,12 +5460,16 @@ fn number_method(
     args: &[Value],
     kw: &[(String, Value)],
 ) -> Result<Value, NyxError> {
-    let is_int = matches!(recv, Value::Int(_) | Value::Bool(_));
-    let as_i64 = || -> i64 {
+    let is_int = matches!(recv, Value::Int(_) | Value::Big(_) | Value::Bool(_));
+    // The value as an arbitrary-precision integer, for the methods whose result
+    // is not confined to a machine word (`bit_length`, `to_bytes`, and the
+    // ratio/numerator pair).
+    let as_big = || -> BigInt {
         match &recv {
-            Value::Int(n) => *n,
-            Value::Bool(b) => i64::from(*b),
-            _ => 0,
+            Value::Int(n) => BigInt::from(*n),
+            Value::Big(n) => n.clone(),
+            Value::Bool(b) => BigInt::from(*b as i64),
+            _ => BigInt::zero(),
         }
     };
     match name {
@@ -5434,12 +5480,16 @@ fn number_method(
                 ));
             }
             // CPython counts the bits of the absolute value, so `(-8)` needs 4.
-            Ok(Value::Int(
-                as_i64()
-                    .unsigned_abs()
-                    .checked_ilog2()
-                    .map_or(0, |n| i64::from(n) + 1),
-            ))
+            Ok(Value::Int(as_big().bits() as i64))
+        }
+        "bit_count" => {
+            if !is_int {
+                return Err(NyxError::attribute_error(
+                    "'float' object has no attribute 'bit_count'",
+                ));
+            }
+            // The number of set bits in the absolute value.
+            Ok(Value::Int(as_big().magnitude().count_ones() as i64))
         }
         "to_bytes" => {
             if !is_int {
@@ -5482,8 +5532,8 @@ fn number_method(
                 Some(v) => v.is_truthy(),
                 None => kwarg(kw, "signed").map(|v| v.is_truthy()).unwrap_or(false),
             };
-            let n = as_i64();
-            if n < 0 && !signed {
+            let n = as_big();
+            if n.is_negative() && !signed {
                 return Err(NyxError::new(
                     "OverflowError",
                     "can't convert negative int to unsigned",
@@ -5491,20 +5541,26 @@ fn number_method(
             }
             let width = usize::try_from(length).unwrap_or(0);
             let mut out = Vec::with_capacity(width);
-            if n < 0 {
-                // Negative values are two's complement over the whole width.
-                let raw = (n as i128) & ((1i128 << (width * 8).min(127)) - 1);
+            if n.is_negative() {
+                // A negative value is its two's complement over the whole
+                // width, so it is `2**(width*8) - |n|`. Building it that way
+                // keeps an arbitrarily wide value exact.
+                let modulus = BigInt::from(1u8) << (width * 8);
+                let encoded = modulus + n;
+                if encoded.is_negative() {
+                    return Err(NyxError::new("OverflowError", "int too big to convert"));
+                }
+                let bytes = encoded.to_bytes_le().1;
                 for i in 0..width {
-                    out.push(((raw >> (8 * i)) & 0xFF) as u8);
+                    out.push(bytes.get(i).copied().unwrap_or(0));
                 }
             } else {
-                let mut v = n as u128;
-                for _ in 0..width {
-                    out.push((v & 0xFF) as u8);
-                    v >>= 8;
-                }
-                if v != 0 {
+                let bytes = n.to_bytes_le().1;
+                if bytes.len() > width {
                     return Err(NyxError::new("OverflowError", "int too big to convert"));
+                }
+                for i in 0..width {
+                    out.push(bytes.get(i).copied().unwrap_or(0));
                 }
             }
             if !little {
@@ -5514,7 +5570,10 @@ fn number_method(
         }
         "as_integer_ratio" => {
             if is_int {
-                Ok(Value::tuple(vec![Value::Int(as_i64()), Value::Int(1)]))
+                Ok(Value::tuple(vec![
+                    crate::value::int_value(as_big()),
+                    Value::Int(1),
+                ]))
             } else {
                 let f = match &recv {
                     Value::Float(f) => *f,
@@ -5569,7 +5628,7 @@ fn number_method(
             Ok(Value::Bool(f.is_finite() && f.fract() == 0.0))
         }
         "conjugate" => Ok(recv),
-        "numerator" if is_int => Ok(Value::Int(as_i64())),
+        "numerator" if is_int => Ok(crate::value::int_value(as_big())),
         "denominator" if is_int => Ok(Value::Int(1)),
         "real" => Ok(recv),
         "imag" => Ok(if is_int {
@@ -8278,7 +8337,13 @@ pub fn overflow_error() -> NyxError {
 /// `int(float)` with CPython's three distinct outcomes: `inf` overflows,
 /// `NaN` is a `ValueError`, and a finite value outside `i64` overflows rather
 /// than saturating.
-pub fn float_to_int(f: f64) -> Result<i64, NyxError> {
+/// `int(float)` truncated towards zero, at any magnitude.
+///
+/// A finite double is an exact dyadic rational, so the integer it truncates to
+/// is exact and may be far outside the machine word: `int(1e300)` is a 301-digit
+/// number, not an overflow.
+pub fn float_to_int_value(f: f64) -> Result<Value, NyxError> {
+    use num_traits::FromPrimitive;
     if f.is_nan() {
         return Err(NyxError::value_error(
             "cannot convert float NaN to integer",
@@ -8290,14 +8355,18 @@ pub fn float_to_int(f: f64) -> Result<i64, NyxError> {
             "cannot convert float infinity to integer",
         ));
     }
-    let t = f.trunc();
-    if t < -(2f64.powi(63)) || t >= 2f64.powi(63) {
-        return Err(overflow_error());
+    match BigInt::from_f64(f.trunc()) {
+        Some(n) => Ok(crate::value::int_value(n)),
+        None => Err(overflow_error()),
     }
-    Ok(t as i64)
 }
 
-fn parse_int_text(s: &str, requested_base: i64) -> Option<i64> {
+/// Parse the text `int(s, base)` accepts, exactly.
+///
+/// The digits are accumulated into an arbitrary-precision value, so a literal
+/// longer than the machine word yields the exact number instead of saturating
+/// or wrapping, which is what CPython does with its digit limit disabled.
+fn parse_int_text(s: &str, requested_base: i64) -> Option<Value> {
     let mut t = s.trim();
     let mut negative = false;
     if let Some(rest) = t.strip_prefix('-') {
@@ -8335,8 +8404,17 @@ fn parse_int_text(s: &str, requested_base: i64) -> Option<i64> {
     if digits.is_empty() {
         return None;
     }
-    let magnitude = i64::from_str_radix(&digits, base as u32).ok()?;
-    Some(if negative { -magnitude } else { magnitude })
+    let radix = base as u32;
+    let mut magnitude = BigInt::zero();
+    let radix_value = BigInt::from(radix);
+    for ch in digits.chars() {
+        let digit = ch.to_digit(radix)?;
+        magnitude = magnitude * &radix_value + BigInt::from(digit);
+    }
+    if negative {
+        magnitude = -magnitude;
+    }
+    Some(crate::value::int_value(magnitude))
 }
 /// Round to the nearest integer, ties to even (CPython's `round`).
 fn round_half_even(v: f64) -> i64 {
