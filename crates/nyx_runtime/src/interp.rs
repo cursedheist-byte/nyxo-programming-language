@@ -4930,11 +4930,30 @@ impl Interp {
                 ))),
             },
             Value::Class(class) => {
-                if name == "__name__" {
-                    return Ok(Value::str(&class.name));
-                }
-                if name == "__qualname__" {
-                    return Ok(Value::str(&class.qualname));
+                // A synthetic class standing in for a module-owned exception
+                // (`binascii.Error`, `struct.error`, `re.error`) is stored under
+                // its qualified name, but CPython's `type(e).__name__` reports
+                // only the leaf and `__module__` reports the prefix.
+                if name == "__name__" || name == "__qualname__" {
+                    let full = if name == "__name__" {
+                        &class.name
+                    } else {
+                        &class.qualname
+                    };
+                    // Only a synthetic module-owned exception (`binascii.Error`)
+                    // carries a dotted name without a module of its own; a real
+                    // nested class such as `nested.<locals>.Inner` keeps the
+                    // qualname it was defined with.
+                    if class.module.borrow().is_empty() {
+                        if let Some((prefix, leaf)) = full.rsplit_once('.') {
+                            // The prefix is a module path only when nothing in
+                            // it is a scope marker.
+                            if !prefix.contains("<locals>") {
+                                return Ok(Value::str(leaf));
+                            }
+                        }
+                    }
+                    return Ok(Value::str(full));
                 }
                 if name == "__bases__" {
                     return Ok(Value::tuple(class.bases.clone()));
@@ -5001,7 +5020,15 @@ impl Interp {
                 // runs one file at a time, so a class body's `__name__` is the
                 // module and the answer is always `"__main__"`.
                 if name == "__module__" {
-                    return Ok(Value::str(&class.module.borrow()));
+                    let module = class.module.borrow();
+                    if module.is_empty() {
+                        // A module-owned exception class carries no module of
+                        // its own, so the qualified name supplies it.
+                        if let Some((prefix, _)) = class.name.rsplit_once('.') {
+                            return Ok(Value::str(prefix));
+                        }
+                    }
+                    return Ok(Value::str(&*module));
                 }
                 // PEP 695: a generic class reports its parameters, and so does
                 // `__parameters__` (`typing.Generic.__parameters__`).
@@ -8990,12 +9017,24 @@ fn complex_numeric(op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
                 let n = b.0 as i32;
                 return Ok(complex_powi(a.0, a.1, n));
             }
-            let (r, theta) = (a.0.hypot(a.1), a.1.atan2(a.0));
-            let log_r = if r == 0.0 { f64::NEG_INFINITY } else { r.ln() };
-            let new_re = log_r * b.0 - theta * b.1;
-            let new_im = theta * b.0 + log_r * b.1;
-            let mag = new_re.exp();
-            Ok(pair(mag * new_im.cos(), mag * new_im.sin()))
+            // CPython's `_Py_c_pow`: the magnitude is `pow(|a|, b.real)`, not
+            // `exp(b.real * log(|a|))`. The two differ in the last bit, and the
+            // corpus compares exact text, so the reference form is used.
+            if a.0 == 0.0 && a.1 == 0.0 {
+                if b.1 != 0.0 || b.0 < 0.0 {
+                    return Err(NyxError::value_error("math domain error"));
+                }
+                return Ok(pair(0.0, 0.0));
+            }
+            let vabs = a.0.hypot(a.1);
+            let mut len = vabs.powf(b.0);
+            let at = a.1.atan2(a.0);
+            let mut phase = at * b.0;
+            if b.1 != 0.0 {
+                len /= (at * b.1).exp();
+                phase += b.1 * vabs.ln();
+            }
+            Ok(pair(len * phase.cos(), len * phase.sin()))
         }
         _ => Err(NyxError::type_error(format!(
             "unsupported operand type(s) for {}: '{}' and '{}'",
@@ -9518,6 +9557,19 @@ fn collect_class_names(class: &Rc<Class>, out: &mut Vec<String>) {
 
 /// True when the class (or one of its bases) inherits a built-in exception.
 fn inherits_builtin_exception(class: &Rc<Class>) -> bool {
+    // A synthetic class for a built-in exception (`binascii.Error`,
+    // `struct.error`, `re.error`) has no `Value::Builtin` bases: it records its
+    // ancestors by name in `__nyx_builtin_base__`, so it has to be recognised
+    // here or it would be constructed like an ordinary user class and reject
+    // its arguments.
+    if is_builtin_exception_name(&class.name) {
+        return true;
+    }
+    if let Some(Value::List(names)) = class.attrs.borrow().get("__nyx_builtin_base__") {
+        if !names.borrow().is_empty() {
+            return true;
+        }
+    }
     for base in &class.bases {
         match base {
             Value::Builtin(b) => {

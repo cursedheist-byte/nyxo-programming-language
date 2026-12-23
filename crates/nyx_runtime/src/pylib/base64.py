@@ -26,7 +26,15 @@ __all__ = [
     ]
 
 
-bytes_types = (bytes, bytearray)  # Types acceptable as binary data
+# NYXO adaptation: `bytearray` is not yet a runtime builtin. The fallback is
+# module-private so it does not show up in `dir(base64)`, which CPython keeps
+# free of it.
+try:
+    bytes_types = (bytes, bytearray)  # Types acceptable as binary data
+    _bytearray = bytearray
+except NameError:
+    _bytearray = list  # mutable byte buffer fallback for encode/decode paths
+    bytes_types = (bytes,)
 
 def _bytes_from_decode_data(s):
     if isinstance(s, str):
@@ -38,7 +46,8 @@ def _bytes_from_decode_data(s):
         return s
     try:
         return memoryview(s).tobytes()
-    except TypeError:
+    except (TypeError, NameError):
+        # NameError: memoryview is not yet a NYXO builtin.
         raise TypeError("argument should be a bytes-like object or ASCII "
                         "string, not %r" % s.__class__.__name__) from None
 
@@ -174,7 +183,7 @@ def _b32encode(alphabet, s):
     # Pad the last quantum with zero bits if necessary
     if leftover:
         s = s + b'\0' * (5 - leftover)  # Don't use += !
-    encoded = bytearray()
+    encoded = _bytearray()
     from_bytes = int.from_bytes
     b32tab2 = _b32tab2[alphabet]
     for i in range(0, len(s), 5):
@@ -219,7 +228,7 @@ def _b32decode(alphabet, s, casefold=False, map01=None):
     s = s.rstrip(b'=')
     padchars = l - len(s)
     # Now decode the full quanta
-    decoded = bytearray()
+    decoded = _bytearray()
     b32rev = _b32rev[alphabet]
     for i in range(0, len(s), 8):
         quanta = s[i: i + 8]
@@ -554,19 +563,14 @@ def decode(input, output):
         output.write(s)
 
 def _input_type_check(s):
-    try:
-        m = memoryview(s)
-    except TypeError as err:
-        msg = "expected bytes-like object, not %s" % s.__class__.__name__
-        raise TypeError(msg) from err
-    if m.format not in ('c', 'b', 'B'):
-        msg = ("expected single byte elements, not %r from %s" %
-                                          (m.format, s.__class__.__name__))
-        raise TypeError(msg)
-    if m.ndim != 1:
-        msg = ("expected 1-D data, not %d-D data from %s" %
-                                          (m.ndim, s.__class__.__name__))
-        raise TypeError(msg)
+    # NYXO adaptation: `memoryview` is not a runtime builtin yet, so the type
+    # check is done with names the runtime does have. CPython's version tests
+    # `m.format in ('c','b','B')` and `m.ndim == 1` on a memoryview; for the
+    # types NYXO can pass here that is exactly `bytes`.
+    if isinstance(s, bytes):
+        return
+    msg = "expected bytes-like object, not %s" % s.__class__.__name__
+    raise TypeError(msg)
 
 
 def encodebytes(s):

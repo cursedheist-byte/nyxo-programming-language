@@ -36,6 +36,18 @@ fn want_bytes<'a>(v: &'a Value, who: &str) -> Result<&'a [u8], NyxError> {
     }
 }
 
+/// The bytes of an *encoding* argument, which CPython's `binascii` only takes
+/// as a buffer: a `str` is refused the way `PyArg_ParseTuple(..., "y#")` does.
+fn want_buffer<'a>(v: &'a Value, _who: &str) -> Result<&'a [u8], NyxError> {
+    match v {
+        Value::Bytes(b) => Ok(b),
+        other => Err(NyxError::type_error(format!(
+            "a bytes-like object is required, not '{}'",
+            other.type_name()
+        ))),
+    }
+}
+
 fn as_int(v: &Value) -> Result<i64, NyxError> {
     match v {
         Value::Int(n) => Ok(*n),
@@ -534,10 +546,24 @@ fn pack(
                             };
                             match f.code {
                                 b'e' => {
-                                    let half = f64_to_f16_bits(v);
+                                    let half = f64_to_f16_bits(v).ok_or_else(|| {
+                                        struct_error(
+                                            "float too large to pack with e format",
+                                        )
+                                    })?;
                                     put_int(&mut out, half as u64, 2, order);
                                 }
-                                b'f' => put_int(&mut out, (v as f32).to_bits() as u64, 4, order),
+                                // `f` and `d` round the same way CPython does and
+                                // report overflow only for a value beyond the type.
+                                b'f' => {
+                                    let narrowed = v as f32;
+                                    if narrowed.is_infinite() && v.is_finite() {
+                                        return Err(struct_error(
+                                            "float too large to pack with f format",
+                                        ));
+                                    }
+                                    put_int(&mut out, narrowed.to_bits() as u64, 4, order)
+                                }
                                 _ => put_int(&mut out, v.to_bits(), 8, order),
                             }
                         }
@@ -565,31 +591,67 @@ fn pack(
 }
 
 /// IEEE 754 binary16 bits for a `f64`, rounding to nearest even.
-fn f64_to_f16_bits(v: f64) -> u16 {
+///
+/// Returns `None` when the value rounds to infinity: CPython's
+/// `_PyFloat_Pack2` raises `OverflowError` there rather than packing an
+/// infinity, and the halfway point is 65520 (between the largest finite half,
+/// 65504, and 65536).
+fn f64_to_f16_bits(v: f64) -> Option<u16> {
     let bits = v.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exp = ((bits >> 52) & 0x7ff) as i32;
-    let mantissa = bits & 0xfffff;
+    // All 52 mantissa bits: an earlier 20-bit mask truncated the significand.
+    let mantissa = bits & 0x000f_ffff_ffff_ffff;
     if exp == 0x7ff {
-        // Inf or NaN: keep the top mantissa bits so a NaN stays a NaN.
-        let m = (mantissa >> 42) as u16;
-        return sign | 0x7c00 | m | if m == 0 { 1 } else { 0 };
+        if mantissa == 0 {
+            // Infinity stays infinity.
+            return Some(sign | 0x7c00);
+        }
+        // NaN: keep the leading payload bits and force the quiet bit.
+        let payload = (mantissa >> 42) as u16;
+        return Some(sign | 0x7c00 | payload | 0x0200);
+    }
+    let magnitude = f64::from_bits(bits & 0x7fff_ffff_ffff_ffff);
+    if magnitude >= 65520.0 {
+        return None;
     }
     let unbiased = exp - 1023;
-    if unbiased > 15 {
-        return sign | 0x7c00;
-    }
-    if unbiased < -14 {
-        // Subnormal: shift the implicit leading one into place.
-        if unbiased < -25 {
-            return sign;
+    if unbiased >= -14 {
+        // Normal: the half keeps ten significand bits, so everything below bit
+        // 42 is the rounding remainder.
+        let shift = 42;
+        let mut m = mantissa >> shift;
+        let rem = mantissa & ((1u64 << shift) - 1);
+        let halfway = 1u64 << (shift - 1);
+        if rem > halfway || (rem == halfway && m & 1 == 1) {
+            m += 1;
         }
-        let m = (mantissa | 0x100000) >> (1 - unbiased - 14 + 42);
-        return sign | m as u16;
+        let mut e = unbiased + 15;
+        if m == 0x400 {
+            // The rounding carried into the exponent field.
+            m = 0;
+            e += 1;
+        }
+        if e >= 0x1f {
+            return None;
+        }
+        return Some(sign | ((e as u16) << 10) | (m as u16));
     }
-    let half_exp = ((unbiased + 15) as u16) << 10;
-    let half_mant = (mantissa >> 42) as u16;
-    sign | half_exp | half_mant
+    // Subnormal: the value is `m * 2^-24`, so `m` is the significand shifted
+    // down to that scale, rounded to nearest even as well.
+    let full = mantissa | (1u64 << 52);
+    let shift = (28 - unbiased) as u32;
+    if shift > 63 {
+        return Some(sign);
+    }
+    let mut m = full >> shift;
+    let rem = full & ((1u64 << shift) - 1);
+    let halfway = 1u64 << (shift - 1);
+    if rem > halfway || (rem == halfway && m & 1 == 1) {
+        m += 1;
+    }
+    // Rounding a subnormal up to 1024 is the smallest normal, 2^-14.
+    Some(sign | m as u16)
 }
 
 fn f16_bits_to_f64(bits: u16) -> f64 {
@@ -695,7 +757,7 @@ fn base64_call(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Result
     let kw = |k: &str| kwargs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     match name {
         "encodebytes" | "b64encode" => {
-            let data = want_bytes(&first, name)?;
+            let data = want_buffer(&first, name)?;
             let table = alt_alphabet(alt.as_ref())?.unwrap_or(*B64);
             let encoded = b64_encode(data, &table, true);
             if name == "encodebytes" {
@@ -1030,10 +1092,56 @@ fn binascii_call(
     let first = args.first().cloned().unwrap_or(Value::None);
     match name {
         "hexlify" | "b2a_hex" => {
-            let data = want_bytes(&first, name)?;
-            let mut out = Vec::with_capacity(data.len() * 2);
-            for b in data {
-                out.extend_from_slice(format!("{:02x}", b).as_bytes());
+            let data = want_buffer(&first, name)?;
+            // `hexlify(data, sep, bytes_per_sep)`: `sep` is an optional
+            // single-byte separator and `bytes_per_sep` says how many *input*
+            // bytes go between separators. A negative count groups from the
+            // right, a zero count disables grouping, and a count whose
+            // magnitude reaches the data length inserts nothing.
+            let sep: Option<Vec<u8>> = match args.get(1) {
+                Some(v) if !matches!(v, Value::None) => Some(want_bytes(v, "sep")?.to_vec()),
+                _ => kwarg_bytes(kwargs, "sep")?,
+            };
+            let mut per = match kwarg_int(kwargs, "bytes_per_sep") {
+                Some(n) => n,
+                None => match args.get(2) {
+                    Some(v) => as_int(v)?,
+                    None => 1,
+                },
+            };
+            if sep.is_none() {
+                per = 1;
+            }
+            let mut sep_at: Option<usize> = None;
+            if let Some(sep) = &sep {
+                if sep.len() != 1 {
+                    return Err(NyxError::value_error("sep must be length 1."));
+                }
+                let step = per.unsigned_abs() as usize;
+                if step != 0 && step < data.len() {
+                    // A positive count measures the first group from the left,
+                    // a negative one from the right.
+                    let first = if per > 0 {
+                        step
+                    } else {
+                        match data.len() % step {
+                            0 => step,
+                            r => r,
+                        }
+                    };
+                    sep_at = Some(first);
+                }
+            }
+            let mut out = Vec::with_capacity(data.len() * 2 + data.len() / 2);
+            let step = per.unsigned_abs() as usize;
+            for (i, b) in data.iter().enumerate() {
+                if let (Some(first), Some(sep)) = (sep_at, &sep) {
+                    if i > 0 && i % step == first % step {
+                        out.push(sep[0]);
+                    }
+                }
+                out.push(HEX_LOWER[(b >> 4) as usize]);
+                out.push(HEX_LOWER[(b & 0xf) as usize]);
             }
             Ok(Value::bytes(out))
         }
@@ -1049,22 +1157,16 @@ fn binascii_call(
             Ok(Value::bytes(out))
         }
         "b2a_base64" => {
-            let data = want_bytes(&first, "b2a_base64")?;
+            let data = want_buffer(&first, "b2a_base64")?;
             let newline = flag_of(args, kwargs, 1, "newline").unwrap_or(true);
-            let encoded = b64_encode(data, B64, true);
-            if !newline {
-                return Ok(Value::bytes(encoded));
+            // `b2a_base64` returns a single line: the encoding plus, when
+            // `newline` is true (the default), one trailing newline. It does
+            // not wrap at 76 columns; `base64.encodebytes` wraps itself.
+            let mut encoded = b64_encode(data, B64, true);
+            if newline {
+                encoded.push(b'\n');
             }
-            // Each line holds at most 76 characters and ends with a newline.
-            let mut out = Vec::new();
-            if encoded.is_empty() {
-                out.push(b'\n');
-            }
-            for chunk in encoded.chunks(76) {
-                out.extend_from_slice(chunk);
-                out.push(b'\n');
-            }
-            Ok(Value::bytes(out))
+            Ok(Value::bytes(encoded))
         }
         "a2b_base64" => {
             let raw = want_bytes(&first, "a2b_base64")?;
@@ -1072,7 +1174,7 @@ fn binascii_call(
             Ok(Value::bytes(a2b_base64_impl(raw, strict_mode)?))
         }
         "b2a_qp" => {
-            let data = want_bytes(&first, "b2a_qp")?;
+            let data = want_buffer(&first, "b2a_qp")?;
             // The C signature is `(data, quotetabs, istext, header)`, so the
             // fourth argument is header even though it reads like the third.
             let quotetabs = flag_of(args, kwargs, 1, "quotetabs");
@@ -1091,8 +1193,15 @@ fn binascii_call(
             Ok(Value::bytes(a2b_qp(&data, header)))
         }
         "crc32" => {
-            let data = want_bytes(&first, "crc32")?;
-            let mut crc: u32 = 0xffff_ffff;
+            let data = want_buffer(&first, "crc32")?;
+            // `crc32(data, value)` continues a running checksum. The seed is
+            // masked to 32 bits, so a negative argument counts as its two's
+            // complement, as CPython's unsigned parameter does.
+            let seed = match args.get(1) {
+                Some(v) => as_int(v)? as u32,
+                None => kwarg_int(kwargs, "value").unwrap_or(0) as u32,
+            };
+            let mut crc: u32 = seed ^ 0xffff_ffff;
             for &b in data {
                 crc ^= b as u32;
                 for _ in 0..8 {
@@ -1105,7 +1214,7 @@ fn binascii_call(
             Ok(Value::Int(crc as i64))
         }
         "crc_hqx" => {
-            let data = want_bytes(&first, "crc_hqx")?;
+            let data = want_buffer(&first, "crc_hqx")?;
             let crc_arg: u32 = match args.get(1) {
                 Some(v) => as_int(v)? as u32,
                 None => 0,
@@ -1122,7 +1231,7 @@ fn binascii_call(
             Ok(Value::bytes(binascii_a2b_uu(&data)?))
         }
         "b2a_uu" => {
-            let data = want_bytes(&first, "b2a_uu")?;
+            let data = want_buffer(&first, "b2a_uu")?;
             let backtick = kwargs
                 .iter()
                 .find(|(k, _)| k == "backtick")
@@ -1245,6 +1354,25 @@ fn b2a_qp(data: &[u8], quotetabs: bool, header: bool, istext: bool) -> Vec<u8> {
 }
 
 const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
+
+const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+
+/// A keyword argument read as bytes, or `None` when it is absent or `None`.
+fn kwarg_bytes(kwargs: &[(String, Value)], name: &str) -> Result<Option<Vec<u8>>, NyxError> {
+    match kwargs.iter().find(|(k, _)| k == name) {
+        None => Ok(None),
+        Some((_, Value::None)) => Ok(None),
+        Some((_, v)) => Ok(Some(want_bytes(v, name)?.to_vec())),
+    }
+}
+
+/// A keyword argument read as an integer.
+fn kwarg_int(kwargs: &[(String, Value)], name: &str) -> Option<i64> {
+    match kwargs.iter().find(|(k, _)| k == name) {
+        Some((_, v)) => as_int(v).ok(),
+        None => None,
+    }
+}
 
 /// The bytes a quoted-printable string spells, as `binascii.a2b_qp` reads it.
 ///
@@ -1437,7 +1565,6 @@ pub fn import(name: &str) -> Option<Value> {
         "a85decode",
         "standard_b64encode",
         "standard_b64decode",
-        "urlsafe_b32encode",
     ];
     match name {
         "base64" => Some(module(
@@ -1450,7 +1577,6 @@ pub fn import(name: &str) -> Option<Value> {
                     let target = match *n {
                         "standard_b64encode" => "b64encode",
                         "standard_b64decode" => "b64decode",
-                        "urlsafe_b32encode" => "b32encode",
                         other => other,
                     };
                     // The call table is keyed by the qualified name, so the

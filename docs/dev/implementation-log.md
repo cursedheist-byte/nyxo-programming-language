@@ -4632,3 +4632,39 @@ so `class L(list)` reports `[L, object]` where CPython reports
 | Behaviour | Fixture |
 | --- | --- |
 | shorten by words, wrap/fill options, dedent, indent, TextWrapper | `textwrap_module.nyx` |
+
+## Session 15 — binary interop at CPython 3.14.7 parity
+
+`crates/nyx_runtime/src/binary.rs` is the shared engine for `binascii`, `base64`
+and `struct`; the reference suites live in `tools/gen/{binasciidiff,
+base64diff,structdiff}.py` and are run against `nyxo.exe run`.
+
+- `hexlify`/`b2a_hex` support the CPython 3.11+ `sep` and `bytes_per_sep`
+  arguments. A positive count groups from the left, a negative count groups
+  from the right, `0` disables grouping, and a magnitude at least the data
+  length inserts nothing. A separator of any length other than one raises
+  `ValueError: sep must be length 1.`.
+- `b2a_base64` returns one line plus the optional newline. The 76-column wrap
+  belongs to `base64.encodebytes` alone.
+- `crc32(data, value)` continues a running checksum with the seed masked to 32
+  bits, so `-1` behaves as `0xffffffff`.
+- The encoders (`hexlify`, `b2a_base64`, `b2a_qp`, `b2a_uu`, `crc32`,
+  `crc_hqx`) reject a `str` with `TypeError: a bytes-like object is required, not
+  'str'`, because CPython parses them with `y#`. The decoders keep accepting an
+  ASCII string and raise `ValueError: string argument should contain only ASCII
+  characters` for a non-ASCII one.
+- `struct` half floats use all 52 mantissa bits and round-to-nearest-even for
+  normals and subnormals. A value at or above 65520 raises
+  `struct.error: float too large to pack with e format`; the `f` format raises the
+  same way when the value narrows to infinity.
+- `base64`'s `bytearray` fallback is module-private (`_bytearray`), so
+  `dir(base64)` matches CPython; the non-CPython `urlsafe_b32encode` alias was
+  removed from the module dictionary.
+- A synthetic exception class owned by a module (`binascii.Error`, `struct.error`,
+  `re.error`) reports the leaf name from `__name__`/`__qualname__` and its prefix
+  from `__module__`. A real nested class keeps its full qualname.
+
+Recorded deviation: `Value::Int` is `i64`, so `struct` cannot pack a `Q`, `N` or
+`P` value above `i64::MAX`; `struct.pack('>Q', 2**63)` raises `OverflowError`
+rather than silently truncating. Every other probe in the three suites matches
+CPython 3.14.7.

@@ -4737,9 +4737,15 @@ fn number_method(
                 Some(v) => as_int(v)?,
                 None => return Err(arity_error(name, 2, 0)),
             };
+            // `int.to_bytes(length, byteorder='big', *, signed=False)`:
+            // `byteorder` defaults to `'big'`, which the standard library's
+            // own encoders rely on (`acc.to_bytes(5)` in `base64._b32decode`).
             let order = match args.get(1) {
                 Some(v) => want_str(v, "byteorder")?.to_string(),
-                None => return Err(arity_error(name, 2, 1)),
+                None => kwarg(kw, "byteorder")
+                    .map(|v| want_str(&v, "byteorder").map(|s| s.to_string()))
+                    .transpose()?
+                    .unwrap_or_else(|| "big".to_string()),
             };
             let little = match order.as_str() {
                 "big" => false,

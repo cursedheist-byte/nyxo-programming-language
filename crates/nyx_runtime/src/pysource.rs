@@ -233,6 +233,8 @@ fn load_source(name: &str, src: String, interp: &mut Interp) -> Result<Value, Ny
         )));
     }
     let env = module_scope();
+    // Module bodies commonly guard with `if __name__ == "__main__":`.
+    env.define("__name__", Value::str(name));
     interp.run_module_body_in(file_for_body, &output.module.body, &env)?;
     Ok(module_value(interp, name, &env))
 }
