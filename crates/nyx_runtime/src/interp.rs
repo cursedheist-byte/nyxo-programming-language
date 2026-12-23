@@ -606,9 +606,14 @@ pub struct Interp {
     pub flush_output: bool,
     /// The scope each imported module's dict stands for. A module is exposed as
     /// a dict, but its body resolves names through an `Env`, so an attribute
-    /// write such as `warnings.showwarning = f` has to reach both. Keyed by the
-    /// dict's address, which is stable for as long as the `Rc` lives.
-    pub module_scopes: std::collections::HashMap<usize, crate::value::Env>,
+    /// write such as `warnings.showwarning = f` has to reach both.
+    ///
+    /// The entry keeps its own `Rc` to the dict alongside the scope, so the
+    /// address used as the key can never be handed to a different dict later.
+    /// Holding only the address let a dropped module dict's slot be reused by
+    /// an unrelated module, which then read the old module's scope.
+    pub module_scopes:
+        std::collections::HashMap<usize, (Rc<RefCell<crate::value::Dict>>, crate::value::Env)>,
     /// Tables a module deferred until a function needs them, with the scope
     /// they belong to: `unicodedata` holds back its name and decomposition
     /// tables, which are most of its bulk and which its property lookups never
@@ -5225,7 +5230,14 @@ impl Interp {
                 // through `global` would be stale. The scope it stands for is
                 // the authority, so the lookup asks it first.
                 let key = Rc::as_ptr(d) as usize;
-                if let Some(env) = self.module_scopes.get(&key) {
+                let scope = self
+                    .module_scopes
+                    .get(&key)
+                    // Only trust the entry when it belongs to this very dict;
+                    // the stored `Rc` keeps other dicts out of this address.
+                    .filter(|(owner, _)| Rc::ptr_eq(owner, d))
+                    .map(|(_, env)| env.clone());
+                if let Some(env) = scope {
                     if let Some(v) = env.0.borrow().vars.get(name) {
                         return Ok(v.clone());
                     }
@@ -5562,7 +5574,12 @@ impl Interp {
             Value::Dict(d) => {
                 d.borrow_mut().insert(Value::str(name), value.clone());
                 let key = Rc::as_ptr(d) as usize;
-                if let Some(env) = self.module_scopes.get(&key) {
+                let scope = self
+                    .module_scopes
+                    .get(&key)
+                    .filter(|(owner, _)| Rc::ptr_eq(owner, d))
+                    .map(|(_, env)| env.clone());
+                if let Some(env) = scope {
                     env.define(name, value);
                 }
                 Ok(())
@@ -8857,6 +8874,12 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
         (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        // `bool` is a subclass of `int`, so it orders by its numeric value:
+        // `True < 2` and `sorted([True, False, 1, 0])` follow that.
+        (Value::Bool(x), Value::Int(y)) => Some((*x as i64).cmp(y)),
+        (Value::Int(x), Value::Bool(y)) => Some(x.cmp(&(*y as i64))),
+        (Value::Bool(x), Value::Float(y)) => (*x as i64 as f64).partial_cmp(y),
+        (Value::Float(x), Value::Bool(y)) => x.partial_cmp(&(*y as i64 as f64)),
         (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Some(x.cmp(y)),
         (Value::List(x), Value::List(y)) => {

@@ -283,9 +283,10 @@ fn module_value(interp: &mut Interp, name: &str, env: &crate::value::Env) -> Val
     let dict = Rc::new(RefCell::new(dict));
     // Remember which scope this dict stands for, so `module.attr = value`
     // rebinds the name the module's own functions read.
-    interp
-        .module_scopes
-        .insert(Rc::as_ptr(&dict) as usize, env.clone());
+    interp.module_scopes.insert(
+        Rc::as_ptr(&dict) as usize,
+        (Rc::clone(&dict), env.clone()),
+    );
     Value::Dict(dict)
 }
 

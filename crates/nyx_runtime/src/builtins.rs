@@ -1365,14 +1365,54 @@ pub fn call_builtin(
             Ok(Value::list(out))
         }
         "zip" => {
-            let mut seqs = Vec::new();
+            // `zip` pulls one item at a time from each input and stops at the
+            // first exhausted one, so each iterator keeps whatever it has not
+            // yielded yet. Draining every input first (as an earlier version
+            // did) silently swallowed the rest of each iterator.
+            let strict = kwarg(&kwargs, "strict")
+                .map(|v| v.is_truthy())
+                .unwrap_or(false);
+            let mut its: Vec<Value> = Vec::with_capacity(args.len());
             for a in &args {
-                seqs.push(interp.iter_values(a)?);
+                its.push(interp.make_builtin_iterator(a)?);
             }
-            let n = seqs.iter().map(|s| s.len()).min().unwrap_or(0);
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                out.push(Value::tuple(seqs.iter().map(|s| s[i].clone()).collect()));
+            let mut out = Vec::new();
+            'outer: loop {
+                if its.is_empty() {
+                    break;
+                }
+                let mut row = Vec::with_capacity(its.len());
+                for (i, it) in its.iter().enumerate() {
+                    match interp.next_via_protocol(it)? {
+                        Some(v) => row.push(v),
+                        None => {
+                            // `strict=True` reports the first argument that ran
+                            // out, counting from one, unless every argument is
+                            // exhausted at the same point.
+                            if strict {
+                                for other in its.iter().skip(i) {
+                                    if interp.next_via_protocol(other)?.is_some() {
+                                        return Err(NyxError::value_error(format!(
+                                            "zip() argument {} is shorter than argument{} {}",
+                                            i + 1,
+                                            if i == 0 { "" } else { "s" },
+                                            if i == 0 {
+                                                (2..=its.len())
+                                                    .map(|n| n.to_string())
+                                                    .collect::<Vec<_>>()
+                                                    .join("-")
+                                            } else {
+                                                "1".to_string()
+                                            }
+                                        )));
+                                    }
+                                }
+                            }
+                            break 'outer;
+                        }
+                    }
+                }
+                out.push(Value::tuple(row));
             }
             Ok(Value::list(out))
         }
