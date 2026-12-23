@@ -805,7 +805,7 @@ fn literal_or_none(e: &nyx_frontend::ast::Expr) -> Value {
     match &e.kind {
         nyx_frontend::ast::ExprKind::None => Value::None,
         nyx_frontend::ast::ExprKind::Bool(b) => Value::Bool(*b),
-        nyx_frontend::ast::ExprKind::Int(n) => Value::Int(*n),
+        nyx_frontend::ast::ExprKind::Int(n) => crate::value::int_lit_value(n),
         nyx_frontend::ast::ExprKind::Float(f) => Value::Float(*f),
         nyx_frontend::ast::ExprKind::Str(s) => Value::str(s),
         _ => Value::None,

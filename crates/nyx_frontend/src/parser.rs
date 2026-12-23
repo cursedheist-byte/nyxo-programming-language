@@ -83,6 +83,39 @@ enum SuiteKind {
 
 const MAX_DEPTH: usize = 200;
 
+/// The decimal text of a digit string written in `radix`.
+///
+/// A base-prefixed literal has no length limit in CPython, so a hexadecimal
+/// value wider than a machine word has to be converted exactly. The arithmetic
+/// here is little-endian base `10^9`, which is enough for any literal a source
+/// file can contain.
+fn radix_to_decimal(digits: &str, radix: u32) -> String {
+    const BASE: u64 = 1_000_000_000;
+    let mut limbs: Vec<u64> = vec![0];
+    for ch in digits.chars() {
+        let digit = ch.to_digit(radix).expect("caller validated the digits") as u64;
+        let mut carry = digit;
+        for limb in limbs.iter_mut() {
+            let value = *limb * radix as u64 + carry;
+            *limb = value % BASE;
+            carry = value / BASE;
+        }
+        while carry > 0 {
+            limbs.push(carry % BASE);
+            carry /= BASE;
+        }
+    }
+    let mut out = String::new();
+    for (i, limb) in limbs.iter().rev().enumerate() {
+        if i == 0 {
+            out.push_str(&limb.to_string());
+        } else {
+            out.push_str(&format!("{limb:09}"));
+        }
+    }
+    out
+}
+
 impl<'a> Parser<'a> {
     pub fn new(file: &'a SourceFile, toks: Vec<Token>, dialect: Dialect) -> Parser<'a> {
         let filtered: Vec<Token> = toks
@@ -3251,21 +3284,27 @@ impl<'a> Parser<'a> {
             };
             if let Some(radix) = radix {
                 let digits = &cleaned[2..];
-                return match i64::from_str_radix(digits, radix) {
-                    Ok(v) => Some(Expr {
+                if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                    self.error("NYX1205", format!("invalid base-{} literal", radix), span);
+                    return Some(Expr {
                         id,
                         span,
-                        kind: ExprKind::Int(v),
-                    }),
-                    Err(_) => {
-                        self.error("NYX1205", format!("invalid base-{} literal", radix), span);
-                        Some(Expr {
-                            id,
-                            span,
-                            kind: ExprKind::Int(0),
-                        })
-                    }
+                        kind: ExprKind::Int(IntLit::Small(0)),
+                    });
+                }
+                // A base-prefixed literal has no sign and no length limit in
+                // CPython, so an over-long digit string is still a valid
+                // literal rather than an error. It travels as decimal text and
+                // the runtime builds the arbitrary-precision value.
+                let value = match i64::from_str_radix(digits, radix) {
+                    Ok(v) => IntLit::Small(v),
+                    Err(_) => IntLit::Large(radix_to_decimal(digits, radix)),
                 };
+                return Some(Expr {
+                    id,
+                    span,
+                    kind: ExprKind::Int(value),
+                });
             }
         }
         if cleaned.ends_with('j') || cleaned.ends_with('J') {
@@ -3307,22 +3346,31 @@ impl<'a> Parser<'a> {
                 }
             };
         }
+        // A decimal literal outside the machine word is a value, not an
+        // error: Python integers are arbitrary precision, so `10 ** 30`
+        // written out in full is valid and travels as decimal text. Text that
+        // is not a number at all is still rejected.
+        if !cleaned.chars().all(|c| c.is_ascii_digit()) {
+            self.error("NYX1205", "malformed integer literal", span);
+            return Some(Expr {
+                id,
+                span,
+                kind: ExprKind::Int(IntLit::Small(0)),
+            });
+        }
         match cleaned.parse::<i64>() {
             Ok(v) => Some(Expr {
                 id,
                 span,
-                kind: ExprKind::Int(v),
+                kind: ExprKind::Int(IntLit::Small(v)),
             }),
             Err(_) => {
-                self.error(
-                    "NYX1207",
-                    "integer literal is outside the supported range",
-                    span,
-                );
+                let trimmed = cleaned.trim_start_matches('0');
+                let text = if trimmed.is_empty() { "0" } else { trimmed };
                 Some(Expr {
                     id,
                     span,
-                    kind: ExprKind::Int(0),
+                    kind: ExprKind::Int(IntLit::Large(text.to_string())),
                 })
             }
         }

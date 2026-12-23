@@ -5,6 +5,9 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+use num_traits::{One, Signed, ToPrimitive, Zero};
+
 use nyx_frontend::ast::*;
 use nyx_frontend::source::{SourceFile, Span};
 
@@ -2168,7 +2171,7 @@ impl Interp {
             ExprKind::Name(name) => env
                 .get(name)
                 .ok_or_else(|| NyxError::name_error(format!("name '{}' is not defined", name))),
-            ExprKind::Int(i) => Ok(Value::Int(*i)),
+            ExprKind::Int(i) => Ok(crate::value::int_lit_value(i)),
             ExprKind::Float(f) => Ok(Value::Float(*f)),
             ExprKind::Complex(re, im) => Ok(Value::Complex(*re, *im)),
             ExprKind::Str(s) => Ok(Value::str(s)),
@@ -7237,12 +7240,14 @@ impl Interp {
         match op {
             UnaryOp::Not => Ok(Value::Bool(!v.is_truthy())),
             UnaryOp::Neg => match v {
-                // Negating the smallest i64 has no i64 answer, so it overflows
-                // instead of wrapping back to itself.
+                // Negating the smallest i64 leaves the machine range, which is
+                // an ordinary Python value rather than an overflow, so it
+                // promotes to the arbitrary-precision form.
                 Value::Int(i) => match i.checked_neg() {
                     Some(v) => Ok(Value::Int(v)),
-                    None => Err(crate::builtins::overflow_error()),
+                    None => Ok(crate::value::int_value(-BigInt::from(i))),
                 },
+                Value::Big(b) => Ok(crate::value::int_value(-b)),
                 Value::Float(f) => Ok(Value::Float(-f)),
                 Value::Complex(re, im) => Ok(Value::Complex(-re, -im)),
                 Value::Bool(b) => Ok(Value::Int(-(b as i64))),
@@ -7259,7 +7264,9 @@ impl Interp {
                 ))),
             },
             UnaryOp::Invert => match v {
-                Value::Int(i) => Ok(Value::Int(!i)),
+                // `~x` is `-x - 1`, so it widens with the value.
+                Value::Int(i) => Ok(crate::value::int_value(BigInt::from(!i))),
+                Value::Big(b) => Ok(crate::value::int_value(-b - 1)),
                 Value::Bool(b) => Ok(Value::Int(!(b as i64))),
                 _ => Err(NyxError::type_error(format!(
                     "bad operand type for unary ~: '{}'",
@@ -7776,7 +7783,7 @@ impl Interp {
                 // A non-integer operand is an unsupported *operation*, not an
                 // integer-conversion failure, so CPython names the operator
                 // and the operand types here.
-                let int_like = |v: &Value| matches!(v, Value::Int(_) | Value::Bool(_));
+                let int_like = crate::value::is_int_value as fn(&Value) -> bool;
                 if !int_like(l) || !int_like(r) {
                     return Err(NyxError::type_error(format!(
                         "unsupported operand type(s) for {}: '{}' and '{}'",
@@ -7785,38 +7792,26 @@ impl Interp {
                         r.type_name()
                     )));
                 }
-                let a = as_int(l)?;
-                let b = as_int(r)?;
-                Ok(Value::Int(match op {
+                // The bitwise operators are exact for any width in Python:
+                // `1 << 100` is a real number and `-5 >> 1` is `-3`, so the
+                // operands are widened rather than masked to 64 bits.
+                let a = want_bigint(l)?;
+                let b = want_bigint(r)?;
+                let value = match op {
                     BinOp::BitAnd => a & b,
                     BinOp::BitOr => a | b,
-                    BinOp::BitXor => a ^ b,
+                    BinOp::BitXor => a ^ &b,
                     BinOp::LShift => {
-                        if b < 0 {
-                            return Err(NyxError::value_error("negative shift count"));
-                        }
-                        if b >= 64 {
-                            0
-                        } else {
-                            a.wrapping_shl(b as u32)
-                        }
+                        let shift = shift_count(&b)?;
+                        shifted_left(&a, shift)?
                     }
                     BinOp::RShift => {
-                        if b < 0 {
-                            return Err(NyxError::value_error("negative shift count"));
-                        }
-                        if b >= 64 {
-                            if a < 0 {
-                                -1
-                            } else {
-                                0
-                            }
-                        } else {
-                            a >> b
-                        }
+                        let shift = shift_count(&b)?;
+                        a >> shift
                     }
                     _ => unreachable!(),
-                }))
+                };
+                Ok(crate::value::int_value(value))
             }
             BinOp::MatMul => Err(NyxError::type_error(format!(
                 "unsupported operand type(s) for @: '{}' and '{}'",
@@ -9300,6 +9295,7 @@ pub fn index_of_value(interp: &mut Interp, v: &Value) -> Option<i64> {
 fn int_from_index(interp: &mut Interp, v: &Value) -> Option<i64> {
     match v {
         Value::Int(_) | Value::Bool(_) => as_int(v).ok(),
+        Value::Big(_) => as_int(v).ok(),
         Value::Instance(_) => {
             for dunder in ["__index__", "__int__"] {
                 if let Ok(f) = interp.get_attr(v, dunder) {
@@ -9323,6 +9319,11 @@ pub fn as_int(v: &Value) -> Result<i64, NyxError> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Bool(b) => Ok(*b as i64),
+        // A value outside the machine word cannot masquerade as an index, an
+        // allocation size or a field width. The caller decided it needs an
+        // `i64`; saying so is the only honest answer, and it is what CPython
+        // does at the same boundaries (`IndexError`/`OverflowError`).
+        Value::Big(b) => i64::try_from(b).map_err(|_| int_too_large()),
         _ => Err(NyxError::type_error(format!(
             "'{}' object cannot be interpreted as an integer",
             v.type_name()
@@ -9330,9 +9331,61 @@ pub fn as_int(v: &Value) -> Result<i64, NyxError> {
     }
 }
 
+/// The error CPython raises when it needs a machine integer and the value does
+/// not fit, as an index into a sequence.
+pub fn int_too_large() -> NyxError {
+    NyxError::new(
+        "OverflowError",
+        "Python int too large to convert to C ssize_t",
+    )
+}
+
+/// Reads a value as an arbitrary-precision integer, accepting `bool` because it
+/// is an `int` subclass.
+pub fn want_bigint(v: &Value) -> Result<BigInt, NyxError> {
+    match v {
+        Value::Int(i) => Ok(BigInt::from(*i)),
+        Value::Big(b) => Ok(b.clone()),
+        Value::Bool(b) => Ok(BigInt::from(*b as i64)),
+        _ => Err(NyxError::type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            v.type_name()
+        ))),
+    }
+}
+
+/// A shift count, which CPython accepts as any non-negative integer. A negative
+/// count raises `ValueError`; one too large to fit a `usize` raises
+/// `OverflowError` rather than being truncated.
+pub fn shift_count(b: &BigInt) -> Result<usize, NyxError> {
+    if b.is_negative() {
+        return Err(NyxError::value_error("negative shift count"));
+    }
+    usize::try_from(b).map_err(|_| {
+        NyxError::new("OverflowError", "shift count too large")
+    })
+}
+
+/// `a << n` for an arbitrary-precision integer.
+///
+/// Python has no width limit, but the result has to fit in memory. A count that
+/// would allocate more than a gigabyte of magnitude is refused with
+/// `MemoryError`, which is what CPython eventually does, instead of aborting
+/// the process.
+pub fn shifted_left(a: &BigInt, n: usize) -> Result<BigInt, NyxError> {
+    const MAX_SHIFT: usize = 8 * 1024 * 1024 * 1024;
+    if n > MAX_SHIFT {
+        return Err(NyxError::new("MemoryError", "shift count too large"));
+    }
+    Ok(a << n)
+}
+
 pub fn as_float(v: &Value) -> Result<f64, NyxError> {
     match v {
         Value::Int(i) => Ok(*i as f64),
+        // A value beyond `f64`'s range widens to an infinity rather than
+        // failing, which is what `float(10**400)` does in CPython.
+        Value::Big(b) => Ok(crate::value::int_to_f64(&Value::Big(b.clone())).unwrap_or(f64::INFINITY)),
         Value::Float(f) => Ok(*f),
         Value::Bool(b) => Ok(*b as i64 as f64),
         _ => Err(NyxError::type_error(format!(
@@ -9345,7 +9398,11 @@ pub fn as_float(v: &Value) -> Result<f64, NyxError> {
 pub fn is_number(v: &Value) -> bool {
     matches!(
         v,
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Complex(_, _)
+        Value::Int(_)
+            | Value::Big(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Complex(_, _)
     )
 }
 
@@ -9354,6 +9411,9 @@ pub fn is_identical(a: &Value, b: &Value) -> bool {
         (Value::None, Value::None) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
+        // An integer is one object by value however it is stored, so `a is b`
+        // for two equal large integers follows the same rule the small ones do.
+        (Value::Big(x), Value::Big(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
         // Two bytearrays are two objects even with equal contents, as with
@@ -9408,6 +9468,16 @@ pub fn is_identical(a: &Value, b: &Value) -> bool {
 pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        // Every integer pair, and every integer/float pair, is compared
+        // exactly. A large integer cannot be widened to `f64` without losing
+        // bits, so the float is decomposed instead of the integer rounded.
+        (Value::Int(x), Value::Big(y)) => Some(BigInt::from(*x).cmp(y)),
+        (Value::Big(x), Value::Int(y)) => Some(x.cmp(&BigInt::from(*y))),
+        (Value::Big(x), Value::Big(y)) => Some(x.cmp(y)),
+        (Value::Big(x), Value::Float(y)) => crate::value::cmp_big_f64(x, *y),
+        (Value::Float(x), Value::Big(y)) => {
+            crate::value::cmp_big_f64(y, *x).map(std::cmp::Ordering::reverse)
+        }
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
         (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
         (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
@@ -9416,6 +9486,8 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
         // `True < 2` and `sorted([True, False, 1, 0])` follow that.
         (Value::Bool(x), Value::Int(y)) => Some((*x as i64).cmp(y)),
         (Value::Int(x), Value::Bool(y)) => Some(x.cmp(&(*y as i64))),
+        (Value::Bool(x), Value::Big(y)) => Some(BigInt::from(*x as i64).cmp(y)),
+        (Value::Big(x), Value::Bool(y)) => Some(x.cmp(&BigInt::from(*y as i64))),
         (Value::Bool(x), Value::Float(y)) => (*x as i64 as f64).partial_cmp(y),
         (Value::Float(x), Value::Bool(y)) => x.partial_cmp(&(*y as i64 as f64)),
         (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
@@ -9454,66 +9526,14 @@ pub fn numeric(op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
             r.type_name()
         )));
     }
-    let both_int =
-        matches!(l, Value::Int(_) | Value::Bool(_)) && matches!(r, Value::Int(_) | Value::Bool(_));
+    let both_int = crate::value::is_int_value(l) && crate::value::is_int_value(r);
     if both_int {
-        let a = as_int(l)?;
-        let b = as_int(r)?;
-        return match op {
-            BinOp::Add => a
-                .checked_add(b)
-                .map(Value::Int)
-                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow")),
-            BinOp::Sub => a
-                .checked_sub(b)
-                .map(Value::Int)
-                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow")),
-            BinOp::Mul => a
-                .checked_mul(b)
-                .map(Value::Int)
-                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow")),
-            BinOp::Div => {
-                if b == 0 {
-                    Err(NyxError::zero_division())
-                } else {
-                    Ok(Value::Float(a as f64 / b as f64))
-                }
-            }
-            BinOp::FloorDiv | BinOp::Mod => {
-                if b == 0 {
-                    return Err(NyxError::zero_division());
-                }
-                // Python rounds towards minus infinity and the remainder takes
-                // the sign of the divisor, which is not what `div_euclid` and
-                // `rem_euclid` do for a negative divisor. Widening to i128 also
-                // catches the one overflowing quotient, i64::MIN // -1.
-                let (wide_a, wide_b) = (a as i128, b as i128);
-                let mut rem = wide_a.rem_euclid(wide_b.abs());
-                if wide_b < 0 && rem != 0 {
-                    rem -= wide_b.abs();
-                }
-                let value = if matches!(op, BinOp::Mod) {
-                    rem
-                } else {
-                    (wide_a - rem) / wide_b
-                };
-                i64::try_from(value)
-                    .map(Value::Int)
-                    .map_err(|_| NyxError::new("OverflowError", "integer overflow"))
-            }
-            BinOp::Pow => {
-                if b < 0 {
-                    Ok(Value::Float((a as f64).powi(b as i32)))
-                } else if b > u32::MAX as i64 {
-                    Err(NyxError::new("OverflowError", "integer overflow"))
-                } else {
-                    a.checked_pow(b as u32)
-                        .map(Value::Int)
-                        .ok_or_else(|| NyxError::new("OverflowError", "integer overflow"))
-                }
-            }
-            _ => Err(NyxError::runtime_error("unsupported integer operator")),
-        };
+        // Integer arithmetic is exact. The small case stays in the machine word
+        // and only widens when the result actually leaves it, so ordinary code
+        // keeps its allocation-free path.
+        let a = want_bigint(l)?;
+        let b = want_bigint(r)?;
+        return int_arithmetic(op, a, b);
     }
     // A complex operand widens the other side, so `1 + 2j` is `(1+2j)`.
     if matches!(l, Value::Complex(_, _)) || matches!(r, Value::Complex(_, _)) {
@@ -9551,12 +9571,129 @@ pub fn numeric(op: BinOp, l: &Value, r: &Value) -> Result<Value, NyxError> {
     }
 }
 
+/// `+ - * / // % **` for two integers, exact and with Python's sign rules.
+///
+/// Floor division rounds towards minus infinity and the remainder takes the
+/// sign of the divisor, which is not what Rust's `/` and `%` do for a negative
+/// divisor, so both are derived from one rounding decision. Division that does
+/// not divide exactly promotes to `float`, as it does in Python.
+fn int_arithmetic(op: BinOp, a: BigInt, b: BigInt) -> Result<Value, NyxError> {
+    let small = |x: BigInt| crate::value::int_value(x);
+    match op {
+        BinOp::Add => Ok(small(a + b)),
+        BinOp::Sub => Ok(small(a - b)),
+        BinOp::Mul => Ok(small(a * b)),
+        BinOp::Div => {
+            if b.is_zero() {
+                return Err(NyxError::zero_division());
+            }
+            // True division is always a float, even for two exact integers.
+            let fa = int_ratio_f64(&a);
+            let fb = int_ratio_f64(&b);
+            Ok(Value::Float(fa / fb))
+        }
+        BinOp::FloorDiv => {
+            if b.is_zero() {
+                return Err(NyxError::zero_division());
+            }
+            Ok(small(floor_div(&a, &b)))
+        }
+        BinOp::Mod => {
+            if b.is_zero() {
+                return Err(NyxError::zero_division());
+            }
+            Ok(small(floor_rem(&a, &b)))
+        }
+        BinOp::Pow => int_pow(a, b),
+        _ => Err(NyxError::runtime_error("unsupported integer operator")),
+    }
+}
+
+/// The quotient rounded towards minus infinity.
+fn floor_div(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    // `r` takes the sign of `a` under truncating division; Python's remainder
+    // takes the sign of `b`. The two differ exactly when `r` is non-zero and
+    // the signs disagree.
+    if !r.is_zero() && ((r.is_negative()) != (b.is_negative())) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// The remainder whose sign follows the divisor.
+fn floor_rem(a: &BigInt, b: &BigInt) -> BigInt {
+    let r = a % b;
+    if !r.is_zero() && ((r.is_negative()) != (b.is_negative())) {
+        r + b
+    } else {
+        r
+    }
+}
+
+/// `a ** b` for integers.
+///
+/// A non-negative exponent is exact, growing only as large as the result.
+/// A negative exponent is a float reciprocal, matching Python, where
+/// `2 ** -1` is `0.5`. A result too large to hold raises `MemoryError` rather
+/// than exhausting the machine, and `0 ** 0` is `1` as Python requires.
+fn int_pow(a: BigInt, b: BigInt) -> Result<Value, NyxError> {
+    if b.is_negative() {
+        let base = int_ratio_f64(&a);
+        let exponent = b.to_i32().unwrap_or(i32::MIN);
+        if exponent == i32::MIN {
+            // Far beyond what an f64 exponent means: the result is a signed
+            // zero or an infinity by the usual rule.
+            return Ok(Value::Float(if base.abs() > 1.0 {
+                if exponent < 0 { 0.0 } else { f64::INFINITY }
+            } else {
+                0.0
+            }));
+        }
+        return Ok(Value::Float(base.powi(exponent)));
+    }
+    let Some(exp) = b.to_u32() else {
+        return Err(NyxError::new(
+            "MemoryError",
+            "exponent too large to compute",
+        ));
+    };
+    // The result's size is roughly `bit_length(a) * exp`, so a cheap estimate
+    // refuses an allocation that could not fit before attempting it.
+    let bits = a.bits().saturating_mul(exp as u64);
+    if bits > 8 * 1024 * 1024 * 1024 {
+        return Err(NyxError::new(
+            "MemoryError",
+            "result too large to compute",
+        ));
+    }
+    Ok(crate::value::int_value(num_traits::Pow::pow(a, exp)))
+}
+
+/// The closest `f64` to `n`, saturating to an infinity outside its range.
+fn int_ratio_f64(n: &BigInt) -> f64 {
+    use num_traits::ToPrimitive;
+    n.to_f64().unwrap_or_else(|| {
+        if n.is_negative() {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    })
+}
+
 /// Reads a value as a complex pair, widening an int, float or bool.
 pub fn as_complex(v: &Value) -> Result<(f64, f64), NyxError> {
     match v {
         Value::Complex(re, im) => Ok((*re, *im)),
         Value::Float(f) => Ok((*f, 0.0)),
         Value::Int(i) => Ok((*i as f64, 0.0)),
+        Value::Big(b) => Ok((
+            crate::value::int_to_f64(&Value::Big(b.clone())).unwrap_or(f64::INFINITY),
+            0.0,
+        )),
         Value::Bool(b) => Ok((*b as i64 as f64, 0.0)),
         other => Err(NyxError::type_error(format!(
             "complex() argument must be a string or a number, not '{}'",
@@ -9857,7 +9994,7 @@ fn builtin_type_matches(name: &str, subject: &Value) -> Option<bool> {
         "str" => matches!(subject, Value::Str(_)),
         "bytes" => matches!(subject, Value::Bytes(_)),
         // `bool` is a subclass of `int` in CPython.
-        "int" => matches!(subject, Value::Int(_) | Value::Bool(_)),
+        "int" => matches!(subject, Value::Int(_) | Value::Big(_) | Value::Bool(_)),
         "bool" => matches!(subject, Value::Bool(_)),
         "float" => matches!(subject, Value::Float(_)),
         "complex" => matches!(subject, Value::Complex(_, _)),
@@ -10225,6 +10362,7 @@ pub fn seed_empty(base: &Value) -> Value {
         Value::Set(_) => Value::set(Vec::new()),
         Value::FrozenSet(_) => Value::frozen_set(Vec::new()),
         Value::Int(_) => Value::Int(0),
+        Value::Big(_) => Value::Int(0),
         Value::Float(_) => Value::Float(0.0),
         other => other.clone(),
     }

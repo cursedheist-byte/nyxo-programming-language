@@ -111,10 +111,35 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
+/// The value of an integer literal.
+///
+/// Python integers are arbitrary precision, so a literal is not required to fit
+/// a machine word: `2 ** 64` written out in full is a valid literal. The small
+/// variant keeps every literal that fits inline and allocation-free, and the
+/// large one holds the magnitude as decimal text, which the runtime parses into
+/// its own arbitrary-precision integer when it needs the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntLit {
+    /// A value that fits a signed 64-bit integer.
+    Small(i64),
+    /// A value outside that range, as decimal text with an optional sign.
+    Large(String),
+}
+
+impl IntLit {
+    /// The literal as decimal text, without a leading `+` or leading zeros.
+    pub fn to_decimal(&self) -> String {
+        match self {
+            IntLit::Small(v) => v.to_string(),
+            IntLit::Large(s) => s.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Name(String),
-    Int(i64),
+    Int(IntLit),
     Float(f64),
     /// An imaginary literal such as `3j` or `1.5j`; the real part is zero.
     Complex(f64, f64),

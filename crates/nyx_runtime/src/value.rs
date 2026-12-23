@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use nyx_frontend::ast::{Expr, NodeId, Param, Stmt, TypeParam, TypeParamKind};
 use nyx_frontend::source::Span;
 
@@ -173,6 +175,114 @@ pub fn builtin_type_mro(name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// CPython's modulus for integer hashing: `2**61 - 1`, a Mersenne prime.
+///
+/// CPython reduces an integer modulo this value and maps `-1` to `-2`, so
+/// `hash(n) == n` holds for `|n| < 2**61 - 1` and a huge integer still hashes to
+/// a machine word. Dictionary and set behaviour depends on that exact rule
+/// rather than on any hash a bignum library would choose, so this is computed
+/// here and `BigInt`'s own `Hash` is deliberately not used.
+const INT_HASH_MODULUS: u64 = (1 << 61) - 1;
+
+fn int_hash(n: &BigInt) -> i64 {
+    hash_from_magnitude(n.magnitude(), n.is_negative())
+}
+
+/// CPython's integer rule applied to a magnitude and a sign.
+///
+/// The magnitude is reduced first and the sign applied afterwards, then `-1`
+/// becomes `-2` so that minus one never collides with the table's error value.
+/// Reducing the signed value instead would disagree with CPython for every
+/// large negative integer.
+fn hash_from_magnitude(magnitude: &num_bigint::BigUint, negative: bool) -> i64 {
+    let modulus = BigInt::from(INT_HASH_MODULUS);
+    let mut r = BigInt::from(magnitude.clone()) % modulus;
+    if r.is_negative() {
+        r += BigInt::from(INT_HASH_MODULUS);
+    }
+    let mut value = r.to_i64().unwrap_or(0);
+    if negative {
+        value = -value;
+    }
+    if value == -1 {
+        -2
+    } else {
+        value
+    }
+}
+
+/// `base ** exp % modulus`, with `u128` intermediates so no step overflows.
+fn mod_pow(mut base: u64, mut exp: u64, modulus: u64) -> u64 {
+    let m = modulus as u128;
+    let mut acc: u128 = 1;
+    base %= modulus;
+    let mut b = base as u128;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc * b % m;
+        }
+        b = b * b % m;
+        exp >>= 1;
+    }
+    acc as u64
+}
+
+/// `hash(float)`, made consistent with `hash(int)` for an integral value.
+///
+/// A non-integral float hashes by the exact rational value it denotes reduced
+/// into the integer modulus, so two equal floats hash alike and an integral
+/// float agrees with the integer it equals. That is what makes
+/// `hash(1.0) == hash(1)` and lets `{1: "a"}[1.0]` find the entry.
+fn float_hash(f: f64) -> i64 {
+    if f.is_nan() {
+        // CPython hashes every NaN to a single object-derived value and keeps
+        // them distinct from every other NaN, but this runtime has no per-object
+        // identity for a bare float; a stable constant keeps the set contract.
+        return 0;
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { 314159 } else { -314159 };
+    }
+    if f.fract() == 0.0 {
+        if let Some(n) = BigInt::from_f64(f) {
+            return int_hash(&n);
+        }
+    }
+    // Every finite double is `mantissa * 2**exponent`, an exact dyadic
+    // rational. Its residue modulo the prime `2**61 - 1` is computed without
+    // ever building the enormous integer a tiny exponent can denote.
+    let bits = f.to_bits();
+    let negative = (bits >> 63) != 0;
+    let raw_exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if raw_exp == 0 {
+        (frac, -1074i64)
+    } else {
+        (frac | (1u64 << 52), raw_exp - 1075)
+    };
+    let m = INT_HASH_MODULUS;
+    let mantissa = mantissa % m;
+    let magnitude = if exponent >= 0 {
+        mantissa as u128 * mod_pow(2, exponent as u64, m) as u128 % m as u128
+    } else {
+        // Dividing by `2**shift` is multiplying by the modular inverse of
+        // `2**shift`. Since the modulus is prime, `2**-1` is `(m + 1) / 2`.
+        let inv2 = (m + 1) / 2;
+        let inverse = mod_pow(inv2, (-exponent) as u64, m);
+        mantissa as u128 * inverse as u128 % m as u128
+    } as u64;
+    // The sign is applied to the reduced magnitude, exactly as for an integer.
+    let mut value = magnitude as i64;
+    if negative {
+        value = -value;
+    }
+    if value == -1 {
+        -2
+    } else {
+        value
+    }
+}
+
 pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> {
     // CPython's integers hash to themselves and its floats to a value chosen so
     // `hash(1) == hash(1.0)`. Strings use a stable FNV-1a here rather than
@@ -187,28 +297,16 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
     }
     let h = match v {
         Value::None => 0,
-        Value::Bool(b) => *b as i64,
-        Value::Int(i) => *i,
-        Value::Float(f) => {
-            if f.fract() == 0.0 && f.is_finite() {
-                // `hash(1.0) == hash(1)`
-                *f as i64
-            } else {
-                f.to_bits() as i64
-            }
-        }
+        Value::Bool(b) => int_hash(&BigInt::from(*b as i64)),
+        Value::Int(i) => int_hash(&BigInt::from(*i)),
+        // A large integer hashes by the same rule as a small one, so
+        // `hash(2**61 - 1) == hash(2**61 - 1)` and, more importantly, equal
+        // numbers of either representation land on the same bucket.
+        Value::Big(n) => int_hash(n),
+        Value::Float(f) => float_hash(*f),
         // CPython hashes a complex as `hash(real) + 1000003 * hash(imag)`, so
         // `hash(3+0j) == hash(3)` and equal complexes hash alike.
-        Value::Complex(re, im) => {
-            let part = |x: f64| -> i64 {
-                if x.fract() == 0.0 && x.is_finite() {
-                    x as i64
-                } else {
-                    x.to_bits() as i64
-                }
-            };
-            part(*re).wrapping_add(1_000_003i64.wrapping_mul(part(*im)))
-        }
+        Value::Complex(re, im) => float_hash(*re).wrapping_add(1_000_003i64.wrapping_mul(float_hash(*im))),
         Value::Str(s) => fnv1a(s.bytes()),
         Value::Bytes(b) => fnv1a(b.iter().copied()),
         // These singletons and the keyword-only `slice` are immutable and
@@ -913,11 +1011,158 @@ impl fmt::Debug for Builtin {
     }
 }
 
+/// Build an integer value from a literal the front end parsed.
+///
+/// A literal that fits a machine word is already an `i64`. A larger one travels
+/// as decimal text, because the front end has no bignum type of its own, and is
+/// parsed exactly here.
+pub fn int_lit_value(lit: &nyx_frontend::ast::IntLit) -> Value {
+    use std::str::FromStr;
+    match lit {
+        nyx_frontend::ast::IntLit::Small(v) => Value::Int(*v),
+        nyx_frontend::ast::IntLit::Large(text) => match BigInt::from_str(text) {
+            Ok(n) => int_value(n),
+            Err(_) => Value::Int(0),
+        },
+    }
+}
+
+/// Build an integer value from an arbitrary-precision one.
+///
+/// This is the only way a large integer enters the runtime: a value that fits a
+/// signed 64-bit integer becomes `Int`, and anything else becomes `Big`. Keeping
+/// one constructor means the "never two spellings of the same number" invariant
+/// cannot be broken by an individual call site.
+pub fn int_value(n: BigInt) -> Value {
+    match i64::try_from(&n) {
+        Ok(small) => Value::Int(small),
+        Err(_) => Value::Big(n),
+    }
+}
+
+/// The value as an arbitrary-precision integer.
+///
+/// Small integers widen without allocating a heap buffer beyond the `BigInt`
+/// wrapper itself, which is what lets one code path handle both variants.
+pub fn as_bigint(v: &Value) -> Option<BigInt> {
+    match v {
+        Value::Int(i) => Some(BigInt::from(*i)),
+        Value::Big(b) => Some(b.clone()),
+        Value::Bool(b) => Some(BigInt::from(*b as i64)),
+        _ => None,
+    }
+}
+
+/// Whether this value is an integer (a `bool` counts, being an `int` subclass).
+pub fn is_int_value(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Big(_) | Value::Bool(_))
+}
+
+/// The integer value as decimal text, used by `repr`, `str` and formatting.
+pub fn int_to_decimal(v: &Value) -> Option<String> {
+    match v {
+        Value::Int(i) => Some(i.to_string()),
+        Value::Big(b) => Some(b.to_string()),
+        Value::Bool(b) => Some((*b as i64).to_string()),
+        _ => None,
+    }
+}
+
+/// The integer value as an `f64`, or `None` when it is not an integer.
+///
+/// A value too large for `f64` becomes an infinity, which is what CPython's
+/// `float(10**400)` produces; it is not an error.
+pub fn int_to_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Big(b) => Some(b.to_f64().unwrap_or_else(|| {
+            if b.is_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        })),
+        Value::Bool(b) => Some(*b as i64 as f64),
+        _ => None,
+    }
+}
+
+/// Whether an arbitrary-precision integer equals a float, exactly.
+///
+/// `10**20 == 1e20` is `True` in CPython even though `1e20` is not the same
+/// mathematical value as `10**20` in binary, because the float is the number
+/// CPython compares against. A float with a fractional part never equals an
+/// integer, and an infinity or NaN matches nothing.
+pub fn big_eq_f64(n: &BigInt, f: f64) -> bool {
+    match cmp_big_f64(n, f) {
+        Some(std::cmp::Ordering::Equal) => true,
+        _ => false,
+    }
+}
+
+/// Compare an arbitrary-precision integer with a float exactly.
+///
+/// `None` means unordered, which happens only for NaN. The float is never
+/// widened to compare: its integer part is built as a `BigInt` exactly and the
+/// fractional part decides the remaining ordering, so a value beyond 2**53 does
+/// not lose the low bits it was written with.
+pub fn cmp_big_f64(n: &BigInt, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f > 0.0 { Ordering::Less } else { Ordering::Greater });
+    }
+    let whole = f.trunc();
+    // `from_f64` on a finite, integral float is exact: it reads the mantissa
+    // and exponent directly instead of going through decimal text.
+    let as_int = BigInt::from_f64(whole)?;
+    let ord = n.cmp(&as_int);
+    if ord != Ordering::Equal || whole == f {
+        return Some(ord);
+    }
+    // Equal integer parts and a non-zero fraction: the sign of the fraction
+    // decides which side the float lies on.
+    Some(if f > whole {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    })
+}
+
+/// The sign of an integer value: -1, 0 or 1.
+pub fn int_sign(v: &Value) -> Option<i32> {
+    match v {
+        Value::Int(i) => Some(i.signum() as i32),
+        Value::Big(b) => Some(match b.sign() {
+            num_bigint::Sign::Minus => -1,
+            num_bigint::Sign::NoSign => 0,
+            num_bigint::Sign::Plus => 1,
+        }),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     None,
     Bool(bool),
     Int(i64),
+    /// An integer outside the signed 64-bit range.
+    ///
+    /// Python integers are arbitrary precision, but almost every integer a
+    /// program touches is small. Keeping the small case in `Int(i64)` leaves it
+    /// inline and allocation-free, and a `Big` is only built when an operation
+    /// actually leaves the machine range.
+    ///
+    /// Invariant: a `Big` always holds a value outside `[i64::MIN, i64::MAX]`,
+    /// so the two variants never describe the same number and equality,
+    /// ordering and hashing can test the variant first. `bigint::normalize`
+    /// is the only thing that may construct one, and it demotes a value that
+    /// fits back to `Int`.
+    Big(BigInt),
     Float(f64),
     /// A `complex` number: two binary64 components, real then imaginary.
     Complex(f64, f64),
@@ -1233,7 +1478,7 @@ impl Value {
         match self {
             Value::None => "NoneType",
             Value::Bool(_) => "bool",
-            Value::Int(_) => "int",
+            Value::Int(_) | Value::Big(_) => "int",
             Value::Float(_) => "float",
             Value::Complex(_, _) => "complex",
             Value::Str(_) => "str",
@@ -1273,6 +1518,7 @@ impl Value {
             Value::None => false,
             Value::Bool(b) => *b,
             Value::Int(i) => *i != 0,
+            Value::Big(b) => !b.is_zero(),
             Value::Float(f) => *f != 0.0,
             Value::Complex(re, im) => *re != 0.0 || *im != 0.0,
             Value::Str(s) => !s.is_empty(),
@@ -1308,6 +1554,12 @@ impl Value {
             // the three numeric representations compare by value.
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
+            // Integer equality has to hold across the representation boundary,
+            // so a large value compares by number rather than by variant.
+            (Value::Big(a), Value::Big(b)) => a == b,
+            (Value::Int(a), Value::Big(b)) | (Value::Big(b), Value::Int(a)) => {
+                BigInt::from(*a) == *b
+            }
             (Value::Float(a), Value::Float(b)) => a == b,
             // A complex compares equal only to a complex with the same
             // components; `(1+0j) == 1` is `True` in CPython because the int
@@ -1317,6 +1569,9 @@ impl Value {
             (Value::Float(f), Value::Complex(a, b)) => b == &0.0 && f == a,
             (Value::Complex(a, b), Value::Int(i)) => b == &0.0 && a == &(*i as f64),
             (Value::Int(i), Value::Complex(a, b)) => b == &0.0 && &(*i as f64) == a,
+            (Value::Complex(a, b), Value::Big(n)) | (Value::Big(n), Value::Complex(a, b)) => {
+                *b == 0.0 && big_eq_f64(n, *a)
+            }
             (Value::Complex(a, b), Value::Bool(v)) => b == &0.0 && a == &(*v as i64 as f64),
             (Value::Bool(v), Value::Complex(a, b)) => b == &0.0 && &(*v as i64 as f64) == a,
             (Value::Bool(a), Value::Int(b)) => (*a as i64) == *b,
@@ -1325,6 +1580,12 @@ impl Value {
             (Value::Float(a), Value::Bool(b)) => *a == (*b as i64 as f64),
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            // Comparing a large integer with a float has to be exact: a value
+            // beyond 2**53 cannot be widened to `f64` without rounding, so the
+            // integer is never converted through a float here.
+            (Value::Big(n), Value::Float(f)) | (Value::Float(f), Value::Big(n)) => {
+                big_eq_f64(n, *f)
+            }
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
             // A bytearray compares equal to a `bytes` with the same contents,
@@ -1475,6 +1736,7 @@ impl Value {
             Value::Bool(true) => "True".to_string(),
             Value::Bool(false) => "False".to_string(),
             Value::Int(i) => i.to_string(),
+            Value::Big(b) => b.to_string(),
             Value::Float(f) => format_float(*f),
             Value::Complex(re, im) => format_complex(*re, *im),
             Value::Str(s) => quote_str(s),

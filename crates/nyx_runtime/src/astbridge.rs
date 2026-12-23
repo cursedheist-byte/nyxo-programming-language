@@ -770,7 +770,7 @@ fn expr(e: &Expr, cx: &Cx) -> Value {
             .field("id", Value::str(n))
             .field("ctx", load()),
         ExprKind::Int(v) => Node::new("Constant")
-            .field("value", Value::Int(*v))
+            .field("value", crate::value::int_lit_value(v))
             .field("kind", Value::None),
         ExprKind::Float(v) => Node::new("Constant")
             .field("value", Value::Float(*v))
