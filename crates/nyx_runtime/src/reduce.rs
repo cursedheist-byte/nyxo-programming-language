@@ -236,12 +236,18 @@ fn exception_reduce(obj: &Value) -> Value {
 
 /// The `__reduce__` a built-in container type defines itself, which
 /// `object.__reduce_ex__` calls before the generic shapes.
-fn container_reduce(interp: &mut Interp, obj: &Value, ty: &TypeRef) -> Option<Value> {
+fn container_reduce(
+    interp: &mut Interp,
+    obj: &Value,
+    ty: &TypeRef,
+    proto: i64,
+) -> Option<Value> {
     let name = ty.name();
     let base = match &name[..] {
         "set" | "frozenset" => "set",
         "range" => "range",
         "slice" => "slice",
+        "bytearray" => "bytearray",
         _ => return None,
     };
     let _ = interp;
@@ -269,6 +275,23 @@ fn container_reduce(interp: &mut Interp, obj: &Value, ty: &TypeRef) -> Option<Va
                 ty.to_value(),
                 Value::tuple(vec![Value::Int(start), Value::Int(stop), Value::Int(step)]),
             ])
+        }
+        "bytearray" => {
+            let bytes = match &items {
+                Value::ByteArray(b) => b.borrow().clone(),
+                _ => Vec::new(),
+            };
+            let args = if bytes.is_empty() {
+                Value::tuple(Vec::new())
+            } else if proto < 3 {
+                // Protocol 0-2 cannot carry raw bytes, so the buffer travels
+                // as the latin-1 decoding CPython uses for the same reason.
+                let text: String = bytes.iter().map(|&b| b as char).collect();
+                Value::tuple(vec![Value::str(&text), Value::str("latin-1")])
+            } else {
+                Value::tuple(vec![Value::bytes(bytes)])
+            };
+            return Some(Value::tuple(vec![ty.to_value(), args, Value::None]));
         }
         _ => {
             let (start, stop, step) = match &items {
@@ -327,8 +350,8 @@ pub fn reduce_ex(interp: &mut Interp, obj: &Value, proto: i64) -> Result<Value, 
     if let Some(v) = singleton_reduce(&ty) {
         return Ok(v);
     }
-    if container_reduce(interp, obj, &ty).is_some() {
-        return Ok(container_reduce(interp, obj, &ty).unwrap());
+    if container_reduce(interp, obj, &ty, proto).is_some() {
+        return Ok(container_reduce(interp, obj, &ty, proto).unwrap());
     }
     if proto >= 2 {
         reduce_newobj(interp, obj, &ty)

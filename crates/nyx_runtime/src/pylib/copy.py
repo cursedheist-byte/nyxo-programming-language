@@ -108,7 +108,7 @@ _copy_atomic_types = {types.NoneType, int, float, bool, complex, str, tuple,
                       types.BuiltinFunctionType, types.EllipsisType,
                       types.NotImplementedType, types.FunctionType,
                       types.CodeType, weakref.ref, super}
-_copy_builtin_containers = {list, dict, set}
+_copy_builtin_containers = {list, dict, set, bytearray}
 
 
 def deepcopy(x, memo=None, _nil=[]):

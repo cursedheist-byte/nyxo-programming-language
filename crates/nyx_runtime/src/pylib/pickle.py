@@ -112,6 +112,16 @@ class _Writer:
                 self.put("V" + _escape_unicode(obj) + NL)
             self._memo(obj, key)
             return
+        if isinstance(obj, bytearray):
+            # A bytearray is rebuilt by calling the class with its buffer, so
+            # the stream names `bytearray` and reduces it against the bytes
+            # form of the same contents.
+            self.put("c__builtin__" + NL + "bytearray" + NL)
+            self.put("(")
+            self.save(bytes(obj))
+            self.put("t" + chr(82))
+            self._memo(obj, key)
+            return
         if isinstance(obj, bytes):
             # Protocol 0 has no bytes opcode, so CPython writes them through
             # `codecs.encode(..., "latin1")`; the same call rebuilds the value.
@@ -255,14 +265,25 @@ _U = chr(92) + "u"
 def _escape_unicode(text):
     """The `raw-unicode-escape` form protocol 0 uses for a text argument.
 
-    A character below 0x100 is written as itself, except a control character,
-    which becomes a backslash-u escape so the newline that ends the opcode stays
-    unambiguous. A character at or above 0x100 is always escaped.
+    Only the five characters that would break the opcode or a line-oriented
+    reader are escaped; everything else goes through `raw-unicode-escape`, which
+    already escapes a character at or above 0x100 and leaves the rest alone.
     """
     out = []
     for ch in text:
         code = ord(ch)
-        if code < 0x100 and (code >= 0x20 or code == 0x09):
+        if code == 0x5C:
+            out.append(_U + "005c")
+        elif code == 0x00:
+            out.append(_U + "0000")
+        elif code == 0x0A:
+            out.append(_U + "000a")
+        elif code == 0x0D:
+            out.append(_U + "000d")
+        elif code == 0x1A:
+            # EOF on DOS, so a bare 0x1a would truncate the stream.
+            out.append(_U + "001a")
+        elif code < 0x100:
             out.append(ch)
         else:
             out.append(_U + _hex4(code))
@@ -816,7 +837,8 @@ def _resolve(module, name):
 
 
 def _builtin_by_name(name):
-    for candidate in (dict, list, set, frozenset, tuple, str, bytes, int, float):
+    for candidate in (dict, list, set, frozenset, tuple, str, bytes, bytearray,
+                      int, float):
         if candidate.__name__ == name:
             return candidate
     return None
