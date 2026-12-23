@@ -251,3 +251,40 @@ carries an explicit **current implementation status** note: integers are
 `Value::Int(i64)`, a literal outside `i64` is `NYX1207` at compile time,
 promotion cannot be honoured yet, and the `struct` `Q`/`N`/`P` limit is the
 same gap, closing together when `BIGINT` lands.
+
+## Phase 11 — `bytearray`, and the two defects the round trip exposed
+
+`bytearray` was a Must-ship builtin that did not exist. It is now its own
+`Value` variant holding `Rc<RefCell<Vec<u8>>>`, so it shares the entire `bytes`
+method table through `bytes_method_as(..., mutable)` and adds only the
+mutating half. `bytes + bytearray` stays `bytes`, `bytearray + bytes` stays a
+`bytearray`, and `+=`/`*=` mutate in place, which an alias sees.
+
+`struct.pack_into` had been a `NotImplementedError` stub for want of a
+writable buffer. A `bytearray` is one, so it now writes over the caller's
+buffer, refuses anything else, and reports a short buffer instead of growing
+it. `unpack_from` reports offsets and sizes; `unpack` keeps its shorter
+message.
+
+`copy.copy`, `copy.deepcopy` and `pickle` each needed a `bytearray` case.
+CPython 3.14 gives the type its own `__reduce__`, returning `(cls, args, None)`
+rather than the `__newobj__` shape, because `__new__` allocates empty and
+`__init__` seeds. That single fact explained all three failures.
+
+Two pre-existing defects surfaced while checking the round trip, and both are
+real parity bugs rather than test artefacts:
+
+- `str.find`/`rfind`/`index`/`rindex` added a *byte* offset from
+  `str::find` to a *character* offset, so `"aÈ\nb".find("\n")` gave 3 instead
+  of 2. Any non-ASCII text before a match reported the wrong index.
+- Protocol-0 pickling escaped every control character, growing a 256-byte
+  buffer to 314 bytes of wire that then failed to read back. CPython escapes
+  only `\`, `\0`, `\n`, `\r` and `\x1a`; the writer now does the same, and
+  `bytes` round trips at every byte value.
+
+A protocol-4+ *reader* (opcodes `\x93`, `\x95`, `\x96`) remains unimplemented;
+`dumps` already clamps to protocol 1. That is unrelated to `bytearray` and is
+noted here only so it is not mistaken for one.
+
+`tools/gen/bytearraydiff.py` runs 195 probes with 0 differences. All 19 diff
+suites pass; `struct` keeps its single documented case-36 `i64` limit.
