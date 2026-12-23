@@ -1248,7 +1248,7 @@ pub fn call_builtin(
                 None => Ok(Value::Int(0)),
                 Some(Value::Int(i)) => Ok(Value::Int(*i)),
                 Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
-                Some(Value::Float(f)) => Ok(Value::Int(*f as i64)),
+                Some(Value::Float(f)) => Ok(Value::Int(float_to_int(*f)?)),
                 Some(Value::Str(s)) => {
                     let parsed = parse_int_text(s, base);
                     match parsed {
@@ -1280,7 +1280,7 @@ pub fn call_builtin(
                     // holds, without needing an `__int__` of its own.
                     match interp.builtin_payload_of(other) {
                         Some(Value::Int(i)) => Ok(Value::Int(i)),
-                        Some(Value::Float(f)) => Ok(Value::Int(f as i64)),
+                        Some(Value::Float(f)) => Ok(Value::Int(float_to_int(f)?)),
                         _ => Err(NyxError::type_error(format!(
                             "int() argument must be a string, a bytes-like object or a \
                              real number, not '{}'",
@@ -1372,7 +1372,13 @@ pub fn call_builtin(
             other => Ok(Value::Bool(other.map(|v| v.is_truthy()).unwrap_or(false))),
         },
         "abs" => match args.first() {
-            Some(Value::Int(i)) => Ok(Value::Int(i.wrapping_abs())),
+            // `abs(i64::MIN)` has no i64 answer. The spec wants promotion to
+            // arbitrary precision, which this runtime cannot represent yet, so
+            // it must not silently return a negative number.
+            Some(Value::Int(i)) => match i.checked_abs() {
+                Some(v) => Ok(Value::Int(v)),
+                None => Err(overflow_error()),
+            },
             Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
             Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
             Some(Value::Complex(re, im)) => Ok(Value::Float(re.hypot(*im))),
@@ -7870,6 +7876,35 @@ fn next_random() -> u64 {
 }
 
 /// `int(text, base)`, including base 0 prefix detection and underscore grouping.
+/// Raised when an operation's exact result does not fit the runtime's `i64`
+/// integers. The specification calls for promotion to arbitrary precision;
+/// until that exists, an honest error beats a silently wrong number.
+pub fn overflow_error() -> NyxError {
+    NyxError::new("OverflowError", "integer overflow")
+}
+
+/// `int(float)` with CPython's three distinct outcomes: `inf` overflows,
+/// `NaN` is a `ValueError`, and a finite value outside `i64` overflows rather
+/// than saturating.
+pub fn float_to_int(f: f64) -> Result<i64, NyxError> {
+    if f.is_nan() {
+        return Err(NyxError::value_error(
+            "cannot convert float NaN to integer",
+        ));
+    }
+    if f.is_infinite() {
+        return Err(NyxError::new(
+            "OverflowError",
+            "cannot convert float infinity to integer",
+        ));
+    }
+    let t = f.trunc();
+    if t < -(2f64.powi(63)) || t >= 2f64.powi(63) {
+        return Err(overflow_error());
+    }
+    Ok(t as i64)
+}
+
 fn parse_int_text(s: &str, requested_base: i64) -> Option<i64> {
     let mut t = s.trim();
     let mut negative = false;

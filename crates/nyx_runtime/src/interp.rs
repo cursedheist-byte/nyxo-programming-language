@@ -7029,7 +7029,12 @@ impl Interp {
         match op {
             UnaryOp::Not => Ok(Value::Bool(!v.is_truthy())),
             UnaryOp::Neg => match v {
-                Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                // Negating the smallest i64 has no i64 answer, so it overflows
+                // instead of wrapping back to itself.
+                Value::Int(i) => match i.checked_neg() {
+                    Some(v) => Ok(Value::Int(v)),
+                    None => Err(crate::builtins::overflow_error()),
+                },
                 Value::Float(f) => Ok(Value::Float(-f)),
                 Value::Complex(re, im) => Ok(Value::Complex(-re, -im)),
                 Value::Bool(b) => Ok(Value::Int(-(b as i64))),

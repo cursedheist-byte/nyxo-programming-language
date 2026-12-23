@@ -57,7 +57,10 @@ fn map_len(v: &Value) -> Option<usize> {
 fn unary(op: UnaryOp, v: &Value) -> Result<Value, NyxError> {
     match op {
         UnaryOp::Neg => match v {
-            Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+            Value::Int(i) => match i.checked_neg() {
+                Some(v) => Ok(Value::Int(v)),
+                None => Err(crate::builtins::overflow_error()),
+            },
             Value::Float(f) => Ok(Value::Float(-f)),
             Value::Complex(re, im) => Ok(Value::Complex(-re, -im)),
             Value::Bool(b) => Ok(Value::Int(-(*b as i64))),

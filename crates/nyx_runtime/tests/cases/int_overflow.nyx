@@ -1,0 +1,73 @@
+# Integer overflow is reported, never wrapped.
+#
+# Integers are `i64`, so an exact result outside that range cannot be
+# represented. The specification calls for promoting to arbitrary precision
+# (docs/spec/03-type-system.md, "Integer overflow | Promote to arbitrary
+# precision; never wrap"), which this runtime does not implement yet.
+#
+# This case is therefore a *deviation lock*, not a parity claim: every line
+# below that prints `OverflowError` prints an exact number in CPython. The
+# point is that the answer is refused out loud. The earlier behaviour wrapped
+# silently, so `abs(N)` returned a negative number and `int(2.0**63)`
+# saturated to `max`; a regression to either would print a number here and
+# fail this test. All other lines match CPython exactly.
+
+M = 9223372036854775807
+N = -M - 1
+
+
+def show(label, thunk):
+    try:
+        print(label, thunk())
+    except OverflowError:
+        print(label, "OverflowError")
+    except ValueError:
+        print(label, "ValueError")
+
+
+# Unary minus cannot negate the smallest integer.
+show("-max", lambda: -M)
+show("-min", lambda: -N)
+
+# `abs` of the smallest integer is one past `max`.
+show("abs(min)", lambda: abs(N))
+show("abs(max)", lambda: abs(M))
+show("abs(-7)", lambda: abs(-7))
+
+# `int(float)` distinguishes NaN, infinity and a finite out-of-range value.
+show("int(inf)", lambda: int(float("inf")))
+show("int(-inf)", lambda: int(float("-inf")))
+show("int(nan)", lambda: int(float("nan")))
+show("int(1e30)", lambda: int(1e30))
+show("int(2.0**63)", lambda: int(2.0**63))
+show("int(2.5)", lambda: int(2.5))
+show("int(-2.5)", lambda: int(-2.5))
+show("int(0.0)", lambda: int(0.0))
+
+# The same conversions through a built-in subclass payload.
+class F(float):
+    pass
+
+
+show("int(F(2.0**63))", lambda: int(F(2.0**63)))
+show("int(F(2.5))", lambda: int(F(2.5)))
+
+# `-True` stays an int, and `abs` of a bool is an int.
+print(-True, abs(False), -False)
+
+# Bitwise complement of the smallest integer is in range and exact.
+print(~N, ~M, ~0)
+
+# `min % -1` is zero, and `hex`/`str`/`bin` of the smallest integer are
+# exact, so none of them need promotion.
+show("min%-1", lambda: N % -1)
+print(hex(N), bin(N), str(N))
+
+# Arithmetic that overflows reports rather than wrapping.
+show("max+1", lambda: M + 1)
+show("max*2", lambda: M * 2)
+show("2**63", lambda: 2 ** 63)
+show("sum", lambda: sum([M, 1]))
+show("min//-1", lambda: N // -1)
+show("divmod", lambda: divmod(N, -1))
+show("sq", lambda: 3037000500 * 3037000500)
