@@ -1,0 +1,75 @@
+# `bytearray`: the mutable byte buffer.
+#
+# A bytearray reprs as `bytearray(b'...')`, indexes to ints, slices to another
+# bytearray, and — unlike `bytes` — supports item assignment, slice assignment,
+# deletion and in-place `+=`/`*=` that mutate the same object.
+
+b = bytearray(b"hello")
+print(b, len(b), type(b).__name__)
+print(repr(b), str(b))
+
+# Construction: from an int length, bytes, a bytearray, a str, or an iterable.
+print(bytearray(3), bytearray(b"ab"), bytearray(bytearray(b"c")))
+print(bytearray("héllo", "utf-8"), bytearray([104, 105]), bytearray(range(3)))
+print(bytearray(), bytearray(0), bool(bytearray()), bool(bytearray(b"\x00")))
+
+# Indexing yields ints; a slice is a bytearray, not bytes.
+print(b[0], b[-1], b[1:3], type(b[1:3]).__name__)
+print(b[::-1], b[::2], b[9:10])
+
+# Membership accepts an int or a byte string.
+print(104 in b, b"ell" in b, bytearray(b"ell") in b, 111 in b)
+
+# Concatenation keeps the left operand's type, in either order.
+print(bytearray(b"ab") + b"cd", b"ab" + bytearray(b"cd"))
+print(bytearray(b"ab") + bytearray(b"cd"), bytearray(b"ab") * 3, 3 * bytearray(b"ab"))
+print(bytearray(b"ab") * 0, bytearray(b"ab") * -1)
+
+# Percent formatting is bytes' own, and the result is a bytearray.
+print(bytearray(b"%s-%d") % (b"x", 7), type(bytearray(b"%s") % b"x").__name__)
+
+# Comparison is by content, but two bytearrays are never the same object.
+print(bytearray(b"a") == b"a", b"a" == bytearray(b"a"))
+print(bytearray(b"a") == bytearray(b"a"), bytearray(b"a") < bytearray(b"b"))
+print(hash(bytearray(b"a")) if False else "unhashable")
+
+# Mutation: item, slice, extended slice, and deletion.
+c = bytearray(b"abcdef")
+c[0] = 65
+c[1:3] = b"XY"
+print(c)
+c[::2] = b"123"
+print(c)
+del c[0]
+del c[1:3]
+print(c)
+
+# In-place operators mutate the same object, so an alias sees the change.
+d = bytearray(b"a")
+alias = d
+d += b"b"
+d *= 3
+print(d, alias, d is alias, d is not bytearray(b"abbabbabb"))
+
+# The mutable methods, each returning None.
+e = bytearray(b"ab")
+e.append(99)
+e.extend(b"de")
+e.insert(0, 122)
+print(e)
+print(e.pop(), e.pop(0), e)
+e.remove(99)
+e.reverse()
+print(e, e.count(b"b"), e.index(b"b"), e.find(b"b"))
+
+# The immutable bytes methods still return bytes, not bytearray.
+print(e.upper(), type(e.upper()).__name__, e.hex(), type(e.hex()).__name__)
+print(bytearray(b"a,b").split(b","), bytearray(b"abc").replace(b"b", b"X"))
+
+# fromhex builds a bytearray; maketrans returns bytes.
+print(bytearray.fromhex("4142"), type(bytearray.fromhex("41")).__name__)
+print(type(bytearray.maketrans(b"a", b"b")).__name__)
+print(bytearray(b"ab").translate(bytearray.maketrans(b"a", b"z")))
+
+# join takes byte-like parts and keeps the separator's type.
+print(b",".join([bytearray(b"a"), b"b"]))

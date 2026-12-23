@@ -1,0 +1,28 @@
+bytearray(b'hello') 5 bytearray
+bytearray(b'hello') bytearray(b'hello')
+bytearray(b'\x00\x00\x00') bytearray(b'ab') bytearray(b'c')
+bytearray(b'h\xc3\xa9llo') bytearray(b'hi') bytearray(b'\x00\x01\x02')
+bytearray(b'') bytearray(b'') False True
+104 111 bytearray(b'el') bytearray
+bytearray(b'olleh') bytearray(b'hlo') bytearray(b'')
+True True True True
+bytearray(b'abcd') b'abcd'
+bytearray(b'abcd') bytearray(b'ababab') bytearray(b'ababab')
+bytearray(b'') bytearray(b'')
+bytearray(b'x-7') bytearray
+True True
+True True
+unhashable
+bytearray(b'AXYdef')
+bytearray(b'1X2d3f')
+bytearray(b'X3f')
+bytearray(b'ababab') bytearray(b'ababab') True True
+bytearray(b'zabcde')
+101 122 bytearray(b'abcd')
+bytearray(b'dba') 1 1 1
+bytearray(b'DBA') bytearray 646261 str
+[bytearray(b'a'), bytearray(b'b')] bytearray(b'aXc')
+bytearray(b'AB') bytearray
+bytes
+bytearray(b'zb')
+b'a,b'

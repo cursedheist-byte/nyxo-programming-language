@@ -1,0 +1,23 @@
+import copy, copyreg, pickle
+
+a = bytearray(b"xy")
+print(a.__reduce_ex__(4))
+print(a.__reduce_ex__(0))
+print(a.__reduce__())
+print(copy.copy(a), copy.copy(a) is a)
+d = copy.deepcopy(a)
+print(d, d == a, d is a)
+print(type(copy.deepcopy(bytearray())).__name__)
+
+# str.find must report character offsets, not byte offsets.
+s = "aÈ\nb"
+print(s.find("\n"), s.find("\n", 0), s.find("\n", 2))
+print("aÈb\nc".find("\n", 0))
+print(s.rfind("\n"), s.index("\n"))
+print("aÈbÈc".find("c", 2))
+
+# protocol-0 bytes escape only what the stream needs.
+for v in (b"xy", b"a\nb", bytes(range(256))):
+    print(len(v), pickle.loads(pickle.dumps(v)) == v)
+print(pickle.loads(pickle.dumps(bytearray(b"hi"))) == bytearray(b"hi"))
+print(type(pickle.loads(pickle.dumps(bytearray(b"hi")))).__name__)

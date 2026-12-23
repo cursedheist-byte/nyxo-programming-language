@@ -1,0 +1,15 @@
+(<class 'bytearray'>, (b'xy',), None)
+(<class 'bytearray'>, ('xy', 'latin-1'), None)
+(<class 'bytearray'>, ('xy', 'latin-1'), None)
+bytearray(b'xy') False
+bytearray(b'xy') True False
+bytearray
+2 2 2
+3
+2 2
+4
+2 True
+3 True
+256 True
+True
+bytearray
