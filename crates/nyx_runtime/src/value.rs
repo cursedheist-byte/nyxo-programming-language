@@ -210,6 +210,65 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
         }
         Value::Str(s) => fnv1a(s.bytes()),
         Value::Bytes(b) => fnv1a(b.iter().copied()),
+        // These singletons and the keyword-only `slice` are immutable and
+        // hashable in CPython, which a program observes when it puts them in a
+        // set or reaches them through `copy`'s atomic-type table.
+        Value::Ellipsis => fnv1a("Ellipsis".bytes()),
+        Value::NotImplemented => fnv1a("NotImplemented".bytes()),
+        Value::Slice(start, stop, step) => {
+            let mut h: i64 = 0x345678;
+            for part in [start, stop, step] {
+                let piece = part.unwrap_or(-1);
+                h = h.wrapping_mul(1000003) ^ piece.wrapping_add(2);
+            }
+            h
+        }
+        // A `range` hashes by the sequence it stands for, so two ranges that
+        // compare equal - `range(0)` and `range(1, 1)` - hash alike. The exact
+        // number differs from CPython's, as it does for `str` here.
+        Value::Range(start, stop, step) => {
+            let n = range_length(*start, *stop, *step);
+            if n == 0 {
+                // Every empty range compares equal, so they share one hash;
+                // the start they were written with is not observable.
+                0x345678
+            } else {
+                let last = *start + (n - 1) * *step;
+                let mut h: i64 = 0x345678;
+                for part in [n, *start, last, *step] {
+                    h = h.wrapping_mul(1000003) ^ part;
+                }
+                h
+            }
+        }
+        // A function, method, generator, super object or property hashes by
+        // identity, exactly as CPython does. Only the mutable containers are
+        // unhashable.
+        Value::Function(_)
+        | Value::Builtin(_)
+        | Value::BoundMethod(_, _)
+        | Value::BoundMethodOf(_, _, _)
+        | Value::BoundBuiltin(_, _)
+        | Value::Generator(_)
+        | Value::Super(_)
+        | Value::Property(_) => {
+            let key: i64 = match v {
+                Value::Function(f) => Rc::as_ptr(f) as *const u8 as i64,
+                // A bound method is a fresh wrapper on each access, so it
+                // hashes by the address of the object it holds.
+                Value::BoundMethod(target, _)
+                | Value::BoundMethodOf(target, _, _)
+                | Value::BoundBuiltin(target, _) => &**target as *const Value as i64,
+                Value::Generator(g) => Rc::as_ptr(g) as *const u8 as i64,
+                Value::Super(s) => Rc::as_ptr(s) as *const u8 as i64,
+                Value::Property(p) => Rc::as_ptr(p) as *const u8 as i64,
+                // A built-in function is one object per name, which its
+                // equality already reflects.
+                Value::Builtin(b) => return Ok(Some(fnv1a(b.name.bytes()))),
+                _ => return Ok(None),
+            };
+            key
+        }
         Value::Tuple(items) => {
             let mut h: i64 = 0x345678;
             for item in items.iter() {
@@ -235,12 +294,12 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
             }
             h
         }
-        // A built-in type object such as `str` is hashable, and the handlers
-        // that `email.contentmanager` registers are keyed by it. `type` itself
-        // stands in for the metaclass when a class object is used as a key.
-        Value::Builtin(b) if crate::interp::is_builtin_type_name(b.name) || b.name == "type" => {
-            fnv1a(b.name.bytes())
-        }
+        // Every built-in object is hashable in CPython, functions and classes
+        // alike, and this runtime already compares two of them by name. Hashing
+        // by name keeps that pair consistent, so a set such as
+        // `{type(None), type, slice, types.BuiltinFunctionType}` holds what the
+        // program listed and `copy` can test `type(x) in atomic_types`.
+        Value::Builtin(b) => fnv1a(b.name.bytes()),
         // A bare built-in type name is the same key as the type object it
         // stands for, so `str in {"...": h}` must find a handler registered
         // under `str`.
@@ -1270,6 +1329,12 @@ impl Value {
             (Value::Ellipsis, Value::Ellipsis) => true,
             (Value::NotImplemented, Value::NotImplemented) => true,
             (Value::BuiltinType(a), Value::BuiltinType(b)) => a == b,
+            // The runtime spells the same type object two ways: the bare name
+            // a program writes (`type`, `int`) is a `Builtin`, and what
+            // `type(x)` returns is a `BuiltinType`. CPython has one object.
+            (Value::BuiltinType(a), Value::Builtin(b)) | (Value::Builtin(b), Value::BuiltinType(a)) => {
+                &**a == b.name
+            }
             // A type parameter compares by identity, so `f.__type_params__[0]`
             // and the `T` its body returns are the same object.
             (Value::TypeVar(a), Value::TypeVar(b)) => Rc::ptr_eq(a, b),

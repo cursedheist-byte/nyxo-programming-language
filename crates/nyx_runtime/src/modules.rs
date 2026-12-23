@@ -577,6 +577,10 @@ const SIMPLE_TYPES: &[(&str, &str)] = &[
     ("FrameType", "frame"),
     ("CodeType", "code"),
     ("CellType", "cell"),
+    // The two singletons' types, which `types` publishes because a program
+    // compares `type(Ellipsis)` against them.
+    ("EllipsisType", "ellipsis"),
+    ("NotImplementedType", "NotImplementedType"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -958,6 +962,8 @@ const TYPES_MEMBERS: &[(&str, &str)] = &[
     ("FrameType", "types_FrameType"),
     ("CodeType", "types_CodeType"),
     ("CellType", "types_CellType"),
+    ("EllipsisType", "types_EllipsisType"),
+    ("NotImplementedType", "types_NotImplementedType"),
     ("new_class", "types_new_class"),
     ("coroutine", "types_coroutine"),
     ("prepare_class", "types_prepare_class"),

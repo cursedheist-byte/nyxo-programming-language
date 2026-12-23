@@ -1839,7 +1839,11 @@ pub fn call_builtin(
                 Some(Value::TypeVar(t)) => {
                     Ok(Value::str(crate::interp::type_var_type_name(t.kind)))
                 }
-                Some(Value::BuiltinType(n)) => Ok(Value::str(&format!("<class '{}'>", n))),
+                // A built-in type object is an instance of `type`, so
+                // `type(type(1))` is `type` and `type(True).__mro__` works.
+                Some(Value::BuiltinType(_)) => Ok(Value::Builtin(Rc::new(Builtin {
+                    name: "type",
+                }))),
                 // A built-in type object such as `str` is an instance of
                 // `type`, so `type(str).__mro__` is `type`'s.
                 // Exception classes are built-in type objects too, so

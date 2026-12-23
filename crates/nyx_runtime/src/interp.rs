@@ -3350,7 +3350,9 @@ impl Interp {
                 Value::Class(b) => self.class_has_dict(b),
                 _ => true,
             });
-            class.attrs.borrow_mut().remove("__slots__");
+            // `__slots__` stays in the class namespace: CPython keeps it there,
+            // so `S.__slots__` and `S.__dict__["__slots__"]` answer it, and
+            // `copy`/`pickle` read the declared names back off the class.
             *class.slots.borrow_mut() = slots;
             *class.has_dict.borrow_mut() = base_has_dict;
         }
