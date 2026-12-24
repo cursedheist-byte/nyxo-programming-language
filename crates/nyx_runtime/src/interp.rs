@@ -9911,6 +9911,11 @@ fn floor_rem(a: &BigInt, b: &BigInt) -> BigInt {
 /// than exhausting the machine, and `0 ** 0` is `1` as Python requires.
 fn int_pow(a: BigInt, b: BigInt) -> Result<Value, NyxError> {
     if b.is_negative() {
+        if a.is_zero() {
+            // CPython: 0 ** -n raises ZeroDivisionError; only
+            // |base| == 1 maps to +/- zero/inf by the usual rule.
+            return Err(crate::value::NyxError::zero_division());
+        }
         let base = int_ratio_f64(&a);
         let exponent = b.to_i32().unwrap_or(i32::MIN);
         if exponent == i32::MIN {
