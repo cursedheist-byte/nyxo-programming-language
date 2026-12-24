@@ -1,0 +1,7 @@
+3
+-4
+1 day, 0:00:00
+3 days, 12:00:00
+1 day, 0:00:00
+(3, datetime.timedelta(days=1))
+ZeroDivisionError division by zero
