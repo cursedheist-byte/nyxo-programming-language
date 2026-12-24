@@ -2563,19 +2563,29 @@ pub fn call_builtin(
                     return interp.call_value(&m, extra, Vec::new());
                 }
             }
+            // An integer receiver rounds exactly. Going through a float would
+            // first round the value itself, so `round(2**70)` would come back
+            // as a nearby double instead of the integer it started as.
+            if let Some(n) = crate::value::as_bigint(first) {
+                return match args.get(1) {
+                    None | Some(Value::None) => Ok(crate::value::int_value(n)),
+                    Some(d) => match crate::value::as_bigint(d) {
+                        Some(places) => {
+                            Ok(crate::value::int_value(round_bigint(&n, &places)))
+                        }
+                        None => Err(NyxError::type_error(format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            d.type_name()
+                        ))),
+                    },
+                };
+            }
             let v = as_float(first)?;
             match args.get(1) {
                 None | Some(Value::None) => Ok(Value::Int(round_half_even(v))),
                 Some(d) => {
                     let places = as_int(d)?;
-                    let rounded = round_digits(v, places)?;
-                    // An integer argument rounds back to an integer, as in
-                    // CPython where round(1234, -2) is the int 1200.
-                    if matches!(first, Value::Int(_) | Value::Bool(_)) {
-                        Ok(Value::Int(rounded as i64))
-                    } else {
-                        Ok(Value::Float(rounded))
-                    }
+                    Ok(Value::Float(round_digits(v, places)?))
                 }
             }
         }
@@ -6657,36 +6667,72 @@ pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
             spec
         )));
     }
-    let numeric = matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_));
+    // A `Big` integer formats exactly like a small one, so it is numeric too.
+    let numeric = is_int_value(v) || matches!(v, Value::Float(_));
     let mut body = String::new();
     match ty {
         'd' | '\0' if numeric && (ty == 'd' || !matches!(v, Value::Float(_))) => {
-            let n = as_int(v)?;
-            let mut digits = n.unsigned_abs().to_string();
-            if let Some(separator) = grouping {
-                digits = group_digits(&digits, separator);
+            // Integer formatting is exact at any width, so `format(2**70, "x")`
+            // writes every digit instead of overflowing the machine word.
+            match crate::value::as_bigint(v) {
+                Some(b) => {
+                    let mut digits = b.magnitude().to_string();
+                    if let Some(separator) = grouping {
+                        digits = group_digits(&digits, separator);
+                    }
+                    body.push_str(&int_sign_prefix(b.is_negative(), sign));
+                    body.push_str(&digits);
+                }
+                None => {
+                    let n = as_int(v)?;
+                    let mut digits = n.unsigned_abs().to_string();
+                    if let Some(separator) = grouping {
+                        digits = group_digits(&digits, separator);
+                    }
+                    body.push_str(&format_int(n, &digits, sign, alternate, ty));
+                }
             }
-            body.push_str(&format_int(n, &digits, sign, alternate, ty));
         }
         'b' | 'o' | 'x' | 'X' => {
-            let n = as_int(v)?;
-            let digits = match ty {
-                'b' => format!("{:b}", n.unsigned_abs()),
-                'o' => format!("{:o}", n.unsigned_abs()),
-                'x' => format!("{:x}", n.unsigned_abs()),
-                _ => format!("{:X}", n.unsigned_abs()),
+            let negative;
+            let digits = match crate::value::as_bigint(v) {
+                Some(b) => {
+                    negative = b.is_negative();
+                    let radix = match ty {
+                        'b' => 2,
+                        'o' => 8,
+                        'x' | 'X' => 16,
+                        _ => unreachable!(),
+                    };
+                    let d = b.magnitude().to_str_radix(radix);
+                    if ty == 'X' {
+                        d.to_uppercase()
+                    } else {
+                        d
+                    }
+                }
+                None => {
+                    let n = as_int(v)?;
+                    negative = n < 0;
+                    match ty {
+                        'b' => format!("{:b}", n.unsigned_abs()),
+                        'o' => format!("{:o}", n.unsigned_abs()),
+                        'x' => format!("{:x}", n.unsigned_abs()),
+                        _ => format!("{:X}", n.unsigned_abs()),
+                    }
+                }
             };
             let prefix = if alternate {
                 match ty {
                     'b' => "0b",
                     'o' => "0o",
-                    _ => "0x",
+                    'x' => "0x",
+                    _ => "0X",
                 }
             } else {
                 ""
             };
-            let neg = n < 0;
-            body.push_str(if neg { "-" } else { "" });
+            body.push_str(if negative { "-" } else { "" });
             body.push_str(prefix);
             body.push_str(&digits);
         }
@@ -6783,6 +6829,19 @@ pub fn format_with_spec(v: &Value, spec: &str) -> Result<String, NyxError> {
         }
     };
     Ok(out)
+}
+
+/// The sign prefix `format_int` would write for `n`.
+fn int_sign_prefix(negative: bool, sign: char) -> String {
+    if negative {
+        "-".to_string()
+    } else if sign == '+' {
+        "+".to_string()
+    } else if sign == ' ' {
+        " ".to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn format_int(n: i64, digits: &str, sign: char, alternate: bool, ty: char) -> String {
@@ -6925,8 +6984,9 @@ fn is_instance_of(value: &Value, spec: &Value) -> Result<bool, NyxError> {
                 }
                 _ => false,
             },
-            // `bool` is a subclass of `int` in Python, so True counts as 1.
-            "int" => matches!(value, Value::Int(_) | Value::Bool(_)),
+            // `bool` is a subclass of `int` in Python, so True counts as 1, and
+            // an integer past the machine word is still an `int`.
+            "int" => is_int_value(value),
             "str" => matches!(value, Value::Str(_)),
             "bytes" => matches!(value, Value::Bytes(_)),
             "float" => matches!(value, Value::Float(_)),
@@ -8504,6 +8564,51 @@ fn round_half_even(v: f64) -> i64 {
 /// rounded to `ndigits` decimal places (ties to even), which is what
 /// CPython's `_Py_dg_dtoa`-based `round` produces. Each candidate is
 /// generated as exact decimal text, so 2.675 must move up to 2.68.
+/// `round(int, ndigits)` with exact integer arithmetic.
+///
+/// CPython drops whole decimal digits off an integer rather than passing it
+/// through a float, so `round(2**70, -1)` keeps every digit but the last and a
+/// tie goes to the even quotient (`round(25, -1)` is 20, not 30).
+fn round_bigint(n: &BigInt, ndigits: &BigInt) -> BigInt {
+    use num_traits::{Signed, ToPrimitive, Zero};
+    if !ndigits.is_negative() || n.is_zero() {
+        return n.clone();
+    }
+    // A digit count past the value's width can only ever reach zero.
+    let Some(places) = ndigits.to_i64() else {
+        return BigInt::zero();
+    };
+    let Some(drop) = places.checked_neg() else {
+        return BigInt::zero();
+    };
+    let magnitude = n.magnitude();
+    // `bits * log10(2)` bounds the decimal width from above, so a count beyond
+    // it never needs the (possibly enormous) power of ten built.
+    let width = (magnitude.bits() as f64 * 0.301_029_995_663_981_14) as i64 + 1;
+    if drop > width {
+        return BigInt::zero();
+    }
+    // The result is the nearest multiple of `10**drop`, so the whole-digit
+    // quotient is scaled back up after rounding.
+    let scale = BigInt::from(10u32).pow(drop as u32);
+    let quotient = n / &scale;
+    let remainder = n % &scale;
+    let bump = match (remainder.magnitude() * 2u32).cmp(scale.magnitude()) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => !(quotient.magnitude() % 2u32).is_zero(),
+    };
+    let mut digits = BigInt::from(quotient.magnitude().clone());
+    if bump {
+        digits += 1;
+    }
+    let mut out = digits * scale;
+    if n.is_negative() {
+        out = -out;
+    }
+    out
+}
+
 fn round_digits(v: f64, ndigits: i64) -> Result<f64, NyxError> {
     if !v.is_finite() || !(-320..=320).contains(&ndigits) {
         return Ok(v);
@@ -8645,9 +8750,10 @@ fn math_builtin(
         "pow" => Ok(Value::Float(f(0)?.powf(f(1)?))),
         "hypot" => Ok(Value::Float(f(0)?.hypot(f(1)?))),
         "gcd" => {
-            let a = as_int(&args[0])?;
-            let b = as_int(&args[1])?;
-            Ok(Value::Int(gcd_i64(a, b)))
+            // `math.gcd` is exact for integers of any width.
+            let a = big_arg(&args[0])?;
+            let b = big_arg(&args[1])?;
+            Ok(crate::value::int_value(gcd_big(&a, &b)))
         }
         "factorial" => {
             let n = as_int(&args[0])?;
@@ -8656,13 +8762,13 @@ fn math_builtin(
                     "factorial() not defined for negative values",
                 ));
             }
-            let mut acc: i64 = 1;
+            // The product is exact, so `factorial(25)` is its true value
+            // rather than an overflow.
+            let mut acc = BigInt::from(1);
             for i in 2..=n {
-                acc = acc.checked_mul(i).ok_or_else(|| {
-                    NyxError::new("OverflowError", "factorial() result too large")
-                })?;
+                acc *= i;
             }
-            Ok(Value::Int(acc))
+            Ok(crate::value::int_value(acc))
         }
         "fsum" => {
             // CPython's fsum is exact-then-rounded; summing in f64 with
@@ -8691,33 +8797,35 @@ fn math_builtin(
         "atan" => Ok(Value::Float(f(0)?.atan())),
         "atan2" => Ok(Value::Float(f(0)?.atan2(f(1)?))),
         "comb" => {
-            let n = as_int(&args[0])?;
-            let k = as_int(&args[1])?;
-            if n < 0 || k < 0 {
+            let n = big_arg(&args[0])?;
+            let k = big_arg(&args[1])?;
+            if n.is_negative() || k.is_negative() {
                 return Err(NyxError::value_error("n and k must be non-negative"));
             }
-            Ok(Value::Int(perm_int(n, k, true)?))
+            Ok(crate::value::int_value(perm_big(&n, &k, true)))
         }
         "perm" => {
-            let n = as_int(&args[0])?;
+            let n = big_arg(&args[0])?;
             // `math.perm(n)` defaults to permutations of the whole set.
             let k = match args.get(1).filter(|v| !matches!(v, Value::None)) {
-                Some(v) => as_int(v)?,
-                None => n,
+                Some(v) => big_arg(v)?,
+                None => n.clone(),
             };
-            if n < 0 || k < 0 {
+            if n.is_negative() || k.is_negative() {
                 return Err(NyxError::value_error("n and k must be non-negative"));
             }
-            Ok(Value::Int(perm_int(n, k, false)?))
+            Ok(crate::value::int_value(perm_big(&n, &k, false)))
         }
         "isqrt" => {
-            let n = as_int(&args[0])?;
-            if n < 0 {
+            let n = big_arg(&args[0])?;
+            if n.is_negative() {
                 return Err(NyxError::value_error(
                     "isqrt() argument must be nonnegative",
                 ));
             }
-            Ok(Value::Int((n as f64).sqrt().floor() as i64))
+            // An exact integer square root: widening through `f64` would lose
+            // the answer for any input past 2**53.
+            Ok(crate::value::int_value(isqrt_big(&n)))
         }
         "cbrt" => {
             // The real cube root, which is negative for a negative input, unlike
@@ -8747,13 +8855,15 @@ fn math_builtin(
         }
         "fmod" => Ok(Value::Float(f(0)? % f(1)?)),
         "lcm" => {
-            let a = as_int(&args[0])?;
-            let b = as_int(&args[1])?;
-            if a == 0 || b == 0 {
+            let a = big_arg(&args[0])?;
+            let b = big_arg(&args[1])?;
+            if a.is_zero() || b.is_zero() {
                 return Ok(Value::Int(0));
             }
-            let g = gcd_i64(a, b);
-            Ok(Value::Int((a / g).wrapping_mul(b).abs()))
+            // `lcm(a, b)` is `|a / gcd(a, b) * b|`, exact for any width.
+            let g = gcd_big(&a, &b);
+            let l = (a / g) * b;
+            Ok(crate::value::int_value(l.magnitude().clone().into()))
         }
         "dist" => {
             let p = args.first().ok_or_else(|| arity_error("math.dist", 2, 0))?;
@@ -8780,14 +8890,14 @@ fn math_builtin(
             // `math.prod(iterable, start=...)` accepts the start positionally
             // or by keyword.
             let start_kw = kwarg(kwargs, "start");
-            let mut acc: i64 = match args.get(1).or(start_kw.as_ref()) {
-                Some(v) => as_int(v)?,
-                None => 1,
+            let mut acc = match args.get(1).or(start_kw.as_ref()) {
+                Some(v) => big_arg(v)?,
+                None => BigInt::from(1),
             };
             for v in items {
-                acc = acc.wrapping_mul(as_int(&v)?);
+                acc *= big_arg(&v)?;
             }
-            Ok(Value::Int(acc))
+            Ok(crate::value::int_value(acc))
         }
         "sumprod" => {
             let a = iter_sequence(
@@ -8869,30 +8979,37 @@ fn math_builtin(
 }
 
 /// `math.comb` (with `divide`) and `math.perm`.
-fn perm_int(n: i64, k: i64, choose: bool) -> Result<i64, NyxError> {
+/// `math.comb` and `math.perm`, exact at any width.
+fn perm_big(n: &BigInt, k: &BigInt, choose: bool) -> BigInt {
     if k > n {
-        return Ok(0);
+        return BigInt::from(0);
     }
     // The optimization k = min(k, n-k) only applies to combinations.
     // For permutations we must use the original k.
-    let k_comb = if choose { k.min(n - k) } else { k };
+    let k_comb = if choose {
+        let nk = n - k;
+        if k < &nk { k.clone() } else { nk }
+    } else {
+        k.clone()
+    };
+    let one = BigInt::from(1);
     if !choose {
-        let mut acc: i64 = 1;
-        for i in 0..k {
-            acc = acc
-                .checked_mul(n - i)
-                .ok_or_else(|| NyxError::new("OverflowError", "integer overflow"))?;
+        let mut acc = BigInt::from(1);
+        let mut i = BigInt::from(0);
+        while i < *k {
+            acc *= n - &i;
+            i += &one;
         }
-        return Ok(acc);
+        return acc;
     }
-    let mut acc: i64 = 1;
-    for i in 0..k_comb {
-        acc = acc
-            .checked_mul(n - i)
-            .ok_or_else(|| NyxError::new("OverflowError", "integer overflow"))?;
-        acc /= i + 1;
+    let mut acc = BigInt::from(1);
+    let mut i = BigInt::from(0);
+    while i < k_comb {
+        acc *= n - &i;
+        i += &one;
+        acc /= &i;
     }
-    Ok(acc)
+    acc
 }
 
 /// Split a finite non-zero float into mantissa in `[0.5, 1)` and exponent.
@@ -8974,15 +9091,45 @@ fn iter_sequence(v: &Value) -> Result<Vec<Value>, NyxError> {
     }
 }
 
-fn gcd_i64(a: i64, b: i64) -> i64 {
-    let mut a = a.wrapping_abs();
-    let mut b = b.wrapping_abs();
-    while b != 0 {
-        let t = a % b;
+/// The floor of the square root of a non-negative integer, by Newton's method.
+///
+/// The guess starts at a power of two at or above the root, and the iteration
+/// decreases until it stops, which is exactly the floor.
+fn isqrt_big(n: &BigInt) -> BigInt {
+    if n.is_zero() {
+        return BigInt::from(0);
+    }
+    let mut x = BigInt::from(1) << ((n.bits() + 1) / 2);
+    loop {
+        let next = (&x + n / &x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// The gcd of two arbitrary-precision integers, always non-negative.
+fn gcd_big(a: &BigInt, b: &BigInt) -> BigInt {
+    let mut a = a.magnitude().clone();
+    let mut b = b.magnitude().clone();
+    while !b.is_zero() {
+        let t = &a % &b;
         a = b;
         b = t;
     }
-    a
+    a.into()
+}
+
+/// The integer an argument stands for, at full width.
+fn big_arg(v: &Value) -> Result<BigInt, NyxError> {
+    match crate::value::as_bigint(v) {
+        Some(b) => Ok(b),
+        None => Err(NyxError::type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            v.type_name()
+        ))),
+    }
 }
 /// Exception classes are modelled as instances carrying their constructor args.
 pub fn is_exception_class(name: &str) -> bool {
