@@ -7884,20 +7884,37 @@ impl Interp {
                     return Ok(Value::set(members));
                 }
                 if let BinOp::Mul = op {
-                    if let (Value::Str(s), Some(n)) = (l, repeat_count(r)?) {
+                    // A repetition count is only interpreted as one when the
+                    // other operand really is repeatable, so `2**70 * 2**70` is
+                    // multiplication rather than a size overflow.
+                    let count = |s: &Value, n: &Value| -> Result<Option<i64>, NyxError> {
+                        let repeatable = matches!(
+                            s,
+                            Value::Str(_)
+                                | Value::Bytes(_)
+                                | Value::ByteArray(_)
+                                | Value::List(_)
+                                | Value::Tuple(_)
+                        );
+                        if !repeatable {
+                            return Ok(None);
+                        }
+                        repeat_count(n)
+                    };
+                    if let (Value::Str(s), Some(n)) = (l, count(l, r)?) {
                         return Ok(Value::str(&s.repeat(n.max(0) as usize)));
                     }
-                    if let (Some(n), Value::Str(s)) = (repeat_count(l)?, r) {
+                    if let (Some(n), Value::Str(s)) = (count(r, l)?, r) {
                         return Ok(Value::str(&s.repeat(n.max(0) as usize)));
                     }
-                    if let (Value::Bytes(s), Some(n)) = (l, repeat_count(r)?) {
+                    if let (Value::Bytes(s), Some(n)) = (l, count(l, r)?) {
                         let mut v = Vec::with_capacity((s.len() as i64 * n.max(0)) as usize);
                         for _ in 0..n.max(0) {
                             v.extend_from_slice(s);
                         }
                         return Ok(Value::bytes(v));
                     }
-                    if let (Some(n), Value::Bytes(s)) = (repeat_count(l)?, r) {
+                    if let (Some(n), Value::Bytes(s)) = (count(r, l)?, r) {
                         let mut v = Vec::with_capacity((s.len() as i64 * n.max(0)) as usize);
                         for _ in 0..n.max(0) {
                             v.extend_from_slice(s);
@@ -9195,14 +9212,17 @@ fn percent_format(interp: &mut Interp, fmt: &str, values: &[Value]) -> Result<St
             // `%c` takes a one-character string or a code point.
             'c' => match value {
                 Value::Str(s) if s.chars().count() == 1 => s.to_string(),
-                Value::Int(n) => match u32::try_from(*n).ok().and_then(char::from_u32) {
-                    Some(c) => c.to_string(),
-                    None => {
-                        return Err(NyxError::value_error(format!(
-                            "%c arg not in range(0x110000)"
-                        )))
+                Value::Int(_) | Value::Bool(_) | Value::Big(_) => {
+                    let code = crate::value::as_bigint(value).unwrap_or_default();
+                    match code.to_u32().and_then(char::from_u32) {
+                        Some(c) => c.to_string(),
+                        None => {
+                            return Err(NyxError::value_error(format!(
+                                "%c arg not in range(0x110000)"
+                            )))
+                        }
                     }
-                },
+                }
                 other => {
                     return Err(NyxError::type_error(format!(
                         "%c requires an int or a unicode character, not {}",
@@ -9462,8 +9482,6 @@ fn bytes_percent_format(
     Ok(out)
 }
 
-/// The integer a value stands for, following `__index__`.
-///
 /// The count a sequence repetition uses.
 ///
 /// A count that does not fit the machine word cannot size a buffer, and CPython
@@ -9519,29 +9537,47 @@ pub fn as_index(interp: &mut Interp, v: &Value) -> Result<i64, NyxError> {
 /// so an `IntEnum` member such as `calendar.Month.MARCH` works as a month
 /// number. `None` means the value does not provide one.
 pub fn index_of_value(interp: &mut Interp, v: &Value) -> Option<i64> {
-    int_from_index(interp, v)
+    // Callers want a machine index, so an exact value that does not fit is
+    // reported as "no index" and the caller raises its own error.
+    int_from_index(interp, v).and_then(|b| b.to_i64())
+}
+
+/// The exact integer a value stands for, following `__index__`.
+///
+/// Unlike `index_of_value` this keeps the whole value, so a caller that
+/// compares against a wide bound sees the real number. A value without an
+/// `__index__` raises the same `TypeError` CPython does at that boundary.
+pub fn index_of_exact(interp: &mut Interp, v: &Value) -> Result<BigInt, NyxError> {
+    match int_from_index(interp, v) {
+        Some(n) => Ok(n),
+        None => Err(NyxError::type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            v.type_name()
+        ))),
+    }
 }
 
 /// The integer a value stands for, following `__index__` and `__int__`.
 ///
 /// `%d` accepts anything with `__index__`, so an `IntEnum` member formats as
 /// the number it holds instead of raising.
-fn int_from_index(interp: &mut Interp, v: &Value) -> Option<i64> {
+fn int_from_index(interp: &mut Interp, v: &Value) -> Option<BigInt> {
     match v {
-        Value::Int(_) | Value::Bool(_) => as_int(v).ok(),
-        Value::Big(_) => as_int(v).ok(),
+        Value::Int(_) | Value::Bool(_) | Value::Big(_) => crate::value::as_bigint(v),
         Value::Instance(_) => {
             for dunder in ["__index__", "__int__"] {
                 if let Ok(f) = interp.get_attr(v, dunder) {
                     if let Ok(out) = interp.call_value(&f, Vec::new(), Vec::new()) {
-                        if let Value::Int(n) = out {
+                        // `%d` is exact, so a class whose `__index__` returns a
+                        // value past the machine word formats in full.
+                        if let Some(n) = crate::value::as_bigint(&out) {
                             return Some(n);
                         }
                     }
                 }
             }
             match interp.builtin_payload_of(v) {
-                Some(Value::Int(n)) => Some(n),
+                Some(p) => crate::value::as_bigint(&p),
                 _ => None,
             }
         }

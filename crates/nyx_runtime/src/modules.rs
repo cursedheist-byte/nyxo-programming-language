@@ -8,6 +8,7 @@
 
 use crate::interp::Interp;
 use crate::value::{Builtin, Class, Dict, NyxError, Value};
+use num_bigint::BigInt;
 use nyx_frontend::ast::{BinOp, CmpOp, UnaryOp};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -57,32 +58,30 @@ fn map_len(v: &Value) -> Option<usize> {
 
 fn unary(op: UnaryOp, v: &Value) -> Result<Value, NyxError> {
     match op {
-        UnaryOp::Neg => match v {
-            Value::Int(i) => match i.checked_neg() {
-                Some(v) => Ok(Value::Int(v)),
-                None => Err(crate::builtins::overflow_error()),
+        // Integer negation and inversion are exact at any width, so they go
+        // through the arbitrary-precision path rather than overflowing.
+        UnaryOp::Neg => match crate::value::as_bigint(v) {
+            Some(n) => Ok(crate::value::int_value(-n)),
+            None => match v {
+                Value::Float(f) => Ok(Value::Float(-f)),
+                Value::Complex(re, im) => Ok(Value::Complex(-re, -im)),
+                _ => Err(NyxError::type_error(format!(
+                    "bad operand type for unary -: '{}'",
+                    v.type_name()
+                ))),
             },
-            Value::Float(f) => Ok(Value::Float(-f)),
-            Value::Complex(re, im) => Ok(Value::Complex(-re, -im)),
-            Value::Bool(b) => Ok(Value::Int(-(*b as i64))),
-            _ => Err(NyxError::type_error(format!(
-                "bad operand type for unary -: '{}'",
-                v.type_name()
-            ))),
         },
         UnaryOp::Pos => match v {
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Complex(_, _) => {
-                Ok(v.clone())
-            }
+            Value::Int(_) | Value::Big(_) | Value::Float(_) | Value::Bool(_)
+            | Value::Complex(_, _) => Ok(v.clone()),
             _ => Err(NyxError::type_error(format!(
                 "bad operand type for unary +: '{}'",
                 v.type_name()
             ))),
         },
-        UnaryOp::Invert => match v {
-            Value::Int(i) => Ok(Value::Int(!*i)),
-            Value::Bool(b) => Ok(Value::Int(!(*b as i64))),
-            _ => Err(NyxError::type_error(format!(
+        UnaryOp::Invert => match crate::value::as_bigint(v) {
+            Some(n) => Ok(crate::value::int_value(-(n + BigInt::from(1)))),
+            None => Err(NyxError::type_error(format!(
                 "bad operand type for unary ~: '{}'",
                 v.type_name()
             ))),
@@ -206,13 +205,15 @@ fn operator_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Valu
         // `operator.index(x)` is the integer an object stands for, which is the
         // conversion a slice bound and a repeat count both perform.
         "index" => match args.first() {
-            Some(Value::Int(n)) => Ok(Value::Int(*n)),
-            Some(Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+            // `operator.index(True)` is the plain integer 1, not a bool.
+            Some(v) if crate::value::is_int_value(v) => Ok(
+                crate::value::int_value(crate::value::as_bigint(v).unwrap_or_default()),
+            ),
             Some(other @ Value::Instance(_)) => {
                 for dunder in ["__index__", "__int__"] {
                     if let Ok(f) = interp.get_attr(other, dunder) {
                         let v = interp.call_value(&f, Vec::new(), Vec::new())?;
-                        if let Value::Int(_) = v {
+                        if crate::value::is_int_value(&v) {
                             return Ok(v);
                         }
                     }
@@ -245,6 +246,7 @@ fn item_getter(args: &[Value]) -> Result<Value, NyxError> {
     for v in args {
         match v {
             Value::Int(n) => keys.push(n.to_string()),
+            Value::Big(n) => keys.push(n.to_string()),
             Value::Bool(b) => keys.push((*b as i64).to_string()),
             other => {
                 return Err(NyxError::type_error(format!(
@@ -408,8 +410,11 @@ type C = (f64, f64);
 fn as_complex(v: &Value) -> Result<C, NyxError> {
     match v {
         Value::Complex(re, im) => Ok((*re, *im)),
-        Value::Int(n) => Ok((*n as f64, 0.0)),
-        Value::Bool(b) => Ok((*b as i64 as f64, 0.0)),
+        // A large integer converts to the double nearest its value, which is
+        // what `complex(2**70)` holds.
+        Value::Int(_) | Value::Big(_) | Value::Bool(_) => {
+            Ok((crate::value::int_to_f64(v).unwrap_or(0.0), 0.0))
+        }
         Value::Float(f) => Ok((*f, 0.0)),
         other => Err(NyxError::type_error(format!(
             "must be real number, not {}",
