@@ -197,6 +197,18 @@ fn as_c_long(interp: &mut Interp, v: Option<&Value>) -> Result<i64, NyxError> {
     }
 }
 
+/// A constructor component argument: bounded by the C `int` range, but the
+/// observed CPython error text for a value above that range is the `C long`
+/// message (the constructor path of `date`/`datetime`/`time` rejects
+/// `2**31` with `Python int too large to convert to C long`).
+fn as_c_int_long_err(interp: &mut Interp, v: Option<&Value>) -> Result<i64, NyxError> {
+    let n = index_of_big(interp, v)?;
+    match n.to_i64() {
+        Some(x) if (C_INT_MIN..=C_INT_MAX).contains(&x) => Ok(x),
+        _ => Err(c_long_overflow()),
+    }
+}
+
 /// An `int`-bounded component, as `replace` and every `timedelta` keyword read
 /// them.
 fn as_c_int(interp: &mut Interp, v: Option<&Value>) -> Result<i64, NyxError> {
@@ -228,11 +240,11 @@ fn kw_or_c(
 ) -> Result<i64, NyxError> {
     for (k, v) in kwargs {
         if k == name {
-            return as_c_int(interp, Some(v));
+            return as_c_int_long_err(interp, Some(v));
         }
     }
     match positional {
-        Some(v) => as_c_int(interp, Some(v)),
+        Some(v) => as_c_int_long_err(interp, Some(v)),
         None => Ok(default),
     }
 }
@@ -609,7 +621,10 @@ fn days_in_month(y: i64, m: i64) -> i64 {
 /// `date.__init__` validation, with CPython's wording.
 fn check_date(y: i64, m: i64, d: i64) -> Result<(), NyxError> {
     if !(1..=9999).contains(&y) {
-        return Err(NyxError::value_error(format!("year {} is out of range", y)));
+        return Err(NyxError::value_error(format!(
+            "year must be in 1..9999, not {}",
+            y
+        )));
     }
     if !(1..=12).contains(&m) {
         return Err(NyxError::value_error(format!(
