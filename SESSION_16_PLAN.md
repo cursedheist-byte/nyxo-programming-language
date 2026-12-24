@@ -1,5 +1,7 @@
 # SESSION 16 — Arbitrary-Precision Integers
 
+Status: in progress (bigint core committed; datetime timedelta rewrite finished in the current session).
+
 Status legend: **done**, **in progress**, **blocked**, **known limitation**.
 
 ---
