@@ -6,10 +6,17 @@
 //! source forwarding to `__dt_*` built-ins.
 //!
 //! Storage is deliberately flat. A date keeps its three fields, a datetime keeps
-//! a date and a clock time and an optional offset, and a `timedelta` keeps one
-//! signed count of microseconds. The calendar arithmetic runs on the ordinal
-//! day number from Howard Hinnant's `days_from_civil`, so month lengths, leap
-//! years and `weekday()` need no special cases and no table.
+//! a date and a clock time and an optional offset, and a `timedelta` keeps the
+//! `(days, seconds, microseconds)` triple CPython normalises to, each part an
+//! arbitrary-precision integer. The calendar arithmetic runs on the ordinal day
+//! number from Howard Hinnant's `days_from_civil`, so month lengths, leap years
+//! and `weekday()` need no special cases and no table.
+//!
+//! A `timedelta` cannot be one microsecond count: CPython's limit is
+//! `999999999` days, which is 8.64e19 microseconds and does not fit a signed
+//! 64-bit integer. Keeping the normalised triple means the same value has the
+//! same representation as CPython's, which is what makes the hash (a hash of
+//! that triple) and the pickle state (`__reduce__` returns it) agree.
 //!
 //! `strptime` reads the same directives `strftime` writes, so a value round-trips
 //! through its own format. A directive it does not recognise, or a string that
@@ -19,8 +26,21 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+use num_traits::{Signed, ToPrimitive, Zero};
+
 use crate::interp::Interp;
 use crate::value::{Builtin, Class, Dict, Instance, NyxError, Value};
+
+/// In the member dispatch, a fallible keyword read becomes a hard error.
+macro_rules! q {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        }
+    };
+}
 
 /// Every `__dt_*` helper the generated method bodies can name. The interpreter
 /// registers these in a generated function's closure, so the list has to be
@@ -125,6 +145,8 @@ pub static HELPER_NAMES: &[&str] = &[
     "__dt_timedelta_neg",
     "__dt_timedelta_mul",
     "__dt_timedelta_truediv",
+    "__dt_timedelta_floordiv",
+    "__dt_timedelta_mod",
     "__dt_timedelta_eq",
     "__dt_timedelta_lt",
     "__dt_timedelta_le",
@@ -142,6 +164,99 @@ fn builtin(name: &'static str) -> Value {
 const SECS_PER_DAY: i64 = 86_400;
 const US_PER_SEC: i64 = 1_000_000;
 const US_PER_DAY: i64 = SECS_PER_DAY * US_PER_SEC;
+/// The largest magnitude CPython allows a `timedelta` day count to have.
+const MAX_TD_DAYS: i64 = 999_999_999;
+/// The bounds of a C `int`, which is what these builds give `datetime` for a
+/// component argument: CPython stores each one through a `PyArg_ParseTuple`
+/// `i` conversion, so a value outside this range is an `OverflowError` before
+/// any field validation happens.
+const C_INT_MIN: i64 = i32::MIN as i64;
+const C_INT_MAX: i64 = i32::MAX as i64;
+
+// ---------------------------------------------------------------------------
+// arbitrary-precision helpers
+// ---------------------------------------------------------------------------
+
+/// The error CPython raises when a component does not fit the C type it is
+/// parsed through.
+fn c_int_overflow() -> NyxError {
+    NyxError::new("OverflowError", "Python int too large to convert to C int")
+}
+
+fn c_long_overflow() -> NyxError {
+    NyxError::new("OverflowError", "Python int too large to convert to C long")
+}
+
+/// A `long`-bounded component, as CPython's `date` and `datetime` constructors
+/// and `fromordinal` read them.
+fn as_c_long(interp: &mut Interp, v: Option<&Value>) -> Result<i64, NyxError> {
+    let n = index_of_big(interp, v)?;
+    match n.to_i64() {
+        Some(x) => Ok(x),
+        None => Err(c_long_overflow()),
+    }
+}
+
+/// An `int`-bounded component, as `replace` and every `timedelta` keyword read
+/// them.
+fn as_c_int(interp: &mut Interp, v: Option<&Value>) -> Result<i64, NyxError> {
+    let n = index_of_big(interp, v)?;
+    match n.to_i64() {
+        Some(x) if (C_INT_MIN..=C_INT_MAX).contains(&x) => Ok(x),
+        _ => Err(c_int_overflow()),
+    }
+}
+
+/// An `int`-bounded component with a default for an absent argument.
+fn c_int_or(interp: &mut Interp, kwargs: &[(String, Value)], name: &str, default: i64) -> Result<i64, NyxError> {
+    for (k, v) in kwargs {
+        if k == name {
+            return as_c_int(interp, Some(v));
+        }
+    }
+    Ok(default)
+}
+
+/// The old `kw_or`: a keyword argument, else the positional slot, else a
+/// default.
+fn kw_or_c(
+    interp: &mut Interp,
+    kwargs: &[(String, Value)],
+    name: &str,
+    positional: Option<&Value>,
+    default: i64,
+) -> Result<i64, NyxError> {
+    for (k, v) in kwargs {
+        if k == name {
+            return as_c_int(interp, Some(v));
+        }
+    }
+    match positional {
+        Some(v) => as_c_int(interp, Some(v)),
+        None => Ok(default),
+    }
+}
+
+/// The old `kw_default`, renamed to match its fallible nature.
+fn kw_default_c(
+    interp: &mut Interp,
+    kwargs: &[(String, Value)],
+    name: &str,
+    default: i64,
+) -> Result<i64, NyxError> {
+    c_int_or(interp, kwargs, name, default)
+}
+
+/// The exact integer an argument stands for, following `__index__`.
+fn index_of_big(interp: &mut Interp, v: Option<&Value>) -> Result<BigInt, NyxError> {
+    let Some(v) = v else {
+        return Ok(BigInt::zero());
+    };
+    if let Some(b) = crate::value::as_bigint(v) {
+        return Ok(b);
+    }
+    crate::interp::index_of_exact(interp, v)
+}
 
 // ---------------------------------------------------------------------------
 // calendar arithmetic
@@ -566,23 +681,6 @@ struct Fields {
 fn fields(inst: &Instance) -> Fields {
     let a = &inst.attrs;
     let table = a.borrow();
-    // A `timedelta` keeps one signed microsecond count under `_tdus`; every
-    // other type keeps a `_us` microsecond field. Reading the count here lets
-    // the arithmetic arms share one accessor.
-    if let Some(Value::Int(total)) = table.get_str("_tdus") {
-        return Fields {
-            fold: 0,
-            y: 0,
-            mo: 0,
-            d: 0,
-            hh: 0,
-            mi: 0,
-            ss: 0,
-            us: total,
-            off: None,
-            tz: None,
-        };
-    }
     Fields {
         fold: int_field(a, "_fold"),
         y: int_field(a, "_y"),
@@ -696,53 +794,231 @@ fn new_instance(class: Rc<Class>, pairs: Vec<(&str, Value)>) -> Value {
     Value::Instance(Rc::new(RefCell::new(inst)))
 }
 
-/// The integer an argument stands for.
-///
-/// CPython accepts anything with `__index__` here, which is how an `IntEnum`
-/// member such as `calendar.Month.MARCH` works as a month number. A value
-/// without one contributes 0, matching the leniency this module already had.
-fn as_int(interp: &mut Interp, v: Option<&Value>) -> i64 {
-    v.map(|v| index_of(interp, v)).unwrap_or(0)
-}
-
-fn kw_or(
-    interp: &mut Interp,
-    kwargs: &[(String, Value)],
-    name: &str,
-    positional: Option<&Value>,
-) -> i64 {
-    for (k, v) in kwargs {
-        if k == name {
-            return index_of(interp, v);
-        }
-    }
-    positional.map(|v| index_of(interp, v)).unwrap_or(0)
-}
-
-/// Like `kw_or`, but the positional fallback is already an integer.
-fn kw_default(interp: &mut Interp, kwargs: &[(String, Value)], name: &str, default: i64) -> i64 {
-    for (k, v) in kwargs {
-        if k == name {
-            return index_of(interp, v);
-        }
-    }
-    default
-}
-
-fn as_int_match(interp: &mut Interp, v: &Value) -> i64 {
-    index_of(interp, v)
-}
-
-fn index_of(interp: &mut Interp, v: &Value) -> i64 {
-    #[allow(clippy::needless_return)]
-    match v {
-        Value::Int(n) => *n,
-        Value::Bool(b) => *b as i64,
-        Value::Float(f) => *f as i64,
-        Value::None => 0,
-        Value::Instance(_) => crate::interp::index_of_value(interp, v).unwrap_or(0),
+/// A `timedelta`'s normalised triple, or `None` when the value is not one.
+fn delta_of(inst: &Instance) -> Option<Delta> {
+    let table = inst.attrs.borrow();
+    let days = match table.get_str("_tdays") {
+        Some(v) => crate::value::as_bigint(&v)?,
+        None => return None,
+    };
+    let field = |name: &str| match table.get_str(name) {
+        Some(Value::Int(n)) => n,
         _ => 0,
+    };
+    Some(Delta {
+        days,
+        seconds: field("_tdsecs"),
+        micros: field("_tdus"),
+    })
+}
+
+/// Record a duration on an instance.
+fn set_delta(inst: &Rc<RefCell<Instance>>, delta: &Delta) {
+    let b = inst.borrow_mut();
+    let mut attrs = b.attrs.borrow_mut();
+    attrs.insert_str("_tdays", crate::value::int_value(delta.days.clone()));
+    attrs.insert_str("_tdsecs", Value::Int(delta.seconds));
+    attrs.insert_str("_tdus", Value::Int(delta.micros));
+}
+
+/// A `timedelta` instance carrying `delta`.
+fn new_delta_instance(interp: &mut Interp, delta: Delta) -> Value {
+    let class = match timedelta_class(interp) {
+        Ok(c) => c,
+        Err(_) => return Value::None,
+    };
+    let td = new_instance(class, vec![]);
+    if let Value::Instance(ref inst) = &td {
+        set_delta(inst, &delta);
     }
+    td
+}
+
+/// The hash CPython gives a `timedelta`: the xxHash-style hash of its
+/// normalized `(days, seconds, microseconds)` triple.
+fn delta_hash(delta: &Delta) -> i64 {
+    const P1: u64 = 11_400_714_785_074_694_791;
+    const P2: u64 = 14_029_467_366_897_019_727;
+    const P5: u64 = 2_870_177_450_012_600_261;
+    let items = [
+        delta.days.clone(),
+        BigInt::from(delta.seconds),
+        BigInt::from(delta.micros),
+    ];
+    let mut acc: u64 = P5;
+    for item in items {
+        let lane = crate::value::int_hash(&item) as u64;
+        acc = acc.wrapping_add(lane.wrapping_mul(P2));
+        acc = (acc << 31) | (acc >> 33);
+        acc = acc.wrapping_mul(P1);
+    }
+    acc = acc.wrapping_add(3 ^ (P5 ^ 3527539));
+    if acc == u64::MAX {
+        acc = 1546275796;
+    }
+    acc as i64
+}
+
+/// One `timedelta` constructor argument after the int/float split CPython makes
+/// before it sums them: an exact integer part and a fractional part.
+struct Component {
+    whole: BigInt,
+    frac: f64,
+}
+
+/// Read one `timedelta` keyword, refusing anything that is not an `int` or a
+/// `float` with CPython's message.
+fn timedelta_component(name: &str, v: Option<&Value>) -> Result<Component, NyxError> {
+    let Some(v) = v else {
+        // A component the caller did not name defaults to zero, as CPython
+        // does for every keyword-only unit.
+        return Ok(Component {
+            whole: BigInt::zero(),
+            frac: 0.0,
+        });
+    };
+    if name == "days" {
+        // CPython reads the `days` argument through a C `int`, so a value
+        // outside that range is an `OverflowError` before the day-count
+        // magnitude check.
+        if let Some(n) = crate::value::as_bigint(v) {
+            if !n
+                .to_i64()
+                .is_some_and(|x| (C_INT_MIN..=C_INT_MAX).contains(&x))
+            {
+                return Err(c_int_overflow());
+            }
+        }
+    }
+    let unsupported = || {
+        NyxError::type_error(format!(
+            "unsupported type for timedelta {} component: {}",
+            name,
+            match v {
+                Value::Instance(i) => i.borrow().class.name.clone(),
+                other => other.type_name().into_owned(),
+            }
+        ))
+    };
+    match v {
+        Value::Int(n) => Ok(Component {
+            whole: BigInt::from(*n),
+            frac: 0.0,
+        }),
+        Value::Big(b) => Ok(Component {
+            whole: b.clone(),
+            frac: 0.0,
+        }),
+        Value::Bool(b) => Ok(Component {
+            whole: BigInt::from(*b as i64),
+            frac: 0.0,
+        }),
+        Value::Float(f) => {
+            // The whole part is taken exactly and the fraction is kept for the
+            // microsecond rounding; a NaN or an infinity cannot become a day
+            // count, and CPython says so with these two messages.
+            if f.is_nan() {
+                return Err(NyxError::value_error("cannot convert float NaN to integer"));
+            }
+            if f.is_infinite() {
+                return Err(NyxError::new(
+                    "OverflowError",
+                    "cannot convert float infinity to integer",
+                ));
+            }
+            let whole = f.trunc();
+            let frac = f - whole;
+            let whole = num_traits::FromPrimitive::from_f64(whole).ok_or_else(c_int_overflow)?;
+            Ok(Component { whole, frac })
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+/// `timedelta.__new__` normalisation.
+///
+/// CPython sums the integer parts exactly and the fractional parts as doubles,
+/// then rounds the fractional microseconds once, half to even. Doing the same
+/// keeps a large integer component exact while still matching the value a
+/// fractional argument produces.
+fn delta_from_components(
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Delta, NyxError> {
+    const NAMES: [&str; 7] = [
+        "days",
+        "seconds",
+        "microseconds",
+        "milliseconds",
+        "minutes",
+        "hours",
+        "weeks",
+    ];
+    for (k, _) in kwargs {
+        if !NAMES.contains(&k.as_str()) {
+            return Err(NyxError::type_error(format!(
+                "__new__() got an unexpected keyword argument '{}'",
+                k
+            )));
+        }
+    }
+    // The three positional parameters are `days`, `seconds`, `microseconds`;
+    // every other unit is keyword-only, as in CPython.
+    let mut values: Vec<Option<Value>> = vec![None; 7];
+    for i in 0..3 {
+        if let Some(v) = args.get(i + 1) {
+            values[i] = Some(v.clone());
+        }
+    }
+    for (k, v) in kwargs {
+        let i = NAMES.iter().position(|n| n == k).expect("checked above");
+        values[i] = Some(v.clone());
+    }
+
+    let mut parts = Vec::new();
+    for (i, name) in NAMES.iter().enumerate() {
+        parts.push(timedelta_component(name, values[i].as_ref())?);
+    }
+    let days = &parts[0];
+    let seconds = &parts[1];
+    let micros = &parts[2];
+    let millis = &parts[3];
+    let minutes = &parts[4];
+    let hours = &parts[5];
+    let weeks = &parts[6];
+
+    let week = BigInt::from(7);
+    let days_whole = &days.whole + &weeks.whole * &week;
+    let days_frac = days.frac + weeks.frac * 7.0;
+    let us_whole = &micros.whole + &millis.whole * BigInt::from(1000);
+    let us_frac = micros.frac + millis.frac * 1000.0;
+    let secs_whole =
+        &seconds.whole + &minutes.whole * BigInt::from(60) + &hours.whole * BigInt::from(3600);
+    let secs_frac = seconds.frac + minutes.frac * 60.0 + hours.frac * 3600.0;
+
+    let frac_micros = days_frac * (SECS_PER_DAY as f64) * 1e6 + secs_frac * 1e6 + us_frac;
+    let frac_micros = round_half_even(frac_micros);
+    let total = (days_whole * BigInt::from(SECS_PER_DAY) + secs_whole)
+        * BigInt::from(US_PER_SEC)
+        + us_whole
+        + frac_micros;
+    Delta::from_micros(&total).checked()
+}
+
+/// Python's `round` for a float: nearest integer, ties to even.
+fn round_half_even(x: f64) -> BigInt {
+    let floor = x.floor();
+    let diff = x - floor;
+    let result = if diff > 0.5 {
+        floor + 1.0
+    } else if diff < 0.5 {
+        floor
+    } else if (floor / 2.0).fract() == 0.0 {
+        floor
+    } else {
+        floor + 1.0
+    };
+    num_traits::FromPrimitive::from_f64(result).unwrap_or_else(BigInt::zero)
 }
 
 // ---------------------------------------------------------------------------
@@ -822,6 +1098,8 @@ const TIMEDELTA_MEMBERS: &[(&str, usize, bool)] = &[
     ("__neg__", 0, false),
     ("__mul__", 1, false),
     ("__truediv__", 1, false),
+    ("__floordiv__", 1, false),
+    ("__mod__", 1, false),
     ("__eq__", 1, false),
     ("__lt__", 1, false),
     ("__le__", 1, false),
@@ -1051,26 +1329,26 @@ pub fn call(
     let r = match (kind, member) {
         // ---- construction ----
         ("date", "init") => {
-            let y = kw_or(interp, kwargs, "year", args.get(1));
-            let mo = kw_or(interp, kwargs, "month", args.get(2));
-            let d = kw_or(interp, kwargs, "day", args.get(3));
+            let y = q!(kw_or_c(interp, kwargs, "year", args.get(1), 0));
+            let mo = q!(kw_or_c(interp, kwargs, "month", args.get(2), 0));
+            let d = q!(kw_or_c(interp, kwargs, "day", args.get(3), 0));
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
-            let mut b = inst.borrow_mut();
+            let b = inst.borrow_mut();
             b.attrs.borrow_mut().insert_str("_y", Value::Int(y));
             b.attrs.borrow_mut().insert_str("_mo", Value::Int(mo));
             b.attrs.borrow_mut().insert_str("_d", Value::Int(d));
             Ok(Value::None)
         }
         ("datetime", "init") => {
-            let y = kw_or(interp, kwargs, "year", args.get(1));
-            let mo = kw_or(interp, kwargs, "month", args.get(2));
-            let d = kw_or(interp, kwargs, "day", args.get(3));
-            let hh = kw_or(interp, kwargs, "hour", args.get(4));
-            let mi = kw_or(interp, kwargs, "minute", args.get(5));
-            let ss = kw_or(interp, kwargs, "second", args.get(6));
-            let us = kw_or(interp, kwargs, "microsecond", args.get(7));
+            let y = q!(kw_or_c(interp, kwargs, "year", args.get(1), 0));
+            let mo = q!(kw_or_c(interp, kwargs, "month", args.get(2), 0));
+            let d = q!(kw_or_c(interp, kwargs, "day", args.get(3), 0));
+            let hh = q!(kw_or_c(interp, kwargs, "hour", args.get(4), 0));
+            let mi = q!(kw_or_c(interp, kwargs, "minute", args.get(5), 0));
+            let ss = q!(kw_or_c(interp, kwargs, "second", args.get(6), 0));
+            let us = q!(kw_or_c(interp, kwargs, "microsecond", args.get(7), 0));
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1080,8 +1358,8 @@ pub fn call(
             if let Err(e) = attach_tz(inst, kw_value(kwargs, "tzinfo")) {
                 return Some(Err(e));
             }
-            let fold = kw_default(interp, kwargs, "fold", 0);
-            let mut b = inst.borrow_mut();
+            let fold = q!(kw_default_c(interp, kwargs, "fold", 0));
+            let b = inst.borrow_mut();
             b.attrs.borrow_mut().insert_str("_fold", Value::Int(fold));
             for (k, v) in [
                 ("_y", y),
@@ -1097,15 +1375,15 @@ pub fn call(
             Ok(Value::None)
         }
         ("time", "init") => {
-            let hh = kw_or(interp, kwargs, "hour", args.get(1));
-            let mi = kw_or(interp, kwargs, "minute", args.get(2));
-            let ss = kw_or(interp, kwargs, "second", args.get(3));
-            let us = kw_or(interp, kwargs, "microsecond", args.get(4));
+            let hh = q!(kw_or_c(interp, kwargs, "hour", args.get(1), 0));
+            let mi = q!(kw_or_c(interp, kwargs, "minute", args.get(2), 0));
+            let ss = q!(kw_or_c(interp, kwargs, "second", args.get(3), 0));
+            let us = q!(kw_or_c(interp, kwargs, "microsecond", args.get(4), 0));
             if let Err(e) = attach_tz(inst, kw_value(kwargs, "tzinfo")) {
                 return Some(Err(e));
             }
-            let fold = kw_default(interp, kwargs, "fold", 0);
-            let mut b = inst.borrow_mut();
+            let fold = q!(kw_default_c(interp, kwargs, "fold", 0));
+            let b = inst.borrow_mut();
             b.attrs.borrow_mut().insert_str("_fold", Value::Int(fold));
             for (k, v) in [("_hh", hh), ("_mi", mi), ("_ss", ss), ("_us", us)] {
                 b.attrs.borrow_mut().insert_name(&k, Value::Int(v));
@@ -1113,29 +1391,10 @@ pub fn call(
             Ok(Value::None)
         }
         ("timedelta", "init") => {
-            // CPython normalises every keyword onto one microsecond count, and
-            // the longer units are not positional, so a call may name any
-            // subset of them.
-            let mut total = 0i64;
-            for (k, v) in kwargs {
-                let n = as_int_match(interp, v);
-                total += match k.as_str() {
-                    "weeks" => n * 7 * US_PER_DAY,
-                    "days" => n * US_PER_DAY,
-                    "hours" => n * 3600 * US_PER_SEC,
-                    "minutes" => n * 60 * US_PER_SEC,
-                    "seconds" => n * US_PER_SEC,
-                    "milliseconds" => n * 1000,
-                    "microseconds" => n,
-                    _ => 0,
-                };
-            }
-            total += as_int(interp, args.get(1)) * US_PER_DAY
-                + as_int(interp, args.get(2)) * US_PER_SEC
-                + as_int(interp, args.get(3));
-
-            let mut b = inst.borrow_mut();
-            b.attrs.borrow_mut().insert_str("_tdus", Value::Int(total));
+            // CPython sums the exact integer parts and rounds the fractional
+            // microseconds once, then stores the normalized triple.
+            let delta = q!(delta_from_components(args, kwargs));
+            set_delta(inst, &delta);
             Ok(Value::None)
         }
         // ---- date ----
@@ -1155,9 +1414,9 @@ pub fn call(
         // form has no clock, and a `datetime` overrides it to keep its own.
         ("date", "timetuple") => struct_time_from_fields(interp, &f, false),
         ("date", "replace") => {
-            let y = kw_default(interp, kwargs, "year", f.y);
-            let mo = kw_default(interp, kwargs, "month", f.mo);
-            let d = kw_default(interp, kwargs, "day", f.d);
+            let y = q!(kw_default_c(interp, kwargs, "year", f.y));
+            let mo = q!(kw_default_c(interp, kwargs, "month", f.mo));
+            let d = q!(kw_default_c(interp, kwargs, "day", f.d));
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1173,12 +1432,15 @@ pub fn call(
         }
         ("date", "add") => match args.get(1) {
             Some(Value::Instance(d)) => {
-                let us = match d.borrow().attrs.borrow().get_str("_tdus") {
-                    Some(Value::Int(n)) => n,
-                    _ => return Some(Err(NyxError::type_error("can only add timedelta"))),
+                let delta = match delta_of(&d.borrow()) {
+                    Some(x) => x,
+                    None => return Some(Err(NyxError::type_error("can only add timedelta"))),
                 };
-                let total = ordinal(&f) * US_PER_DAY + us;
-                let day = total.div_euclid(US_PER_DAY);
+                let total =
+                    BigInt::from(ordinal(&f) * US_PER_DAY) + delta.total_micros();
+                let day = floor_div_big(&total, &BigInt::from(US_PER_DAY))
+                    .to_i64()
+                    .unwrap_or(0);
                 let (y, mo, d) = civil_from_days(day);
                 let class = date_class(interp).unwrap();
                 Ok(new_instance(
@@ -1194,10 +1456,13 @@ pub fn call(
         },
         ("date", "sub") => match args.get(1) {
             Some(Value::Instance(d)) => {
-                let t = d.borrow();
-                if let Some(Value::Int(us)) = t.attrs.borrow().get_str("_tdus") {
-                    let total = ordinal(&f) * US_PER_DAY - us;
-                    let day = total.div_euclid(US_PER_DAY);
+                if let Some(delta) = delta_of(&d.borrow()) {
+                    // `date - timedelta` names a new date.
+                    let total =
+                        BigInt::from(ordinal(&f) * US_PER_DAY) - delta.total_micros();
+                    let day = floor_div_big(&total, &BigInt::from(US_PER_DAY))
+                        .to_i64()
+                        .unwrap_or(0);
                     let (y, mo, dd) = civil_from_days(day);
                     let class = date_class(interp).unwrap();
                     return Some(Ok(new_instance(
@@ -1209,15 +1474,17 @@ pub fn call(
                         ],
                     )));
                 }
-                let other = fields(&t);
+                // `date - date` names a duration.
+                let other = fields(&d.borrow());
+                let total =
+                    BigInt::from((ordinal(&f) - ordinal(&other)) * US_PER_DAY);
+                let delta = Delta::from_micros(&total);
                 let class = timedelta_class(interp).unwrap();
-                Ok(new_instance(
-                    class,
-                    vec![(
-                        "_us",
-                        Value::Int((ordinal(&f) - ordinal(&other)) * US_PER_DAY),
-                    )],
-                ))
+                let td = new_instance(class, vec![]);
+                if let Value::Instance(ref inst) = &td {
+                    set_delta(inst, &delta);
+                }
+                Ok(td)
             }
             _ => Err(NyxError::type_error("unsupported operand type")),
         },
@@ -1329,13 +1596,13 @@ pub fn call(
         ("datetime", "month") => Ok(Value::Int(f.mo)),
         ("datetime", "day") => Ok(Value::Int(f.d)),
         ("datetime", "replace") => {
-            let y = kw_default(interp, kwargs, "year", f.y);
-            let mo = kw_default(interp, kwargs, "month", f.mo);
-            let d = kw_default(interp, kwargs, "day", f.d);
-            let hh = kw_default(interp, kwargs, "hour", f.hh);
-            let mi = kw_default(interp, kwargs, "minute", f.mi);
-            let ss = kw_default(interp, kwargs, "second", f.ss);
-            let us = kw_default(interp, kwargs, "microsecond", f.us);
+            let y = q!(kw_default_c(interp, kwargs, "year", f.y));
+            let mo = q!(kw_default_c(interp, kwargs, "month", f.mo));
+            let d = q!(kw_default_c(interp, kwargs, "day", f.d));
+            let hh = q!(kw_default_c(interp, kwargs, "hour", f.hh));
+            let mi = q!(kw_default_c(interp, kwargs, "minute", f.mi));
+            let ss = q!(kw_default_c(interp, kwargs, "second", f.ss));
+            let us = q!(kw_default_c(interp, kwargs, "microsecond", f.us));
             if let Err(e) = check_date(y, mo, d) {
                 return Some(Err(e));
             }
@@ -1424,37 +1691,51 @@ pub fn call(
         }
         ("datetime", "add") => match args.get(1) {
             Some(Value::Instance(d)) => {
-                let us = match d.borrow().attrs.borrow().get_str("_tdus") {
-                    Some(Value::Int(n)) => n,
-                    _ => return Some(Err(NyxError::type_error("can only add timedelta"))),
+                let delta = match delta_of(&d.borrow()) {
+                    Some(x) => x,
+                    None => return Some(Err(NyxError::type_error("can only add timedelta"))),
                 };
-                let total = (ordinal(&f) * US_PER_DAY
-                    + f.hh * 3600 * US_PER_SEC
-                    + f.mi * 60 * US_PER_SEC
-                    + f.ss * US_PER_SEC
-                    + f.us)
-                    + us;
+                let total = BigInt::from(wall_micros(&f)) + delta.total_micros();
+                let total = match total.to_i64() {
+                    Some(t) => t,
+                    None => {
+                        return Some(Err(NyxError::new(
+                            "OverflowError",
+                            "date value out of range",
+                        )))
+                    }
+                };
                 Ok(build_datetime(interp, total))
             }
             _ => Err(NyxError::type_error("can only add timedelta")),
         },
         ("datetime", "sub") => match args.get(1) {
             Some(Value::Instance(d)) => {
-                let t = d.borrow();
-                if let Some(Value::Int(us)) = t.attrs.borrow().get_str("_tdus") {
-                    let total = (ordinal(&f) * US_PER_DAY
-                        + f.hh * 3600 * US_PER_SEC
-                        + f.mi * 60 * US_PER_SEC
-                        + f.ss * US_PER_SEC
-                        + f.us)
-                        - us;
-                    return Some(Ok(build_datetime(interp, total)));
+                if let Some(delta) = delta_of(&d.borrow()) {
+                    // `datetime - timedelta` names a new datetime.
+                    let total = BigInt::from(wall_micros(&f)) - delta.total_micros();
+                    match total.to_i64() {
+                        Some(t) => return Some(Ok(build_datetime(interp, t))),
+                        None => {
+                            return Some(Err(NyxError::new(
+                                "OverflowError",
+                                "date value out of range",
+                            )))
+                        }
+                    }
                 }
-                let g = fields(&t);
+                // `datetime - datetime` names a duration.
+                let g = fields(&d.borrow());
                 let a = datetime_micros(&f);
                 let b = datetime_micros(&g);
+                let total = BigInt::from(a - b);
+                let delta = Delta::from_micros(&total);
                 let class = timedelta_class(interp).unwrap();
-                Ok(new_instance(class, vec![("_tdus", Value::Int(a - b))]))
+                let td = new_instance(class, vec![]);
+                if let Value::Instance(ref inst) = &td {
+                    set_delta(inst, &delta);
+                }
+                Ok(td)
             }
             _ => Err(NyxError::type_error("unsupported operand type")),
         },
@@ -1529,10 +1810,10 @@ pub fn call(
             _ => Err(NyxError::type_error("strftime() argument must be str")),
         },
         ("time", "replace") => {
-            let hh = kw_default(interp, kwargs, "hour", f.hh);
-            let mi = kw_default(interp, kwargs, "minute", f.mi);
-            let ss = kw_default(interp, kwargs, "second", f.ss);
-            let us = kw_default(interp, kwargs, "microsecond", f.us);
+            let hh = q!(kw_default_c(interp, kwargs, "hour", f.hh));
+            let mi = q!(kw_default_c(interp, kwargs, "minute", f.mi));
+            let ss = q!(kw_default_c(interp, kwargs, "second", f.ss));
+            let us = q!(kw_default_c(interp, kwargs, "microsecond", f.us));
             let class = time_class(interp).unwrap();
             Ok(new_instance(
                 class,
@@ -1564,92 +1845,309 @@ pub fn call(
         ("time", "str") => Ok(Value::str(&iso_time(&f, false))),
         ("time", "repr") => Ok(Value::str(&time_repr(interp, &f))),
         // ---- timedelta ----
-        ("timedelta", "days") => Ok(Value::Int(f.us.div_euclid(US_PER_DAY))),
-        // `seconds` is the non-negative remainder of the day, so a negative
-        // duration reports `86400 - |seconds|` rather than a negative count.
-        ("timedelta", "seconds") => Ok(Value::Int(
-            (f.us.div_euclid(US_PER_SEC)).rem_euclid(SECS_PER_DAY),
-        )),
-        ("timedelta", "microseconds") => Ok(Value::Int(f.us.rem_euclid(US_PER_SEC))),
-        ("timedelta", "total_seconds") => Ok(Value::Float(f.us as f64 / 1_000_000.0)),
-        ("timedelta", "add" | "sub") => match args.get(1) {
-            Some(Value::Instance(o)) => {
-                let us = match o.borrow().attrs.borrow().get_str("_tdus") {
-                    Some(Value::Int(n)) => n,
-                    _ => return Some(Err(NyxError::type_error("expected timedelta"))),
-                };
-                let class = timedelta_class(interp).unwrap();
-                let total = if member == "add" {
-                    f.us + us
-                } else {
-                    f.us - us
-                };
-                Ok(new_instance(class, vec![("_tdus", Value::Int(total))]))
-            }
-            _ => Err(NyxError::type_error("expected timedelta")),
-        },
+        ("timedelta", "days") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(crate::value::int_value(delta.days))
+        }
+        ("timedelta", "seconds") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(Value::Int(delta.seconds))
+        }
+        ("timedelta", "microseconds") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(Value::Int(delta.micros))
+        }
+        ("timedelta", "total_seconds") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(Value::Float(
+                delta.total_micros().to_f64().unwrap_or(0.0) / 1_000_000.0,
+            ))
+        }
+        ("timedelta", "add" | "sub") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "expected timedelta",
+                ))),
+            };
+            let other = match args.get(1) {
+                Some(Value::Instance(o)) => match delta_of(&o.borrow()) {
+                    Some(x) => x,
+                    None => {
+                        return Some(Err(NyxError::type_error(
+                            "expected timedelta",
+                        )))
+                    }
+                },
+                _ => return Some(Err(NyxError::type_error("expected timedelta"))),
+            };
+            let total = if member == "add" {
+                delta.total_micros() + other.total_micros()
+            } else {
+                delta.total_micros() - other.total_micros()
+            };
+            let new_delta = match Delta::from_micros(&total).checked() {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
+            Ok(new_delta_instance(interp, new_delta))
+        }
         ("timedelta", "neg") => {
-            let class = timedelta_class(interp).unwrap();
-            Ok(new_instance(class, vec![("_tdus", Value::Int(-f.us))]))
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            let new_delta = delta.negated();
+            Ok(new_delta_instance(interp, new_delta))
         }
         ("timedelta", "mul") => {
-            let n = match args.get(1) {
-                Some(Value::Int(n)) => *n,
-                Some(Value::Float(x)) => {
-                    let class = timedelta_class(interp).unwrap();
-                    return Some(Ok(new_instance(
-                        class,
-                        vec![("_tdus", Value::Int((f.us as f64 * x) as i64))],
-                    )));
-                }
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            let total: BigInt = match args.get(1) {
+                Some(Value::Int(n)) => delta.total_micros() * BigInt::from(*n),
+                Some(Value::Float(x)) => round_half_even(
+                    delta.total_micros().to_f64().unwrap_or(0.0) * x,
+                ),
                 _ => return Some(Err(NyxError::type_error("expected a number"))),
             };
-            let class = timedelta_class(interp).unwrap();
-            Ok(new_instance(class, vec![("_tdus", Value::Int(f.us * n))]))
+            let new_delta = match Delta::from_micros(&total).checked() {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
+            Ok(new_delta_instance(interp, new_delta))
         }
-        ("timedelta", "truediv") => match args.get(1) {
-            Some(Value::Instance(o)) => {
-                let us = match o.borrow().attrs.borrow().get_str("_tdus") {
-                    Some(Value::Int(n)) => n,
-                    _ => return Some(Err(NyxError::type_error("expected timedelta"))),
-                };
-                if us == 0 {
-                    return Some(Err(NyxError::zero_division()));
+        ("timedelta", "truediv") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            match args.get(1) {
+                Some(Value::Instance(o)) => {
+                    let other = match delta_of(&o.borrow()) {
+                        Some(x) => x,
+                        None => {
+                            return Some(Err(NyxError::type_error(
+                                "expected timedelta",
+                            )))
+                        }
+                    };
+                    if other.total_micros().is_zero() {
+                        return Some(Err(NyxError::zero_division()));
+                    }
+                    Ok(Value::Float(
+                        delta.total_micros().to_f64().unwrap_or(0.0)
+                            / other.total_micros().to_f64().unwrap_or(0.0),
+                    ))
                 }
-                Ok(Value::Float(f.us as f64 / us as f64))
-            }
-            Some(v) => {
-                let n = as_int_match(interp, v);
-                if n == 0 {
-                    return Some(Err(NyxError::zero_division()));
+                Some(v) => {
+                    let n = q!(as_c_int(interp, Some(v)));
+                    if n == 0 {
+                        return Some(Err(NyxError::zero_division()));
+                    }
+                    let total = delta.total_micros() / BigInt::from(n);
+                    let new_delta = match Delta::from_micros(&total).checked() {
+                        Ok(d) => d,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    Ok(new_delta_instance(interp, new_delta))
                 }
-                let class = timedelta_class(interp).unwrap();
-                Ok(new_instance(class, vec![("_tdus", Value::Int(f.us / n))]))
+                None => Err(NyxError::type_error("expected a number")),
             }
-            None => Err(NyxError::type_error("expected a number")),
-        },
-        ("timedelta", "eq") => Ok(Value::Bool(match args.get(1) {
-            Some(Value::Instance(o)) => match o.borrow().attrs.borrow().get_str("_tdus") {
-                Some(Value::Int(n)) => n == f.us,
-                _ => false,
-            },
-            _ => false,
-        })),
-        ("timedelta", "lt" | "le" | "gt" | "ge") => Ok(Value::Bool(match args.get(1) {
-            Some(Value::Instance(o)) => match o.borrow().attrs.borrow().get_str("_tdus") {
-                Some(Value::Int(n)) => match member {
-                    "lt" => f.us < n,
-                    "le" => f.us <= n,
-                    "gt" => f.us > n,
-                    _ => f.us >= n,
+        }
+        ("timedelta", "floordiv") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            match args.get(1) {
+                None => {
+                    return Some(Err(NyxError::type_error(
+                        "expected a number or timedelta",
+                    )))
+                }
+                Some(Value::Instance(o)) => {
+                    let other = match delta_of(&o.borrow()) {
+                        Some(x) => x,
+                        None => {
+                            return Some(Err(NyxError::type_error(
+                                "expected timedelta",
+                            )))
+                        }
+                    };
+                    if other.total_micros().is_zero() {
+                        return Some(Err(NyxError::zero_division()));
+                    }
+                    // `t1 // t2` is the floor of the microsecond ratio, an int.
+                    let q = floor_div_big(&delta.total_micros(), &other.total_micros());
+                    Ok(crate::value::int_value(q))
+                }
+                Some(v) if crate::value::is_int_value(v) => {
+                    let n = match crate::value::as_bigint(v) {
+                        Some(n) => n,
+                        None => {
+                            return Some(Err(NyxError::type_error(
+                                "expected a number or timedelta",
+                            )))
+                        }
+                    };
+                    if n.is_zero() {
+                        return Some(Err(NyxError::zero_division()));
+                    }
+                    // `t // n` floors the microsecond total by n.
+                    let total = floor_div_big(&delta.total_micros(), &n);
+                    let new_delta = match Delta::from_micros(&total).checked() {
+                        Ok(d) => d,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    Ok(new_delta_instance(interp, new_delta))
+                }
+                Some(v) => {
+                    return Some(Err(NyxError::type_error(format!(
+                        "unsupported operand type(s) for //: 'datetime.timedelta' and '{}'",
+                        v.type_name()
+                    ))));
+                }
+            }
+        }
+        ("timedelta", "mod") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            match args.get(1) {
+                None => {
+                    return Some(Err(NyxError::type_error(
+                        "expected a timedelta",
+                    )))
+                }
+                Some(Value::Instance(o)) => {
+                    let other = match delta_of(&o.borrow()) {
+                        Some(x) => x,
+                        None => {
+                            return Some(Err(NyxError::type_error(
+                                "expected timedelta",
+                            )))
+                        }
+                    };
+                    if other.total_micros().is_zero() {
+                        return Some(Err(NyxError::zero_division()));
+                    }
+                    // The remainder takes the divisor's sign:
+                    // `a - b * floor(a / b)`.
+                    let q = floor_div_big(&delta.total_micros(), &other.total_micros());
+                    let r = delta.total_micros() - other.total_micros() * q;
+                    let new_delta = match Delta::from_micros(&r).checked() {
+                        Ok(d) => d,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    Ok(new_delta_instance(interp, new_delta))
+                }
+                Some(v) => {
+                    return Some(Err(NyxError::type_error(format!(
+                        "unsupported operand type(s) for %: 'datetime.timedelta' and '{}'",
+                        v.type_name()
+                    ))));
+                }
+            }
+        }
+        ("timedelta", "eq") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            let other = match args.get(1) {
+                Some(Value::Instance(o)) => match delta_of(&o.borrow()) {
+                    Some(x) => x,
+                    None => return Some(Ok(Value::Bool(false))),
                 },
-                _ => false,
-            },
-            _ => false,
-        })),
-        ("timedelta", "hash") => Ok(Value::Int(f.us)),
-        ("timedelta", "str") => Ok(Value::str(&timedelta_str(f.us))),
-        ("timedelta", "repr") => Ok(Value::str(&timedelta_repr(f.us))),
+                _ => return Some(Ok(Value::Bool(false))),
+            };
+            Ok(Value::Bool(delta.total_micros() == other.total_micros()))
+        }
+        ("timedelta", "lt" | "le" | "gt" | "ge") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            let other = match args.get(1) {
+                Some(Value::Instance(o)) => match delta_of(&o.borrow()) {
+                    Some(x) => x,
+                    None => return Some(Ok(Value::Bool(false))),
+                },
+                _ => return Some(Ok(Value::Bool(false))),
+            };
+            let a = delta.total_micros();
+            let b = other.total_micros();
+            Ok(Value::Bool(match member {
+                "lt" => a < b,
+                "le" => a <= b,
+                "gt" => a > b,
+                _ => a >= b,
+            }))
+        }
+        ("timedelta", "hash") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(Value::Int(delta_hash(&delta)))
+        }
+        ("timedelta", "str") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(Value::str(&timedelta_str(&delta)))
+        }
+        ("timedelta", "repr") => {
+            let delta = match delta_of(&inst.borrow()) {
+                Some(d) => d,
+                None => return Some(Err(NyxError::type_error(
+                    "timedelta has no duration",
+                ))),
+            };
+            Ok(Value::str(&timedelta_repr(&delta)))
+        }
         _ => return None,
     };
     let _ = timedelta_order("");
@@ -1670,7 +2168,7 @@ fn kw_value(kwargs: &[(String, Value)], name: &str) -> Option<Value> {
 /// instance the caller passed, and the offset is derived for the fields, which
 /// is what comparisons, `isoformat` and `timestamp` read.
 fn attach_tz(inst: &std::cell::RefCell<Instance>, tz: Option<Value>) -> Result<(), NyxError> {
-    let mut b = inst.borrow_mut();
+    let b = inst.borrow_mut();
     match tz {
         None | Some(Value::None) => {
             b.attrs.borrow_mut().remove_str("_tzinfo");
@@ -1700,26 +2198,16 @@ fn attach_tz(inst: &std::cell::RefCell<Instance>, tz: Option<Value>) -> Result<(
 
 /// A `timedelta` for a count of microseconds.
 fn new_timedelta(interp: &mut Interp, us: i64) -> Value {
+    let delta = Delta::from_micros(&BigInt::from(us));
     let class = match timedelta_class(interp) {
         Ok(c) => c,
         Err(_) => return Value::None,
     };
-    new_instance(class, vec![("_tdus", Value::Int(us))])
-}
-
-/// The fixed UTC offset a `tzinfo` instance carries, in seconds.
-///
-/// A `timezone` records its offset directly; any other object is treated as a
-/// zone whose offset this runtime cannot compute, which makes the value aware
-/// without a known offset.
-fn tz_offset_of(v: Option<&Value>) -> Option<i64> {
-    match v {
-        Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_offset") {
-            Some(Value::Int(n)) => Some(n),
-            _ => None,
-        },
-        _ => None,
+    let td = new_instance(class, vec![]);
+    if let Value::Instance(ref inst) = &td {
+        set_delta(inst, &delta);
     }
+    td
 }
 
 /// A UTC offset as `isoformat` writes it: `+HH:MM`, or `+HH:MM:SS` when the
@@ -1787,7 +2275,7 @@ fn from_epoch(interp: &mut Interp, secs: i64, tz: Option<&Value>) -> Result<Valu
     // and the zone object itself, so `tzinfo` and the repr can name it.
     if let Some(offset) = tz.and_then(tz_offset) {
         if let Value::Instance(inst) = &mut instance {
-            let mut b = inst.borrow_mut();
+            let b = inst.borrow_mut();
             b.attrs.borrow_mut().insert_str("_off", Value::Int(offset));
             if let Some(z) = tz {
                 b.attrs.borrow_mut().insert_str("_tzinfo", z.clone());
@@ -1868,7 +2356,8 @@ fn tz_repr(interp: &mut Interp, tz: &Value) -> String {
             if off == 0 && named.is_none() {
                 return "datetime.timezone.utc".to_string();
             }
-            let inner = timedelta_repr(off * US_PER_SEC);
+            let total = BigInt::from(off) * BigInt::from(US_PER_SEC);
+            let inner = timedelta_repr(&Delta::from_micros(&total));
             return match named {
                 Some(n) => format!("datetime.timezone({}, '{}')", inner, n),
                 None => format!("datetime.timezone({})", inner),
@@ -1881,14 +2370,93 @@ fn tz_repr(interp: &mut Interp, tz: &Value) -> String {
     }
 }
 
-fn timedelta_str(total: i64) -> String {
-    // CPython normalises a timedelta so `seconds` is never negative: the sign
-    // belongs to `days`, which is why `-timedelta(days=1, seconds=30)` reads
-    // `-2 days, 23:59:30` rather than `-1 day, 0:00:30`.
-    let days = total.div_euclid(US_PER_DAY);
-    let rem = total.rem_euclid(US_PER_DAY);
-    let secs = rem / US_PER_SEC;
-    let us = rem % US_PER_SEC;
+/// A duration in the normalised `(days, seconds, microseconds)` form CPython
+/// stores, each part exact.
+///
+/// `seconds` is always in `0..86400` and `microseconds` in `0..1000000`; the
+/// sign of a negative duration lives entirely in `days`. Keeping that shape is
+/// not cosmetic: `__hash__` hashes this triple and `__reduce__` returns it, so
+/// a program can observe the normalisation through either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Delta {
+    days: BigInt,
+    seconds: i64,
+    micros: i64,
+}
+
+impl Delta {
+    /// Normalise a total of microseconds into the triple.
+    fn from_micros(total: &BigInt) -> Delta {
+        let day = BigInt::from(US_PER_DAY);
+        let days = floor_div_big(total, &day);
+        let rem = total - &days * &day;
+        let rem = rem.to_i64().unwrap_or(0);
+        Delta {
+            days,
+            seconds: rem / US_PER_SEC,
+            micros: rem % US_PER_SEC,
+        }
+    }
+
+    fn total_micros(&self) -> BigInt {
+        self.days.clone() * BigInt::from(US_PER_DAY)
+            + BigInt::from(self.seconds * US_PER_SEC + self.micros)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.days.is_zero() && self.seconds == 0 && self.micros == 0
+    }
+
+    fn negated(&self) -> Delta {
+        Delta::from_micros(&-self.total_micros())
+    }
+
+    /// The day count a constructor argument normalises to, checked against
+    /// CPython's bound.
+    ///
+    /// The check is on the *normalised* day count and happens after the whole
+    /// call is summed, so `timedelta(days=2**31, seconds=-1)` reports the day
+    /// count it ends up with (`2147483647`), not the argument it was given.
+    fn checked(self) -> Result<Delta, NyxError> {
+        let days = self
+            .days
+            .to_i64()
+            .filter(|d| d.abs() <= MAX_TD_DAYS)
+            .ok_or_else(|| days_magnitude_error(&self.days))?;
+        let _ = days;
+        Ok(self)
+    }
+}
+
+/// Floor division for arbitrary-precision integers: the quotient rounds toward
+/// negative infinity and the remainder takes the divisor's sign.
+fn floor_div_big(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    if !r.is_zero() && (r.is_negative() != b.is_negative()) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// The `OverflowError` CPython raises when a duration's normalised day count is
+/// too large to represent.
+fn days_magnitude_error(days: &BigInt) -> NyxError {
+    NyxError::new(
+        "OverflowError",
+        format!(
+            "days={}; must have magnitude <= {}",
+            days, MAX_TD_DAYS
+        ),
+    )
+}
+
+/// `timedelta.__str__`: `[D day[s], ]H:MM:SS[.ffffff]`.
+fn timedelta_str(delta: &Delta) -> String {
+    let days = &delta.days;
+    let secs = delta.seconds;
+    let us = delta.micros;
     let clock = if us != 0 {
         format!(
             "{}:{:02}:{:02}.{:06}",
@@ -1900,9 +2468,9 @@ fn timedelta_str(total: i64) -> String {
     } else {
         format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
     };
-    if days == 0 {
+    if days.is_zero() {
         clock
-    } else if days.abs() == 1 {
+    } else if days.magnitude().to_u32() == Some(1) {
         format!("{} day, {}", days, clock)
     } else {
         format!("{} days, {}", days, clock)
@@ -1910,22 +2478,19 @@ fn timedelta_str(total: i64) -> String {
 }
 
 /// `timedelta.__repr__`: named arguments, omitting the ones that are zero.
-fn timedelta_repr(total: i64) -> String {
-    if total == 0 {
+fn timedelta_repr(delta: &Delta) -> String {
+    if delta.is_zero() {
         return "datetime.timedelta(0)".to_string();
     }
-    let days = total.div_euclid(US_PER_DAY);
-    let secs = (total.div_euclid(US_PER_SEC)).rem_euclid(SECS_PER_DAY);
-    let us = total.rem_euclid(US_PER_SEC);
     let mut parts = Vec::new();
-    if days != 0 {
-        parts.push(format!("days={}", days));
+    if !delta.days.is_zero() {
+        parts.push(format!("days={}", delta.days));
     }
-    if secs != 0 {
-        parts.push(format!("seconds={}", secs));
+    if delta.seconds != 0 {
+        parts.push(format!("seconds={}", delta.seconds));
     }
-    if us != 0 {
-        parts.push(format!("microseconds={}", us));
+    if delta.micros != 0 {
+        parts.push(format!("microseconds={}", delta.micros));
     }
     format!("datetime.timedelta({})", parts.join(", "))
 }
@@ -2044,7 +2609,8 @@ pub fn module_call(
                 // The zero-offset singleton has its own repr form.
                 Ok(Value::str("datetime.timezone.utc"))
             } else {
-                let inner = timedelta_repr(offset * US_PER_SEC);
+                let total = BigInt::from(offset) * BigInt::from(US_PER_SEC);
+                let inner = timedelta_repr(&Delta::from_micros(&total));
                 Ok(Value::str(&match name {
                     Some(n) => format!("datetime.timezone({}, '{}')", inner, n),
                     None => format!("datetime.timezone({})", inner),
@@ -2053,14 +2619,7 @@ pub fn module_call(
         }
         "__dt_tz_utcoffset" => {
             let (offset, _) = tz_fields(args.first());
-            let class = match timedelta_class(interp) {
-                Ok(c) => c,
-                Err(e) => return Some(Err(e)),
-            };
-            Ok(new_instance(
-                class,
-                vec![("_tdus", Value::Int(offset * US_PER_SEC))],
-            ))
+            Ok(new_timedelta(interp, offset * US_PER_SEC))
         }
         // Two zones are equal when their offsets are, whatever they are called.
         "__dt_tz_eq" => {
@@ -2103,9 +2662,9 @@ pub fn module_call(
                     }
                 ))));
             };
-            let total = match td.borrow().attrs.borrow().get_str("_tdus") {
-                Some(Value::Int(n)) => n,
-                _ => 0,
+            let total = match delta_of(&td.borrow()) {
+                Some(d) => d.total_micros().to_i64().unwrap_or(0),
+                None => 0,
             };
             // `timedelta` stores microseconds; the zone offset is whole minutes.
             let secs = total.div_euclid(US_PER_SEC);
@@ -2117,7 +2676,7 @@ pub fn module_call(
             if secs <= -SECS_PER_DAY || secs >= SECS_PER_DAY {
                 return Some(Err(NyxError::value_error(format!(
                     "offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24), not {}",
-                    timedelta_repr(total)
+                    timedelta_repr(&Delta::from_micros(&BigInt::from(total)))
                 ))));
             }
             // A third argument names the zone, and CPython accepts a string
@@ -2135,7 +2694,7 @@ pub fn module_call(
                 }
                 None => Value::None,
             };
-            let mut b = inst.borrow_mut();
+            let b = inst.borrow_mut();
             b.attrs.borrow_mut().insert_str("_offset", Value::Int(secs));
             b.attrs.borrow_mut().insert_str("_name", name);
             Ok(Value::None)
@@ -2188,7 +2747,7 @@ pub fn module_call(
             Ok(built)
         }
         "__dt_fromordinal" => {
-            let n = as_int(interp, args.first());
+            let n = q!(as_c_long(interp, args.first()));
             let (y, mo, d) = civil_from_days(n - 719_163);
             let class = match date_class(interp) {
                 Ok(c) => c,
