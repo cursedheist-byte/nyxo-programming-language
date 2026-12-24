@@ -8,6 +8,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+
 use crate::interp::Interp;
 use crate::value::{Dict, NyxError, Value};
 
@@ -30,6 +32,9 @@ fn encode(value: &Value, out: &mut String, opts: Options) -> Result<(), NyxError
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Int(i) => out.push_str(&i.to_string()),
+        // JSON numbers are unbounded, so an integer past the machine word is
+        // written out in full rather than refused as unserializable.
+        Value::Big(b) => out.push_str(&b.to_string()),
         // `json` refuses `nan` and the infinities, which is CPython's
         // `allow_nan=False` default in effect for a plain dump.
         Value::Float(f) => {
@@ -291,8 +296,10 @@ impl<'a> Parser<'a> {
                 .map(Value::Float)
                 .map_err(|_| self.err("invalid number"))
         } else {
-            text.parse::<i64>()
-                .map(Value::Int)
+            // A JSON integer is not bounded by the machine word; the literal
+            // is read at whatever width it needs.
+            text.parse::<BigInt>()
+                .map(crate::value::int_value)
                 .map_err(|_| self.err("invalid number"))
         }
     }

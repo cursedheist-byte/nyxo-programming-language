@@ -252,7 +252,7 @@ pub fn builtin_type_mro(name: &str) -> Vec<Value> {
 /// here and `BigInt`'s own `Hash` is deliberately not used.
 const INT_HASH_MODULUS: u64 = (1 << 61) - 1;
 
-fn int_hash(n: &BigInt) -> i64 {
+pub(crate) fn int_hash(n: &BigInt) -> i64 {
     hash_from_magnitude(n.magnitude(), n.is_negative())
 }
 
