@@ -7,6 +7,10 @@ const USAGE: &str = "usage: nyxo <command> [options]\n\
 commands:\n\
   run <file>        parse and execute a .nyx or .py file\n\
   check <file>      parse a file and report diagnostics\n\
+  build <path>      check every .nyx/.py file under a directory (or one file)\n\
+  fmt <path>        print formatted source for a file, or rewrite files under a directory\n\
+  test <dir>        run recorded corpus cases under a directory\n\
+  repl              interactive read-eval loop over stdin\n\
   version           print the tool version\n\
 \n\
 options:\n\
@@ -70,10 +74,145 @@ fn run(args: Vec<String>) -> i32 {
                 nyx_runtime::EXIT_DIAGNOSTICS
             }
         }
+        "build" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("error[NYX0001]: `nyxo build` needs a path");
+                return nyx_runtime::EXIT_USAGE;
+            };
+            let path = PathBuf::from(target);
+            nyx_runtime::project::build_path(&path)
+        }
+        "fmt" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("error[NYX0001]: `nyxo fmt` needs a path");
+                return nyx_runtime::EXIT_USAGE;
+            };
+            let path = PathBuf::from(target);
+            run_fmt(&path)
+        }
+        "test" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("error[NYX0001]: `nyxo test` needs a directory");
+                return nyx_runtime::EXIT_USAGE;
+            };
+            let path = PathBuf::from(target);
+            nyx_runtime::project::test_path(&path)
+        }
+        "repl" => run_repl(),
         other => {
             eprintln!("error[NYX0001]: unknown command `{}`", other);
             eprintln!("{}", USAGE);
             nyx_runtime::EXIT_USAGE
         }
     }
+}
+
+fn run_fmt(path: &std::path::Path) -> i32 {
+    if path.is_dir() {
+        let mut files = Vec::new();
+        nyx_runtime::project::collect_source_files(path, &mut files);
+        if files.is_empty() {
+            eprintln!("fmt: no .nyx or .py files under {}", path.display());
+            return nyx_runtime::EXIT_OK;
+        }
+        for file in files {
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error[NYX0001]: cannot read {}: {}", file.display(), err);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            };
+            match nyx_runtime::project::format_source(&text, &file.to_string_lossy()) {
+                Ok(formatted) => {
+                    if std::fs::write(&file, formatted).is_err() {
+                        eprintln!("error[NYX0001]: cannot write {}", file.display());
+                        return nyx_runtime::EXIT_USAGE;
+                    }
+                    println!("formatted {}", file.display());
+                }
+                Err(err) => {
+                    eprintln!("error[NYX0001]: {}: {}", file.display(), err);
+                    return nyx_runtime::EXIT_DIAGNOSTICS;
+                }
+            }
+        }
+        nyx_runtime::EXIT_OK
+    } else if path.extension().and_then(|e| e.to_str()) == Some("nyx")
+        || path.extension().and_then(|e| e.to_str()) == Some("py")
+    {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("error[NYX0001]: cannot read {}: {}", path.display(), err);
+                return nyx_runtime::EXIT_USAGE;
+            }
+        };
+        match nyx_runtime::project::format_source(&text, &path.to_string_lossy()) {
+            Ok(formatted) => {
+                println!("{}", formatted);
+                nyx_runtime::EXIT_OK
+            }
+            Err(err) => {
+                eprintln!("error[NYX0001]: {}: {}", path.display(), err);
+                nyx_runtime::EXIT_DIAGNOSTICS
+            }
+        }
+    } else {
+        eprintln!("error[NYX0001]: `nyxo fmt` needs a .nyx/.py file or a directory");
+        nyx_runtime::EXIT_USAGE
+    }
+}
+
+fn run_repl() -> i32 {
+    use std::io::{self, BufRead, Write};
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    let mut out = io::stdout();
+    let mut buf = String::new();
+    loop {
+        print!("nyxo> ");
+        let _ = out.flush();
+        let mut line = String::new();
+        match handle.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = line.trim_end_matches('\n').trim_end_matches('\r').to_string();
+        if line.trim().is_empty() {
+            if !buf.trim().is_empty() {
+                let text = buf.trim_end().to_string();
+                let exec = nyx_runtime::project::execute_source(&text, "<repl>");
+                print!("{}", exec.output());
+                let _ = out.flush();
+                if let Some(err) = exec.error {
+                    let file = nyx_frontend::SourceFile::new(
+                        "<repl>".to_string(),
+                        String::new(),
+                        nyx_frontend::Dialect::Nyxo,
+                    );
+                    print!("{}", nyx_runtime::render_error(&file, &err));
+                }
+            }
+            buf.clear();
+            continue;
+        }
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    if !buf.trim().is_empty() {
+        let text = buf.trim_end().to_string();
+        let exec = nyx_runtime::project::execute_source(&text, "<repl>");
+        print!("{}", exec.output());
+        if let Some(err) = exec.error {
+            let file = nyx_frontend::SourceFile::new(
+                "<repl>".to_string(),
+                String::new(),
+                nyx_frontend::Dialect::Nyxo,
+            );
+            print!("{}", nyx_runtime::render_error(&file, &err));
+        }
+    }
+    nyx_runtime::EXIT_OK
 }

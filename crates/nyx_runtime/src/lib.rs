@@ -17,6 +17,7 @@ pub mod interp;
 pub mod json;
 pub mod modules;
 pub mod pysource;
+pub mod project;
 pub mod re;
 pub mod reduce;
 pub mod stdlib;
