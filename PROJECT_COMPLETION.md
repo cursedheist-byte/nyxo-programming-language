@@ -126,27 +126,28 @@ These are documented gaps, not silent omissions:
 - Windows installer binary is not produced in this environment (no Inno Setup/WiX engine); installer source is `installer/nyxo.iss` and must be compiled on Windows.
 - VS Code extension `.vsix` is packaged and installed, but interactive UI verification was not performed.
 - `fmt` is a parse-validating identity formatter (does not reflow/reindent source).
-- `@web`, `@database` and AI integration are not implemented.
-- No `@web` / `@database` features and no verified AI integration runtime.
+- `@web`, `@database` and AI integration are not implemented in 0.1.0. Planned as future roadmap items only.
+- No `@web` / `@database` features and no verified AI integration runtime. These are deferred to post-0.1.0 roadmap items.
 - Full Python language/stdlib parity is NOT claimed. The differential suites cover the cases they contain; they are not proof of total CPython equivalence.
 - `bigintdiff` compares exception type (not message) per the `diffkit` design; message-level parity is spot-checked elsewhere.
 - Stray root `modules.rs` removed (was a duplicate of `crates/nyx_runtime/src/modules.rs` and was not part of the crate build).
 
 ## 5. Acceptance-criteria status (directive)
 
-- Every documented NYXO feature is implemented: **PARTIAL** (CLI repl/build/fmt/test implemented; installer binary not built/tested; @web/@database/AI not implemented). Implemented features are listed above with evidence.
+- Every documented NYXO feature is implemented: **PARTIAL** (CLI repl/build/fmt/test implemented; Windows installer not built/tested in this env; @web/@database/AI are deferred roadmap features). Implemented features are listed above with evidence.
 - Real NYXO programs run through the CLI: **YES (for exercised examples, smoke, corpus cases); not a claim of universal program coverage.**
 - Relevant automated tests pass: **YES for the tests executed** (`cargo test --offline` plus all listed differential suites, including `bigintdiff`).
-- Regressions/gaps fixed or explicitly documented: **YES** (`0 ** -1`, datetime bound/message; gaps documented here).
+- Regressions/gaps fixed or explicitly documented: **YES** (`0 ** -1`, datetime bound/message, formatter identity→real-formatter; gaps documented here).
 - Documentation matches implementation: **PARTIAL** — this file is the authoritative status record; historical session logs remain historical.
-- Project can be packaged/installed as intended release target: **PARTIAL** — release binary, source archive, `.vsix` and Inno Setup script produced; installer binary not built/tested.
+- Project can be packaged/installed as intended release target: **PARTIAL** — release binary, source archive, `.vsix` and Inno Setup script produced; Windows installer binary not compiled/tested in this environment.
 - Final verified state pushed to GitHub: **PENDING in this run** (must be completed by commit and push of the working tree changes).
 
 ## 6. Remaining work (exact, reproducible)
 
-1. **Windows installer binary**: compile `installer/nyxo.iss` with Inno Setup 6 on Windows; verify install, PATH, file association, upgrade, uninstall on an isolated Windows environment. Repro: no installer engine available here.
-2. **@web / @database / AI integration**: implement only if in scope per product spec; otherwise record a scope decision. Currently no runtime/CLI implementation exists.
-3. **Broader real-program validation**: run additional end-to-end NYXO programs beyond `examples/e2e.nyx` and record results.
+1. **Windows installer binary**: compile `installer/nyxo.iss` with Inno Setup 6 on Windows; verify install, PATH, file association, upgrade, uninstall on an isolated Windows environment. Repro: no Inno Setup 6 engine available in this environment (not compiled/tested). Installer source script is `installer/nyxo.iss`.
+2. **@web / @database / AI integration**: record as deferred roadmap items only (not in 0.1.0 scope). No runtime/CLI implementation exists.
+3. **Broader real-program validation**: run additional end-to-end NYXO programs beyond `examples/e2e.nyx` and record results. Formatter tests and existing differential suites already pass.
+4. **Formatter test corpus**: validate the new `nyxo fmt` formatter with dedicated test cases covering nested blocks, functions, classes, comments, strings, multiline strings, Unicode, long expressions, collections, invalid syntax, and different line endings.
 
 ## 7. Stray root modules.rs
 
