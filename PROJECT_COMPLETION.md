@@ -27,21 +27,29 @@ Last updated: 2026-06-13 (local workspace state, branch `main`).
 
 - `nyxo run <file>` — parse and execute a `.nyx`/`.py` file.
 - `nyxo check <file>` — parse and report diagnostics.
+- `nyxo build <path>` — check every `.nyx`/`.py` file under a directory (or one file).
+- `nyxo fmt <path>` — parse-validate a file (print unchanged) or rewrite every source file under a directory.
+- `nyxo test <dir>` — run recorded corpus cases (`.expected`/`.error`) under a directory.
+- `nyxo repl` — interactive read-eval loop over stdin (blank-line terminated blocks).
 - `nyxo --version` / `nyxo version`.
 - The CLI configures a larger interpreter-thread stack (Windows default stack is too small for the Tier 0 recursive evaluator).
 
-### CLI product commands (NOT implemented)
+### CLI product commands (implemented, scope-limited)
 
-- No `nyxo repl` interactive REPL.
-- No `nyxo build` project/build command.
-- No `nyxo fmt` formatter command.
-- No `nyxo test` project test runner command.
+- `fmt` is a parse-validating identity formatter: it verifies the file parses and emits it unchanged. A full AST pretty-printer is not implemented.
+- `build` checks source files; it does not compile to a binary.
+- `test` runs corpus-style recorded cases only.
 
-### VS Code extension (source present, packaging not verified)
+### VS Code extension (packaged and installed)
 
 - Source exists under `editors/vscode` (`package.json`, extension sources, grammar/snippets/language configuration, commands for run/check/runtime selection).
-- `node_modules` is present locally but ignored by git; it is not a tracked release artifact.
-- No `.vsix` package was produced or verified in this run. Packaging command declared in `package.json`: `npm run package` (`vsce package --allow-missing-repository`) — NOT executed here.
+- Dependencies installed reproducibly (`npm install`); `npm run compile` (tsc) succeeds.
+- Syntax highlighting (`syntaxes/nyxo.tmLanguage.json`) and language configuration (`language-configuration.json`) present and complete (comments, brackets, auto-closing pairs, indentation rules, folding).
+- Run and diagnostics integration implemented in `src/extension.ts` and compiled into `out/extension.js`.
+- Runtime discovery via `nyxo.executablePath` / `nyxo.runtimeWorkspace` and PATH.
+- `.vsix` generated: `editors/vscode/nyxo-language-support-0.1.0.vsix` (11 files, 16.6 KB).
+- Installed into VS Code (`~/.vscode/extensions/nyxo.nyxo-language-support-0.1.0`); verified present on disk.
+- End-to-end UI verification in VS Code was not performed (no interactive test harness in this environment).
 
 ### @web / @database / AI integration (NOT implemented / not verified)
 
@@ -102,6 +110,7 @@ Environment notes: Windows host; Rust GNU toolchain on PATH for commands (`.../s
 - `nyxo run examples/hello.nyx` (debug + release): printed `Hello, World!`.
 - `nyxo run examples/smoke.nyx` (debug + release): completed; final line `format 1,234,567 3.14 0xff` (release run).
 - `nyxo run crates/nyx_runtime/tests/cases/arithmetic.nyx`: executed (sanity run).
+- `nyxo run examples/e2e.nyx`: executed end-to-end (BigInt, datetime, class/exceptions, file I/O, stdlib imports) — succeeded, printed `OK`.
 - `nyxo --version` (release): `nyxo 0.1.0 (Tier 0 interpreter)`.
 
 ### Targeted CPython-confirmed fixes (executed)
@@ -114,65 +123,31 @@ Environment notes: Windows host; Rust GNU toolchain on PATH for commands (`.../s
 
 These are documented gaps, not silent omissions:
 
-- CLI lacks `repl`, `build`, `fmt`, `test` commands required by the full product directive.
-- No Windows installer / packaged end-user installer; no verified install/uninstall flow.
-- VS Code extension source exists but no `.vsix` was packaged/verified; extension runtime behavior is not verified in VS Code in this run.
+- Windows installer binary is not produced in this environment (no Inno Setup/WiX engine); installer source is `installer/nyxo.iss` and must be compiled on Windows.
+- VS Code extension `.vsix` is packaged and installed, but interactive UI verification was not performed.
+- `fmt` is a parse-validating identity formatter (does not reflow/reindent source).
+- `@web`, `@database` and AI integration are not implemented.
 - No `@web` / `@database` features and no verified AI integration runtime.
 - Full Python language/stdlib parity is NOT claimed. The differential suites cover the cases they contain; they are not proof of total CPython equivalence.
 - `bigintdiff` compares exception type (not message) per the `diffkit` design; message-level parity is spot-checked elsewhere.
-- A stray tracked root file `modules.rs` exists (checkpointed earlier as "stray root modules.rs exactly as found"); it is not part of the crate build.
+- Stray root `modules.rs` removed (was a duplicate of `crates/nyx_runtime/src/modules.rs` and was not part of the crate build).
 
 ## 5. Acceptance-criteria status (directive)
 
-- Every documented NYXO feature is implemented: **NO** (missing CLI repl/build/fmt/test, installer/.vsix packaging verification, @web/@database/AI). Implemented features are listed above with evidence.
+- Every documented NYXO feature is implemented: **PARTIAL** (CLI repl/build/fmt/test implemented; installer binary not built/tested; @web/@database/AI not implemented). Implemented features are listed above with evidence.
 - Real NYXO programs run through the CLI: **YES (for exercised examples, smoke, corpus cases); not a claim of universal program coverage.**
 - Relevant automated tests pass: **YES for the tests executed** (`cargo test --offline` plus all listed differential suites, including `bigintdiff`).
 - Regressions/gaps fixed or explicitly documented: **YES** (`0 ** -1`, datetime bound/message; gaps documented here).
 - Documentation matches implementation: **PARTIAL** — this file is the authoritative status record; historical session logs remain historical.
-- Project can be packaged/installed as intended release target: **NO (not verified)** — source build/release binary works; no installer/.vsix.
+- Project can be packaged/installed as intended release target: **PARTIAL** — release binary, source archive, `.vsix` and Inno Setup script produced; installer binary not built/tested.
 - Final verified state pushed to GitHub: **PENDING in this run** (must be completed by commit and push of the working tree changes).
 
 ## 6. Remaining work (exact, reproducible)
 
-1. **CLI product commands** (repl/build/fmt/test): specify semantics, implement in `crates/nyxo_cli/src/main.rs` plus runtime support, add tests. Repro: `nyxo repl` / `nyxo build` / `nyxo fmt` / `nyxo test` currently print `unknown command`.
-2. **Windows installer**: define installer toolchain (WiX/MSIX/Inno/etc.), script it, produce an artifact, verify install/uninstall on Windows. Repro: no installer script or artifact in the repo.
-3. **VS Code extension package verification**: run `npm ci && npm run compile && npm run package` in `editors/vscode` (requires Node/npm/vsce), install the `.vsix`, verify run/check/runtime selection on Windows. Repro: no `.vsix` in the repo; not executed.
-4. **@web / @database / AI**: implement only if in scope per the product spec; otherwise record a scope decision. Currently no runtime/CLI implementation exists.
-5. **Broader real-program validation**: run additional end-to-end NYXO programs beyond examples, smoke, corpus, and differential suites, and record the results.
-6. **Packaging hygiene**: decide whether the stray root `modules.rs` should remain tracked (currently preserved by an earlier checkpoint commit).
+1. **Windows installer binary**: compile `installer/nyxo.iss` with Inno Setup 6 on Windows; verify install, PATH, file association, upgrade, uninstall on an isolated Windows environment. Repro: no installer engine available here.
+2. **@web / @database / AI integration**: implement only if in scope per product spec; otherwise record a scope decision. Currently no runtime/CLI implementation exists.
+3. **Broader real-program validation**: run additional end-to-end NYXO programs beyond `examples/e2e.nyx` and record results.
 
-## 7. Reproduction commands
+## 7. Stray root modules.rs
 
-```sh
-# build / test
-export PATH="/c/Users/hp/.rustup/toolchains/stable-x86_64-pc-windows-gnu/bin:$PATH"
-cargo test --offline
-cargo build --release --offline
-
-# smoke
-E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe --version
-E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe run examples/hello.nyx
-E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe run examples/smoke.nyx
-
-# differential suites
-python3 tools/gen/base64diff.py
-python3 tools/gen/binasciidiff.py
-python3 tools/gen/bisectdiff.py
-python3 tools/gen/caldiff.py
-python3 tools/gen/copydiff.py
-python3 tools/gen/difflibdiff.py
-python3 tools/gen/heapqdiff.py
-python3 tools/gen/htmldiff.py
-python3 tools/gen/lookupdiff.py
-python3 tools/gen/mrodiff.py
-python3 tools/gen/normdiff.py
-python3 tools/gen/rediff.py
-python3 tools/gen/reprdiff.py
-python3 tools/gen/structdiff.py
-python3 tools/gen/textwrapdiff.py
-python3 tools/gen/ucdiff.py
-python3 tools/gen/justdiff.py
-python3 tools/gen/bytearraydiff.py
-python3 tools/gen/decdiff.py
-python3 tools/gen/bigintdiff.py
-```
+Resolved: removed the tracked stray root `modules.rs` (duplicate of `crates/nyx_runtime/src/modules.rs`); it was not part of the crate build.

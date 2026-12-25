@@ -1,0 +1,51 @@
+import math
+import datetime
+import json
+import os
+
+# BigInt arithmetic
+big = 2 ** 100
+assert big.bit_length() == 101
+print("bigint:", big // (2 ** 50))
+
+# datetime
+d = datetime.date(2024, 2, 29)
+print("date:", d, d.isoformat())
+td = datetime.timedelta(days=5, hours=3)
+print("delta:", td.total_seconds())
+try:
+    datetime.date(10000, 1, 1)
+except ValueError as e:
+    print("vexc:", e)
+
+# class + exceptions
+class Account:
+    def __init__(self, name, balance=0):
+        self.name = name
+        self.balance = balance
+    def deposit(self, amount):
+        if amount < 0:
+            raise ValueError("negative deposit")
+        self.balance += amount
+        return self.balance
+
+acc = Account("x", 10)
+print("acct:", acc.deposit(5))
+try:
+    acc.deposit(-1)
+except ValueError as e:
+    print("caught:", e)
+
+# file handling
+path = os.path.join(os.getcwd(), "e2e_tmp.txt")
+with open(path, "w") as f:
+    f.write(json.dumps({"big": str(big), "date": str(d)}))
+with open(path) as f:
+    data = json.loads(f.read())
+print("file:", data["date"])
+os.remove(path)
+
+# comprehension + builtins
+squares = [x * x for x in range(5)]
+print("squares:", squares, "sum:", sum(squares))
+print("OK")
