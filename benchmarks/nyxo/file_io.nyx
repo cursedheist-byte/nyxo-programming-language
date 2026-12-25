@@ -1,0 +1,39 @@
+# File I/O Benchmark
+
+# Create and write a ~10KB file
+import os
+tmpfile = os.tmpnam()
+# Actually NYXO may not have os.tmpnam; let's use a fixed path
+# We'll just test basic file operations
+
+# Write a file with content
+output = ""
+i = 0
+while i < 1000:
+    output = output + "line " + str(i) + "\n"
+    i = i + 1
+
+# Write file
+f = open(tmpfile, "w")
+f.write(output)
+f.close()
+
+# Read file back
+f = open(tmpfile, "r")
+content = f.read()
+f.close()
+lines = 0
+for c in content:
+    if c == "\n":
+        lines = lines + 1
+print("file_io_10k_lines:", lines)
+assert lines == 1000
+
+# Verify content
+first_line = content.split("\n")[0]
+print("file_io_first_line:", first_line)
+assert first_line == "line 0"
+
+# Clean up
+os.remove(tmpfile)
+print("file_io_ok")

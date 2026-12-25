@@ -1,0 +1,45 @@
+# Integer Arithmetic Benchmark
+# Tests: addition, subtraction, multiplication, division, modulo, accumulation
+# Uses 64-bit fitting values; also BigInt benchmark
+
+# Warm-up
+x = 0
+x = x + 1
+x = x - 1
+x = x * 2
+x = x / 3
+x = x % 5
+
+# Addition accumulation: 1 million iterations
+# Note: NYXO interpreter speed; actual count adjusted for practical timing
+sum = 0
+i = 0
+while i < 100000:
+    sum = sum + 1
+    i = i + 1
+print("add_accum:", sum)
+
+# Multiplication accumulation: 100k iterations
+prod = 1
+i = 0
+while i < 100000:
+    prod = prod * 2
+    i = i + 1
+print("mul_accum:", prod)
+
+# Division test
+a = 1000
+b = 25
+q = a / b
+r = a % b
+print("divmod:", q, r)
+
+# Large Int test
+big = 2 ** 50
+print("bigint_50:", big)
+print("bigint_bit_length:", big.bit_length())
+
+# Verify
+expected = 1125899906842624
+assert big == expected, f"BigInt mismatch: {big} != {expected}"
+print("bigint_ok")

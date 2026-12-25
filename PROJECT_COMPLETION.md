@@ -146,6 +146,7 @@ These are documented gaps, not silent omissions:
 1. **@web / @database / AI integration**: record as deferred roadmap items only (not in 0.1.0 scope). No runtime/CLI implementation exists.
 2. **Broader real-program validation**: run additional end-to-end NYXO programs beyond `examples/e2e.nyx` and record results. Formatter tests and existing differential suites already pass; installer compiled and verified.
 3. **Formatter test corpus**: validate the new `nyxo fmt` formatter with dedicated test cases covering nested blocks, functions, classes, comments, strings, multiline strings, Unicode, long expressions, collections, invalid syntax, and different line endings.
+4. **C++ benchmark comparison**: see [benchmarks/README.md](benchmarks/README.md) for status. C++ compiler not available in this environment (winget GCC/Clang/MSVC all failed). NYXO-only measurements collected; speed-ratio comparisons pending C++ compiler provisioning.
 
 ## 7. Stray root modules.rs
 

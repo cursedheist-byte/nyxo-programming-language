@@ -1,0 +1,39 @@
+# Startup / Execution Overhead Benchmark
+
+# Empty program
+# (no output expected; just measures startup)
+
+# Hello World
+print("hello_world")
+
+# Small script
+x = 42
+y = 27
+z = x + y
+print("small_script:", z)
+
+# Standard-library import
+import math
+r = math.sqrt(16)
+print("stdlib_import:", r)
+
+# Multi-module import
+import json
+d = json.dumps({"key": "value"})
+print("multi_module:", d)
+
+# Larger program: combine several features
+class Runner:
+    def __init__(self, name):
+        self.name = name
+    def run(self):
+        score = 0
+        i = 0
+        while i < 1000:
+            score = score + 1
+            i = i + 1
+        return score
+
+r = Runner("benchmark")
+result = r.run()
+print("larger_program:", result)

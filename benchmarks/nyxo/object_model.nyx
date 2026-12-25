@@ -1,0 +1,65 @@
+# Object Model Benchmark
+
+# Class construction
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def coords(self):
+        return (self.x, self.y)
+
+p = Point(3, 4)
+print("obj_creation:", p.coords())
+assert p.coords() == (3, 4)
+
+# Instance creation
+class Counter:
+    def __init__(self):
+        self.value = 0
+    def increment(self):
+        self.value = self.value + 1
+    def value(self):
+        return self.value
+
+c = Counter()
+c.increment()
+c.increment()
+c.increment()
+print("obj_methods:", c.value())
+assert c.value() == 3
+
+# Attribute reads/writes
+class Config:
+    pass
+
+cfg = Config()
+cfg.timeout = 30
+cfg.retries = 5
+print("obj_attr_read:", cfg.timeout, cfg.retries)
+assert cfg.timeout == 30 and cfg.retries == 5
+
+# Method calls
+class Calculator:
+    def add(self, a, b):
+        return a + b
+    def square(self, x):
+        return x * x
+
+calc = Calculator()
+print("obj_method_call:", calc.add(3, 4))
+assert calc.add(3, 4) == 7
+print("obj_method_square:", calc.square(5))
+assert calc.square(5) == 25
+
+# Object comparisons
+class Box:
+    def __init__(self, w, h):
+        self.w = w
+        self.h = h
+    def area(self):
+        return self.w * self.h
+
+b1 = Box(3, 4)
+b2 = Box(3, 4)
+print("obj_compare:", b1.area(), b2.area())
+assert b1.area() == b2.area()

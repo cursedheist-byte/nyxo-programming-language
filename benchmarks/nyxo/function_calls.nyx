@@ -1,0 +1,51 @@
+# Function Call Benchmark
+
+# Direct function call
+def identity(x):
+    return x
+
+result = identity(42)
+print("func_direct:", result)
+assert result == 42
+
+# Nested function calls
+def add(x, y):
+    return x + y
+
+def multiply(x, y):
+    return x * y
+
+composed = multiply(add(3, 4), 5)
+print("func_nested:", composed)
+assert composed == 35
+
+# Recursive factorial: 10!
+def fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+fact10 = fact(10)
+print("func_recursive:", fact10)
+assert fact10 == 3628800
+
+# Small function called repeatedly
+def increment(x):
+    return x + 1
+
+running = 0
+i = 0
+while i < 500000:
+    running = increment(running)
+    i = i + 1
+print("func_repeated:", running)
+assert running == 500000
+
+# Recursive Fibonacci (small input, exponential)
+def fib_rec(n):
+    if n < 2:
+        return n
+    return fib_rec(n - 1) + fib_rec(n - 2)
+
+print("func_fib_rec_20:", fib_rec(20))
+assert fib_rec(20) == 6765

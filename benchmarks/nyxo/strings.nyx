@@ -1,0 +1,43 @@
+# String Benchmark
+
+# String concatenation
+parts = []
+i = 0
+while i < 100:
+    parts = parts + ["hello_" + str(i)]
+    i = i + 1
+result = "".join(parts)
+print("str_concat_100:", len(result))
+
+# String iteration
+s = "hello world"
+count = 0
+for c in s:
+    count = count + 1
+print("str_iter:", count)
+assert count == 11
+
+# String searching
+s = "find the needle in the haystack"
+pos = 0
+pos = s.find("needle")
+print("str_find:", pos)
+assert pos == 10
+
+# String splitting
+s = "a,b,c,d,e"
+parts = s.split(",")
+print("str_split:", parts)
+assert parts == ["a", "b", "c", "d", "e"]
+
+# String joining
+items = ["a", "b", "c"]
+joined = ",".join(items)
+print("str_join:", joined)
+assert joined == "a,b,c"
+
+# String construction from integer
+n = 12345
+s = str(n)
+print("str_from_int:", s)
+assert s == "12345"

@@ -1,0 +1,62 @@
+# Mathematical Algorithms Benchmark
+
+# Fibonacci iterative: 45th Fibonacci (fits in 64-bit)
+def fib(n):
+    if n < 2:
+        return n
+    a = 0
+    b = 1
+    i = 2
+    while i <= n:
+        c = a + b
+        a = b
+        b = c
+        i = i + 1
+    return b
+
+fib45 = fib(45)
+print("fib45:", fib45)
+assert fib45 == 1134903170, f"Fib45 mismatch: {fib45}"
+
+# Prime sieve: generate primes up to 10000
+limit = 10000
+is_prime = [True] * (limit + 1)
+is_prime[0] = False
+is_prime[1] = False
+p = 2
+while p * p <= limit:
+    if is_prime[p]:
+        i = p * p
+        while i <= limit:
+            is_prime[i] = False
+            i = i + p
+    p = p + 1
+prime_count = 0
+for i in range(2, limit + 1):
+    if is_prime[i]:
+        prime_count = prime_count + 1
+print("primes_up_to_10000:", prime_count)
+assert prime_count == 1229, f"Prime count mismatch: {prime_count}"
+
+# GCD: Euclidean algorithm
+def gcd(a, b):
+    while b != 0:
+        t = b
+        b = a % b
+        a = t
+    return a
+
+print("gcd(1926, 2736):", gcd(1926, 2736))
+assert gcd(1926, 2736) == 6, f"GCD mismatch"
+
+# Integer power: 2 ** 20
+print("pow2_20:", 2 ** 20)
+assert 2 ** 20 == 1048576, f"Power mismatch"
+
+# Matrix multiplication 2x2
+# [[1,2],[3,4]] * [[5,6],[7,8]]
+a1, a2, a3, a4 = 1, 2, 3, 4
+b1, b2, b3, b4 = 5, 6, 7, 8
+# Result: [[1*5+2*7, 1*6+2*8], [3*5+4*7, 3*6+4*8]] = [[19, 22], [43, 50]]
+# NYXO doesn't have native matrix support; just verify integer ops
+print("matrix_demo: 1*5+2*7 =", 1*5+2*7, "should be 19")
