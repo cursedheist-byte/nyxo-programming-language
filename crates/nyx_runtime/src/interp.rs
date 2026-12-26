@@ -933,9 +933,11 @@ impl Interp {
             env.define("__doc__", Value::str(&doc));
         }
         // Tier 1: run the module body as verified bytecode when it compiles.
-        if let Some(chunk) = crate::vm::compile_module(body) {
-            self.run_chunk(&chunk, Some(&env), &mut [], None)?;
-            return Ok(());
+        if crate::vm::enabled() {
+            if let Some(chunk) = crate::vm::compile_module(body) {
+                self.run_chunk(&chunk, Some(&env), &mut [], None)?;
+                return Ok(());
+            }
         }
         self.exec_block(body, &env)?;
         Ok(())
@@ -951,7 +953,11 @@ impl Interp {
             env.define("__doc__", Value::str(&doc));
         }
         let outer = std::mem::replace(&mut self.globals, env.clone());
-        let result = match crate::vm::compile_module(body) {
+        let result = match if crate::vm::enabled() {
+            crate::vm::compile_module(body)
+        } else {
+            None
+        } {
             Some(chunk) => self.run_chunk(&chunk, Some(env), &mut [], None).map(|_| ()),
             None => self.exec_block(body, env).map(|_| ()),
         };
@@ -4018,6 +4024,14 @@ impl Interp {
         // running the body.
         if func.has_yield() {
             return self.make_generator(func, args, kw);
+        }
+        // Tier 3: once a function is hot, try its native code first.
+        let calls = func.call_count.get().wrapping_add(1);
+        func.call_count.set(calls);
+        if calls >= crate::jit::JIT_THRESHOLD {
+            if let Some(result) = self.try_jit_call(func, &args, &kw) {
+                return result;
+            }
         }
         // Tier 1: run the verified bytecode chunk when one is available.
         if let Some(chunk) = self.function_chunk(func) {

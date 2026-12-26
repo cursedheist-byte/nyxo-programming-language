@@ -46,6 +46,15 @@ pub fn module_exists(name: &str) -> bool {
         || crate::builtins::is_native_module(name)
         || crate::unicode::is_module(name)
 }
+/// Selects the execution tier ceiling: 0 = tree-walking interpreter only,
+/// 1 = bytecode VM without specialization, 2 = VM with Tier 2 specialization,
+/// 3 = all of the above plus Tier 3 native JIT (the default).
+pub fn set_tier(tier: u8) {
+    crate::vm::set_enabled(tier >= 1);
+    crate::vm::set_specialization_enabled(tier >= 2);
+    crate::jit::set_enabled(tier >= 3);
+}
+
 /// Exit codes shared by the CLI and the tests.
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_DIAGNOSTICS: i32 = 1;

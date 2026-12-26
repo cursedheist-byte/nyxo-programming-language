@@ -8,6 +8,7 @@ commands:\n\
   run <file>        parse and execute a .nyx or .py file\n\
   check <file>      parse a file and report diagnostics\n\
   build <path>      check every .nyx/.py file under a directory (or one file)\n\
+  build --aot <file>  compile a numeric-subset program to a native executable\n\
   fmt <path>        print formatted source for a file, or rewrite files under a directory\n\
   test <dir>        run recorded corpus cases under a directory\n\
   repl              interactive read-eval loop over stdin\n\
@@ -15,7 +16,12 @@ commands:\n\
 \n\
 options:\n\
   -h, --help        show this help\n\
-  --version         print the tool version";
+  --version         print the tool version\n\
+  --tier <0-3>      execution tier ceiling for `run`: 0 tree-walking\n\
+                    interpreter, 1 bytecode VM, 2 VM + specialization,\n\
+                    3 VM + specialization + native JIT (default 3)\n\
+  --no-jit          disable Tier 3 native compilation (same as --tier 2)\n\
+  --aot             with `build`, compile to a native executable";
 
 /// Stack reserved for the interpreter thread.
 ///
@@ -57,18 +63,61 @@ fn run(args: Vec<String>) -> i32 {
             nyx_runtime::EXIT_OK
         }
         "--version" | "version" => {
-            println!("nyxo {} (Tier 0 interpreter)", env!("CARGO_PKG_VERSION"));
+            println!(
+                "nyxo {} (tiered: interpreter, bytecode VM, specialization, native JIT)",
+                env!("CARGO_PKG_VERSION")
+            );
             nyx_runtime::EXIT_OK
         }
-        "run" | "check" => {
-            let Some(target) = args.get(1) else {
-                eprintln!("error[NYX0001]: `nyxo {}` needs a file", first);
+        "run" => {
+            let mut tier: u8 = 3;
+            let mut target: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = &args[i];
+                if a == "--no-jit" {
+                    tier = tier.min(2);
+                } else if a == "--tier" {
+                    i += 1;
+                    match args.get(i).and_then(|s| s.parse::<u8>().ok()) {
+                        Some(t) if t <= 3 => tier = t,
+                        _ => {
+                            eprintln!("error[NYX0001]: `--tier` expects 0, 1, 2 or 3");
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if let Some(rest) = a.strip_prefix("--tier=") {
+                    match rest.parse::<u8>() {
+                        Ok(t) if t <= 3 => tier = t,
+                        _ => {
+                            eprintln!("error[NYX0001]: `--tier` expects 0, 1, 2 or 3");
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if a.starts_with("--") {
+                    eprintln!("error[NYX0001]: unknown option `{}`", a);
+                    return nyx_runtime::EXIT_USAGE;
+                } else if target.is_none() {
+                    target = Some(a.clone());
+                } else {
+                    eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+                i += 1;
+            }
+            let Some(target) = target else {
+                eprintln!("error[NYX0001]: `nyxo run` needs a file");
                 return nyx_runtime::EXIT_USAGE;
             };
-            let path = PathBuf::from(target);
-            if first == "run" {
-                nyx_runtime::run_file(&path)
-            } else if nyx_runtime::check_file(&path) {
+            nyx_runtime::set_tier(tier);
+            nyx_runtime::run_file(&PathBuf::from(target))
+        }
+        "check" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("error[NYX0001]: `nyxo check` needs a file");
+                return nyx_runtime::EXIT_USAGE;
+            };
+            if nyx_runtime::check_file(&PathBuf::from(target)) {
                 nyx_runtime::EXIT_OK
             } else {
                 nyx_runtime::EXIT_DIAGNOSTICS

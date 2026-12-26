@@ -25,6 +25,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nyx_frontend::ast::*;
 use nyx_frontend::source::Span;
@@ -35,6 +36,29 @@ use crate::value::*;
 /// Number of consecutive integer-specializable executions before a generic
 /// `Binary`/`Compare` site is patched to its Tier 2 form.
 const SPEC_THRESHOLD: u16 = 8;
+
+static VM_ENABLED: AtomicBool = AtomicBool::new(true);
+static SPEC_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Whether Tier 1 bytecode execution is active.
+pub fn enabled() -> bool {
+    VM_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Turns Tier 1 bytecode execution on or off (used by `--tier`).
+pub fn set_enabled(on: bool) {
+    VM_ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Whether Tier 2 in-place specialization is active.
+pub fn specialization_enabled() -> bool {
+    SPEC_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Turns Tier 2 specialization on or off (used by `--tier`).
+pub fn set_specialization_enabled(on: bool) {
+    SPEC_ENABLED.store(on, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
@@ -1453,11 +1477,13 @@ impl Interp {
                     if let (Value::Int(a), Value::Int(b)) = (&l, &r) {
                         if let Some(v) = int_binop(op, *a, *b) {
                             stack.push(Value::Int(v));
-                            let f = chunk.feedback[cur].get();
-                            if f >= SPEC_THRESHOLD {
-                                chunk.patch(cur, Instr::BinaryInt(op));
-                            } else {
-                                chunk.feedback[cur].set(f + 1);
+                            if specialization_enabled() {
+                                let f = chunk.feedback[cur].get();
+                                if f >= SPEC_THRESHOLD {
+                                    chunk.patch(cur, Instr::BinaryInt(op));
+                                } else {
+                                    chunk.feedback[cur].set(f + 1);
+                                }
                             }
                             continue;
                         }
@@ -1497,11 +1523,13 @@ impl Interp {
                     let l = stack.pop().unwrap();
                     if let (Value::Int(a), Value::Int(b)) = (&l, &r) {
                         stack.push(Value::Bool(int_compare(op, *a, *b)));
-                        let f = chunk.feedback[cur].get();
-                        if f >= SPEC_THRESHOLD {
-                            chunk.patch(cur, Instr::CompareInt(op));
-                        } else {
-                            chunk.feedback[cur].set(f + 1);
+                        if specialization_enabled() {
+                            let f = chunk.feedback[cur].get();
+                            if f >= SPEC_THRESHOLD {
+                                chunk.patch(cur, Instr::CompareInt(op));
+                            } else {
+                                chunk.feedback[cur].set(f + 1);
+                            }
                         }
                         continue;
                     }
@@ -1894,6 +1922,9 @@ impl Interp {
 
     /// Compiles (once) and caches the Tier 1 chunk for a function.
     pub(crate) fn function_chunk(&mut self, func: &Rc<Function>) -> Option<Rc<Chunk>> {
+        if !enabled() {
+            return None;
+        }
         let existing = func.vm_chunk.borrow().clone();
         if let Some(c) = existing {
             return Some(c);
