@@ -329,7 +329,7 @@ fn display_member(
                 // running the body, so the sink would cover creation rather
                 // than iteration — the sink would capture nothing.
                 Value::Function(f) => {
-                    if Interp::stmts_have_yield(&f.body) {
+                    if f.has_yield() {
                         return Err(directive_error(
                             "NYX6305",
                             "`@display` cannot wrap a generator function",
@@ -708,6 +708,10 @@ fn clone_function_shallow(f: &crate::value::Function) -> crate::value::Function 
         is_async: f.is_async,
         doc: f.doc.clone(),
         attrs: RefCell::new(std::collections::HashMap::new()),
+        has_yield: std::cell::Cell::new(None),
+        vm_chunk: RefCell::new(None),
+        jit_code: RefCell::new(None),
+        call_count: std::cell::Cell::new(0),
     }
 }
 

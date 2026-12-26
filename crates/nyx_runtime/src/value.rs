@@ -499,16 +499,198 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
     Ok(Some(h))
 }
 
+pub(crate) fn fnv1a_bytes(bytes: impl Iterator<Item = u8>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// CPython's integer hash for a machine word: the magnitude mod 2^61-1,
+/// negated for a negative value, with -1 mapped to -2.
+pub(crate) fn int_hash_i64(i: i64) -> i64 {
+    let negative = i < 0;
+    let mag = i.unsigned_abs() as u128;
+    let m = INT_HASH_MODULUS as u128;
+    let mut r = (mag % m) as i64;
+    if negative {
+        r = -r;
+    }
+    if r == -1 {
+        -2
+    } else {
+        r
+    }
+}
+
+/// The hash of a key the built-in index covers, or `None` for keys whose
+/// equality can cross into user code (instances, tuples, floats, big ints).
+pub(crate) fn scalar_key_hash(v: &Value) -> Option<u64> {
+    match v {
+        Value::Int(i) => Some(int_hash_i64(*i) as u64),
+        Value::Bool(b) => Some(int_hash_i64(*b as i64) as u64),
+        Value::Str(s) => Some(fnv1a_bytes(s.bytes())),
+        Value::Bytes(b) => Some(fnv1a_bytes(b.iter().copied())),
+        Value::None => Some(0),
+        _ => None,
+    }
+}
+
+/// Outcome of an index probe: the entry position, a definite miss, or a key
+/// the built-in index cannot answer (the caller falls back to the exact,
+/// interpreter-aware linear scan).
+pub enum IndexLookup {
+    Found(usize),
+    Absent,
+    Fallback,
+}
+
+const INDEX_THRESHOLD: usize = 8;
+
 #[derive(Clone, Default)]
 pub struct Dict {
     pub entries: Vec<(Value, Value)>,
+    /// Hash index over built-in scalar keys, (re)built once the dictionary
+    /// grows past `INDEX_THRESHOLD`. It is an optimisation only: entries stay
+    /// in insertion order in `entries`, which remains the source of truth.
+    index: Option<HashMap<u64, Vec<usize>>>,
+    unindexed: bool,
 }
 
 impl Dict {
     pub fn new() -> Dict {
         Dict {
             entries: Vec::new(),
+            index: None,
+            unindexed: false,
         }
+    }
+    fn rebuild_index(&mut self) {
+        self.index = None;
+        self.unindexed = false;
+        if self.entries.len() < INDEX_THRESHOLD {
+            return;
+        }
+        let mut map: HashMap<u64, Vec<usize>> = HashMap::with_capacity(self.entries.len());
+        for (pos, (k, _)) in self.entries.iter().enumerate() {
+            match scalar_key_hash(k) {
+                Some(h) => map.entry(h).or_default().push(pos),
+                None => {
+                    self.unindexed = true;
+                    return;
+                }
+            }
+        }
+        self.index = Some(map);
+    }
+    /// Drops the index so it is rebuilt from `entries` on the next probe.
+    /// Every mutation that can move entries calls this (or updates in place).
+    pub fn invalidate_index(&mut self) {
+        self.index = None;
+        self.unindexed = false;
+    }
+    /// Probes the built-in hash index, building it when the dictionary is
+    /// large enough. `Fallback` means the caller must scan `entries` itself.
+    pub fn lookup_builtin(&mut self, key: &Value) -> IndexLookup {
+        if self.unindexed {
+            return IndexLookup::Fallback;
+        }
+        if self.index.is_none() {
+            if self.entries.len() < INDEX_THRESHOLD {
+                return IndexLookup::Fallback;
+            }
+            self.rebuild_index();
+            if self.index.is_none() {
+                return IndexLookup::Fallback;
+            }
+        }
+        let Some(h) = scalar_key_hash(key) else {
+            return IndexLookup::Fallback;
+        };
+        let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
+            return IndexLookup::Absent;
+        };
+        for &pos in bucket {
+            if self.entries[pos].0.eq_value(key) {
+                return IndexLookup::Found(pos);
+            }
+        }
+        IndexLookup::Absent
+    }
+    fn bench_bucket_find(&self, key: &Value) -> Option<usize> {
+        if self.unindexed {
+            return None;
+        }
+        let map = self.index.as_ref()?;
+        let h = scalar_key_hash(key)?;
+        let bucket = map.get(&h)?;
+        bucket
+            .iter()
+            .copied()
+            .find(|&pos| self.entries[pos].0.eq_value(key))
+    }
+    /// Appends a pair, keeping the index in step when it is present.
+    pub fn push_entry(&mut self, key: Value, value: Value) {
+        let pos = self.entries.len();
+        self.entries.push((key, value));
+        if self.index.is_some() {
+            if let Some(h) = scalar_key_hash(&self.entries[pos].0) {
+                if let Some(map) = self.index.as_mut() {
+                    map.entry(h).or_default().push(pos);
+                }
+                return;
+            }
+            self.index = None;
+            self.unindexed = true;
+            return;
+        }
+        if !self.unindexed && self.entries.len() == INDEX_THRESHOLD {
+            self.rebuild_index();
+        }
+    }
+    /// Removes the pair at `pos` (preserving order), keeping the index valid
+    /// by shifting the recorded positions that follow `pos` down by one.
+    pub fn remove_at(&mut self, pos: usize) -> (Value, Value) {
+        let pair = self.entries.remove(pos);
+        if let Some(map) = self.index.as_mut() {
+            if let Some(h) = scalar_key_hash(&pair.0) {
+                if let Some(bucket) = map.get_mut(&h) {
+                    if let Some(i) = bucket.iter().position(|&p| p == pos) {
+                        bucket.remove(i);
+                    }
+                }
+            }
+            for bucket in map.values_mut() {
+                for p in bucket.iter_mut() {
+                    if *p > pos {
+                        *p -= 1;
+                    }
+                }
+            }
+        }
+        pair
+    }
+    /// Removes every pair.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.invalidate_index();
+    }
+    /// Removes and returns the most recently inserted pair.
+    pub fn pop_entry(&mut self) -> Option<(Value, Value)> {
+        let pair = self.entries.pop()?;
+        let pos = self.entries.len();
+        if let Some(map) = self.index.as_mut() {
+            if let Some(h) = scalar_key_hash(&pair.0) {
+                if let Some(bucket) = map.get_mut(&h) {
+                    if let Some(i) = bucket.iter().position(|&p| p == pos) {
+                        bucket.remove(i);
+                    }
+                }
+            }
+        }
+        Some(pair)
     }
     pub fn get(&self, key: &Value) -> Option<Value> {
         self.get_with(key, &StructuralKeys)
@@ -544,24 +726,67 @@ impl Dict {
     /// The interpreter-aware forms. The program cannot reach the structural
     /// helpers above, so only a `dict` value needs these.
     pub fn get_with(&self, key: &Value, cmp: &dyn KeyEq) -> Option<Value> {
+        if let Some(pos) = self.bench_bucket_find(key) {
+            return Some(self.entries[pos].1.clone());
+        }
+        if self.index.is_some() {
+            if let Some(h) = scalar_key_hash(key) {
+                let bucket = self.index.as_ref().and_then(|m| m.get(&h));
+                match bucket {
+                    None => return None,
+                    Some(bucket) => {
+                        for &pos in bucket {
+                            if cmp.keys_equal(&self.entries[pos].0, key) {
+                                return Some(self.entries[pos].1.clone());
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
         self.entries
             .iter()
             .find(|(k, _)| cmp.keys_equal(k, key))
             .map(|(_, v)| v.clone())
     }
     pub fn contains_with(&self, key: &Value, cmp: &dyn KeyEq) -> bool {
+        if self.bench_bucket_find(key).is_some() {
+            return true;
+        }
+        if self.index.is_some() {
+            if let Some(h) = scalar_key_hash(key) {
+                let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
+                    return false;
+                };
+                return bucket
+                    .iter()
+                    .any(|&pos| cmp.keys_equal(&self.entries[pos].0, key));
+            }
+        }
         self.entries.iter().any(|(k, _)| cmp.keys_equal(k, key))
     }
     /// Replaces the value of an equal key in place, keeping that key object (as
     /// CPython does) and its insertion position, or appends a new pair.
     pub fn insert_with(&mut self, key: Value, value: Value, cmp: &dyn KeyEq) {
+        match self.lookup_builtin(&key) {
+            IndexLookup::Found(pos) => {
+                self.entries[pos].1 = value;
+                return;
+            }
+            IndexLookup::Absent => {
+                self.push_entry(key, value);
+                return;
+            }
+            IndexLookup::Fallback => {}
+        }
         for entry in self.entries.iter_mut() {
             if cmp.keys_equal(&entry.0, &key) {
                 entry.1 = value;
                 return;
             }
         }
-        self.entries.push((key, value));
+        self.push_entry(key, value);
     }
     pub fn insert_checked_with(
         &mut self,
@@ -574,12 +799,17 @@ impl Dict {
         Ok(())
     }
     pub fn remove_with(&mut self, key: &Value, cmp: &dyn KeyEq) -> Option<Value> {
+        match self.lookup_builtin(key) {
+            IndexLookup::Found(pos) => return Some(self.remove_at(pos).1),
+            IndexLookup::Absent => return None,
+            IndexLookup::Fallback => {}
+        }
         if let Some(pos) = self
             .entries
             .iter()
             .position(|(k, _)| cmp.keys_equal(k, key))
         {
-            Some(self.entries.remove(pos).1)
+            Some(self.remove_at(pos).1)
         } else {
             None
         }
@@ -587,37 +817,114 @@ impl Dict {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    fn lookup_name_indexed(&mut self, name: &str) -> IndexLookup {
+        if self.unindexed {
+            return IndexLookup::Fallback;
+        }
+        if self.index.is_none() {
+            if self.entries.len() < INDEX_THRESHOLD {
+                return IndexLookup::Fallback;
+            }
+            self.rebuild_index();
+            if self.index.is_none() {
+                return IndexLookup::Fallback;
+            }
+        }
+        let h = fnv1a_bytes(name.bytes());
+        let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
+            return IndexLookup::Absent;
+        };
+        for &pos in bucket {
+            if matches!(&self.entries[pos].0, Value::Str(s) if &**s == name) {
+                return IndexLookup::Found(pos);
+            }
+        }
+        IndexLookup::Absent
+    }
+    fn bucket_name_find(&self, name: &str) -> Option<usize> {
+        if self.unindexed {
+            return None;
+        }
+        let map = self.index.as_ref()?;
+        let h = fnv1a_bytes(name.bytes());
+        let bucket = map.get(&h)?;
+        bucket
+            .iter()
+            .copied()
+            .find(|&pos| matches!(&self.entries[pos].0, Value::Str(s) if &**s == name))
+    }
     /// Attribute-table access by plain name, for an instance's `attrs`.
     ///
     /// Instance attributes are stored in a real `Dict` so `self.__dict__` is a
     /// live mapping: it is the very table the interpreter reads, which is what
     /// CPython guarantees and what `copy`/`pickle`/`vars()` rely on.
     pub fn get_name(&self, name: &str) -> Option<Value> {
+        if let Some(pos) = self.bucket_name_find(name) {
+            return Some(self.entries[pos].1.clone());
+        }
+        if self.index.is_some() {
+            let map = self.index.as_ref()?;
+            let bucket = map.get(&fnv1a_bytes(name.bytes()))?;
+            for &pos in bucket {
+                if matches!(&self.entries[pos].0, Value::Str(s) if &**s == name) {
+                    return Some(self.entries[pos].1.clone());
+                }
+            }
+            return None;
+        }
         self.entries
             .iter()
             .find(|(k, _)| matches!(k, Value::Str(s) if &**s == name))
             .map(|(_, v)| v.clone())
     }
     pub fn contains_name(&self, name: &str) -> bool {
+        if self.bucket_name_find(name).is_some() {
+            return true;
+        }
+        if self.index.is_some() {
+            let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&fnv1a_bytes(name.bytes())))
+            else {
+                return false;
+            };
+            return bucket
+                .iter()
+                .any(|&pos| matches!(&self.entries[pos].0, Value::Str(s) if &**s == name));
+        }
         self.entries
             .iter()
             .any(|(k, _)| matches!(k, Value::Str(s) if &**s == name))
     }
     pub fn insert_name(&mut self, name: &str, value: Value) {
+        match self.lookup_name_indexed(name) {
+            IndexLookup::Found(pos) => {
+                self.entries[pos].1 = value;
+                return;
+            }
+            IndexLookup::Absent => {
+                self.push_entry(Value::str(name), value);
+                return;
+            }
+            IndexLookup::Fallback => {}
+        }
         for entry in self.entries.iter_mut() {
             if matches!(&entry.0, Value::Str(s) if &**s == name) {
                 entry.1 = value;
                 return;
             }
         }
-        self.entries.push((Value::str(name), value));
+        self.push_entry(Value::str(name), value);
     }
     pub fn remove_name(&mut self, name: &str) -> Option<Value> {
+        match self.lookup_name_indexed(name) {
+            IndexLookup::Found(pos) => return Some(self.remove_at(pos).1),
+            IndexLookup::Absent => return None,
+            IndexLookup::Fallback => {}
+        }
         let pos = self
             .entries
             .iter()
             .position(|(k, _)| matches!(k, Value::Str(s) if &**s == name))?;
-        Some(self.entries.remove(pos).1)
+        Some(self.remove_at(pos).1)
     }
     /// Attribute-style shorthand for the three common name-keyed operations.
     /// Instance tables are keyed by `Value::Str`, so these spare every caller
@@ -666,6 +973,175 @@ impl Dict {
     }
 }
 
+/// A mutable `set`: insertion-ordered items plus the same scalar hash index a
+/// `Dict` keeps. All mutations go through the methods here so the index can
+/// never go stale.
+#[derive(Clone, Default)]
+pub struct NxSet {
+    items: Vec<Value>,
+    index: Option<HashMap<u64, Vec<usize>>>,
+    unindexed: bool,
+}
+
+impl NxSet {
+    pub fn new() -> NxSet {
+        NxSet {
+            items: Vec::new(),
+            index: None,
+            unindexed: false,
+        }
+    }
+    pub fn from_vec(items: Vec<Value>) -> NxSet {
+        let mut out = NxSet {
+            items,
+            index: None,
+            unindexed: false,
+        };
+        if out.items.len() >= INDEX_THRESHOLD {
+            out.rebuild_index();
+        }
+        out
+    }
+    fn rebuild_index(&mut self) {
+        self.index = None;
+        self.unindexed = false;
+        if self.items.len() < INDEX_THRESHOLD {
+            return;
+        }
+        let mut map: HashMap<u64, Vec<usize>> = HashMap::with_capacity(self.items.len());
+        for (pos, v) in self.items.iter().enumerate() {
+            match scalar_key_hash(v) {
+                Some(h) => map.entry(h).or_default().push(pos),
+                None => {
+                    self.unindexed = true;
+                    return;
+                }
+            }
+        }
+        self.index = Some(map);
+    }
+    pub fn invalidate_index(&mut self) {
+        self.index = None;
+        self.unindexed = false;
+    }
+    /// Probes the built-in scalar index. `Fallback` means the caller must run
+    /// the interpreter-aware linear scan (user hashes, floats, tuples, ...).
+    pub fn lookup_builtin(&mut self, key: &Value) -> IndexLookup {
+        if self.unindexed {
+            return IndexLookup::Fallback;
+        }
+        if self.index.is_none() {
+            if self.items.len() < INDEX_THRESHOLD {
+                return IndexLookup::Fallback;
+            }
+            self.rebuild_index();
+            if self.index.is_none() {
+                return IndexLookup::Fallback;
+            }
+        }
+        let Some(h) = scalar_key_hash(key) else {
+            return IndexLookup::Fallback;
+        };
+        let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
+            return IndexLookup::Absent;
+        };
+        for &pos in bucket {
+            if self.items[pos].eq_value(key) {
+                return IndexLookup::Found(pos);
+            }
+        }
+        IndexLookup::Absent
+    }
+    pub fn get_builtin(&mut self, key: &Value) -> Option<usize> {
+        match self.lookup_builtin(key) {
+            IndexLookup::Found(pos) => Some(pos),
+            _ => None,
+        }
+    }
+    pub fn is_indexed(&self) -> bool {
+        self.index.is_some()
+    }
+    pub fn items(&self) -> &[Value] {
+        &self.items
+    }
+    pub fn items_mut(&mut self) -> &mut Vec<Value> {
+        self.invalidate_index();
+        // Callers that mutate through this must call `note_mutation` after.
+        &mut self.items
+    }
+    pub fn note_mutation(&mut self) {
+        if self.index.is_some() || self.unindexed {
+            self.rebuild_index();
+        }
+    }
+    pub fn set_items(&mut self, items: Vec<Value>) {
+        self.items = items;
+        self.invalidate_index();
+        if self.items.len() >= INDEX_THRESHOLD {
+            self.rebuild_index();
+        }
+    }
+    pub fn push_item(&mut self, v: Value) {
+        let pos = self.items.len();
+        self.items.push(v);
+        let Some(h) = scalar_key_hash(&self.items[pos]) else {
+            self.index = None;
+            self.unindexed = true;
+            return;
+        };
+        if let Some(map) = self.index.as_mut() {
+            map.entry(h).or_default().push(pos);
+            return;
+        }
+        if !self.unindexed && self.items.len() == INDEX_THRESHOLD {
+            self.rebuild_index();
+        }
+    }
+    pub fn is_unindexed(&self) -> bool {
+        self.unindexed
+    }
+    pub fn remove_at(&mut self, pos: usize) -> Value {
+        let v = self.items.remove(pos);
+        if let Some(map) = self.index.as_mut() {
+            if let Some(h) = scalar_key_hash(&v) {
+                if let Some(bucket) = map.get_mut(&h) {
+                    if let Some(i) = bucket.iter().position(|&p| p == pos) {
+                        bucket.remove(i);
+                    }
+                }
+            }
+            for bucket in map.values_mut() {
+                for p in bucket.iter_mut() {
+                    if *p > pos {
+                        *p -= 1;
+                    }
+                }
+            }
+        }
+        v
+    }
+    pub fn clear_items(&mut self) {
+        self.items.clear();
+        self.invalidate_index();
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn to_vec(&self) -> Vec<Value> {
+        self.items.clone()
+    }
+}
+
+impl std::ops::Deref for NxSet {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        &self.items
+    }
+}
+
 pub struct Function {
     pub name: String,
     /// The qualified name CPython uses in messages, e.g. `f.<locals>.<lambda>`.
@@ -682,6 +1158,32 @@ pub struct Function {
     /// marks a function with `__isabstractmethod__`, and a decorator generally
     /// needs somewhere to record what it saw.
     pub attrs: RefCell<std::collections::HashMap<String, Value>>,
+    /// Cached result of scanning `body` for `yield`/`yield from`. The scan is
+    /// a full AST walk, so doing it on every call made function calls pay for
+    /// the size of the callee. `None` until the first call asks.
+    pub has_yield: std::cell::Cell<Option<bool>>,
+    /// Tier 1 bytecode compiled from `body`, when the function is eligible.
+    /// Filled lazily on first promotion; `None` means "use the AST walker".
+    pub vm_chunk: RefCell<Option<Rc<crate::vm::Chunk>>>,
+    /// Tier 3 native code compiled from `vm_chunk`, when the function is
+    /// eligible for the numeric JIT.
+    pub jit_code: RefCell<Option<Rc<crate::jit::JitFunction>>>,
+    /// How many times the function has been called, used by the tiering
+    /// policy to decide when to promote from Tier 0 to Tier 1.
+    pub call_count: std::cell::Cell<u64>,
+}
+
+impl Function {
+    /// Whether the body contains a `yield` (making this a generator function).
+    /// The answer is computed once and cached on the function object.
+    pub fn has_yield(&self) -> bool {
+        if let Some(v) = self.has_yield.get() {
+            return v;
+        }
+        let v = crate::interp::Interp::stmts_have_yield(&self.body);
+        self.has_yield.set(Some(v));
+        v
+    }
 }
 
 /// One field of a generated dataclass, as the runtime helpers need it.
@@ -1245,7 +1747,7 @@ pub enum Value {
     List(Rc<RefCell<Vec<Value>>>),
     Tuple(Rc<Vec<Value>>),
     Dict(Rc<RefCell<Dict>>),
-    Set(Rc<RefCell<Vec<Value>>>),
+    Set(Rc<RefCell<NxSet>>),
     /// An immutable set (`frozenset`). It shares `set`'s members and lookups
     /// but has no in-place methods, and its own type name.
     FrozenSet(Rc<Vec<Value>>),
@@ -1331,7 +1833,13 @@ impl fmt::Debug for Value {
 }
 
 #[derive(Clone, Debug)]
-pub struct NyxError {
+pub struct NyxError(Box<NyxErrorInner>);
+
+/// The payload of a Python exception. Boxing it keeps `Result<Value, NyxError>`
+/// small (one pointer instead of several hundred bytes), so every `?` and
+/// every `Err(NyxError::...)` on the hot path moves a single word.
+#[derive(Clone, Debug)]
+pub struct NyxErrorInner {
     pub class: String,
     pub message: String,
     /// Base classes of the raised exception, innermost first, so `except`
@@ -1365,6 +1873,18 @@ pub struct NyxError {
     pub missing_module: Option<String>,
 }
 
+impl std::ops::Deref for NyxError {
+    type Target = NyxErrorInner;
+    fn deref(&self) -> &NyxErrorInner {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for NyxError {
+    fn deref_mut(&mut self) -> &mut NyxErrorInner {
+        &mut self.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub function: String,
@@ -1389,7 +1909,7 @@ pub struct Frame {
 
 impl NyxError {
     pub fn new(class: &str, message: impl Into<String>) -> NyxError {
-        NyxError {
+        NyxError(Box::new(NyxErrorInner {
             class: class.to_string(),
             message: message.into(),
             chain: Vec::new(),
@@ -1400,7 +1920,7 @@ impl NyxError {
             star_reraise: false,
             code: None,
             missing_module: None,
-        }
+        }))
     }
     /// The `ModuleNotFoundError` CPython raises for an unknown module. The
     /// message and `e.name` both name the module, and `e.msg` repeats the
@@ -1481,7 +2001,7 @@ impl Value {
         Value::Tuple(Rc::new(items))
     }
     pub fn set(items: Vec<Value>) -> Value {
-        Value::Set(Rc::new(RefCell::new(items)))
+        Value::Set(Rc::new(RefCell::new(NxSet::from_vec(items))))
     }
 
     /// The empty value of a built-in type, used as the storage of a subclass
@@ -1517,7 +2037,7 @@ impl Value {
     /// a set-like value can read it without repeating the two arms.
     pub fn set_members(&self) -> Option<Vec<Value>> {
         match self {
-            Value::Set(s) => Some(s.borrow().clone()),
+            Value::Set(s) => Some(s.borrow().to_vec()),
             Value::FrozenSet(s) => Some((**s).clone()),
             _ => None,
         }
@@ -2262,10 +2782,15 @@ impl Env {
         }
     }
     pub fn get(&self, name: &str) -> Option<Value> {
-        if let Some(v) = self.0.borrow().vars.get(name) {
-            return Some(v.clone());
-        }
-        let parent = self.0.borrow().parent.clone();
+        // One borrow per scope instead of two: the hot path is a local read,
+        // and the parent is only cloned when the name is not found here.
+        let parent = {
+            let scope = self.0.borrow();
+            if let Some(v) = scope.vars.get(name) {
+                return Some(v.clone());
+            }
+            scope.parent.clone()
+        };
         parent.and_then(|p| p.get(name))
     }
     /// Declare that assignments to this name write the module globals.
@@ -2283,8 +2808,15 @@ impl Env {
     /// Plain assignment always targets the current scope, which is what makes
     /// class bodies and function locals behave like Python's.
     pub fn set(&self, name: &str, value: Value) -> bool {
+        // Most scopes declare neither `global` nor `nonlocal`; skip the two
+        // vector scans and go straight to the local table.
         let (is_global, is_nonlocal) = {
             let s = self.0.borrow();
+            if s.global_names.is_empty() && s.nonlocal_names.is_empty() {
+                drop(s);
+                self.set_local(name, value);
+                return true;
+            }
             (
                 s.global_names.iter().any(|n| n == name),
                 s.nonlocal_names.iter().any(|n| n == name),
@@ -2348,9 +2880,14 @@ impl Env {
     }
     pub fn set_local(&self, name: &str, value: Value) {
         let mut scope = self.0.borrow_mut();
-        if scope.vars.insert(name.to_string(), value).is_none() {
-            scope.order.push(name.to_string());
+        // Updating an existing binding is the common case in a loop; it must
+        // not allocate a fresh key String just to replace the value.
+        if let Some(slot) = scope.vars.get_mut(name) {
+            *slot = value;
+            return;
         }
+        scope.vars.insert(name.to_string(), value);
+        scope.order.push(name.to_string());
     }
 }
 

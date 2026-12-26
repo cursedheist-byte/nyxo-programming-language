@@ -1770,22 +1770,19 @@ pub fn call_builtin(
                 };
                 keyed.push((k, item));
             }
-            let mut keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();
-            sort_values(interp, &mut keys, reverse)?;
-            // Place the pairs by the key order just decided.
-            let mut placed: Vec<(Value, Value)> = Vec::with_capacity(keyed.len());
-            let mut used = vec![false; keyed.len()];
-            for k in keys {
-                for (i, (existing, _)) in keyed.iter().enumerate() {
-                    if !used[i] && existing.eq_value(&k) {
-                        used[i] = true;
-                        placed.push(keyed[i].clone());
-                        break;
-                    }
+            let keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();
+            // The sort is stable, so the permutation of indices is the final
+            // order; placing by value would be quadratic when keys repeat.
+            let order = sort_indices(interp, &keys, reverse)?;
+            let mut slots: Vec<Option<(Value, Value)>> =
+                keyed.into_iter().map(Some).collect();
+            let mut out = Vec::with_capacity(order.len());
+            for i in order {
+                if let Some((_, v)) = slots[i].take() {
+                    out.push(v);
                 }
             }
-            keyed = placed;
-            Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()))
+            Ok(Value::list(out))
         }
         "reversed" => {
             let mut items = match args.first() {
@@ -2925,10 +2922,10 @@ pub fn call_method(
         // A frozen set shares the set implementation; the members it returns are
         // frozen again so a derived value keeps its type.
         Value::FrozenSet(items) => {
-            let mutable = Rc::new(RefCell::new((**items).clone()));
+            let mutable = Rc::new(RefCell::new(NxSet::from_vec((**items).clone())));
             let out = set_method(&mutable, name, &args, &_kwargs, interp)?;
             Ok(match out {
-                Value::Set(s) => Value::frozen_set(s.borrow().clone()),
+                Value::Set(s) => Value::frozen_set(s.borrow().to_vec()),
                 other => other,
             })
         }
@@ -5162,67 +5159,144 @@ fn sort_with(
         };
         keyed.push((k, i, item.clone()));
     }
-    let mut keys: Vec<Value> = keyed.iter().map(|(k, _, _)| k.clone()).collect();
-    sort_values(interp, &mut keys, reverse)?;
-    // Re-order the triples by the key order just decided, keeping the original
-    // position as the tie-break so a stable sort stays stable.
-    let mut placed: Vec<(Value, usize, Value)> = Vec::with_capacity(keyed.len());
-    let mut used = vec![false; keyed.len()];
-    for k in keys {
-        let mut pick: Option<usize> = None;
-        for (i, (existing, pos, _)) in keyed.iter().enumerate() {
-            if !used[i] && existing.eq_value(&k) {
-                let better = match pick {
-                    None => true,
-                    Some(p) => pos < &keyed[p].1,
-                };
-                if better {
-                    pick = Some(i);
-                }
-            }
-        }
-        if let Some(i) = pick {
-            used[i] = true;
-            placed.push(keyed[i].clone());
+    let keys: Vec<Value> = keyed.iter().map(|(k, _, _)| k.clone()).collect();
+    // The sort is stable, so equal keys stay in their original index order
+    // without a separate tie-break pass.
+    let order = sort_indices(interp, &keys, reverse)?;
+    let mut slots: Vec<Option<(Value, usize, Value)>> = keyed.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(order.len());
+    for i in order {
+        if let Some((_, _, v)) = slots[i].take() {
+            out.push(v);
         }
     }
-    keyed = placed;
-    Ok(keyed.into_iter().map(|(_, _, v)| v).collect())
+    Ok(out)
 }
 
-/// Sorts `values` in place, consulting a class's own `__lt__` before falling
-/// back to the builtin ordering. Comparisons cannot be made inside
-/// `sort_by`, because a comparison may call back into the interpreter, so the
-/// ordering is decided first and the items are then placed by index.
+/// Returns the stable sort permutation of `keys`, consulting a class's own
+/// `__lt__` before falling back to the builtin ordering.
+///
+/// Comparisons may call back into the interpreter, so they cannot run inside
+/// `slice::sort_by` (which would need to hold a borrow across the callback).
+/// A bottom-up merge sort keeps every comparison outside any closure and is
+/// O(n log n). Homogeneous machine scalars take a direct stable sort, which
+/// has no dunders to consult and is equivalent.
+fn sort_indices(
+    interp: &mut Interp,
+    keys: &[Value],
+    reverse: bool,
+) -> Result<Vec<usize>, NyxError> {
+    let n = keys.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    if n < 2 {
+        return Ok(order);
+    }
+    if keys.iter().all(|v| matches!(v, Value::Int(_))) {
+        order.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+            (Value::Int(x), Value::Int(y)) => {
+                if reverse {
+                    y.cmp(x)
+                } else {
+                    x.cmp(y)
+                }
+            }
+            _ => Ordering::Equal,
+        });
+        return Ok(order);
+    }
+    if keys.iter().all(|v| matches!(v, Value::Str(_))) {
+        order.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+            (Value::Str(x), Value::Str(y)) => {
+                if reverse {
+                    y.cmp(x)
+                } else {
+                    x.cmp(y)
+                }
+            }
+            _ => Ordering::Equal,
+        });
+        return Ok(order);
+    }
+    if keys.iter().all(|v| matches!(v, Value::Float(_))) {
+        if keys
+            .iter()
+            .any(|v| matches!(v, Value::Float(f) if f.is_nan()))
+        {
+            return Err(NyxError::type_error(
+                "'<' not supported between instances of 'float' and 'float'",
+            ));
+        }
+        order.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+            (Value::Float(x), Value::Float(y)) => {
+                if reverse {
+                    y.partial_cmp(x).unwrap_or(Ordering::Equal)
+                } else {
+                    x.partial_cmp(y).unwrap_or(Ordering::Equal)
+                }
+            }
+            _ => Ordering::Equal,
+        });
+        return Ok(order);
+    }
+    let mut buf = order.clone();
+    let mut width = 1usize;
+    while width < n {
+        let mut start = 0usize;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (start, mid, start);
+            while i < mid && j < end {
+                // `reverse` flips only the placement, never the predicate, so
+                // a user `__lt__` is asked the same question either way.
+                let right_before_left = if reverse {
+                    interp.compare(nyx_frontend::ast::CmpOp::Lt, &keys[order[i]], &keys[order[j]])?
+                } else {
+                    interp.compare(nyx_frontend::ast::CmpOp::Lt, &keys[order[j]], &keys[order[i]])?
+                };
+                if right_before_left {
+                    buf[k] = order[j];
+                    j += 1;
+                } else {
+                    buf[k] = order[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                buf[k] = order[i];
+                i += 1;
+                k += 1;
+            }
+            while j < end {
+                buf[k] = order[j];
+                j += 1;
+                k += 1;
+            }
+            start = end;
+        }
+        std::mem::swap(&mut order, &mut buf);
+        width *= 2;
+    }
+    Ok(order)
+}
+
+/// Sorts `values` in place using the stable permutation from `sort_indices`.
 fn sort_values(
     interp: &mut Interp,
     values: &mut Vec<Value>,
     reverse: bool,
 ) -> Result<(), NyxError> {
-    let n = values.len();
-    if n < 2 {
-        return Ok(());
-    }
-    // An insertion sort keeps every comparison outside the closure; it is
-    // quadratic, but the alternative is to run user code with two elements
-    // borrowed from the same vector.
-    for i in 1..n {
-        let mut j = i;
-        while j > 0 {
-            // A pair with no ordering (`1 < "a"`) raises in CPython, so the
-            // error is passed on rather than read as "not less".
-            let less = interp.compare(nyx_frontend::ast::CmpOp::Lt, &values[j], &values[j - 1])?;
-            // `reverse` flips only the placement, never the predicate, so a
-            // user `__lt__` is asked the same question either way.
-            let move_up = if reverse { !less } else { less };
-            if move_up && !values[j].eq_value(&values[j - 1]) {
-                values.swap(j, j - 1);
-                j -= 1;
-            } else {
-                break;
-            }
+    let order = sort_indices(interp, values, reverse)?;
+    let old = std::mem::take(values);
+    let mut slots: Vec<Option<Value>> = old.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(order.len());
+    for i in order {
+        if let Some(v) = slots[i].take() {
+            out.push(v);
         }
     }
+    *values = out;
     Ok(())
 }
 
@@ -5264,7 +5338,7 @@ fn dict_method(
         )),
         "popitem" => {
             // CPython 3.7+ pops the most recently inserted pair.
-            let last = d.borrow_mut().entries.pop();
+            let last = d.borrow_mut().pop_entry();
             match last {
                 Some((k, v)) => Ok(Value::tuple(vec![k, v])),
                 None => Err(NyxError::key_error_with(
@@ -5274,7 +5348,7 @@ fn dict_method(
             }
         }
         "clear" => {
-            d.borrow_mut().entries.clear();
+            d.borrow_mut().clear_entries();
             Ok(Value::None)
         }
         "copy" => {
@@ -5288,13 +5362,12 @@ fn dict_method(
             // The positional form is optional: `d.update(k=v)` is all-keyword.
             let Some(other) = args.first().cloned() else {
                 for (k, v) in kw.iter() {
-                    let existing = d.borrow().entries.clone();
                     let key = Value::str(k);
-                    let pos = interp.dict_position(&existing, &key)?;
                     let mut target = d.borrow_mut();
+                    let pos = interp.dict_lookup_indexed(&mut target, &key)?;
                     match pos {
                         Some(pos) => target.entries[pos].1 = v.clone(),
-                        None => target.entries.push((key, v.clone())),
+                        None => target.push_entry(key, v.clone()),
                     }
                 }
                 return Ok(Value::None);
@@ -5303,12 +5376,11 @@ fn dict_method(
                 Value::Dict(src) => {
                     let pairs: Vec<(Value, Value)> = src.borrow().entries.clone();
                     for (k, v) in pairs {
-                        let existing = d.borrow().entries.clone();
-                        let pos = interp.dict_position(&existing, &k)?;
                         let mut target = d.borrow_mut();
+                        let pos = interp.dict_lookup_indexed(&mut target, &k)?;
                         match pos {
                             Some(pos) => target.entries[pos].1 = v,
-                            None => target.entries.push((k, v)),
+                            None => target.push_entry(k, v),
                         }
                     }
                 }
@@ -5321,12 +5393,11 @@ fn dict_method(
                                 "dictionary update sequence element has length != 2",
                             ));
                         }
-                        let existing = d.borrow().entries.clone();
-                        let pos = interp.dict_position(&existing, &pair[0])?;
                         let mut target = d.borrow_mut();
+                        let pos = interp.dict_lookup_indexed(&mut target, &pair[0])?;
                         match pos {
                             Some(pos) => target.entries[pos].1 = pair[1].clone(),
-                            None => target.entries.push((pair[0].clone(), pair[1].clone())),
+                            None => target.push_entry(pair[0].clone(), pair[1].clone()),
                         }
                     }
                 }
@@ -5334,22 +5405,21 @@ fn dict_method(
             // Keyword arguments are applied last and therefore override an
             // equal key from the positional mapping, as in CPython.
             for (k, v) in kw.iter() {
-                let existing = d.borrow().entries.clone();
                 let key = Value::str(k);
-                let pos = interp.dict_position(&existing, &key)?;
                 let mut target = d.borrow_mut();
+                let pos = interp.dict_lookup_indexed(&mut target, &key)?;
                 match pos {
                     Some(pos) => target.entries[pos].1 = v.clone(),
-                    None => target.entries.push((key, v.clone())),
+                    None => target.push_entry(key, v.clone()),
                 }
             }
             Ok(Value::None)
         }
         "pop" => {
             let k = arg(args, 0, name)?;
-            let entries = d.borrow().entries.clone();
-            match interp.dict_position(&entries, &k)? {
-                Some(pos) => Ok(d.borrow_mut().entries.remove(pos).1),
+            let mut target = d.borrow_mut();
+            match interp.dict_lookup_indexed(&mut target, &k)? {
+                Some(pos) => Ok(target.remove_at(pos).1),
                 None => match args.get(1) {
                     Some(default) => Ok(default.clone()),
                     None => Err(NyxError::key_error_with(k.clone(), repr_value(interp, &k)?)),
@@ -5359,13 +5429,13 @@ fn dict_method(
         "setdefault" => {
             let k = arg(args, 0, name)?;
             let default = args.get(1).cloned().unwrap_or(Value::None);
-            let entries = d.borrow().entries.clone();
-            if let Some(pos) = interp.dict_position(&entries, &k)? {
-                return Ok(entries[pos].1.clone());
+            let mut target = d.borrow_mut();
+            if let Some(pos) = interp.dict_lookup_indexed(&mut target, &k)? {
+                return Ok(target.entries[pos].1.clone());
             }
             // The key is new, so it still has to be hashable.
             interp.hash_value(&k, HashUse::DictKey)?;
-            d.borrow_mut().entries.push((k, default.clone()));
+            target.push_entry(k, default.clone());
             Ok(default)
         }
         _ => Err(NyxError::attribute_error(format!(
@@ -5376,7 +5446,7 @@ fn dict_method(
 }
 
 fn set_method(
-    items: &Rc<RefCell<Vec<Value>>>,
+    items: &Rc<RefCell<NxSet>>,
     name: &str,
     args: &[Value],
     _kw: &[(String, Value)],
@@ -5385,33 +5455,43 @@ fn set_method(
     match name {
         "add" => {
             let v = arg(args, 0, name)?;
-            let mut snapshot = items.borrow().clone();
-            interp.set_insert(&mut snapshot, v)?;
+            // Scalar members of a scalar-only set never run user code, so the
+            // set can be updated in place without a snapshot round-trip.
+            if !items.borrow().is_unindexed() && crate::value::scalar_key_hash(&v).is_some() {
+                let mut set = items.borrow_mut();
+                interp.set_add_nx(&mut set, v)?;
+                return Ok(Value::None);
+            }
+            let mut snapshot = NxSet::from_vec(items.borrow().to_vec());
+            interp.set_add_nx(&mut snapshot, v)?;
             *items.borrow_mut() = snapshot;
             Ok(Value::None)
         }
         "discard" | "remove" => {
             let v = arg(args, 0, name)?;
-            let mut set = items.borrow_mut();
-            match set.iter().position(|x| x.eq_value(&v)) {
-                Some(i) => {
-                    set.remove(i);
-                    Ok(Value::None)
+            if !items.borrow().is_unindexed() && crate::value::scalar_key_hash(&v).is_some() {
+                let mut set = items.borrow_mut();
+                let removed = interp.set_remove_nx(&mut set, &v)?;
+                if removed.is_some() || name == "discard" {
+                    return Ok(Value::None);
                 }
-                None => {
-                    if name == "remove" {
-                        Err(NyxError::key_error_with(v.clone(), repr_value(interp, &v)?))
-                    } else {
-                        Ok(Value::None)
-                    }
+            } else {
+                let mut set = items.borrow_mut();
+                if let Some(i) = set.items().iter().position(|x| x.eq_value(&v)) {
+                    set.remove_at(i);
+                    return Ok(Value::None);
+                }
+                if name == "discard" {
+                    return Ok(Value::None);
                 }
             }
+            Err(NyxError::key_error_with(v.clone(), repr_value(interp, &v)?))
         }
         "clear" => {
-            items.borrow_mut().clear();
+            items.borrow_mut().clear_items();
             Ok(Value::None)
         }
-        "copy" => Ok(Value::set(items.borrow().clone())),
+        "copy" => Ok(Value::set(items.borrow().to_vec())),
         "union"
         | "intersection"
         | "difference"
@@ -5419,7 +5499,7 @@ fn set_method(
         | "intersection_update"
         | "difference_update"
         | "symmetric_difference_update" => {
-            let mut out = items.borrow().clone();
+            let mut out = items.borrow().to_vec();
             for a in args {
                 let other = interp.iter_values(a)?;
                 match name {
@@ -5463,14 +5543,14 @@ fn set_method(
                 }
             }
             if name.ends_with("_update") {
-                *items.borrow_mut() = out;
+                *items.borrow_mut() = NxSet::from_vec(out);
                 return Ok(Value::None);
             }
             Ok(Value::set(stable_order(out)))
         }
         "isdisjoint" => {
             let other = interp.iter_values(&arg(args, 0, name)?)?;
-            let mine = items.borrow().clone();
+            let mine = items.borrow().to_vec();
             let mut disjoint = true;
             for x in mine.iter() {
                 if interp.set_member(&other, x)? {
@@ -5482,7 +5562,7 @@ fn set_method(
         }
         "issubset" | "issuperset" => {
             let other = interp.iter_values(&arg(args, 0, name)?)?;
-            let mine = items.borrow().clone();
+            let mine = items.borrow().to_vec();
             let mut ok = true;
             if name == "issubset" {
                 for x in mine.iter() {
@@ -5503,11 +5583,11 @@ fn set_method(
         }
         "update" => {
             let other = interp.iter_values(&arg(args, 0, name)?)?;
-            let mut set = items.borrow().clone();
+            let mut set = items.borrow().to_vec();
             for v in other {
                 interp.set_insert(&mut set, v)?;
             }
-            *items.borrow_mut() = set;
+            *items.borrow_mut() = NxSet::from_vec(set);
             Ok(Value::None)
         }
         _ => Err(NyxError::attribute_error(format!(
@@ -5904,7 +5984,7 @@ pub fn repr_value(interp: &mut Interp, v: &Value) -> Result<String, NyxError> {
             Ok(format!("frozenset({{{}}})", parts.join(", ")))
         }
         Value::Set(s) => {
-            let snapshot = s.borrow().clone();
+            let snapshot = s.borrow().to_vec();
             if snapshot.is_empty() {
                 return Ok("set()".to_string());
             }
@@ -5941,7 +6021,7 @@ pub fn subclass_set_repr(interp: &mut Interp, v: &Value) -> Result<Value, NyxErr
             body
         }
         Some(Value::Set(items)) => {
-            let snapshot = items.borrow().clone();
+            let snapshot = items.borrow().to_vec();
             if snapshot.is_empty() {
                 "set()".to_string()
             } else {
@@ -9079,7 +9159,7 @@ fn iter_sequence(v: &Value) -> Result<Vec<Value>, NyxError> {
     match v {
         Value::List(items) => Ok(items.borrow().clone()),
         Value::Tuple(items) => Ok(items.as_ref().clone()),
-        Value::Set(items) => Ok(items.borrow().clone()),
+        Value::Set(items) => Ok(items.borrow().to_vec()),
         Value::FrozenSet(items) => Ok((**items).clone()),
         Value::Str(s) => Ok(s.chars().map(|c| Value::str(&c.to_string())).collect()),
         Value::Bytes(b) => Ok(b.iter().map(|&x| Value::Int(x as i64)).collect()),

@@ -14,6 +14,7 @@ pub mod datetime_mod;
 pub mod directives;
 pub mod files;
 pub mod interp;
+pub mod jit;
 pub mod json;
 pub mod modules;
 pub mod pysource;
@@ -24,6 +25,7 @@ pub mod stdlib;
 pub mod unicode;
 pub mod unicode_ranges;
 pub mod value;
+pub mod vm;
 
 use std::path::Path;
 

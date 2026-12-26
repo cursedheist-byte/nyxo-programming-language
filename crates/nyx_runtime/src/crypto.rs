@@ -1,4 +1,4 @@
-//! `hashlib`, `hmac`, `secrets` and `uuid`.
+﻿//! `hashlib`, `hmac`, `secrets` and `uuid`.
 //!
 //! `docs/spec/02-python-compatibility.md:207` puts these in the
 //! performance/security-sensitive tier, which the spec says must use vetted
@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::interp::Interp;
-use crate::value::{Builtin, Dict, Instance, NyxError, Value};
+use crate::value::{Builtin, Dict, Instance, NxSet, NyxError, Value};
 
 fn qualified(module: &str, member: &str) -> Value {
     let full = format!("{}.{}", module, member);
@@ -1305,11 +1305,11 @@ pub fn import(name: &str) -> Option<Value> {
             let names: Vec<Value> = ALGORITHMS.iter().map(|a| Value::str(a)).collect();
             v.push((
                 "algorithms_available",
-                Value::Set(Rc::new(RefCell::new(names.clone()))),
+                Value::Set(Rc::new(RefCell::new(NxSet::from_vec(names.clone())))),
             ));
             v.push((
                 "algorithms_guaranteed",
-                Value::Set(Rc::new(RefCell::new(names))),
+                Value::Set(Rc::new(RefCell::new(NxSet::from_vec(names)))),
             ));
             v.push(("pbkdf2_hmac", qualified("hashlib", "pbkdf2_hmac")));
             v.push(("file_digest", qualified("hashlib", "file_digest")));
@@ -1429,7 +1429,7 @@ fn hashlib_call(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Resul
             Ok(hash_instance("hash", &algo, seed))
         }
         "algorithms_available" | "algorithms_guaranteed" => Ok(Value::Set(Rc::new(RefCell::new(
-            ALGORITHMS.iter().map(|a| Value::str(a)).collect(),
+            NxSet::from_vec(ALGORITHMS.iter().map(|a| Value::str(a)).collect()),
         )))),
         "pbkdf2_hmac" => {
             let algo = match args.first() {

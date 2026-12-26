@@ -436,12 +436,9 @@ impl Interp {
     fn qualified_name(&self, name: &str) -> String {
         match self.qual_stack.last() {
             None => name.to_string(),
-            Some((parent, in_class)) => {
-                if *in_class {
-                    format!("{}.{}", parent, name)
-                } else {
-                    format!("{}.<locals>.{}", parent, name)
-                }
+            Some(QualFrame::Class(parent)) => format!("{}.{}", parent, name),
+            Some(QualFrame::Function(parent)) => {
+                format!("{}.<locals>.{}", parent.qualname, name)
             }
         }
     }
@@ -594,6 +591,13 @@ impl MroItem {
     }
 }
 
+/// One entry of the qualified-name stack: a running function (borrowed from
+/// the call frame, so no string is cloned) or a class body being executed.
+pub(crate) enum QualFrame {
+    Function(Rc<Function>),
+    Class(Rc<str>),
+}
+
 pub struct Interp {
     pub globals: Env,
     pub file: SourceFile,
@@ -643,10 +647,11 @@ pub struct Interp {
     /// The exception instance each active `except` handler is processing;
     /// `raise` inside a handler records it as `__context__`.
     pub handling: Vec<Value>,
-    /// The names of the functions currently running, innermost last. A `raise`
-    /// is not a call, so the frame it contributes to a traceback is named from
-    /// here rather than from a callable.
-    pub call_stack: Vec<String>,
+    /// The functions currently running, innermost last. A `raise` is not a
+    /// call, so the frame it contributes to a traceback is named from here
+    /// rather than from a callable. Storing the `Rc<Function>` makes pushing
+    /// a frame a refcount bump instead of a `String` allocation.
+    pub call_stack: Vec<Rc<Function>>,
 
     /// How many `except*` clause bodies are on the stack. A bare `raise` in one
     /// is a re-raise that the closing merge must restore, not a new exception.
@@ -693,7 +698,7 @@ pub struct Interp {
     pub defaultdict_class: std::cell::RefCell<Option<Rc<Class>>>,
     pub time_class: std::cell::RefCell<Option<Rc<Class>>>,
     pub timedelta_class: std::cell::RefCell<Option<Rc<Class>>>,
-    pub(crate) qual_stack: Vec<(String, bool)>,
+    pub(crate) qual_stack: Vec<QualFrame>,
     /// The module name of the file being run, used for `__module__` on type
     /// aliases. A script run by the CLI is `__main__`, as in CPython.
     pub main_module: String,
@@ -892,7 +897,7 @@ impl Interp {
             function: self
                 .call_stack
                 .last()
-                .cloned()
+                .map(|f| f.name.clone())
                 .unwrap_or_else(|| "<module>".to_string()),
             span,
             line,
@@ -1249,6 +1254,11 @@ impl Interp {
                 let tracked = self.gen_run.is_some();
                 enum ForRun {
                     Items(Vec<Value>, usize),
+                    /// A machine-word `range` walked without materialising a
+                    /// `Vec<Value>` of every element. Only used outside
+                    /// generator bodies, where a loop position has to be
+                    /// serialisable into `gen_run`.
+                    Range(i64, i64, i64),
                     Gen(Value, Option<Value>, bool),
                 }
                 let mut run = match resumed {
@@ -1269,7 +1279,12 @@ impl Interp {
                         // materialised.
                         match self.streaming_iterator(&it) {
                             Some(it) => ForRun::Gen(it, None, false),
-                            None => ForRun::Items(self.iter_values(&it)?, 0),
+                            None => match it {
+                                Value::Range(start, stop, step) if !tracked => {
+                                    ForRun::Range(start, stop, step)
+                                }
+                                other => ForRun::Items(self.iter_values(&other)?, 0),
+                            },
                         }
                     }
                 };
@@ -1289,6 +1304,8 @@ impl Interp {
                             current: current.clone(),
                             done: *done,
                         },
+                        // Range loops are only built when `tracked` is false.
+                        ForRun::Range(..) => unreachable!(),
                     };
                     self.gen_run.as_mut().unwrap().loops.push(entry);
                 }
@@ -1350,6 +1367,42 @@ impl Interp {
                                 {
                                     *pos = usize::MAX;
                                 }
+                            }
+                        }
+                    }
+                    ForRun::Range(cur, stop, step) => {
+                        // `tracked` is false here, so there is no generator
+                        // position to maintain and no resumption state.
+                        let mut resuming_body = false;
+                        while if *step > 0 {
+                            *cur < *stop
+                        } else {
+                            *cur > *stop
+                        } {
+                            let item = Value::Int(*cur);
+                            if !resuming_body {
+                                self.assign(target, item, env)?;
+                            }
+                            resuming_body = false;
+                            self.steps += 1;
+                            if self.steps > self.step_limit {
+                                return Err(NyxError::runtime_error(
+                                    "step limit exceeded; possible infinite loop",
+                                ));
+                            }
+                            match self.exec_block_keyed((stmt.id, 0), body, env)? {
+                                Control::Normal => {}
+                                Control::Break => {
+                                    broke = true;
+                                    break;
+                                }
+                                Control::Continue => {}
+                                Control::Return(v) => return Ok(Control::Return(v)),
+                                Control::Suspend => return Ok(Control::Suspend),
+                            }
+                            match cur.checked_add(*step) {
+                                Some(next) => *cur = next,
+                                None => break,
                             }
                         }
                     }
@@ -1506,6 +1559,10 @@ impl Interp {
                     is_async: *is_async,
                     doc,
                     attrs: RefCell::new(std::collections::HashMap::new()),
+                    has_yield: std::cell::Cell::new(None),
+                    vm_chunk: RefCell::new(None),
+                    jit_code: RefCell::new(None),
+                    call_count: std::cell::Cell::new(0),
                 });
                 let mut value = Value::Function(func);
                 for deco in decorators.iter().rev() {
@@ -1570,7 +1627,7 @@ impl Interp {
                 if let Some(doc) = extract_docstring(body) {
                     class_env.define("__doc__", Value::str(&doc));
                 }
-                self.qual_stack.push((qualname.clone(), true));
+                self.qual_stack.push(QualFrame::Class(Rc::from(qualname.as_str())));
                 for s in body {
                     if let StmtKind::FunctionDef { .. } = &s.kind {
                         self.exec_stmt(s, &class_env)?;
@@ -2302,6 +2359,39 @@ impl Interp {
                 args,
                 capability,
             } => {
+                // The overwhelmingly common call has only positional
+                // arguments. Evaluate it without allocating the keyword and
+                // unpacking vectors the general path needs, and call a method
+                // directly when the callee is `obj.name`.
+                let simple = args
+                    .iter()
+                    .all(|a| !a.starred && !a.double_starred && a.name.is_none());
+                if simple {
+                    let result = if let ExprKind::Attribute(obj, name) = &func.kind {
+                        let recv = self.eval(obj, env)?;
+                        let mut pos = Vec::with_capacity(args.len());
+                        for arg in args {
+                            pos.push(self.eval(&arg.value, env)?);
+                        }
+                        self.call_method_value(&recv, name, pos, Vec::new())
+                    } else {
+                        let f = self.eval(func, env)?;
+                        let mut pos = Vec::with_capacity(args.len());
+                        for arg in args {
+                            pos.push(self.eval(&arg.value, env)?);
+                        }
+                        self.call_value(&f, pos, Vec::new())
+                    };
+                    return match result {
+                        Ok(v) => Ok(v),
+                        Err(mut err) => {
+                            let (line, column) = self.line_col(e.span);
+                            err.trace.push(self.frame_for(e.span, line, column, true));
+                            let _ = capability;
+                            Err(err)
+                        }
+                    };
+                }
                 let f = self.eval(func, env)?;
                 let mut pos = Vec::new();
                 let mut kw: Vec<(String, Value)> = Vec::new();
@@ -2407,6 +2497,10 @@ impl Interp {
                     is_async: false,
                     doc: None,
                     attrs: RefCell::new(std::collections::HashMap::new()),
+                    has_yield: std::cell::Cell::new(Some(false)),
+                    vm_chunk: RefCell::new(None),
+                    jit_code: RefCell::new(None),
+                    call_count: std::cell::Cell::new(0),
                 })))
             }
             ExprKind::IfExp(cond, then, orelse) => {
@@ -2655,7 +2749,7 @@ impl Interp {
         // same `|`, `&`, `-` and `^` operations CPython allows.
         let items = |v: &Value| -> Vec<Value> {
             match v {
-                Value::Set(s) => s.borrow().clone(),
+                Value::Set(s) => s.borrow().to_vec(),
                 Value::FrozenSet(s) => (**s).clone(),
                 Value::DictView(d, kind) => {
                     let d = d.borrow();
@@ -3843,6 +3937,81 @@ impl Interp {
         }
     }
 
+    /// Calls `recv.name(args, kw)` without materialising a bound-method
+    /// `Value` when the receiver is a plain user instance and the attribute is
+    /// a Python function on its class. Every other shape (properties,
+    /// descriptors, built-in bases, hooks, exceptions, directives, crypto
+    /// objects) falls back to `get_attr` + `call_value`, so the semantics are
+    /// exactly those of `(recv.name)(args, kw)`.
+    pub fn call_method_value(
+        &mut self,
+        recv: &Value,
+        name: &str,
+        args: Vec<Value>,
+        kw: Vec<(String, Value)>,
+    ) -> Result<Value, NyxError> {
+        if let Value::Instance(inst) = recv {
+            let (class, plain) = {
+                let b = inst.borrow();
+                (
+                    Rc::clone(&b.class),
+                    b.builtin.is_none()
+                        && !b.inherits_exception()
+                        && !b.is_exception_group()
+                        && b.class.name != "StdStream",
+                )
+            };
+            if plain
+                && !self.in_getattribute
+                && self.class_lookup(&class, "__getattribute__").is_none()
+                && crate::directives::directive_name(recv).is_none()
+                && crate::crypto::attr_or_error(recv, name).is_none()
+                && !class.attrs.borrow().contains_key("__nyx_builtin_iterator__")
+            {
+                // An instance attribute shadows any class method, and calling
+                // it is just a call of that value.
+                let attr = inst.borrow().attrs.borrow().get_name(name);
+                if let Some(v) = attr {
+                    return self.call_value(&v, args, kw);
+                }
+                for candidate in self.mro(&class) {
+                    let found = candidate.attrs.borrow().get(name).cloned();
+                    match found {
+                        Some(Value::Function(func)) => {
+                            let mut bound = Vec::with_capacity(args.len() + 1);
+                            bound.push(recv.clone());
+                            bound.extend(args);
+                            self.active_method
+                                .push((Rc::clone(&candidate), recv.clone()));
+                            let result = self.call_function(&func, bound, kw);
+                            self.active_method.pop();
+                            return result;
+                        }
+                        Some(Value::ClassMethod(f)) => {
+                            let cls = Value::Class(Rc::clone(&class));
+                            let mut bound = Vec::with_capacity(args.len() + 1);
+                            bound.push(cls.clone());
+                            bound.extend(args);
+                            self.active_method.push((Rc::clone(&candidate), cls));
+                            let result = self.call_function(&f, bound, kw);
+                            self.active_method.pop();
+                            return result;
+                        }
+                        Some(Value::StaticMethod(f)) => {
+                            return self.call_function(&f, args, kw);
+                        }
+                        // Properties, descriptors and built-in values need
+                        // the full binding protocol.
+                        Some(_) => break,
+                        None => {}
+                    }
+                }
+            }
+        }
+        let method = self.get_attr(recv, name)?;
+        self.call_value(&method, args, kw)
+    }
+
     fn call_function(
         &mut self,
         func: &Rc<Function>,
@@ -3858,13 +4027,13 @@ impl Interp {
         // A function whose body contains `yield` is a generator function:
         // calling it binds the arguments and returns the generator without
         // running the body.
-        if Interp::stmts_have_yield(&func.body) {
+        if func.has_yield() {
             return self.make_generator(func, args, kw);
         }
         self.call_depth += 1;
         let env = Env::child(&func.closure);
-        self.qual_stack.push((func.qualname.clone(), false));
-        self.call_stack.push(func.name.clone());
+        self.qual_stack.push(QualFrame::Function(Rc::clone(func)));
+        self.call_stack.push(Rc::clone(func));
         // An ordinary function runs to completion, so its loops and blocks must
         // not be recorded in the enclosing generator's run state. Otherwise a
         // `return` from inside a `for` leaves a stale loop position behind, and
@@ -4407,18 +4576,33 @@ impl Interp {
     /// sets `__hash__ = None` in that case.
     /// Stores `key` in a `dict` being built, honouring a user `__hash__` and
     /// `__eq__` and raising `TypeError` for an unhashable key.
+    /// Position of `key` in a live dictionary: the built-in scalar index when
+    /// it can answer, the exact interpreter-aware scan otherwise.
+    pub fn dict_lookup_indexed(
+        &mut self,
+        d: &mut Dict,
+        key: &Value,
+    ) -> Result<Option<usize>, NyxError> {
+        match d.lookup_builtin(key) {
+            IndexLookup::Found(pos) => return Ok(Some(pos)),
+            IndexLookup::Absent => return Ok(None),
+            IndexLookup::Fallback => {}
+        }
+        self.dict_position(&d.entries, key)
+    }
+
     pub fn dict_insert_keyed(
         &mut self,
         d: &mut Dict,
         key: Value,
         value: Value,
     ) -> Result<(), NyxError> {
-        let pos = self.dict_position(&d.entries, &key)?;
+        let pos = self.dict_lookup_indexed(d, &key)?;
         match pos {
             // Re-assigning an existing key keeps the original key object and
             // its position.
             Some(pos) => d.entries[pos].1 = value,
-            None => d.entries.push((key, value)),
+            None => d.push_entry(key, value),
         }
         Ok(())
     }
@@ -4441,6 +4625,78 @@ impl Interp {
         }
         items.push(item);
         Ok(())
+    }
+
+    /// Membership test on a live `set`, using its scalar hash index when it
+    /// has one and the exact interpreter-aware scan otherwise.
+    pub fn set_contains_nx(&mut self, set: &mut NxSet, item: &Value) -> Result<bool, NyxError> {
+        match set.lookup_builtin(item) {
+            IndexLookup::Found(_) => return Ok(true),
+            IndexLookup::Absent => return Ok(false),
+            IndexLookup::Fallback => {}
+        }
+        let wanted = self.hash_value(item, HashUse::SetElement)?;
+        for existing in set.items().iter() {
+            let stored = match self.hash_value(existing, HashUse::SetElement) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            if stored == wanted && self.keys_equal(existing, item) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Adds `item` to a live `set` in place, keeping its index in step.
+    pub fn set_add_nx(&mut self, set: &mut NxSet, item: Value) -> Result<(), NyxError> {
+        match set.lookup_builtin(&item) {
+            IndexLookup::Found(_) => return Ok(()),
+            IndexLookup::Absent => {
+                set.push_item(item);
+                return Ok(());
+            }
+            IndexLookup::Fallback => {}
+        }
+        let wanted = self.hash_value(&item, HashUse::SetElement)?;
+        for existing in set.items().iter() {
+            let stored = match self.hash_value(existing, HashUse::SetElement) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            if stored == wanted && self.keys_equal(existing, &item) {
+                return Ok(());
+            }
+        }
+        set.push_item(item);
+        Ok(())
+    }
+
+    /// Removes `item` from a live `set`, returning the removed member.
+    /// `Ok(None)` means it was not present.
+    pub fn set_remove_nx(
+        &mut self,
+        set: &mut NxSet,
+        item: &Value,
+    ) -> Result<Option<Value>, NyxError> {
+        match set.lookup_builtin(item) {
+            IndexLookup::Found(pos) => return Ok(Some(set.remove_at(pos))),
+            IndexLookup::Absent => return Ok(None),
+            IndexLookup::Fallback => {}
+        }
+        let wanted = self.hash_value(item, HashUse::SetElement)?;
+        let mut found = None;
+        for (i, existing) in set.items().iter().enumerate() {
+            let stored = match self.hash_value(existing, HashUse::SetElement) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            if stored == wanted && self.keys_equal(existing, item) {
+                found = Some(i);
+                break;
+            }
+        }
+        Ok(found.map(|pos| set.remove_at(pos)))
     }
 
     /// The position of the entry in `entries` whose key equals `key`, or `None`.
@@ -6341,7 +6597,7 @@ impl Interp {
             }
             Value::List(items) => Ok(items.borrow().clone()),
             Value::Tuple(items) => Ok(items.as_ref().clone()),
-            Value::Set(items) => Ok(items.borrow().clone()),
+            Value::Set(items) => Ok(items.borrow().to_vec()),
             Value::FrozenSet(items) => Ok((**items).clone()),
             Value::Dict(d) => Ok(d.borrow().entries.iter().map(|(k, _)| k.clone()).collect()),
             Value::DictView(d, kind) => {
@@ -6695,12 +6951,22 @@ impl Interp {
                 Ok(crate::value::int_value(r.start.clone() + idx * &r.step))
             }
             Value::Dict(d) => {
-                // Snapshot the pairs so a user `__eq__` can run; the borrow is
-                // released before the comparison.
-                let entries = d.borrow().entries.clone();
-                for (k, v) in entries {
-                    if self.keys_equal(&k, index) {
-                        return Ok(v.clone());
+                // The scalar index answers plain int/str/bytes keys without
+                // copying the table. Anything else falls back to the snapshot
+                // scan so a user `__eq__` can run with no borrow held.
+                let lookup = d.borrow_mut().lookup_builtin(index);
+                match lookup {
+                    IndexLookup::Found(pos) => {
+                        return Ok(d.borrow().entries[pos].1.clone());
+                    }
+                    IndexLookup::Absent => {}
+                    IndexLookup::Fallback => {
+                        let entries = d.borrow().entries.clone();
+                        for (k, v) in entries {
+                            if self.keys_equal(&k, index) {
+                                return Ok(v.clone());
+                            }
+                        }
                     }
                 }
                 Err(NyxError::key_error_with(
@@ -6767,12 +7033,11 @@ impl Interp {
                 Ok(())
             }
             Value::Dict(d) => {
-                let entries = d.borrow().entries.clone();
-                let found = self.dict_position(&entries, index)?;
                 let mut d = d.borrow_mut();
+                let found = self.dict_lookup_indexed(&mut d, index)?;
                 match found {
                     Some(pos) => d.entries[pos].1 = value,
-                    None => d.entries.push((index.clone(), value)),
+                    None => d.push_entry(index.clone(), value),
                 }
                 Ok(())
             }
@@ -7674,12 +7939,11 @@ impl Interp {
         if let (BinOp::BitOr, Value::Dict(a), Value::Dict(b)) = (&op, l, r) {
             let pairs = b.borrow().entries.clone();
             for (k, v) in pairs {
-                let existing = a.borrow().entries.clone();
-                let pos = self.dict_position(&existing, &k)?;
                 let mut target = a.borrow_mut();
+                let pos = self.dict_lookup_indexed(&mut target, &k)?;
                 match pos {
                     Some(pos) => target.entries[pos].1 = v,
-                    None => target.entries.push((k, v)),
+                    None => target.push_entry(k, v),
                 }
             }
             return Ok(Value::Dict(Rc::clone(a)));
@@ -7689,9 +7953,9 @@ impl Interp {
                 right,
                 Value::Set(_) | Value::FrozenSet(_) | Value::DictView(_, _)
             ) {
-                let mut merged = items.borrow().clone();
+                let mut merged = NxSet::from_vec(items.borrow().to_vec());
                 for v in self.union_of(&BinOp::BitOr, l, r)? {
-                    self.set_insert(&mut merged, v)?;
+                    self.set_add_nx(&mut merged, v)?;
                 }
                 *items.borrow_mut() = merged;
                 return Ok(Value::Set(Rc::clone(items)));
@@ -7845,6 +8109,14 @@ impl Interp {
                 _ => numeric(op, l, r),
             },
             BinOp::Mod => {
+                if let (Value::Int(a), Value::Int(b)) = (l, r) {
+                    if *b == 0 {
+                        return Err(NyxError::zero_division());
+                    }
+                    if let Some(v) = int_mod_i64(*a, *b) {
+                        return Ok(Value::Int(v));
+                    }
+                }
                 if let (Value::Str(fmt), other) = (l, r) {
                     let values = match other {
                         Value::Tuple(items) => items.as_ref().clone(),
@@ -7873,6 +8145,52 @@ impl Interp {
                 numeric(op, l, r)
             }
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Pow => {
+                // Machine-word fast paths. Anything that would leave the i64
+                // range (or needs Python's exact big-int true division) falls
+                // through to the arbitrary-precision implementation below.
+                if let (Value::Int(a), Value::Int(b)) = (l, r) {
+                    match op {
+                        BinOp::Sub => {
+                            if let Some(v) = a.checked_sub(*b) {
+                                return Ok(Value::Int(v));
+                            }
+                        }
+                        BinOp::Mul => {
+                            if let Some(v) = a.checked_mul(*b) {
+                                return Ok(Value::Int(v));
+                            }
+                        }
+                        BinOp::FloorDiv => {
+                            if *b == 0 {
+                                return Err(NyxError::zero_division());
+                            }
+                            if let Some(v) = int_floordiv_i64(*a, *b) {
+                                return Ok(Value::Int(v));
+                            }
+                        }
+                        BinOp::Div => {
+                            if *b == 0 {
+                                return Err(NyxError::zero_division());
+                            }
+                            // Both operands exactly representable as f64:
+                            // the hardware quotient is then the correctly
+                            // rounded result Python produces.
+                            if a.unsigned_abs() <= (1u64 << 53)
+                                && b.unsigned_abs() <= (1u64 << 53)
+                            {
+                                return Ok(Value::Float(*a as f64 / *b as f64));
+                            }
+                        }
+                        BinOp::Pow => {
+                            if *b >= 0 && *b <= 62 {
+                                if let Some(v) = a.checked_pow(*b as u32) {
+                                    return Ok(Value::Int(v));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // `set - set` and the set-like dict views.
                 if set_like(l) && set_like(r) {
                     // The result follows the left operand: a frozen set on the
@@ -7977,6 +8295,34 @@ impl Interp {
                 numeric(op, l, r)
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::LShift | BinOp::RShift => {
+                // Two's-complement bitwise ops on machine words agree with
+                // Python's infinite-width semantics for every in-range result.
+                if let (Value::Int(a), Value::Int(b)) = (l, r) {
+                    match op {
+                        BinOp::BitAnd => return Ok(Value::Int(a & b)),
+                        BinOp::BitOr => return Ok(Value::Int(a | b)),
+                        BinOp::BitXor => return Ok(Value::Int(a ^ b)),
+                        BinOp::LShift => {
+                            if *b >= 0 && *b < 63 {
+                                if *a == 0 {
+                                    return Ok(Value::Int(0));
+                                }
+                                if let Some(v) = a.checked_mul(1i64 << *b) {
+                                    return Ok(Value::Int(v));
+                                }
+                            }
+                        }
+                        BinOp::RShift => {
+                            if *b >= 0 {
+                                if *b >= 63 {
+                                    return Ok(Value::Int(if *a < 0 { -1 } else { 0 }));
+                                }
+                                return Ok(Value::Int(a >> *b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if set_like(l) && set_like(r) {
                     if matches!(op, BinOp::LShift | BinOp::RShift) {
                         return Err(NyxError::type_error(format!(
@@ -8051,6 +8397,29 @@ impl Interp {
     }
 
     pub fn compare(&mut self, op: CmpOp, l: &Value, r: &Value) -> Result<bool, NyxError> {
+        // Scalar fast paths: two machine numbers have no dunders and no
+        // structural comparison to consult.
+        match (l, r) {
+            (Value::Int(a), Value::Int(b)) => match op {
+                CmpOp::Eq => return Ok(a == b),
+                CmpOp::NotEq => return Ok(a != b),
+                CmpOp::Lt => return Ok(a < b),
+                CmpOp::LtE => return Ok(a <= b),
+                CmpOp::Gt => return Ok(a > b),
+                CmpOp::GtE => return Ok(a >= b),
+                _ => {}
+            },
+            (Value::Float(a), Value::Float(b)) => match op {
+                CmpOp::Eq => return Ok(a == b),
+                CmpOp::NotEq => return Ok(a != b),
+                CmpOp::Lt => return Ok(a < b),
+                CmpOp::LtE => return Ok(a <= b),
+                CmpOp::Gt => return Ok(a > b),
+                CmpOp::GtE => return Ok(a >= b),
+                _ => {}
+            },
+            _ => {}
+        }
         // Rich comparison methods win over structural equality, as in CPython.
         let dunder = match op {
             CmpOp::Eq => Some("__eq__"),
@@ -8297,9 +8666,28 @@ impl Interp {
                 }
                 Ok(false)
             }
-            Value::Set(_) | Value::FrozenSet(_) => {
-                let items = container.set_members().unwrap_or_default();
-                for v in items.iter() {
+            Value::Set(s) => {
+                // The in-place fast path is only taken when neither the set
+                // nor the probe can reach user `__hash__`/`__eq__` code, so
+                // no RefCell borrow is held across a callback.
+                let fast = {
+                    let b = s.borrow();
+                    !b.is_unindexed() && crate::value::scalar_key_hash(item).is_some()
+                };
+                if fast {
+                    self.set_contains_nx(&mut s.borrow_mut(), item)
+                } else {
+                    let items = s.borrow().to_vec();
+                    for v in items.iter() {
+                        if self.keys_equal(v, item) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+            }
+            Value::FrozenSet(s) => {
+                for v in s.iter() {
                     if self.keys_equal(v, item) {
                         return Ok(true);
                     }
@@ -9879,6 +10267,38 @@ fn int_arithmetic(op: BinOp, a: BigInt, b: BigInt) -> Result<Value, NyxError> {
     }
 }
 
+/// `a // b` for two machine-word integers, or `None` when the result would
+/// leave the i64 range (the caller then widens to BigInt). `b` must be
+/// non-zero.
+#[inline]
+fn int_floordiv_i64(a: i64, b: i64) -> Option<i64> {
+    if a == i64::MIN && b == -1 {
+        return None;
+    }
+    let q = a / b;
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q.checked_sub(1)
+    } else {
+        Some(q)
+    }
+}
+
+/// `a % b` for two machine-word integers with Python's sign rule. `b` must be
+/// non-zero.
+#[inline]
+fn int_mod_i64(a: i64, b: i64) -> Option<i64> {
+    if a == i64::MIN && b == -1 {
+        return Some(0);
+    }
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) {
+        r.checked_add(b)
+    } else {
+        Some(r)
+    }
+}
+
 /// The quotient rounded towards minus infinity.
 fn floor_div(a: &BigInt, b: &BigInt) -> BigInt {
     let q = a / b;
@@ -11281,7 +11701,7 @@ impl Interp {
     fn pep479(&self, e: NyxError) -> NyxError {
         if e.class == "StopIteration" {
             let mut err = NyxError::new("RuntimeError", "generator raised StopIteration");
-            err.trace = e.trace;
+            err.trace = e.trace.clone();
             return err;
         }
         e

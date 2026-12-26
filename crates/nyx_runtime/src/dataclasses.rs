@@ -621,6 +621,10 @@ pub fn compile(source: &str, name: &str) -> Result<Value, NyxError> {
                 is_async,
                 doc: None,
                 attrs: RefCell::new(std::collections::HashMap::new()),
+                has_yield: std::cell::Cell::new(None),
+                vm_chunk: RefCell::new(None),
+                jit_code: RefCell::new(None),
+                call_count: std::cell::Cell::new(0),
             };
             return Ok(Value::Function(Rc::new(func)));
         }

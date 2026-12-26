@@ -256,7 +256,7 @@ fn container_reduce(
         "set" => Value::tuple(vec![
             ty.to_value(),
             Value::tuple(vec![Value::list(match &items {
-                Value::Set(s) => s.borrow().clone(),
+                Value::Set(s) => s.borrow().to_vec(),
                 Value::FrozenSet(s) => s.as_ref().clone(),
                 Value::List(l) => l.borrow().clone(),
                 other => vec![other.clone()],
