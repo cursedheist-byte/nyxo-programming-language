@@ -892,7 +892,7 @@ impl Interp {
     /// The frame records its own file because a failure inside an imported
     /// module belongs to that module's source, not to whichever script happened
     /// to call it.
-    fn frame_for(&self, span: Span, line: u32, column: u32, is_call: bool) -> Frame {
+    pub(crate) fn frame_for(&self, span: Span, line: u32, column: u32, is_call: bool) -> Frame {
         Frame {
             function: self
                 .call_stack
@@ -932,6 +932,11 @@ impl Interp {
         if let Some(doc) = extract_docstring(body) {
             env.define("__doc__", Value::str(&doc));
         }
+        // Tier 1: run the module body as verified bytecode when it compiles.
+        if let Some(chunk) = crate::vm::compile_module(body) {
+            self.run_chunk(&chunk, Some(&env), &mut [], None)?;
+            return Ok(());
+        }
         self.exec_block(body, &env)?;
         Ok(())
     }
@@ -946,7 +951,10 @@ impl Interp {
             env.define("__doc__", Value::str(&doc));
         }
         let outer = std::mem::replace(&mut self.globals, env.clone());
-        let result = self.exec_block(body, env);
+        let result = match crate::vm::compile_module(body) {
+            Some(chunk) => self.run_chunk(&chunk, Some(env), &mut [], None).map(|_| ()),
+            None => self.exec_block(body, env).map(|_| ()),
+        };
         self.globals = outer;
         result?;
         Ok(())
@@ -2302,26 +2310,7 @@ impl Interp {
             }
             ExprKind::UnaryOp(op, inner) => {
                 let v = self.eval(inner, env)?;
-                // A class may define `__neg__`/`__pos__`/`__invert__`, and the
-                // built-in arms below only know the numeric scalars.
-                let dunder = match op {
-                    UnaryOp::Neg => "__neg__",
-                    UnaryOp::Pos => "__pos__",
-                    UnaryOp::Invert => "__invert__",
-                    UnaryOp::Not => "",
-                };
-                if !dunder.is_empty() && matches!(v, Value::Instance(_)) {
-                    if let Ok(method) = self.get_attr(&v, dunder) {
-                        return self.call_value(&method, Vec::new(), Vec::new());
-                    }
-                    // No method of its own: negate the value the instance
-                    // holds, as CPython does for a numeric built-in subclass.
-                    if let Some(payload) = builtin_payload(&v) {
-                        let inner = self.eval_unary(*op, payload)?;
-                        return Ok(inner);
-                    }
-                }
-                self.eval_unary(*op, v)
+                self.unary_value(*op, v)
             }
             ExprKind::BoolOp(kind, items) => {
                 let mut last = Value::None;
@@ -4030,6 +4019,27 @@ impl Interp {
         if func.has_yield() {
             return self.make_generator(func, args, kw);
         }
+        // Tier 1: run the verified bytecode chunk when one is available.
+        if let Some(chunk) = self.function_chunk(func) {
+            if chunk.slot_mode {
+                return self.call_vm_slots(func, &chunk, args, kw);
+            }
+            self.call_depth += 1;
+            let env = Env::child(&func.closure);
+            self.qual_stack.push(QualFrame::Function(Rc::clone(func)));
+            self.call_stack.push(Rc::clone(func));
+            let saved_gen_run = self.gen_run.take();
+            let result = (|| -> Result<Value, NyxError> {
+                self.bind_params(func, args, kw, &env)?;
+                self.run_chunk(&chunk, Some(&env), &mut [], None)
+            })();
+            self.gen_run = saved_gen_run;
+            self.call_stack.pop();
+            self.qual_stack.pop();
+            self.call_depth -= 1;
+            return result;
+        }
+        // Tier 0: tree-walking fallback.
         self.call_depth += 1;
         let env = Env::child(&func.closure);
         self.qual_stack.push(QualFrame::Function(Rc::clone(func)));
@@ -7692,7 +7702,32 @@ impl Interp {
     /// `__radd__` on the right operand.
     /// The operator itself, for a value the program did not have to supply a
     /// method for. `-x`, `+x`, `~x` and `not x` all land here.
-    fn eval_unary(&mut self, op: UnaryOp, v: Value) -> Result<Value, NyxError> {
+    /// Applies a unary operator to an evaluated operand, consulting a user
+    /// class's `__neg__`/`__pos__`/`__invert__` first. Shared by the tree
+    /// walker and the bytecode VM so both agree on every type.
+    pub(crate) fn unary_value(&mut self, op: UnaryOp, v: Value) -> Result<Value, NyxError> {
+        // A class may define `__neg__`/`__pos__`/`__invert__`, and the
+        // built-in arms below only know the numeric scalars.
+        let dunder = match op {
+            UnaryOp::Neg => "__neg__",
+            UnaryOp::Pos => "__pos__",
+            UnaryOp::Invert => "__invert__",
+            UnaryOp::Not => "",
+        };
+        if !dunder.is_empty() && matches!(v, Value::Instance(_)) {
+            if let Ok(method) = self.get_attr(&v, dunder) {
+                return self.call_value(&method, Vec::new(), Vec::new());
+            }
+            // No method of its own: negate the value the instance holds, as
+            // CPython does for a numeric built-in subclass.
+            if let Some(payload) = builtin_payload(&v) {
+                return self.eval_unary(op, payload);
+            }
+        }
+        self.eval_unary(op, v)
+    }
+
+    pub(crate) fn eval_unary(&mut self, op: UnaryOp, v: Value) -> Result<Value, NyxError> {
         match op {
             UnaryOp::Not => Ok(Value::Bool(!v.is_truthy())),
             UnaryOp::Neg => match v {
@@ -11438,7 +11473,7 @@ impl Interp {
     /// itself. Everything else is not streamed: a container is already fully
     /// materialised, and an object that only defines `__getitem__` has no
     /// marker for its end other than `IndexError`.
-    fn streaming_iterator(&mut self, it: &Value) -> Option<Value> {
+    pub(crate) fn streaming_iterator(&mut self, it: &Value) -> Option<Value> {
         match it {
             Value::Generator(_) => Some(it.clone()),
             Value::Instance(_) => {
