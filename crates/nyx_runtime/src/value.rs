@@ -2202,6 +2202,24 @@ impl Value {
             Value::Slice(_, _, _) => "slice",
         }
     }
+    /// True for the immutable scalar values whose operators, comparisons and
+    /// truthiness are implemented entirely by the runtime and can never call
+    /// back into user code. The module-loop promoter guards on this set: while
+    /// every variable it keeps in a slot is a scalar, no `__add__`, `__bool__`
+    /// or iterator hook can observe the module dictionary mid-loop.
+    pub fn is_scalar_primitive(&self) -> bool {
+        matches!(
+            self,
+            Value::None
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Big(_)
+                | Value::Float(_)
+                | Value::Complex(..)
+                | Value::Str(_)
+                | Value::Bytes(_)
+        )
+    }
     pub fn is_truthy(&self) -> bool {
         match self {
             Value::None => false,

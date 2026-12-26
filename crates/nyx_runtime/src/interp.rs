@@ -927,7 +927,7 @@ impl Interp {
         // Tier 1: run the module body as verified bytecode when it compiles.
         if crate::vm::enabled() {
             if let Some(chunk) = crate::vm::compile_module(body) {
-                self.run_chunk(&chunk, Some(&env), &mut [], None)?;
+                self.run_chunk_env(&chunk, Some(&env), None)?;
                 return Ok(());
             }
         }
@@ -950,7 +950,7 @@ impl Interp {
         } else {
             None
         } {
-            Some(chunk) => self.run_chunk(&chunk, Some(env), &mut [], None).map(|_| ()),
+            Some(chunk) => self.run_chunk_env(&chunk, Some(env), None).map(|_| ()),
             None => self.exec_block(body, env).map(|_| ()),
         };
         self.globals = outer;
@@ -4158,7 +4158,7 @@ impl Interp {
             let saved_gen_run = self.gen_run.take();
             let result = (|| -> Result<Value, NyxError> {
                 self.bind_params(func, args, kw, &env)?;
-                self.run_chunk(&chunk, Some(&env), &mut [], None)
+                self.run_chunk_env(&chunk, Some(&env), None)
             })();
             self.gen_run = saved_gen_run;
             self.call_stack.pop();

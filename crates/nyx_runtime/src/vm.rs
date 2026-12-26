@@ -83,6 +83,16 @@ pub enum Instr {
     LoadGlobal(u32),
     /// Pop a value into a `global`-declared name (slot mode).
     StoreGlobal(u32),
+    /// Peek at the iterable on top of the stack and push whether it is a
+    /// machine-word `range` (whose iteration can never run user code).
+    IsRange,
+    /// Guarded slot preload used by promoted top-level loops: copy
+    /// `env.get(names[name])` into `slots[slot]` and push whether the value is
+    /// absent or a plain scalar that no operator can dispatch user code on.
+    PreloadSlot(u32, u16),
+    /// Write `slots[slot]` back to `env.set(names[name], v)` and clear the
+    /// slot. A slot that was never bound leaves the environment unchanged.
+    FlushSlot(u16, u32),
     Binary(BinOp),
     /// Tier 2 specialized integer binary op with a guard and deopt.
     BinaryInt(BinOp),
@@ -617,32 +627,30 @@ impl Compiler {
     // ---- names -----------------------------------------------------------
 
     fn load_name(&mut self, name: &str) {
-        if self.slot_mode {
-            if let Some(&slot) = self.locals.get(name) {
-                self.emit(Instr::LoadSlot(slot));
-                return;
-            }
-            if self.globals.contains(name) {
-                let idx = self.name_idx(name);
-                self.emit(Instr::LoadGlobal(idx));
-                return;
-            }
+        // `locals` is populated for slot-mode functions and, inside a promoted
+        // top-level loop, for the variables that loop keeps in a slot frame.
+        if let Some(&slot) = self.locals.get(name) {
+            self.emit(Instr::LoadSlot(slot));
+            return;
+        }
+        if self.slot_mode && self.globals.contains(name) {
+            let idx = self.name_idx(name);
+            self.emit(Instr::LoadGlobal(idx));
+            return;
         }
         let idx = self.name_idx(name);
         self.emit(Instr::LoadName(idx));
     }
 
     fn store_name(&mut self, name: &str) {
-        if self.slot_mode {
-            if let Some(&slot) = self.locals.get(name) {
-                self.emit(Instr::StoreSlot(slot));
-                return;
-            }
-            if self.globals.contains(name) {
-                let idx = self.name_idx(name);
-                self.emit(Instr::StoreGlobal(idx));
-                return;
-            }
+        if let Some(&slot) = self.locals.get(name) {
+            self.emit(Instr::StoreSlot(slot));
+            return;
+        }
+        if self.slot_mode && self.globals.contains(name) {
+            let idx = self.name_idx(name);
+            self.emit(Instr::StoreGlobal(idx));
+            return;
         }
         let idx = self.name_idx(name);
         self.emit(Instr::StoreName(idx));
@@ -836,6 +844,177 @@ impl Compiler {
         }
     }
 
+    /// Promotes a top-level module loop into a slot frame when the loop is
+    /// written entirely in the pure scalar subset. Returns `false` (emitting
+    /// nothing) when the statement is not eligible.
+    ///
+    /// Correctness does not depend on static type information. A runtime guard
+    /// checks that the iterable is a machine-word `range` and that every
+    /// variable read or written by the loop currently holds an immutable
+    /// scalar. While those guards hold, no operation in the loop can dispatch
+    /// to user code (`__add__`, `__bool__`, `__next__`, ...), so nothing can
+    /// observe that the variables live in slots instead of the module
+    /// dictionary. The dictionary is synchronised when the loop finishes and
+    /// the same loop compiled in env mode runs when a guard fails.
+    fn try_promoted_loop(&mut self, s: &Stmt) -> bool {
+        let mut names: Vec<String> = Vec::new();
+        let ok = match &s.kind {
+            StmtKind::For {
+                target,
+                iter,
+                body,
+                orelse,
+                is_async: false,
+            } => {
+                pure_range_iter(iter, &mut names)
+                    && add_target_name(target, &mut names)
+                    && pure_body(body, &mut names)
+                    && pure_body(orelse, &mut names)
+            }
+            StmtKind::While { cond, body, orelse } => {
+                pure_expr(cond, &mut names)
+                    && pure_body(body, &mut names)
+                    && pure_body(orelse, &mut names)
+            }
+            _ => false,
+        };
+        if !ok || names.is_empty() {
+            return false;
+        }
+        let is_for = matches!(s.kind, StmtKind::For { .. });
+        let mut guard_jumps: Vec<usize> = Vec::new();
+        // A `for` loop evaluates its iterable first, under ordinary name
+        // resolution. A user function bound to `range` runs here and may
+        // change globals, so the preload below has to come after it.
+        if is_for {
+            let StmtKind::For { iter, .. } = &s.kind else {
+                unreachable!()
+            };
+            let emitted = self.expr(iter);
+            debug_assert!(emitted.is_ok(), "pure iterable must compile");
+            self.emit(Instr::IsRange);
+            guard_jumps.push(self.emit(Instr::JumpIfFalse(0)));
+        }
+        // Give every name in the loop its own slot and install the mapping so
+        // the body compiles to LoadSlot/StoreSlot.
+        let mut vars: Vec<(String, u16)> = Vec::new();
+        for name in &names {
+            let slot = self.local_names.len() as u16;
+            self.local_names.push(name.clone());
+            vars.push((name.clone(), slot));
+        }
+        for (name, slot) in &vars {
+            self.locals.insert(name.clone(), *slot);
+        }
+        for (name, slot) in &vars {
+            let ni = self.name_idx(name);
+            self.emit(Instr::PreloadSlot(ni, *slot));
+            guard_jumps.push(self.emit(Instr::JumpIfFalse(0)));
+        }
+        // Fast path.
+        let fast_end_jump;
+        match &s.kind {
+            StmtKind::For {
+                target, body, orelse, ..
+            } => {
+                self.emit(Instr::GetIter);
+                let head = self.here();
+                let fornext = self.emit(Instr::ForNext(0));
+                let loop_id = self.push_loop(true);
+                let assigned = self.assign_target(target);
+                debug_assert!(assigned.is_ok());
+                let compiled = self.block(body);
+                debug_assert!(compiled.is_ok(), "pure body must compile");
+                self.emit(Instr::Jump(head as u32));
+                let else_pc = self.here();
+                self.patch_jump(fornext, else_pc);
+                let compiled = self.block(orelse);
+                debug_assert!(compiled.is_ok(), "pure body must compile");
+                self.finish_loop(loop_id, head, true, self.here());
+                for (name, slot) in vars.iter().rev() {
+                    let ni = self.name_idx(name);
+                    self.emit(Instr::FlushSlot(*slot, ni));
+                }
+                fast_end_jump = self.emit(Instr::Jump(0));
+            }
+            StmtKind::While { cond, body, orelse } => {
+                let head = self.here();
+                let emitted = self.expr(cond);
+                debug_assert!(emitted.is_ok());
+                let jf = self.emit(Instr::JumpIfFalse(0));
+                let loop_id = self.push_loop(false);
+                let compiled = self.block(body);
+                debug_assert!(compiled.is_ok(), "pure body must compile");
+                self.emit(Instr::Jump(head as u32));
+                let else_pc = self.here();
+                self.patch_jump(jf, else_pc);
+                let compiled = self.block(orelse);
+                debug_assert!(compiled.is_ok(), "pure body must compile");
+                self.finish_loop(loop_id, head, false, self.here());
+                for (name, slot) in vars.iter().rev() {
+                    let ni = self.name_idx(name);
+                    self.emit(Instr::FlushSlot(*slot, ni));
+                }
+                fast_end_jump = self.emit(Instr::Jump(0));
+            }
+            _ => unreachable!(),
+        }
+        // Slow path: guard failed, run the same loop against the dictionary.
+        let slow = self.here();
+        for j in guard_jumps {
+            self.patch_jump(j, slow);
+        }
+        for (name, _) in &vars {
+            self.locals.remove(name);
+        }
+        match &s.kind {
+            StmtKind::For {
+                target, body, orelse, ..
+            } => {
+                // The iterable evaluated above is still on the stack, so it is
+                // not evaluated a second time.
+                self.emit(Instr::GetIter);
+                let head = self.here();
+                let fornext = self.emit(Instr::ForNext(0));
+                let loop_id = self.push_loop(true);
+                let assigned = self.assign_target(target);
+                debug_assert!(assigned.is_ok());
+                let compiled = self.block(body);
+                debug_assert!(compiled.is_ok());
+                self.emit(Instr::Jump(head as u32));
+                let else_pc = self.here();
+                self.patch_jump(fornext, else_pc);
+                let compiled = self.block(orelse);
+                debug_assert!(compiled.is_ok());
+                self.finish_loop(loop_id, head, true, self.here());
+            }
+            _ => {
+                let compiled = self.stmt_inner(s);
+                debug_assert!(compiled.is_ok());
+            }
+        }
+        let after = self.here();
+        self.patch_jump(fast_end_jump, after);
+        true
+    }
+
+    /// Closes a loop that ends at `end` with back edge `head`, patching break
+    /// and continue jumps and recording the target table for fallback ops.
+    fn finish_loop(&mut self, loop_id: usize, head: usize, is_for: bool, end: usize) {
+        let ctx = self.pop_loop();
+        for j in ctx.break_jumps {
+            self.patch_jump(j, end);
+        }
+        for j in ctx.continue_jumps {
+            self.patch_jump(j, head);
+        }
+        self.loop_targets[loop_id] = LoopTargets {
+            break_pc: end as u32,
+            continue_pc: head as u32,
+            pop_iter: is_for,
+        };
+    }
+
     fn fallback_stmt(&mut self, s: &Stmt) -> CResult {
         if !self.allow_fallback {
             return Err(());
@@ -1007,11 +1186,15 @@ fn compile_slots(func: &Rc<Function>) -> Option<Chunk> {
 
 /// Compiles a module body in env mode. Every statement is supported (through
 /// fallback when needed), so this only returns `None` if verification fails.
+/// Top-level pure scalar loops are promoted to a slot frame (see
+/// [`Compiler::try_promoted_loop`]); everything else uses the dictionary.
 pub fn compile_module(body: &[Stmt]) -> Option<Rc<Chunk>> {
     let mut c = Compiler::new(false);
     c.allow_fallback = true;
     for s in body {
-        c.stmt(s).ok()?;
+        if !c.try_promoted_loop(s) {
+            c.stmt(s).ok()?;
+        }
     }
     c.emit(Instr::None);
     c.emit(Instr::Return);
@@ -1020,6 +1203,110 @@ pub fn compile_module(body: &[Stmt]) -> Option<Rc<Chunk>> {
         Some(Rc::new(chunk))
     } else {
         None
+    }
+}
+
+/// Records `name` in a loop's variable list if it is not there yet.
+fn add_name(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
+    }
+}
+
+fn add_target_name(target: &Expr, names: &mut Vec<String>) -> bool {
+    match &target.kind {
+        ExprKind::Name(n) => {
+            add_name(names, n);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Expressions the promoted loop may evaluate. Only names, literals and
+/// operators whose runtime implementation never calls user code are allowed;
+/// anything that can reach an attribute, subscript, call or f-string is
+/// rejected so a failed assumption can never be observed mid-loop.
+fn pure_expr(e: &Expr, names: &mut Vec<String>) -> bool {
+    match &e.kind {
+        ExprKind::Name(n) => {
+            add_name(names, n);
+            true
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Complex(..)
+        | ExprKind::Str(_)
+        | ExprKind::Bytes(_)
+        | ExprKind::Bool(_)
+        | ExprKind::None => true,
+        ExprKind::BinOp(_, l, r) => pure_expr(l, names) && pure_expr(r, names),
+        ExprKind::UnaryOp(_, x) => pure_expr(x, names),
+        ExprKind::BoolOp(_, xs) => xs.iter().all(|x| pure_expr(x, names)),
+        ExprKind::Compare(l, ops) => {
+            pure_expr(l, names) && ops.iter().all(|(_, r)| pure_expr(r, names))
+        }
+        ExprKind::IfExp(c, a, b) => {
+            pure_expr(c, names) && pure_expr(a, names) && pure_expr(b, names)
+        }
+        _ => false,
+    }
+}
+
+/// `range(...)` with positional pure arguments. The runtime guard still
+/// checks that the value produced is a machine-word `range`, so a program that
+/// rebinds `range` keeps working through the env-mode copy of the loop.
+fn pure_range_iter(e: &Expr, names: &mut Vec<String>) -> bool {
+    match &e.kind {
+        ExprKind::Call { func, args, .. } => {
+            matches!(&func.kind, ExprKind::Name(n) if n == "range")
+                && args
+                    .iter()
+                    .all(|a| a.name.is_none() && !a.starred && !a.double_starred)
+                && args.iter().all(|a| pure_expr(&a.value, names))
+        }
+        _ => false,
+    }
+}
+
+fn pure_body(body: &[Stmt], names: &mut Vec<String>) -> bool {
+    body.iter().all(|s| pure_stmt(s, names))
+}
+
+fn pure_stmt(s: &Stmt, names: &mut Vec<String>) -> bool {
+    match &s.kind {
+        StmtKind::Assign { targets, value } => {
+            if targets.is_empty() || !pure_expr(value, names) {
+                return false;
+            }
+            targets.iter().all(|t| add_target_name(t, names))
+        }
+        StmtKind::AugAssign { target, value, .. } => {
+            if !pure_expr(value, names) {
+                return false;
+            }
+            add_target_name(target, names)
+        }
+        StmtKind::If { cond, body, orelse } => {
+            pure_expr(cond, names) && pure_body(body, names) && pure_body(orelse, names)
+        }
+        StmtKind::While { cond, body, orelse } => {
+            pure_expr(cond, names) && pure_body(body, names) && pure_body(orelse, names)
+        }
+        StmtKind::For {
+            target,
+            iter,
+            body,
+            orelse,
+            is_async: false,
+        } => {
+            pure_range_iter(iter, names)
+                && add_target_name(target, names)
+                && pure_body(body, names)
+                && pure_body(orelse, names)
+        }
+        StmtKind::Break | StmtKind::Continue | StmtKind::Pass => true,
+        _ => false,
     }
 }
 
@@ -1074,11 +1361,33 @@ pub fn verify_chunk(chunk: &Chunk) -> Result<(), String> {
                 }
             }
             Instr::LoadSlot(i) | Instr::StoreSlot(i) => {
-                if !chunk.slot_mode {
+                if !chunk.slot_mode && chunk.num_slots == 0 {
                     return Err(format!("ip {ip}: slot opcode in env-mode chunk"));
                 }
                 if i as usize >= chunk.num_slots as usize {
                     return Err(format!("ip {ip}: slot index {i} out of range"));
+                }
+            }
+            Instr::PreloadSlot(name, slot) => {
+                if chunk.slot_mode {
+                    return Err(format!("ip {ip}: promoted-loop opcode in slot-mode chunk"));
+                }
+                if name as usize >= chunk.names.len() {
+                    return Err(format!("ip {ip}: name index {name} out of range"));
+                }
+                if slot as usize >= chunk.num_slots as usize {
+                    return Err(format!("ip {ip}: slot index {slot} out of range"));
+                }
+            }
+            Instr::FlushSlot(slot, name) => {
+                if chunk.slot_mode {
+                    return Err(format!("ip {ip}: promoted-loop opcode in slot-mode chunk"));
+                }
+                if name as usize >= chunk.names.len() {
+                    return Err(format!("ip {ip}: name index {name} out of range"));
+                }
+                if slot as usize >= chunk.num_slots as usize {
+                    return Err(format!("ip {ip}: slot index {slot} out of range"));
                 }
             }
             Instr::ExecStmt(i) => {
@@ -1166,7 +1475,10 @@ pub fn verify_chunk(chunk: &Chunk) -> Result<(), String> {
             | Instr::False
             | Instr::LoadName(_)
             | Instr::LoadSlot(_)
-            | Instr::LoadGlobal(_) => (0, 1),
+            | Instr::LoadGlobal(_)
+            | Instr::IsRange
+            | Instr::PreloadSlot(..) => (0, 1),
+            Instr::FlushSlot(..) => (0, 0),
             Instr::Pop | Instr::StoreName(_) | Instr::StoreSlot(_) | Instr::StoreGlobal(_) => {
                 (1, 0)
             }
@@ -1391,6 +1703,33 @@ impl Interp {
         result
     }
 
+    /// Runs an env-mode chunk (a module body), lending it a pooled frame for
+    /// the slots that promoted top-level loops declare. Chunks without slots
+    /// take the zero-allocation path.
+    pub(crate) fn run_chunk_env(
+        &mut self,
+        chunk: &Chunk,
+        env: Option<&Env>,
+        globals: Option<&Env>,
+    ) -> Result<Value, NyxError> {
+        if chunk.num_slots == 0 {
+            return self.run_chunk(chunk, env, &mut [], globals);
+        }
+        let mut slots = self.slot_pool.pop().unwrap_or_default();
+        slots.resize(chunk.num_slots as usize, None);
+        for s in slots.iter_mut() {
+            *s = None;
+        }
+        let result = self.run_chunk(chunk, env, &mut slots, globals);
+        for s in slots.iter_mut() {
+            *s = None;
+        }
+        if self.slot_pool.len() < 64 {
+            self.slot_pool.push(slots);
+        }
+        result
+    }
+
     fn run_chunk_inner(
         &mut self,
         chunk: &Chunk,
@@ -1487,6 +1826,29 @@ impl Interp {
                 Instr::StoreGlobal(i) => {
                     let v = stack.pop().unwrap();
                     globals.unwrap().set_local(&chunk.names[i as usize], v);
+                }
+                Instr::IsRange => {
+                    let ok = matches!(stack.last(), Some(Value::Range(..)));
+                    stack.push(Value::Bool(ok));
+                }
+                Instr::PreloadSlot(name, slot) => {
+                    let present = match env {
+                        Some(e) => e.get(&chunk.names[name as usize]),
+                        None => None,
+                    };
+                    let ok = match &present {
+                        None => true,
+                        Some(v) => v.is_scalar_primitive(),
+                    };
+                    slots[slot as usize] = present;
+                    stack.push(Value::Bool(ok));
+                }
+                Instr::FlushSlot(slot, name) => {
+                    if let Some(v) = slots[slot as usize].take() {
+                        if let Some(e) = env {
+                            e.set(&chunk.names[name as usize], v);
+                        }
+                    }
                 }
                 Instr::Binary(op) => {
                     let r = stack.pop().unwrap();
@@ -2271,6 +2633,43 @@ mod tests {
         assert!(chunk.slot_mode);
         assert_eq!(chunk.num_slots, 2);
         assert_eq!(chunk.param_count, 2);
+    }
+
+    fn module_chunk(src: &str) -> Rc<Chunk> {
+        let file = SourceFile::new(
+            "test.nyx".to_string(),
+            src.to_string(),
+            nyx_frontend::Dialect::Nyxo,
+        );
+        let parsed = nyx_frontend::parse(&file);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        compile_module(&parsed.module.body).expect("module compiles")
+    }
+
+    #[test]
+    fn top_level_pure_loops_are_promoted_to_slots() {
+        let chunk = module_chunk("total = 0\nfor i in range(10):\n    total = total + i\n");
+        assert!(!chunk.slot_mode);
+        assert!(chunk.num_slots >= 2, "i and total get slots");
+        let instrs: Vec<Instr> = (0..chunk.len()).map(|ip| chunk.instr(ip)).collect();
+        assert!(instrs.iter().any(|i| matches!(i, Instr::IsRange)));
+        assert!(instrs.iter().any(|i| matches!(i, Instr::PreloadSlot(..))));
+        assert!(instrs.iter().any(|i| matches!(i, Instr::FlushSlot(..))));
+        assert!(instrs.iter().any(|i| matches!(i, Instr::LoadSlot(_))));
+        assert!(instrs.iter().any(|i| matches!(i, Instr::StoreSlot(_))));
+    }
+
+    #[test]
+    fn top_level_loops_outside_the_pure_subset_are_not_promoted() {
+        let chunk = module_chunk("out = []\nfor i in range(10):\n    out.append(i)\n");
+        assert!(!chunk.slot_mode);
+        assert_eq!(chunk.num_slots, 0);
+        let instrs: Vec<Instr> = (0..chunk.len()).map(|ip| chunk.instr(ip)).collect();
+        assert!(!instrs.iter().any(|i| matches!(i, Instr::PreloadSlot(..))));
     }
 
     #[test]
