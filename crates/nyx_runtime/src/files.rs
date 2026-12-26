@@ -2164,7 +2164,18 @@ pub fn module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
                     "os_environ" => {
                         let mut env = Dict::new();
                         for (k, v) in std::env::vars() {
-                            env.insert(Value::str(&k), Value::str(&v));
+                            // CPython's `nt.environ` upper-cases every name on
+                            // Windows (`os.environ` is a case-insensitive
+                            // mapping there, so `os.environ.get("PATH")` must
+                            // find a process variable stored as `Path`).  The
+                            // plain Dict used here is case-sensitive, matching
+                            // the upper-cased view is the closest equivalent.
+                            let key = if cfg!(windows) {
+                                k.to_ascii_uppercase()
+                            } else {
+                                k
+                            };
+                            env.insert(Value::str(&key), Value::str(&v));
                         }
                         Value::Dict(Rc::new(RefCell::new(env)))
                     }

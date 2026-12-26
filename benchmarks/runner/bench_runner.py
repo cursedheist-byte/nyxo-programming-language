@@ -337,7 +337,7 @@ def main():
 
     startup = {}
     if not args.skip_startup:
-        startup_langs = [l for l in langs if l in LANGS]
+        startup_langs = [l for l in langs if l in LANGS or l == "nyxo-base"]
         for name in ("empty", "imports"):
             res = runner.run_startup(name, startup_langs)
             startup[name] = res
