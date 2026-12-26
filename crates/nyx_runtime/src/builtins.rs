@@ -1,6 +1,6 @@
 //! Built-in functions and methods for the bootstrap interpreter.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
@@ -7357,6 +7357,8 @@ fn build_module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
                 slots: RefCell::new(Vec::new()),
                 has_dict: RefCell::new(true),
                 metaclass: RefCell::new(None),
+                mro_cache: RefCell::new(None),
+                plain_cache: Cell::new(0),
             });
             d.insert(Value::str("_FIELD"), Value::Class(field_marker));
         }

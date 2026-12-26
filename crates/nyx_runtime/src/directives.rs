@@ -20,7 +20,7 @@
 //! rather than pretending a window exists, which is what spec §2.4 requires on
 //! a headless machine.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -214,6 +214,8 @@ fn directive_class(name: &str, attrs: HashMap<String, Value>) -> Rc<Class> {
         slots: RefCell::new(Vec::new()),
         has_dict: RefCell::new(false),
         metaclass: RefCell::new(None),
+        mro_cache: RefCell::new(None),
+        plain_cache: Cell::new(0),
     })
 }
 

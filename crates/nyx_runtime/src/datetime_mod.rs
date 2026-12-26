@@ -23,7 +23,7 @@
 //! does not consume exactly, raises `ValueError` rather than guessing: a parser
 //! that silently mis-reads a format is worse than one that refuses.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use num_bigint::BigInt;
@@ -3183,5 +3183,7 @@ fn with_methods(class: &Rc<Class>, extra: Vec<(&str, Value)>) -> Value {
         slots: RefCell::new(class.slots.borrow().clone()),
         has_dict: RefCell::new(*class.has_dict.borrow()),
         metaclass: RefCell::new(class.metaclass.borrow().clone()),
+        mro_cache: RefCell::new(None),
+        plain_cache: Cell::new(0),
     }))
 }

@@ -44,7 +44,7 @@ STARTUP_DIR = ROOT / "benchmarks" / "startup"
 BUILD_DIR = ROOT / "benchmarks" / "build"
 RESULTS_DIR = ROOT / "benchmarks" / "results"
 LANGS = ("nyxo", "python", "cpp", "rust")
-OPTIONAL_LANGS = ("nyxo-aot",)
+OPTIONAL_LANGS = ("nyxo-aot", "nyxo-base")
 ALL_LANGS = LANGS + OPTIONAL_LANGS
 
 
@@ -95,6 +95,7 @@ class Runner:
     def __init__(self, args):
         self.args = args
         self.nyxo = Path(args.nyxo).resolve()
+        self.nyxo_base = Path(args.nyxo_base).resolve()
         self.python = Path(args.python).resolve()
         self.cpp_dir = BUILD_DIR / "cpp"
         self.rust_dir = BUILD_DIR / "rust"
@@ -109,6 +110,8 @@ class Runner:
             d = SUITES_DIR / name
             if lang == "nyxo":
                 return [str(self.nyxo), "run", *self.nyxo_args, str(d / "bench.nyx")]
+            if lang == "nyxo-base":
+                return [str(self.nyxo_base), "run", str(d / "bench.nyx")]
             if lang == "nyxo-aot":
                 return [str(self.aot_dir / f"{name}.exe")]
             if lang == "python":
@@ -119,6 +122,8 @@ class Runner:
         # startup
         if lang == "nyxo":
             return [str(self.nyxo), "run", *self.nyxo_args, str(STARTUP_DIR / f"{name}.nyx")]
+        if lang == "nyxo-base":
+            return [str(self.nyxo_base), "run", str(STARTUP_DIR / f"{name}.nyx")]
         if lang == "python":
             return [str(self.python), str(STARTUP_DIR / f"{name}.py")]
         if lang == "cpp":
@@ -255,6 +260,8 @@ def collect_environment(args):
         "nyxo_executable": str(Path(args.nyxo).resolve()),
         "nyxo_sha256": sha256(Path(args.nyxo)) if Path(args.nyxo).exists() else None,
         "nyxo_args": args.nyxo_args,
+        "nyxo_base_executable": str(Path(args.nyxo_base).resolve()),
+        "nyxo_base_sha256": sha256(Path(args.nyxo_base)) if Path(args.nyxo_base).exists() else None,
         "nyxo_version_output": subprocess.run([args.nyxo, "--version"], capture_output=True, text=True).stdout.strip(),
         "runs": args.runs,
         "warmups": args.warmups,
@@ -287,6 +294,8 @@ def main():
     ap.add_argument("--label", required=True, help="result set name, e.g. baseline-0.1.0")
     ap.add_argument("--nyxo", default=str(ROOT / "benchmarks" / "baselines" / "nyxo-0.1.0-original.exe"))
     ap.add_argument("--nyxo-args", default="", help="extra arguments passed to `nyxo run`, e.g. '--tier 2'")
+    ap.add_argument("--nyxo-base", default=str(ROOT / "benchmarks" / "baselines" / "nyxo-0.1.0-original.exe"),
+                    help="original 0.1.0 binary for same-session baseline comparison (language `nyxo-base`)")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--runs", type=int, default=25)
     ap.add_argument("--warmups", type=int, default=3)

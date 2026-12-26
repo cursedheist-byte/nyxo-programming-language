@@ -11,7 +11,7 @@
 //! and `pathlib` split on the platform separator only, which is what a user
 //! typing a path in a script means.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -2075,6 +2075,8 @@ fn stream_class(interp: &mut Interp, name: &str, which: i64) -> Result<Rc<Class>
         slots: RefCell::new(Vec::new()),
         has_dict: RefCell::new(false),
         metaclass: RefCell::new(None),
+        mro_cache: RefCell::new(None),
+        plain_cache: Cell::new(0),
     });
     let _ = interp;
     Ok(class)

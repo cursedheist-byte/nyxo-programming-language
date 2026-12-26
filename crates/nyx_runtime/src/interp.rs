@@ -1,6 +1,6 @@
 //! Tree-walking evaluator for the bootstrap language (Tier 0 reference).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -394,6 +394,8 @@ pub fn builtin_object_class() -> Rc<Class> {
             slots: RefCell::new(Vec::new()),
             has_dict: RefCell::new(true),
             metaclass: RefCell::new(None),
+            mro_cache: RefCell::new(None),
+            plain_cache: Cell::new(0),
         });
         *c.borrow_mut() = Some(Rc::clone(&class));
         class
@@ -423,6 +425,8 @@ pub fn builtin_iterator_class(kind: &str) -> Rc<Class> {
             slots: RefCell::new(Vec::new()),
             has_dict: RefCell::new(true),
             metaclass: RefCell::new(None),
+            mro_cache: RefCell::new(None),
+            plain_cache: Cell::new(0),
         });
         c.borrow_mut().push((kind.to_string(), Rc::clone(&class)));
         class
@@ -570,26 +574,7 @@ pub fn directive_error(code: &str, message: &str, help: &str) -> NyxError {
 /// The two are separate variants rather than one `Value` because a built-in
 /// base has no attribute table of its own; an instance of the subclass holds the
 /// underlying built-in value, and a lookup consults that.
-#[derive(Clone)]
-pub enum MroItem {
-    Class(Rc<Class>),
-    BuiltinType(Value),
-}
-
-impl MroItem {
-    /// Identity for classes, type name for built-in steps, so the C3 merge can
-    /// tell whether a head appears in another sequence's tail.
-    fn same(&self, other: &MroItem) -> bool {
-        match (self, other) {
-            (MroItem::Class(a), MroItem::Class(b)) => Rc::ptr_eq(a, b),
-            (
-                MroItem::BuiltinType(Value::BuiltinType(a)),
-                MroItem::BuiltinType(Value::BuiltinType(b)),
-            ) => a == b,
-            _ => false,
-        }
-    }
-}
+pub use crate::value::MroItem;
 
 /// One entry of the qualified-name stack: a running function (borrowed from
 /// the call frame, so no string is cloned) or a class body being executed.
@@ -1626,6 +1611,8 @@ impl Interp {
                     slots: RefCell::new(Vec::new()),
                     has_dict: RefCell::new(true),
                     metaclass: RefCell::new(None),
+                    mro_cache: RefCell::new(None),
+                    plain_cache: Cell::new(0),
                 });
                 class_env.define("__name__", Value::str(name));
                 for (k, v) in prepared.unwrap_or_default() {
@@ -3079,12 +3066,82 @@ impl Interp {
     }
 
     pub fn class_lookup(&self, class: &Rc<Class>, name: &str) -> Option<Value> {
-        for owner in self.mro(class) {
-            if let Some(v) = owner.attrs.borrow().get(name) {
-                return Some(v.clone());
+        for item in self.mro_items(class).iter() {
+            if let MroItem::Class(owner) = item {
+                if let Some(v) = owner.attrs.borrow().get(name) {
+                    return Some(v.clone());
+                }
             }
         }
         None
+    }
+
+    /// The cached linearisation of `class` (built-in steps included). The
+    /// returned `Rc` is shared, so a cache hit allocates nothing.
+    pub fn mro_items(&self, class: &Rc<Class>) -> Rc<Vec<MroItem>> {
+        if let Some(cached) = class.mro_cache.borrow().as_ref() {
+            return Rc::clone(cached);
+        }
+        let mut cache = HashMap::new();
+        let out = self.mro_c3_named(class, &mut cache);
+        Rc::clone(class.mro_cache.borrow().as_ref().expect("mro cache filled"))
+    }
+
+    /// Whether `class` is a plain user class: no bases, slots, attribute
+    /// hooks, descriptors or runtime-provided members. Attribute reads and
+    /// writes on instances of a plain class take a short path that skips the
+    /// general lookup machinery. The answer is cached on the class.
+    pub fn is_plain_class(&self, class: &Rc<Class>) -> bool {
+        match class.plain_cache.get() {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let plain = self.compute_plain_class(class);
+        class.plain_cache.set(if plain { 1 } else { 2 });
+        plain
+    }
+
+    fn compute_plain_class(&self, class: &Rc<Class>) -> bool {
+        if !class.bases.is_empty()
+            || !class.slots.borrow().is_empty()
+            || !*class.has_dict.borrow()
+            || class.metaclass.borrow().is_some()
+        {
+            return false;
+        }
+        match class.name.as_str() {
+            "object" | "StdStream" | "hash" | "hmac.HMAC" | "uuid.UUID" => return false,
+            name if crate::value::BUILTIN_EXCEPTIONS.contains(&name) => return false,
+            name if is_builtin_type_name(name) => return false,
+            _ => {}
+        }
+        let attrs = class.attrs.borrow();
+        for hook in [
+            "__getattribute__",
+            "__getattr__",
+            "__setattr__",
+            "__delattr__",
+            "__slots__",
+            "__nyx_builtin_iterator__",
+            "__nyx_directive__",
+            "__nyx_dataclass_frozen__",
+        ] {
+            if attrs.contains_key(hook) {
+                return false;
+            }
+        }
+        for v in attrs.values() {
+            match v {
+                // Descriptors need the general protocol; runtime-provided
+                // builtins (directives, crypto, streams) are marked with a
+                // dunder name.
+                Value::Property(_) | Value::Instance(_) => return false,
+                Value::Builtin(b) if b.name.starts_with("__") => return false,
+                _ => {}
+            }
+        }
+        true
     }
 
     /// The first built-in step in the linearisation, which is the built-in base
@@ -3419,6 +3476,8 @@ impl Interp {
                 slots: RefCell::new(Vec::new()),
                 has_dict: RefCell::new(true),
                 metaclass: RefCell::new(None),
+                mro_cache: RefCell::new(None),
+                plain_cache: Cell::new(0),
             });
             if !self.mro_is_consistent(&probe) {
                 let names: Vec<String> = bases
@@ -3452,6 +3511,8 @@ impl Interp {
                 Value::Class(c) => c.name != "type",
                 _ => true,
             })),
+            mro_cache: RefCell::new(None),
+            plain_cache: Cell::new(0),
         });
         // `__slots__` may be a string or any sequence of strings. The names are
         // flattened here so lookup does not re-walk them.
@@ -3726,6 +3787,9 @@ impl Interp {
     /// lookup that skipped straight to `A` would be wrong, so this sequence is
     /// what attribute resolution walks. It ends with `object`.
     pub fn mro_named(&self, class: &Rc<Class>) -> Vec<MroItem> {
+        if let Some(cached) = class.mro_cache.borrow().as_ref() {
+            return (**cached).clone();
+        }
         let mut cache = HashMap::new();
         self.mro_c3_named(class, &mut cache)
     }
@@ -3735,6 +3799,9 @@ impl Interp {
         class: &Rc<Class>,
         cache: &mut HashMap<usize, Vec<MroItem>>,
     ) -> Vec<MroItem> {
+        if let Some(cached) = class.mro_cache.borrow().as_ref() {
+            return (**cached).clone();
+        }
         let key = Rc::as_ptr(class) as usize;
         if let Some(done) = cache.get(&key) {
             return done.clone();
@@ -3813,6 +3880,7 @@ impl Interp {
             }
         }
         cache.insert(key, out.clone());
+        *class.mro_cache.borrow_mut() = Some(Rc::new(out.clone()));
         out
     }
 
@@ -5021,6 +5089,19 @@ impl Interp {
                 // `__class__`. While it runs, the flag sends the recursive
                 // lookups it performs through the plain path below.
                 let class = Rc::clone(&inst.borrow().class);
+                // Fast path for plain classes: instance dict, then the class
+                // table. Anything not found (dunders, native members, the
+                // object reduce protocol) falls through to the general path.
+                if self.is_plain_class(&class) {
+                    if let Some(v) = inst.borrow().attrs.borrow().get_name(name) {
+                        return Ok(v);
+                    }
+                    if let Some(attr) = class.attrs.borrow().get(name).cloned() {
+                        if !matches!(attr, Value::Instance(_)) {
+                            return self.bind_member(&class, value, attr, name);
+                        }
+                    }
+                }
                 let hook = if self.in_getattribute {
                     None
                 } else {
@@ -5983,6 +6064,19 @@ impl Interp {
         // what stops the delegation below from recursing forever.
         if let Value::Instance(inst) = obj {
             let class = Rc::clone(&inst.borrow().class);
+            // Fast path for plain classes: no `__setattr__` hook, no frozen
+            // dataclass marker and no data descriptors, so the value lands
+            // straight in the instance dict.
+            if self.is_plain_class(&class) {
+                let descriptor = matches!(
+                    class.attrs.borrow().get(name),
+                    Some(Value::Property(_)) | Some(Value::Instance(_))
+                );
+                if !descriptor {
+                    inst.borrow_mut().set_attr(name, value);
+                    return Ok(());
+                }
+            }
             if class.name != "object" {
                 if let Some(hook) = self.class_lookup(&class, "__setattr__") {
                     let callable = self.bind_member(&class, obj, hook, "__setattr__")?;
@@ -11257,6 +11351,8 @@ pub fn builtin_exception_class(name: &str) -> Rc<Class> {
         slots: RefCell::new(Vec::new()),
         has_dict: RefCell::new(true),
         metaclass: RefCell::new(None),
+        mro_cache: RefCell::new(None),
+        plain_cache: Cell::new(0),
     };
     let mut bases = Vec::new();
     if name == "ExceptionGroup" {

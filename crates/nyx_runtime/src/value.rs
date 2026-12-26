@@ -6,7 +6,7 @@
 //! is deliberately not used here.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
@@ -1198,6 +1198,28 @@ pub struct DcField {
     pub kw_only: bool,
 }
 
+/// One step in a class's linearisation: a Python class or a built-in type.
+#[derive(Clone)]
+pub enum MroItem {
+    Class(Rc<Class>),
+    BuiltinType(Value),
+}
+
+impl MroItem {
+    /// Identity for classes, type name for built-in steps, so the C3 merge can
+    /// tell whether a head appears in another sequence's tail.
+    pub fn same(&self, other: &MroItem) -> bool {
+        match (self, other) {
+            (MroItem::Class(a), MroItem::Class(b)) => Rc::ptr_eq(a, b),
+            (
+                MroItem::BuiltinType(Value::BuiltinType(a)),
+                MroItem::BuiltinType(Value::BuiltinType(b)),
+            ) => a == b,
+            _ => false,
+        }
+    }
+}
+
 pub struct Class {
     pub name: String,
     /// The qualified name CPython reports for a nested class or method.
@@ -1224,6 +1246,14 @@ pub struct Class {
     /// `type(C)` reports it, and a metaclass `__call__` would intercept
     /// instantiation.
     pub metaclass: RefCell<Option<Value>>,
+    /// Cached linearisation (`mro_named`), computed on first use. Class bases
+    /// are fixed at creation, so the cache never goes stale.
+    pub mro_cache: RefCell<Option<Rc<Vec<MroItem>>>>,
+    /// Lazily computed plain-class flag: 0 = unknown, 1 = plain, 2 = general.
+    /// A plain class has no bases, slots, attribute hooks, descriptors or
+    /// runtime-provided members, so attribute access can skip the general
+    /// lookup machinery.
+    pub plain_cache: Cell<u8>,
 }
 
 /// A suspended generator: a generator function that has not been started
