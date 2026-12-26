@@ -18,6 +18,7 @@ pub mod interp;
 pub mod jit;
 pub mod json;
 pub mod modules;
+pub mod native;
 pub mod pysource;
 pub mod project;
 pub mod re;
@@ -191,7 +192,7 @@ pub fn aot_file(path: &Path, output: Option<&Path>) -> i32 {
             return EXIT_USAGE;
         }
     };
-    match aot::compile_aot(&file, output) {
+    match native::compile_file(&file, output) {
         Ok(out) => {
             println!("aot: wrote {}", out.display());
             EXIT_OK
