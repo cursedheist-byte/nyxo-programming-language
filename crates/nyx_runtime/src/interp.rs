@@ -389,7 +389,7 @@ pub fn builtin_object_class() -> Rc<Class> {
             module: RefCell::new(String::new()),
             type_params: Vec::new(),
             bases: Vec::new(),
-            attrs: RefCell::new(std::collections::HashMap::new()),
+            attrs: RefCell::new(StrMap::default()),
             attr_order: RefCell::new(Vec::new()),
             slots: RefCell::new(Vec::new()),
             has_dict: RefCell::new(true),
@@ -420,7 +420,7 @@ pub fn builtin_iterator_class(kind: &str) -> Rc<Class> {
             module: RefCell::new(String::new()),
             type_params: Vec::new(),
             bases: Vec::new(),
-            attrs: RefCell::new(attrs),
+            attrs: RefCell::new(attrs.into_iter().collect()),
             attr_order: RefCell::new(Vec::new()),
             slots: RefCell::new(Vec::new()),
             has_dict: RefCell::new(true),
@@ -687,6 +687,11 @@ pub struct Interp {
     /// The module name of the file being run, used for `__module__` on type
     /// aliases. A script run by the CLI is `__main__`, as in CPython.
     pub main_module: String,
+    /// Recycled slot vectors for slot-mode VM calls: a call takes one out,
+    /// clears it, runs and returns it, so steady-state calls allocate no frame.
+    pub(crate) slot_pool: Vec<Vec<Option<Value>>>,
+    /// Recycled operand stacks for `run_chunk`.
+    pub(crate) stack_pool: Vec<Vec<Value>>,
 }
 
 /// Bookkeeping for the generator body that is executing right now.
@@ -862,6 +867,8 @@ impl Interp {
             timedelta_class: std::cell::RefCell::new(None),
             qual_stack: Vec::new(),
             main_module: "__main__".to_string(),
+            slot_pool: Vec::new(),
+            stack_pool: Vec::new(),
         }
     }
 
@@ -1561,6 +1568,7 @@ impl Interp {
                     has_yield: std::cell::Cell::new(None),
                     vm_chunk: RefCell::new(None),
                     jit_code: RefCell::new(None),
+            jit_dead: std::cell::Cell::new(false),
                     call_count: std::cell::Cell::new(0),
                 });
                 let mut value = Value::Function(func);
@@ -1606,7 +1614,7 @@ impl Interp {
                     module: RefCell::new(String::new()),
                     type_params: param_values,
                     bases: base_values.clone(),
-                    attrs: RefCell::new(std::collections::HashMap::new()),
+                    attrs: RefCell::new(StrMap::default()),
                     attr_order: RefCell::new(Vec::new()),
                     slots: RefCell::new(Vec::new()),
                     has_dict: RefCell::new(true),
@@ -2482,6 +2490,7 @@ impl Interp {
                     has_yield: std::cell::Cell::new(Some(false)),
                     vm_chunk: RefCell::new(None),
                     jit_code: RefCell::new(None),
+            jit_dead: std::cell::Cell::new(false),
                     call_count: std::cell::Cell::new(0),
                 })))
             }
@@ -3471,7 +3480,7 @@ impl Interp {
                 module: RefCell::new(self.current_module(&self.globals)),
                 type_params: type_params.clone(),
                 bases: bases.clone(),
-                attrs: RefCell::new(HashMap::new()),
+                attrs: RefCell::new(StrMap::default()),
                 attr_order: RefCell::new(Vec::new()),
                 slots: RefCell::new(Vec::new()),
                 has_dict: RefCell::new(true),
@@ -3500,7 +3509,7 @@ impl Interp {
             module: RefCell::new(self.current_module(&self.globals)),
             type_params,
             bases,
-            attrs: RefCell::new(attrs),
+            attrs: RefCell::new(attrs.into_iter().collect()),
             attr_order: RefCell::new(order),
             slots: RefCell::new(Vec::new()),
             has_dict: RefCell::new(true),
@@ -4024,6 +4033,42 @@ impl Interp {
                         && b.class.name != "StdStream",
                 )
             };
+            // Plain classes have no hooks, descriptors, slots or runtime
+            // members, so a method call resolves in the instance dict or the
+            // class table alone; no linearisation walk is needed.
+            if plain && !self.in_getattribute && self.is_plain_class(&class) {
+                let inst_attr = inst.borrow().attrs.borrow().get_name(name);
+                if let Some(v) = inst_attr {
+                    return self.call_value(&v, args, kw);
+                }
+                let attr = class.attrs.borrow().get(name).cloned();
+                match attr {
+                    Some(Value::Function(func)) => {
+                        let mut bound = Vec::with_capacity(args.len() + 1);
+                        bound.push(recv.clone());
+                        bound.extend(args);
+                        self.active_method
+                            .push((Rc::clone(&class), recv.clone()));
+                        let result = self.call_function(&func, bound, kw);
+                        self.active_method.pop();
+                        return result;
+                    }
+                    Some(Value::ClassMethod(f)) => {
+                        let cls = Value::Class(Rc::clone(&class));
+                        let mut bound = Vec::with_capacity(args.len() + 1);
+                        bound.push(cls.clone());
+                        bound.extend(args);
+                        self.active_method.push((Rc::clone(&class), cls));
+                        let result = self.call_function(&f, bound, kw);
+                        self.active_method.pop();
+                        return result;
+                    }
+                    Some(Value::StaticMethod(f)) => {
+                        return self.call_function(&f, args, kw);
+                    }
+                    _ => {}
+                }
+            }
             if plain
                 && !self.in_getattribute
                 && self.class_lookup(&class, "__getattribute__").is_none()
@@ -4274,6 +4319,45 @@ impl Interp {
         args: Vec<Value>,
         kw: Vec<(String, Value)>,
     ) -> Result<Value, NyxError> {
+        // Plain user classes have no bases, `__new__` or built-in storage, so
+        // construction is an allocation plus a direct call of `__init__`.
+        if self.is_plain_class(class) {
+            let (has_new, init) = {
+                let attrs = class.attrs.borrow();
+                (
+                    attrs.contains_key("__new__"),
+                    attrs.get("__init__").cloned(),
+                )
+            };
+            if !has_new {
+                match init {
+                    Some(Value::Function(func)) => {
+                        let inst = Rc::new(RefCell::new(Instance::new(Rc::clone(class))));
+                        let value = Value::Instance(Rc::clone(&inst));
+                        let mut bound = Vec::with_capacity(args.len() + 1);
+                        bound.push(value.clone());
+                        bound.extend(args);
+                        self.active_method.push((Rc::clone(class), value));
+                        let result = self.call_function(&func, bound, kw);
+                        self.active_method.pop();
+                        result?;
+                        return Ok(Value::Instance(inst));
+                    }
+                    None => {
+                        if args.is_empty() {
+                            return Ok(Value::Instance(Rc::new(RefCell::new(Instance::new(
+                                Rc::clone(class),
+                            )))));
+                        }
+                        return Err(NyxError::type_error(format!(
+                            "{}() takes no arguments",
+                            class.name
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         // A class that defines `__new__` decides for itself what the instance
         // is; `object.__new__` and a built-in base's `__new__` both end up in
         // the ordinary allocation path below, and the result is returned
@@ -11346,7 +11430,7 @@ pub fn builtin_exception_class(name: &str) -> Rc<Class> {
         module: RefCell::new(String::new()),
         type_params: Vec::new(),
         bases: Vec::new(),
-        attrs: RefCell::new(std::collections::HashMap::new()),
+        attrs: RefCell::new(StrMap::default()),
         attr_order: RefCell::new(Vec::new()),
         slots: RefCell::new(Vec::new()),
         has_dict: RefCell::new(true),

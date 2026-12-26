@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::interp::{as_int, Interp};
-use crate::value::{Builtin, Class, Dict, Instance, NyxError, Value};
+use crate::value::{Builtin, Class, Dict, Instance, NyxError, Value, StrMap};
 
 fn builtin(name: &'static str) -> Value {
     Value::Builtin(Rc::new(Builtin { name }))
@@ -2070,7 +2070,7 @@ fn stream_class(interp: &mut Interp, name: &str, which: i64) -> Result<Rc<Class>
         module: RefCell::new(String::new()),
         type_params: Vec::new(),
         bases: Vec::new(),
-        attrs: RefCell::new(attrs),
+        attrs: RefCell::new(attrs.into_iter().collect()),
         attr_order: RefCell::new(Vec::new()),
         slots: RefCell::new(Vec::new()),
         has_dict: RefCell::new(false),

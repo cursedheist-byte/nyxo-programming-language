@@ -1381,7 +1381,24 @@ impl Interp {
         slots: &mut [Option<Value>],
         globals: Option<&Env>,
     ) -> Result<Value, NyxError> {
-        let mut stack: Vec<Value> = Vec::with_capacity(16);
+        let mut stack = self.stack_pool.pop().unwrap_or_else(|| Vec::with_capacity(16));
+        stack.clear();
+        let result = self.run_chunk_inner(chunk, env, slots, globals, &mut stack);
+        stack.clear();
+        if self.stack_pool.len() < 64 {
+            self.stack_pool.push(stack);
+        }
+        result
+    }
+
+    fn run_chunk_inner(
+        &mut self,
+        chunk: &Chunk,
+        env: Option<&Env>,
+        slots: &mut [Option<Value>],
+        globals: Option<&Env>,
+        stack: &mut Vec<Value>,
+    ) -> Result<Value, NyxError> {
         let mut iters: Vec<IterState> = Vec::new();
         let mut ip: usize = 0;
         let n = chunk.len();
@@ -1948,7 +1965,14 @@ impl Interp {
             .push(crate::interp::QualFrame::Function(Rc::clone(func)));
         self.call_stack.push(Rc::clone(func));
         let saved_gen_run = self.gen_run.take();
-        let mut slots: Vec<Option<Value>> = vec![None; chunk.num_slots as usize];
+        let mut slots = self
+            .slot_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(chunk.num_slots as usize));
+        slots.resize(chunk.num_slots as usize, None);
+        for s in slots.iter_mut() {
+            *s = None;
+        }
         let result = (|| -> Result<Value, NyxError> {
             bind_params_slots(func, args, kw, &mut slots)?;
             let globals = if chunk.uses_globals {
@@ -1958,6 +1982,12 @@ impl Interp {
             };
             self.run_chunk(chunk, Some(&func.closure), &mut slots, globals.as_ref())
         })();
+        for s in slots.iter_mut() {
+            *s = None;
+        }
+        if self.slot_pool.len() < 64 {
+            self.slot_pool.push(slots);
+        }
         self.gen_run = saved_gen_run;
         self.call_stack.pop();
         self.qual_stack.pop();

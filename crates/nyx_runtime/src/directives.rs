@@ -27,7 +27,7 @@ use std::rc::Rc;
 use nyx_frontend::ast::Expr;
 
 use crate::interp::Interp;
-use crate::value::{rcstr, Builtin, Class, Dict, Instance, NyxError, RcStr, Value};
+use crate::value::{rcstr, Builtin, Class, Dict, Instance, NyxError, RcStr, Value, StrMap};
 
 /// The class name a shadowing check and `type(display).__name__` report.
 pub const DISPLAY: &str = "display";
@@ -209,7 +209,7 @@ fn directive_class(name: &str, attrs: HashMap<String, Value>) -> Rc<Class> {
         module: RefCell::new("builtins".to_string()),
         type_params: Vec::new(),
         bases: Vec::new(),
-        attrs: RefCell::new(attrs),
+        attrs: RefCell::new(attrs.into_iter().collect()),
         attr_order: RefCell::new(order),
         slots: RefCell::new(Vec::new()),
         has_dict: RefCell::new(false),
@@ -690,7 +690,7 @@ fn wrap_function(
     attrs.insert("__wrapped__".to_string(), Value::Function(Rc::clone(f)));
     attrs.insert("__nyx_display_wrapper__".to_string(), Value::Bool(true));
     let wrapper = crate::value::Function {
-        attrs: RefCell::new(attrs),
+        attrs: RefCell::new(attrs.into_iter().collect()),
         ..clone_function_shallow(f)
     };
     Ok(Value::Function(Rc::new(wrapper)))
@@ -713,6 +713,7 @@ fn clone_function_shallow(f: &crate::value::Function) -> crate::value::Function 
         has_yield: std::cell::Cell::new(None),
         vm_chunk: RefCell::new(None),
         jit_code: RefCell::new(None),
+            jit_dead: std::cell::Cell::new(false),
         call_count: std::cell::Cell::new(0),
     }
 }

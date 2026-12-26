@@ -3178,7 +3178,7 @@ fn with_methods(class: &Rc<Class>, extra: Vec<(&str, Value)>) -> Value {
         module: RefCell::new(String::new()),
         type_params: class.type_params.clone(),
         bases: class.bases.clone(),
-        attrs: RefCell::new(attrs),
+        attrs: RefCell::new(attrs.into_iter().collect()),
         attr_order: RefCell::new(class.attr_order.borrow().clone()),
         slots: RefCell::new(class.slots.borrow().clone()),
         has_dict: RefCell::new(*class.has_dict.borrow()),

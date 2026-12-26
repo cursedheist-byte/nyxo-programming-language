@@ -624,6 +624,7 @@ pub fn compile(source: &str, name: &str) -> Result<Value, NyxError> {
                 has_yield: std::cell::Cell::new(None),
                 vm_chunk: RefCell::new(None),
                 jit_code: RefCell::new(None),
+            jit_dead: std::cell::Cell::new(false),
                 call_count: std::cell::Cell::new(0),
             };
             return Ok(Value::Function(Rc::new(func)));

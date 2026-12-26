@@ -13,6 +13,7 @@ use crate::interp::{
     as_complex, as_float, as_index, as_index_value, as_int, cmp_values, range_len, Interp,
 };
 use crate::value::*;
+use crate::value::StrMap;
 use nyx_frontend::ast::{BinOp, CmpOp};
 
 pub fn builtin(name: &'static str) -> Value {
@@ -7352,7 +7353,7 @@ fn build_module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
                 module: RefCell::new(String::new()),
                 type_params: Vec::new(),
                 bases: Vec::new(),
-                attrs: RefCell::new(HashMap::new()),
+                attrs: RefCell::new(StrMap::default()),
                 attr_order: RefCell::new(Vec::new()),
                 slots: RefCell::new(Vec::new()),
                 has_dict: RefCell::new(true),

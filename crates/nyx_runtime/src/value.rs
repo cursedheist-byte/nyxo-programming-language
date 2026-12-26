@@ -499,6 +499,36 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
     Ok(Some(h))
 }
 
+/// FNV-1a hasher for internal name tables. Names are language identifiers,
+/// not attacker-chosen data in a hash-flooding threat model for a process that
+/// already runs arbitrary code, and short-name hashing is on the hot path of
+/// every variable and attribute access.
+#[derive(Default)]
+pub struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf29ce484222325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// A string-keyed map with the internal fast hasher.
+pub type StrMap<V> = HashMap<String, V, std::hash::BuildHasherDefault<FnvHasher>>;
+
 pub(crate) fn fnv1a_bytes(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in bytes {
@@ -1202,6 +1232,9 @@ pub struct Function {
     /// Tier 3 native code compiled from `vm_chunk`, when the function is
     /// eligible for the numeric JIT.
     pub jit_code: RefCell<Option<Rc<crate::jit::JitFunction>>>,
+    /// Set once the JIT has declined or permanently bailed out of this
+    /// function, so hot calls do not keep borrowing `jit_code`.
+    pub jit_dead: std::cell::Cell<bool>,
     /// How many times the function has been called, used by the tiering
     /// policy to decide when to promote from Tier 0 to Tier 1.
     pub call_count: std::cell::Cell<u64>,
@@ -1264,7 +1297,7 @@ pub struct Class {
     /// PEP 695 type parameters on a `class` header, already evaluated.
     pub type_params: Vec<Value>,
     pub bases: Vec<Value>,
-    pub attrs: RefCell<HashMap<String, Value>>,
+    pub attrs: RefCell<StrMap<Value>>,
     /// Body-definition order of `attrs`, which is the order CPython uses for
     /// `__set_name__` and for `__dict__` iteration.
     pub attr_order: RefCell<Vec<String>>,
@@ -2754,7 +2787,7 @@ pub fn format_float(f: f64) -> String {
 pub struct Env(pub Rc<RefCell<Scope>>);
 
 pub struct Scope {
-    pub vars: HashMap<String, Value>,
+    pub vars: StrMap<Value>,
     /// Names in the order they were first bound. A class body needs this:
     /// `__set_name__` runs in definition order, not `HashMap` order.
     pub order: Vec<String>,
@@ -2781,7 +2814,7 @@ impl Clone for Env {
 impl Env {
     pub fn root() -> Env {
         Env(Rc::new(RefCell::new(Scope {
-            vars: HashMap::new(),
+            vars: StrMap::default(),
             order: Vec::new(),
             parent: None,
             global_names: Vec::new(),
@@ -2791,7 +2824,7 @@ impl Env {
     }
     pub fn child(parent: &Env) -> Env {
         Env(Rc::new(RefCell::new(Scope {
-            vars: HashMap::new(),
+            vars: StrMap::default(),
             order: Vec::new(),
             parent: Some(parent.clone()),
             global_names: Vec::new(),

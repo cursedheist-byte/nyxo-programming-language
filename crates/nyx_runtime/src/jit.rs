@@ -915,7 +915,7 @@ impl crate::interp::Interp {
         args: &[Value],
         kw: &[(String, Value)],
     ) -> Option<Result<Value, NyxError>> {
-        if !enabled() || !kw.is_empty() {
+        if !enabled() || !kw.is_empty() || func.jit_dead.get() {
             return None;
         }
         let jit = {
@@ -924,15 +924,22 @@ impl crate::interp::Interp {
                 Some(j) => j,
                 None => {
                     let j = Rc::new(compile(func));
+                    if j.entry().is_none() {
+                        func.jit_dead.set(true);
+                    }
                     *func.jit_code.borrow_mut() = Some(Rc::clone(&j));
                     j
                 }
             }
         };
         if jit.bailouts.get() >= MAX_BAILOUTS {
+            func.jit_dead.set(true);
             return None;
         }
-        let entry = jit.entry()?;
+        let Some(entry) = jit.entry() else {
+            func.jit_dead.set(true);
+            return None;
+        };
         if args.len() != jit.nparams || args.len() > MAX_PARAMS {
             return None;
         }
