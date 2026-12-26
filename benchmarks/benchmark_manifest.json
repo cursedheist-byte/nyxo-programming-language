@@ -1,0 +1,711 @@
+{
+  "schema": "nyxo-benchmark-manifest-v1",
+  "created_utc": "2026-12-27",
+  "description": "Canonical 18-workload NYXO performance benchmark suite. Workloads are permanent and must not be modified.",
+  "source_repository_commit": "9997c28",
+  "runtime_commit": "9f1c204",
+  "measurement_protocol": {
+    "in_process_timing": "Monotonic clock inside each program around workload only; prints CHECKSUM and ELAPSED_NS",
+    "startup_programs": [
+      "benchmarks/startup/empty",
+      "benchmarks/startup/imports"
+    ],
+    "target_runs": 30,
+    "warmups": 3,
+    "interleaved": true,
+    "statistics": [
+      "median",
+      "mean",
+      "min",
+      "max",
+      "stdev",
+      "p95",
+      "confidence_interval"
+    ],
+    "acceptance": "T_nyxo < T_cpp with statistical confidence; S = T_cpp / T_nyxo; target 18/18"
+  },
+  "cpp_baseline": {
+    "policy": "Per-suite best legitimate ordinary release build of unchanged bench.cpp among available compilers/configs; PGO kept separate",
+    "available": [
+      "clang 23.1.7 -O3 -DNDEBUG -march=native -flto -std=c++20 -static -fno-exceptions -fno-rtti",
+      "clang 23.1.7 -O3 -march=native -std=c++20 -static -fno-exceptions -fno-rtti"
+    ],
+    "selection": "31 interleaved runs; ties within 2% prefer -flto; detailed samples in benchmarks/build/cpp_baseline_info.json",
+    "cpu": "Intel Core i7-3770 @ 3.40GHz (SSE2/SSE4.1/SSE4.2/AVX; no AVX2/FMA/BMI2)"
+  },
+  "suites": [
+    {
+      "input_sizes": {
+        "n": 40000,
+        "bits": 200
+      },
+      "iterations": 40000,
+      "algorithm": "Arbitrary-precision x=(x*3+7)&((1<<200)-1), x=(x*x+i)&MASK over i in range(40000)",
+      "name": "bigint_arithmetic",
+      "sources": {
+        "nyxo": "benchmarks/suites/bigint_arithmetic/bench.nyx",
+        "cpp": "benchmarks/suites/bigint_arithmetic/bench.cpp",
+        "python": "benchmarks/suites/bigint_arithmetic/bench.py",
+        "rust": "benchmarks/suites/bigint_arithmetic/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "938352618294116740888179862084136608415004535873061580733608",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "938352618294116740888179862084136608415004535873061580733608",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 122.587442,
+        "nyxo_original_same_session": 107.393503,
+        "nyxo_optimized_0_1_0_default": 71.395874,
+        "cpp_best": 0.2991,
+        "python": 26.028,
+        "rust": 0.3106
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 200000
+      },
+      "iterations": 200000,
+      "algorithm": "Loop i in range(200000), branch on i%5 accumulating constant offsets 1,2,-1,3,-2",
+      "name": "branch_heavy",
+      "sources": {
+        "nyxo": "benchmarks/suites/branch_heavy/bench.nyx",
+        "cpp": "benchmarks/suites/branch_heavy/bench.cpp",
+        "python": "benchmarks/suites/branch_heavy/bench.py",
+        "rust": "benchmarks/suites/branch_heavy/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "120000",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "120000",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 249.907016,
+        "nyxo_original_same_session": 221.801042,
+        "nyxo_optimized_0_1_0_default": 58.885574,
+        "cpp_best": 0.3194,
+        "python": 71.3136,
+        "rust": 0.2917
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 8000,
+        "value_range": 1000
+      },
+      "iterations": 8000,
+      "algorithm": "Timed sum, min, max, len and sorted copy of an 8000-element list of i%1000",
+      "name": "builtin_bulk",
+      "sources": {
+        "nyxo": "benchmarks/suites/builtin_bulk/bench.nyx",
+        "cpp": "benchmarks/suites/builtin_bulk/bench.cpp",
+        "python": "benchmarks/suites/builtin_bulk/bench.py",
+        "rust": "benchmarks/suites/builtin_bulk/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "3996018989",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "3996018989",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 350.58999,
+        "nyxo_original_same_session": 353.821754,
+        "nyxo_optimized_0_1_0_default": 2.003669,
+        "cpp_best": 0.2422,
+        "python": 0.4376,
+        "rust": 0.1642
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 2500,
+        "key_modulus": 100003
+      },
+      "iterations": 2500,
+      "algorithm": "Timed 2500 dict lookups keyed by (i*3)%100003 then delete keys for even i; population outside timing",
+      "name": "dict_ops",
+      "sources": {
+        "nyxo": "benchmarks/suites/dict_ops/bench.nyx",
+        "cpp": "benchmarks/suites/dict_ops/bench.cpp",
+        "python": "benchmarks/suites/dict_ops/bench.py",
+        "rust": "benchmarks/suites/dict_ops/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "3123751250",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "3123751250",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 250.967264,
+        "nyxo_original_same_session": 252.927541,
+        "nyxo_optimized_0_1_0_default": 6.700754,
+        "cpp_best": 0.0652,
+        "python": 1.0615,
+        "rust": 0.0751
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 24
+      },
+      "iterations": "75,025 calls",
+      "algorithm": "Naive double recursion fib(n)=fib(n-1)+fib(n-2), fib(24)",
+      "name": "fibonacci_recursive",
+      "sources": {
+        "nyxo": "benchmarks/suites/fibonacci_recursive/bench.nyx",
+        "cpp": "benchmarks/suites/fibonacci_recursive/bench.cpp",
+        "python": "benchmarks/suites/fibonacci_recursive/bench.py",
+        "rust": "benchmarks/suites/fibonacci_recursive/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "46368",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "46368",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 426.656484,
+        "nyxo_original_same_session": 332.755804,
+        "nyxo_optimized_0_1_0_default": 0.989437,
+        "cpp_best": 0.1917,
+        "python": 18.2457,
+        "rust": 0.1724
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "lines": 20000
+      },
+      "iterations": 20000,
+      "algorithm": "Write text file of 20000 generated lines, read it back, split on newline, delete file",
+      "name": "file_io",
+      "sources": {
+        "nyxo": "benchmarks/suites/file_io/bench.nyx",
+        "cpp": "benchmarks/suites/file_io/bench.cpp",
+        "python": "benchmarks/suites/file_io/bench.py",
+        "rust": "benchmarks/suites/file_io/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "45321400",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "45321400",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 10.685205,
+        "nyxo_original_same_session": 9.484767,
+        "nyxo_optimized_0_1_0_default": 9.121179,
+        "cpp_best": 2.3235,
+        "python": 3.0689,
+        "rust": 1.6055
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 300000
+      },
+      "iterations": 300000,
+      "algorithm": "s += 1.0/(x+i); x += 0.5 for i in range(300000), x starts at 1.0",
+      "name": "float_ops",
+      "sources": {
+        "nyxo": "benchmarks/suites/float_ops/bench.nyx",
+        "cpp": "benchmarks/suites/float_ops/bench.cpp",
+        "python": "benchmarks/suites/float_ops/bench.py",
+        "rust": "benchmarks/suites/float_ops/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "9286515",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "9286515",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 363.207101,
+        "nyxo_original_same_session": 274.490833,
+        "nyxo_optimized_0_1_0_default": 110.526561,
+        "cpp_best": 0.9191,
+        "python": 99.6316,
+        "rust": 1.1793
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 150000
+      },
+      "iterations": 150000,
+      "algorithm": "Call mix(a,b,c)=a+b*3-c 150000 times with (total%1000, i%97, 5)",
+      "name": "function_calls",
+      "sources": {
+        "nyxo": "benchmarks/suites/function_calls/bench.nyx",
+        "cpp": "benchmarks/suites/function_calls/bench.cpp",
+        "python": "benchmarks/suites/function_calls/bench.py",
+        "rust": "benchmarks/suites/function_calls/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "637",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "637",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 511.268854,
+        "nyxo_original_same_session": 423.60568,
+        "nyxo_optimized_0_1_0_default": 63.527345,
+        "cpp_best": 0.9938,
+        "python": 56.2815,
+        "rust": 0.8053
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 150000
+      },
+      "iterations": 150000,
+      "algorithm": "Loop updating acc, a, b with +,*,//,% and constants 7,13,100000",
+      "name": "integer_arithmetic",
+      "sources": {
+        "nyxo": "benchmarks/suites/integer_arithmetic/bench.nyx",
+        "cpp": "benchmarks/suites/integer_arithmetic/bench.cpp",
+        "python": "benchmarks/suites/integer_arithmetic/bench.py",
+        "rust": "benchmarks/suites/integer_arithmetic/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "4268485751",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "4268485751",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 323.945283,
+        "nyxo_original_same_session": 275.022268,
+        "nyxo_optimized_0_1_0_default": 76.409816,
+        "cpp_best": 1.0389,
+        "python": 102.4062,
+        "rust": 0.8509
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 100000,
+        "value_range": 97
+      },
+      "iterations": 200000,
+      "algorithm": "Build list before timing; timed forward pass reading and updating each element, then reverse-order sum",
+      "name": "list_ops",
+      "sources": {
+        "nyxo": "benchmarks/suites/list_ops/bench.nyx",
+        "cpp": "benchmarks/suites/list_ops/bench.cpp",
+        "python": "benchmarks/suites/list_ops/bench.py",
+        "rust": "benchmarks/suites/list_ops/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "9599460",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "9599460",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 197.565317,
+        "nyxo_original_same_session": 191.039085,
+        "nyxo_optimized_0_1_0_default": 85.971355,
+        "cpp_best": 0.238,
+        "python": 68.9301,
+        "rust": 0.2499
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "outer": 600,
+        "inner": 600
+      },
+      "iterations": 360000,
+      "algorithm": "total += (i+j)%13 over 600x600 nested range loops",
+      "name": "loops_nested",
+      "sources": {
+        "nyxo": "benchmarks/suites/loops_nested/bench.nyx",
+        "cpp": "benchmarks/suites/loops_nested/bench.cpp",
+        "python": "benchmarks/suites/loops_nested/bench.py",
+        "rust": "benchmarks/suites/loops_nested/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "2159980",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "2159980",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 269.477605,
+        "nyxo_original_same_session": 229.606151,
+        "nyxo_optimized_0_1_0_default": 56.448698,
+        "cpp_best": 0.4405,
+        "python": 87.1098,
+        "rust": 0.4044
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_no_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 24
+      },
+      "iterations": "24^3=13,824 multiply-adds",
+      "algorithm": "Build two 24x24 int matrices outside timing, timed triple-loop matrix product accumulating total=(total+s)%1000003",
+      "name": "matrix_multiply",
+      "sources": {
+        "nyxo": "benchmarks/suites/matrix_multiply/bench.nyx",
+        "cpp": "benchmarks/suites/matrix_multiply/bench.cpp",
+        "python": "benchmarks/suites/matrix_multiply/bench.py",
+        "rust": "benchmarks/suites/matrix_multiply/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "414623",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "414623",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 16.779422,
+        "nyxo_original_same_session": 15.54799,
+        "nyxo_optimized_0_1_0_default": 8.672952,
+        "cpp_best": 0.0066,
+        "python": 4.8536,
+        "rust": 0.0548
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 50000
+      },
+      "iterations": 50000,
+      "algorithm": "50,000 calls to Counter.bump(1) updating self.value",
+      "name": "method_calls",
+      "sources": {
+        "nyxo": "benchmarks/suites/method_calls/bench.nyx",
+        "cpp": "benchmarks/suites/method_calls/bench.cpp",
+        "python": "benchmarks/suites/method_calls/bench.py",
+        "rust": "benchmarks/suites/method_calls/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "50000",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "50000",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 748.068571,
+        "nyxo_original_same_session": 692.687988,
+        "nyxo_optimized_0_1_0_default": 39.807081,
+        "cpp_best": 0.1254,
+        "python": 11.4507,
+        "rust": 0.1257
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 15000
+      },
+      "iterations": 15000,
+      "algorithm": "Allocate 15000 Point(i%100,i%57), mutate x, call norm()=x*3+y*2",
+      "name": "object_alloc",
+      "sources": {
+        "nyxo": "benchmarks/suites/object_alloc/bench.nyx",
+        "cpp": "benchmarks/suites/object_alloc/bench.cpp",
+        "python": "benchmarks/suites/object_alloc/bench.py",
+        "rust": "benchmarks/suites/object_alloc/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "3112068",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "3112068",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 559.399366,
+        "nyxo_original_same_session": 503.542423,
+        "nyxo_optimized_0_1_0_default": 41.042089,
+        "cpp_best": 1.332,
+        "python": 12.2173,
+        "rust": 0.0593
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "limit": 30000
+      },
+      "iterations": 30000,
+      "algorithm": "Sieve of Eratosthenes over indices 2..30000, count primes and record largest",
+      "name": "primes_sieve",
+      "sources": {
+        "nyxo": "benchmarks/suites/primes_sieve/bench.nyx",
+        "cpp": "benchmarks/suites/primes_sieve/bench.cpp",
+        "python": "benchmarks/suites/primes_sieve/bench.py",
+        "rust": "benchmarks/suites/primes_sieve/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "324529989",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "324529989",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 55.162429,
+        "nyxo_original_same_session": 53.976297,
+        "nyxo_optimized_0_1_0_default": 25.939464,
+        "cpp_best": 0.0969,
+        "python": 19.8172,
+        "rust": 0.1077
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 2500,
+        "queries": 3000,
+        "modulus": 50021
+      },
+      "iterations": 3000,
+      "algorithm": "Populate set with (i*37)%50021 outside timing; timed 3000 membership tests ((i*53)%50021) in s",
+      "name": "set_ops",
+      "sources": {
+        "nyxo": "benchmarks/suites/set_ops/bench.nyx",
+        "cpp": "benchmarks/suites/set_ops/bench.cpp",
+        "python": "benchmarks/suites/set_ops/bench.py",
+        "rust": "benchmarks/suites/set_ops/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "15102500",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "15102500",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 261.423826,
+        "nyxo_original_same_session": 261.259317,
+        "nyxo_optimized_0_1_0_default": 0.883817,
+        "cpp_best": 0.0323,
+        "python": 0.6851,
+        "rust": 0.0646
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_no_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 6000
+      },
+      "iterations": 6000,
+      "algorithm": "Build 6000 LCG values outside timing; timed in-place sort then weighted sum % 1000000007",
+      "name": "sorting",
+      "sources": {
+        "nyxo": "benchmarks/suites/sorting/bench.nyx",
+        "cpp": "benchmarks/suites/sorting/bench.cpp",
+        "python": "benchmarks/suites/sorting/bench.py",
+        "rust": "benchmarks/suites/sorting/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "168320975",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "168320975",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 370.293378,
+        "nyxo_original_same_session": 350.676298,
+        "nyxo_optimized_0_1_0_default": 3.462076,
+        "cpp_best": 0.2218,
+        "python": 3.5957,
+        "rust": 0.1982
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    },
+    {
+      "input_sizes": {
+        "n": 8000
+      },
+      "iterations": 8000,
+      "algorithm": "Build 8000 'item-<i>' strings outside timing; timed ','.join, count '7' characters, split(',') and sum lengths",
+      "name": "string_ops",
+      "sources": {
+        "nyxo": "benchmarks/suites/string_ops/bench.nyx",
+        "cpp": "benchmarks/suites/string_ops/bench.cpp",
+        "python": "benchmarks/suites/string_ops/bench.py",
+        "rust": "benchmarks/suites/string_ops/bench.rs"
+      },
+      "expected_output": {
+        "checksum": "78892400890",
+        "format": "CHECKSUM <value>\\nELAPSED_NS <integer>\\n"
+      },
+      "expected_checksum": "78892400890",
+      "current_medians_ms": {
+        "nyxo_original_0_1_0": 72.072505,
+        "nyxo_original_same_session": 66.118001,
+        "nyxo_optimized_0_1_0_default": 32.951116,
+        "cpp_best": 0.6205,
+        "python": 11.314,
+        "rust": 0.3141
+      },
+      "measurement_configuration": {
+        "in_process": true,
+        "baseline_runs": 25,
+        "optimized_runs": 25,
+        "warmups": 3,
+        "interleaved": true,
+        "note": "Self-timed workload only; setup and printing excluded; startup separate"
+      },
+      "cpp_baseline_variant": "clang_lto",
+      "canonical": true
+    }
+  ]
+}
