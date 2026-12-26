@@ -557,6 +557,13 @@ pub struct Dict {
     /// in insertion order in `entries`, which remains the source of truth.
     index: Option<HashMap<u64, Vec<usize>>>,
     unindexed: bool,
+    /// Sorted positions (in current-entry coordinates) of removals since the
+    /// index was built. Index buckets store positions in "stored" coordinates
+    /// (the coordinates at build time); an entry stored at `s` currently lives
+    /// at `s - count(deleted < s)`. This keeps removal O(log n + bucket) instead
+    /// of renumbering every bucket, and the list is folded into a rebuild once
+    /// it grows large relative to the dictionary.
+    deleted: Vec<usize>,
 }
 
 impl Dict {
@@ -565,11 +572,21 @@ impl Dict {
             entries: Vec::new(),
             index: None,
             unindexed: false,
+            deleted: Vec::new(),
         }
+    }
+    #[inline]
+    fn stored_to_current(&self, stored: usize) -> usize {
+        stored - self.deleted.partition_point(|&d| d < stored)
+    }
+    #[inline]
+    fn current_to_stored(&self, current: usize) -> usize {
+        current + self.deleted.partition_point(|&d| d <= current)
     }
     fn rebuild_index(&mut self) {
         self.index = None;
         self.unindexed = false;
+        self.deleted.clear();
         if self.entries.len() < INDEX_THRESHOLD {
             return;
         }
@@ -590,6 +607,7 @@ impl Dict {
     pub fn invalidate_index(&mut self) {
         self.index = None;
         self.unindexed = false;
+        self.deleted.clear();
     }
     /// Probes the built-in hash index, building it when the dictionary is
     /// large enough. `Fallback` means the caller must scan `entries` itself.
@@ -612,7 +630,8 @@ impl Dict {
         let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
             return IndexLookup::Absent;
         };
-        for &pos in bucket {
+        for &stored in bucket {
+            let pos = self.stored_to_current(stored);
             if self.entries[pos].0.eq_value(key) {
                 return IndexLookup::Found(pos);
             }
@@ -629,6 +648,7 @@ impl Dict {
         bucket
             .iter()
             .copied()
+            .map(|stored| self.stored_to_current(stored))
             .find(|&pos| self.entries[pos].0.eq_value(key))
     }
     /// Appends a pair, keeping the index in step when it is present.
@@ -637,8 +657,9 @@ impl Dict {
         self.entries.push((key, value));
         if self.index.is_some() {
             if let Some(h) = scalar_key_hash(&self.entries[pos].0) {
+                let stored = pos + self.deleted.len();
                 if let Some(map) = self.index.as_mut() {
-                    map.entry(h).or_default().push(pos);
+                    map.entry(h).or_default().push(stored);
                 }
                 return;
             }
@@ -650,24 +671,30 @@ impl Dict {
             self.rebuild_index();
         }
     }
-    /// Removes the pair at `pos` (preserving order), keeping the index valid
-    /// by shifting the recorded positions that follow `pos` down by one.
+    /// Removes the pair at `pos` (preserving order). The index is not
+    /// renumbered: the removal is recorded in `deleted` and bucket positions
+    /// are translated on lookup, so removal costs O(log n + bucket) instead of
+    /// touching every bucket.
     pub fn remove_at(&mut self, pos: usize) -> (Value, Value) {
         let pair = self.entries.remove(pos);
         if let Some(map) = self.index.as_mut() {
             if let Some(h) = scalar_key_hash(&pair.0) {
+                let stored = pos + self.deleted.partition_point(|&d| d <= pos);
                 if let Some(bucket) = map.get_mut(&h) {
-                    if let Some(i) = bucket.iter().position(|&p| p == pos) {
+                    if let Some(i) = bucket.iter().position(|&p| p == stored) {
                         bucket.remove(i);
                     }
                 }
             }
-            for bucket in map.values_mut() {
-                for p in bucket.iter_mut() {
-                    if *p > pos {
-                        *p -= 1;
-                    }
+            let at = self.deleted.partition_point(|&d| d < pos);
+            for d in self.deleted[at..].iter_mut() {
+                if *d > pos {
+                    *d -= 1;
                 }
+            }
+            self.deleted.insert(at, pos);
+            if self.deleted.len() > 32 && self.deleted.len() * 4 > self.entries.len() {
+                self.rebuild_index();
             }
         }
         pair
@@ -683,8 +710,9 @@ impl Dict {
         let pos = self.entries.len();
         if let Some(map) = self.index.as_mut() {
             if let Some(h) = scalar_key_hash(&pair.0) {
+                let stored = pos + self.deleted.len();
                 if let Some(bucket) = map.get_mut(&h) {
-                    if let Some(i) = bucket.iter().position(|&p| p == pos) {
+                    if let Some(i) = bucket.iter().position(|&p| p == stored) {
                         bucket.remove(i);
                     }
                 }
@@ -735,7 +763,8 @@ impl Dict {
                 match bucket {
                     None => return None,
                     Some(bucket) => {
-                        for &pos in bucket {
+                        for &stored in bucket {
+                            let pos = self.stored_to_current(stored);
                             if cmp.keys_equal(&self.entries[pos].0, key) {
                                 return Some(self.entries[pos].1.clone());
                             }
@@ -759,9 +788,10 @@ impl Dict {
                 let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
                     return false;
                 };
-                return bucket
-                    .iter()
-                    .any(|&pos| cmp.keys_equal(&self.entries[pos].0, key));
+                return bucket.iter().any(|&stored| {
+                    let pos = self.stored_to_current(stored);
+                    cmp.keys_equal(&self.entries[pos].0, key)
+                });
             }
         }
         self.entries.iter().any(|(k, _)| cmp.keys_equal(k, key))
@@ -834,7 +864,8 @@ impl Dict {
         let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&h)) else {
             return IndexLookup::Absent;
         };
-        for &pos in bucket {
+        for &stored in bucket {
+            let pos = self.stored_to_current(stored);
             if matches!(&self.entries[pos].0, Value::Str(s) if &**s == name) {
                 return IndexLookup::Found(pos);
             }
@@ -851,6 +882,7 @@ impl Dict {
         bucket
             .iter()
             .copied()
+            .map(|stored| self.stored_to_current(stored))
             .find(|&pos| matches!(&self.entries[pos].0, Value::Str(s) if &**s == name))
     }
     /// Attribute-table access by plain name, for an instance's `attrs`.
@@ -865,7 +897,8 @@ impl Dict {
         if self.index.is_some() {
             let map = self.index.as_ref()?;
             let bucket = map.get(&fnv1a_bytes(name.bytes()))?;
-            for &pos in bucket {
+            for &stored in bucket {
+                let pos = self.stored_to_current(stored);
                 if matches!(&self.entries[pos].0, Value::Str(s) if &**s == name) {
                     return Some(self.entries[pos].1.clone());
                 }
@@ -886,9 +919,10 @@ impl Dict {
             else {
                 return false;
             };
-            return bucket
-                .iter()
-                .any(|&pos| matches!(&self.entries[pos].0, Value::Str(s) if &**s == name));
+            return bucket.iter().any(|&stored| {
+                let pos = self.stored_to_current(stored);
+                matches!(&self.entries[pos].0, Value::Str(s) if &**s == name)
+            });
         }
         self.entries
             .iter()
