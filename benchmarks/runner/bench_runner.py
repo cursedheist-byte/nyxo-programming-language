@@ -11,8 +11,17 @@ every language produced the same checksum, and aggregates the self-timed
 workload durations.  Startup programs are timed externally (whole process wall
 clock) because they have no workload to time from inside.
 
+Runs are interleaved: repetition `r` executes every selected language once
+before repetition `r + 1` starts.  This keeps slow machine drift (background
+load, thermal state) spread evenly across languages instead of letting it
+land on whichever language happened to run last.
+
 Raw per-run samples are written as JSON; summaries are written as JSON and CSV.
 Nothing is rounded before it is stored.
+
+Optional language `nyxo-aot` runs the ahead-of-time compiled binaries produced
+by `nyxo build --aot` (see benchmarks/runner/build_aot.py); it is only valid
+for suites inside the AOT numeric subset and is not measured for startup.
 """
 import argparse
 import csv
@@ -35,6 +44,8 @@ STARTUP_DIR = ROOT / "benchmarks" / "startup"
 BUILD_DIR = ROOT / "benchmarks" / "build"
 RESULTS_DIR = ROOT / "benchmarks" / "results"
 LANGS = ("nyxo", "python", "cpp", "rust")
+OPTIONAL_LANGS = ("nyxo-aot",)
+ALL_LANGS = LANGS + OPTIONAL_LANGS
 
 
 def sha256(path: Path) -> str:
@@ -87,15 +98,19 @@ class Runner:
         self.python = Path(args.python).resolve()
         self.cpp_dir = BUILD_DIR / "cpp"
         self.rust_dir = BUILD_DIR / "rust"
+        self.aot_dir = BUILD_DIR / "aot"
         self.tmp = BUILD_DIR / "tmp"
         self.tmp.mkdir(parents=True, exist_ok=True)
         self.timeout = args.timeout
+        self.nyxo_args = [x for x in args.nyxo_args.split() if x]
 
     def command(self, lang, kind, name):
         if kind == "suite":
             d = SUITES_DIR / name
             if lang == "nyxo":
-                return [str(self.nyxo), "run", str(d / "bench.nyx")]
+                return [str(self.nyxo), "run", *self.nyxo_args, str(d / "bench.nyx")]
+            if lang == "nyxo-aot":
+                return [str(self.aot_dir / f"{name}.exe")]
             if lang == "python":
                 return [str(self.python), str(d / "bench.py")]
             if lang == "cpp":
@@ -103,7 +118,7 @@ class Runner:
             return [str(self.rust_dir / f"{name}.exe")]
         # startup
         if lang == "nyxo":
-            return [str(self.nyxo), "run", str(STARTUP_DIR / f"{name}.nyx")]
+            return [str(self.nyxo), "run", *self.nyxo_args, str(STARTUP_DIR / f"{name}.nyx")]
         if lang == "python":
             return [str(self.python), str(STARTUP_DIR / f"{name}.py")]
         if lang == "cpp":
@@ -125,35 +140,44 @@ class Runner:
         return {"ok": True, "stdout": p.stdout, "stderr": p.stderr, "wall_ns": wall}
 
     def run_suite(self, name, langs):
-        out = {}
+        cmds = {}
         for lang in langs:
             cmd = self.command(lang, "suite", name)
             if not Path(cmd[0]).exists():
                 raise SystemExit(f"missing executable for {lang}/{name}: {cmd[0]}")
-            for _ in range(self.args.warmups):
-                r = self.run_once(cmd)
+            cmds[lang] = cmd
+        # Warm every language before the first measured repetition.
+        for _ in range(self.args.warmups):
+            for lang in langs:
+                r = self.run_once(cmds[lang])
                 if not r["ok"]:
                     raise SystemExit(f"warmup failed {lang}/{name}: {r['error']}")
-            samples, walls, checksums = [], [], set()
-            for _ in range(self.args.runs):
-                r = self.run_once(cmd)
+        samples = {lang: [] for lang in langs}
+        walls = {lang: [] for lang in langs}
+        checksums = {lang: set() for lang in langs}
+        # Interleave languages per repetition so machine drift is shared.
+        for _ in range(self.args.runs):
+            for lang in langs:
+                r = self.run_once(cmds[lang])
                 if not r["ok"]:
                     raise SystemExit(f"run failed {lang}/{name}: {r['error']}")
                 c, e = parse_output(r["stdout"])
                 if c is None or e is None:
                     raise SystemExit(f"bad output {lang}/{name}: {r['stdout']!r}")
-                checksums.add(c)
-                samples.append(e)
-                walls.append(r["wall_ns"])
-            if len(checksums) != 1:
-                raise SystemExit(f"unstable checksum {lang}/{name}: {checksums}")
+                checksums[lang].add(c)
+                samples[lang].append(e)
+                walls[lang].append(r["wall_ns"])
+        out = {}
+        for lang in langs:
+            if len(checksums[lang]) != 1:
+                raise SystemExit(f"unstable checksum {lang}/{name}: {checksums[lang]}")
             out[lang] = {
-                "checksum": next(iter(checksums)),
-                "elapsed_ns": samples,
-                "wall_ns": walls,
-                "elapsed_summary": summarize(samples),
-                "wall_summary": summarize(walls),
-                "command": cmd,
+                "checksum": next(iter(checksums[lang])),
+                "elapsed_ns": samples[lang],
+                "wall_ns": walls[lang],
+                "elapsed_summary": summarize(samples[lang]),
+                "wall_summary": summarize(walls[lang]),
+                "command": cmds[lang],
             }
         cs = {v["checksum"] for v in out.values()}
         if len(cs) != 1:
@@ -161,22 +185,31 @@ class Runner:
         return out
 
     def run_startup(self, name, langs):
-        out = {}
+        cmds = {}
         for lang in langs:
             cmd = self.command(lang, "startup", name)
             if not Path(cmd[0]).exists():
                 raise SystemExit(f"missing executable for startup {lang}/{name}: {cmd[0]}")
-            for _ in range(self.args.warmups):
-                r = self.run_once(cmd)
+            cmds[lang] = cmd
+        for _ in range(self.args.warmups):
+            for lang in langs:
+                r = self.run_once(cmds[lang])
                 if not r["ok"]:
                     raise SystemExit(f"startup warmup failed {lang}/{name}: {r['error']}")
-            walls = []
-            for _ in range(self.args.runs):
-                r = self.run_once(cmd)
+        walls = {lang: [] for lang in langs}
+        for _ in range(self.args.runs):
+            for lang in langs:
+                r = self.run_once(cmds[lang])
                 if not r["ok"]:
                     raise SystemExit(f"startup run failed {lang}/{name}: {r['error']}")
-                walls.append(r["wall_ns"])
-            out[lang] = {"wall_ns": walls, "wall_summary": summarize(walls), "command": cmd}
+                walls[lang].append(r["wall_ns"])
+        out = {}
+        for lang in langs:
+            out[lang] = {
+                "wall_ns": walls[lang],
+                "wall_summary": summarize(walls[lang]),
+                "command": cmds[lang],
+            }
         return out
 
 
@@ -208,6 +241,8 @@ def collect_environment(args):
     info_path = BUILD_DIR / "build_info.json"
     if info_path.exists():
         info = json.loads(info_path.read_text(encoding="utf-8"))
+    aot_info_path = BUILD_DIR / "aot_info.json"
+    aot_info = json.loads(aot_info_path.read_text(encoding="utf-8")) if aot_info_path.exists() else {}
     env = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "label": args.label,
@@ -219,18 +254,22 @@ def collect_environment(args):
         "python_executable": str(Path(sys.executable).resolve()),
         "nyxo_executable": str(Path(args.nyxo).resolve()),
         "nyxo_sha256": sha256(Path(args.nyxo)) if Path(args.nyxo).exists() else None,
+        "nyxo_args": args.nyxo_args,
         "nyxo_version_output": subprocess.run([args.nyxo, "--version"], capture_output=True, text=True).stdout.strip(),
         "runs": args.runs,
         "warmups": args.warmups,
         "timeout_seconds": args.timeout,
+        "interleaved": True,
         "cxx": info.get("cxx"),
         "cxx_version": info.get("cxx_version"),
         "cxx_flags": info.get("cxx_flags"),
         "rustc": info.get("rustc"),
         "rustc_version": info.get("rustc_version"),
         "rust_flags": info.get("rust_flags"),
+        "aot": aot_info,
         "note": "In-process suites time only the workload with each language's monotonic clock; "
-                "startup programs are timed externally (process wall clock).",
+                "startup programs are timed externally (process wall clock). Repetitions are "
+                "interleaved across languages to spread machine drift evenly.",
     }
     return env
 
@@ -247,6 +286,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="result set name, e.g. baseline-0.1.0")
     ap.add_argument("--nyxo", default=str(ROOT / "benchmarks" / "baselines" / "nyxo-0.1.0-original.exe"))
+    ap.add_argument("--nyxo-args", default="", help="extra arguments passed to `nyxo run`, e.g. '--tier 2'")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--runs", type=int, default=25)
     ap.add_argument("--warmups", type=int, default=3)
@@ -257,7 +297,7 @@ def main():
     args = ap.parse_args()
     langs = [x.strip() for x in args.langs.split(",") if x.strip()]
     for l in langs:
-        if l not in LANGS:
+        if l not in ALL_LANGS:
             raise SystemExit(f"unknown language {l}")
 
     build_startup_binaries()
@@ -274,20 +314,25 @@ def main():
 
     inprocess = {}
     for name in suite_names:
+        suite_langs = list(langs)
+        if "nyxo-aot" in suite_langs and not (BUILD_DIR / "aot" / f"{name}.exe").exists():
+            print(f"[suite] {name:22} skipping nyxo-aot (not built: outside the AOT subset)", flush=True)
+            suite_langs.remove("nyxo-aot")
         t0 = time.perf_counter()
-        res = runner.run_suite(name, langs)
+        res = runner.run_suite(name, suite_langs)
         inprocess[name] = res
-        parts = " ".join(f"{l}={res[l]['elapsed_summary']['median']/1e6:.3f}ms" for l in langs)
+        parts = " ".join(f"{l}={res[l]['elapsed_summary']['median']/1e6:.3f}ms" for l in suite_langs)
         print(f"[suite] {name:22} checksum={next(iter(res.values()))['checksum']} {parts} ({time.perf_counter()-t0:.1f}s)", flush=True)
         # Persist after every suite so a crash never loses completed data.
         (out_dir / "inprocess_raw.json").write_text(json.dumps(inprocess, indent=2) + "\n", encoding="utf-8")
 
     startup = {}
     if not args.skip_startup:
+        startup_langs = [l for l in langs if l in LANGS]
         for name in ("empty", "imports"):
-            res = runner.run_startup(name, langs)
+            res = runner.run_startup(name, startup_langs)
             startup[name] = res
-            parts = " ".join(f"{l}={res[l]['wall_summary']['median']/1e6:.3f}ms" for l in langs)
+            parts = " ".join(f"{l}={res[l]['wall_summary']['median']/1e6:.3f}ms" for l in startup_langs)
             print(f"[startup] {name:20} {parts}", flush=True)
             (out_dir / "startup_raw.json").write_text(json.dumps(startup, indent=2) + "\n", encoding="utf-8")
 
@@ -295,6 +340,8 @@ def main():
     rows = []
     for name, res in inprocess.items():
         for lang in langs:
+            if lang not in res:
+                continue
             s = res[lang]["elapsed_summary"]
             rows.append({
                 "suite": name, "language": lang, "checksum": res[lang]["checksum"],
@@ -308,7 +355,7 @@ def main():
 
     srows = []
     for name, res in startup.items():
-        for lang in langs:
+        for lang in res:
             s = res[lang]["wall_summary"]
             srows.append({
                 "program": name, "language": lang, "n": s["n"], "median_ns": s["median"], "mean_ns": s["mean"],

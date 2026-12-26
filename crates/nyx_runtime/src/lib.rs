@@ -5,6 +5,7 @@
 //! open decisions D1-D6. It is not the reference value representation: values
 //! here are Rust enums, not 16-byte tagged words.
 
+pub mod aot;
 pub mod astbridge;
 pub mod binary;
 pub mod builtins;
@@ -180,6 +181,28 @@ pub fn run_file(path: &Path) -> i32 {
         }
     }
 }
+/// Ahead-of-time compiles `path` to a native executable (see [`aot`]).
+/// Returns the process exit code.
+pub fn aot_file(path: &Path, output: Option<&Path>) -> i32 {
+    let file = match load(path) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("error[NYX0001]: {}", msg);
+            return EXIT_USAGE;
+        }
+    };
+    match aot::compile_aot(&file, output) {
+        Ok(out) => {
+            println!("aot: wrote {}", out.display());
+            EXIT_OK
+        }
+        Err(msg) => {
+            eprintln!("error[NYX0001]: {}", msg);
+            EXIT_DIAGNOSTICS
+        }
+    }
+}
+
 /// Render a runtime error as a Python-style traceback with NYXO framing.
 pub fn render_error(file: &SourceFile, err: &NyxError) -> String {
     let _ = file;

@@ -124,12 +124,44 @@ fn run(args: Vec<String>) -> i32 {
             }
         }
         "build" => {
-            let Some(target) = args.get(1) else {
+            let mut aot = false;
+            let mut output: Option<PathBuf> = None;
+            let mut target: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = &args[i];
+                if a == "--aot" {
+                    aot = true;
+                } else if a == "-o" || a == "--output" {
+                    i += 1;
+                    match args.get(i) {
+                        Some(o) => output = Some(PathBuf::from(o)),
+                        None => {
+                            eprintln!("error[NYX0001]: `{}` needs a path", a);
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if a.starts_with("--") {
+                    eprintln!("error[NYX0001]: unknown option `{}`", a);
+                    return nyx_runtime::EXIT_USAGE;
+                } else if target.is_none() {
+                    target = Some(a.clone());
+                } else {
+                    eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+                i += 1;
+            }
+            let Some(target) = target else {
                 eprintln!("error[NYX0001]: `nyxo build` needs a path");
                 return nyx_runtime::EXIT_USAGE;
             };
             let path = PathBuf::from(target);
-            nyx_runtime::project::build_path(&path)
+            if aot {
+                nyx_runtime::aot_file(&path, output.as_deref())
+            } else {
+                nyx_runtime::project::build_path(&path)
+            }
         }
         "fmt" => {
             let Some(target) = args.get(1) else {
