@@ -1,0 +1,39 @@
+{
+  "timestamp_utc": "2026-12-26T13:49:16.089083+00:00",
+  "label": "baseline-0.1.0",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "machine": "AMD64",
+  "processor": "Intel64 Family 6 Model 58 Stepping 9, GenuineIntel",
+  "cpu_count": 8,
+  "python_version": "3.14.7 (tags/v3.14.7:823f032, Aug  5 2026, 10:51:32) [MSC v.1944 64 bit (AMD64)]",
+  "python_executable": "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+  "nyxo_executable": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\baselines\\nyxo-0.1.0-original.exe",
+  "nyxo_sha256": "d7e98ac58e340b7da45fcc3e03bec103bf910980487b6d5f0bc2b8e641baee2a",
+  "nyxo_version_output": "nyxo 0.1.0 (Tier 0 interpreter)",
+  "runs": 25,
+  "warmups": 3,
+  "timeout_seconds": 120.0,
+  "cxx": "E:\\llvm-mingw\\full\\llvm-mingw-20261202-ucrt-x86_64\\bin\\x86_64-w64-mingw32-clang++.exe",
+  "cxx_version": "clang version 23.1.7 (https://github.com/llvm/llvm-project.git 6532c21545b74e8dbc62183785d397da73e2442e)",
+  "cxx_flags": [
+    "-O3",
+    "-march=native",
+    "-std=c++20",
+    "-static",
+    "-fno-exceptions",
+    "-fno-rtti"
+  ],
+  "rustc": "C:\\Users\\hp\\.cargo\\bin\\rustc.EXE",
+  "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "rust_flags": [
+    "-C",
+    "opt-level=3",
+    "-C",
+    "target-cpu=native",
+    "-C",
+    "lto=thin",
+    "-C",
+    "codegen-units=1"
+  ],
+  "note": "In-process suites time only the workload with each language's monotonic clock; startup programs are timed externally (process wall clock)."
+}

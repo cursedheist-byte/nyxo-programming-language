@@ -1,0 +1,20 @@
+import os
+import time
+path = "bench_file_io_tmp.dat"
+lines = 20000
+parts = []
+for i in range(lines):
+    parts.append("line " + str(i) + " value " + str(i * 7))
+data = "\n".join(parts)
+t0 = time.perf_counter()
+f = open(path, "w")
+f.write(data)
+f.close()
+f = open(path, "r")
+content = f.read()
+f.close()
+after = content.split("\n")
+os.remove(path)
+t1 = time.perf_counter()
+print("CHECKSUM", len(content) * 100 + len(after))
+print("ELAPSED_NS", int((t1 - t0) * 1000000000.0))

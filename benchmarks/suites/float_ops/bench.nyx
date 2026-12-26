@@ -1,0 +1,11 @@
+import time
+n = 300000
+s = 0.0
+x = 1.0
+t0 = time.perf_counter()
+for i in range(n):
+    s = s + 1.0 / (x + i)
+    x = x + 0.5
+t1 = time.perf_counter()
+print("CHECKSUM", int(s * 1000000.0))
+print("ELAPSED_NS", int((t1 - t0) * 1000000000.0))

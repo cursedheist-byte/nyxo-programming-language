@@ -1,0 +1,15 @@
+import time
+n = 100000
+xs = []
+for i in range(n):
+    xs.append(i % 97)
+t0 = time.perf_counter()
+s = 0
+for i in range(n):
+    s = s + xs[i]
+    xs[i] = (xs[i] + 1) % 97
+for i in range(n):
+    s = s + xs[n - 1 - i]
+t1 = time.perf_counter()
+print("CHECKSUM", s)
+print("ELAPSED_NS", int((t1 - t0) * 1000000000.0))

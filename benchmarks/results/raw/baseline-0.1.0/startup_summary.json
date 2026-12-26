@@ -1,0 +1,98 @@
+[
+  {
+    "program": "empty",
+    "language": "nyxo",
+    "n": 25,
+    "median_ns": 6487800,
+    "mean_ns": 6528252.0,
+    "min_ns": 5846000,
+    "max_ns": 7423600,
+    "stdev_ns": 428398.75711771153,
+    "p95_ns": 7226400,
+    "median_ms": 6.4878
+  },
+  {
+    "program": "empty",
+    "language": "python",
+    "n": 25,
+    "median_ns": 33056500,
+    "mean_ns": 34234552.0,
+    "min_ns": 31992700,
+    "max_ns": 42784600,
+    "stdev_ns": 2748439.1174992397,
+    "p95_ns": 39417400,
+    "median_ms": 33.0565
+  },
+  {
+    "program": "empty",
+    "language": "cpp",
+    "n": 25,
+    "median_ns": 6269900,
+    "mean_ns": 6248604.0,
+    "min_ns": 5735700,
+    "max_ns": 6848400,
+    "stdev_ns": 278085.9376763473,
+    "p95_ns": 6707900,
+    "median_ms": 6.2699
+  },
+  {
+    "program": "empty",
+    "language": "rust",
+    "n": 25,
+    "median_ns": 5630800,
+    "mean_ns": 5740492.0,
+    "min_ns": 5158300,
+    "max_ns": 6893900,
+    "stdev_ns": 442042.94372832146,
+    "p95_ns": 6356900,
+    "median_ms": 5.6308
+  },
+  {
+    "program": "imports",
+    "language": "nyxo",
+    "n": 25,
+    "median_ns": 7571900,
+    "mean_ns": 7579104.0,
+    "min_ns": 6754200,
+    "max_ns": 8144200,
+    "stdev_ns": 381481.3543717875,
+    "p95_ns": 8132600,
+    "median_ms": 7.5719
+  },
+  {
+    "program": "imports",
+    "language": "python",
+    "n": 25,
+    "median_ns": 57249800,
+    "mean_ns": 61832976.0,
+    "min_ns": 52406800,
+    "max_ns": 87080100,
+    "stdev_ns": 10730731.876378858,
+    "p95_ns": 85409400,
+    "median_ms": 57.2498
+  },
+  {
+    "program": "imports",
+    "language": "cpp",
+    "n": 25,
+    "median_ns": 7295700,
+    "mean_ns": 7238136.0,
+    "min_ns": 6244200,
+    "max_ns": 8490500,
+    "stdev_ns": 496508.6025438029,
+    "p95_ns": 8066500,
+    "median_ms": 7.2957
+  },
+  {
+    "program": "imports",
+    "language": "rust",
+    "n": 25,
+    "median_ns": 5922700,
+    "mean_ns": 5908120.0,
+    "min_ns": 5180900,
+    "max_ns": 6331400,
+    "stdev_ns": 291689.8795524681,
+    "p95_ns": 6303100,
+    "median_ms": 5.9227
+  }
+]

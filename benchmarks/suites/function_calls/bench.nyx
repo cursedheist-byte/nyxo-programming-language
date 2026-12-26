@@ -1,0 +1,12 @@
+import time
+def mix(a, b, c):
+    return a + b * 3 - c
+
+n = 150000
+total = 0
+t0 = time.perf_counter()
+for i in range(n):
+    total = mix(total % 1000, i % 97, 5)
+t1 = time.perf_counter()
+print("CHECKSUM", total)
+print("ELAPSED_NS", int((t1 - t0) * 1000000000.0))

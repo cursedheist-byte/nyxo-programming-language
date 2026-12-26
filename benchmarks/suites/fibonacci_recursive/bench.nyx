@@ -1,0 +1,11 @@
+import time
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+t0 = time.perf_counter()
+r = fib(24)
+t1 = time.perf_counter()
+print("CHECKSUM", r)
+print("ELAPSED_NS", int((t1 - t0) * 1000000000.0))
