@@ -1,6 +1,6 @@
 # 08 — CLI, tooling, packages, and editor integration
 
-> **Status:** Phase 0 design. CLI implementation begins Phase 1 and matures through Phase 9. No command below is claimed as working yet.
+> **Status:** Phase 0 design, with 0.1.0 implementation notes. The 0.1.0 CLI implements `run` (with tier flags), `check`, `build` (directory/file check plus the scalar-subset `--aot` route), `fmt`, `test`, `repl`, `version` and `help`; the other commands and flags below remain the Phase 9 design unless marked implemented. See sections 3.1 and 4.1 for the exact 0.1.0 surface.
 > **Goal:** the familiar `python file.py` gesture, with first-class build/test/package/debug workflows and no hidden magic.
 
 ## 1. Invocation model
@@ -84,9 +84,36 @@ nyxo run [OPTIONS] -c CODE [ARGS...]
 
 - Recognizes `.py` (Python dialect) and `.nyx` (NYXO dialect). A file with an unknown extension requires `--dialect=python|nyxo`; it is not guessed from content.
 - `--` ends NYXO options; everything after is passed to the program. Arguments are not re-parsed by NYXO.
-- Options: `--opt=0..3`, `--jit=auto|off|baseline`, `--profile`, `--pgo=FILE`, `--sandbox`, `--allow=CAPABILITY`, `--no-cache`, `--color=auto|always|never`, `--log-level`, `--json-errors`.
+- Planned options (Phase 0 design, not implemented in 0.1.0): `--opt=0..3`, `--jit=auto|off|baseline`, `--profile`, `--pgo=FILE`, `--sandbox`, `--allow=CAPABILITY`, `--no-cache`, `--color=auto|always|never`, `--log-level`, `--json-errors`.
 - Exit behavior is Python-compatible for user programs: `SystemExit(n)` exits with `n`; an uncaught exception exits 1; `KeyboardInterrupt` exits 130; a signal terminates by signal where the OS allows.
 - Startup diagnostics go to stderr, never stdout, so program output remains pipeable.
+
+### 3.1 `nyxo run` implemented in 0.1.0
+
+```text
+nyxo run [--tier N | --tier=N] [--no-jit] FILE
+```
+
+| Flag | Behavior |
+|---|---|
+| `--tier 0` / `--tier=0` | Tier 0 only: the original tree-walking interpreter (semantic reference and fallback). |
+| `--tier 1` | Tier 1: bytecode compiler, verifier and stack VM with slot frames and guarded top-level loop promotion; no integer feedback specialization or JIT. |
+| `--tier 2` | Tier 1 plus Tier 2 integer feedback specialization (`BinaryInt`/`CompareInt`); JIT disabled. |
+| `--tier 3` | Default: Tier 1 + Tier 2 + Tier 3 native x86-64 JIT for hot pure-integer functions. |
+| `--no-jit` | Same effect as `--tier 2` (disables Tier 3). |
+
+- `--tier` is applied to the whole process before the file runs; the CLI accepts
+  only `0`, `1`, `2` or `3` and exits with usage error 2 otherwise.
+- `--help` currently documents `run`, `check`, `build`, `fmt`, `test`, `repl`
+  and `version`; `--version` prints
+  `nyxo 0.1.0 (tiered: interpreter, bytecode VM, specialization, native JIT)`.
+- Not yet implemented from the Phase 0 design: `-m`, `-c`, stdin `-`, Python
+  runtime flags (`-O`, `-B`, `-u`, `-I`, ...), `--opt`, `--jit`, profiling,
+  sandbox/capability flags, `--color`, `--json-errors`. Unknown options are
+  rejected with `error[NYX0001]`, not silently ignored.
+- See `docs/performance/ARCHITECTURE_AUDIT.md` and
+  `docs/adr/0009-tiered-execution-implementation.md` for what each tier does
+  and its limits.
 
 ## 4. `nyxo build`
 
@@ -114,6 +141,44 @@ nyxo build main.nyx --release --out dist/app
 Artifacts: standalone executable by default; `--emit=dir` produces an executable plus runtime resources. Static libraries and embedding APIs are a later feature; they are not promised in v1.0.
 
 Supported build hosts/targets initially: Windows 10+ x86_64, Linux glibc 2.35+ x86_64, macOS 12+ x86_64/arm64. Each target is built on its own runner. Building for a different OS from Windows is not supported and says so.
+
+### 4.1 `nyxo build` implemented in 0.1.0
+
+```text
+nyxo build PATH                      # check every .nyx/.py file under PATH (or one file)
+nyxo build --aot FILE [-o OUT]       # compile the documented scalar subset to a native executable
+nyxo build --aot FILE --output OUT
+```
+
+- Without `--aot`, `nyxo build PATH` is the original project check pass: it
+  parses every `.nyx`/`.py` file under the path (or the single file) and reports
+  diagnostics; it does not produce a binary.
+- With `--aot`, the source is transpiled to standalone C with a compact embedded
+  runtime and compiled by the host C compiler selected by `NYXO_CC` (or
+  `clang`/`gcc`/`cc` on `PATH`). The compiler flags are
+  `-O3 -march=native -std=gnu11 -static`. The default output is derived from
+  the input file name in the current directory; `-o/--output` selects the path.
+  Compilation time is separate from program run time (the benchmark runner
+  records it in `environment.json` / `aot_info.json`, roughly 0.8–1.0 s per
+  supported suite on the reference machine).
+- **Supported subset:** `import time` (for `time.perf_counter`), integer/float/
+  bool/string/`None` literals and variables, module-level functions (including
+  recursion) and calls, arithmetic `+ - * / // %` and bitwise `& | ^ ~`, unary
+  ops, comparisons, `and`/`or`, conditional expressions, `if`/`elif`/`else`,
+  `while`, `for i in range(...)`, `break`, `continue`, `return`, `pass`,
+  assignment and augmented assignment, `print(...)`. Integer arithmetic is
+  overflow-checked and stops with a runtime error on overflow (BigInt
+  promotion is outside the AOT subset).
+- **Rejected constructs:** lists/dicts/sets/tuples, classes/methods, string
+  methods, imports other than `time`, exceptions, generators, closures,
+  comprehensions and anything else outside the subset fail at compile time with
+  a line-numbered `error[NYX0001]` diagnostic such as
+  `error[NYX0001]: line 3: this expression is outside the AOT numeric subset`.
+  It is not a whole-language AOT compiler and does not embed the interpreter.
+- Other Phase 0 build options (`--release`, `--opt`, `--debug`, `--target`,
+  `--onefile`, `--aot=auto|strict`, `--locked`, `--offline`, `--reproducible`,
+  `--strip`, `--jobs`, `--emit`) are not implemented in 0.1.0 and are rejected
+  as unknown options.
 
 ## 5. `nyxo dev`
 

@@ -1,0 +1,54 @@
+[
+  {
+    "suite": "method_calls",
+    "language": "nyxo",
+    "checksum": "50000",
+    "n": 5,
+    "median_ns": 83002805,
+    "mean_ns": 89514207.4,
+    "min_ns": 71511030,
+    "max_ns": 119364023,
+    "stdev_ns": 18914382.17834686,
+    "p95_ns": 119364023,
+    "median_ms": 83.002805
+  },
+  {
+    "suite": "method_calls",
+    "language": "nyxo-base",
+    "checksum": "50000",
+    "n": 5,
+    "median_ns": 821950435,
+    "mean_ns": 918633937.4,
+    "min_ns": 792559385,
+    "max_ns": 1222289562,
+    "stdev_ns": 181449254.3272803,
+    "p95_ns": 1222289562,
+    "median_ms": 821.950435
+  },
+  {
+    "suite": "object_alloc",
+    "language": "nyxo",
+    "checksum": "3112068",
+    "n": 5,
+    "median_ns": 80954551,
+    "mean_ns": 79238223.4,
+    "min_ns": 75454711,
+    "max_ns": 82431793,
+    "stdev_ns": 3465475.7404643307,
+    "p95_ns": 82431793,
+    "median_ms": 80.954551
+  },
+  {
+    "suite": "object_alloc",
+    "language": "nyxo-base",
+    "checksum": "3112068",
+    "n": 5,
+    "median_ns": 555819272,
+    "mean_ns": 553742503.4,
+    "min_ns": 546311378,
+    "max_ns": 560879468,
+    "stdev_ns": 6643170.170980102,
+    "p95_ns": 560879468,
+    "median_ms": 555.819272
+  }
+]

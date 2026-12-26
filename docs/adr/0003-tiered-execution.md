@@ -1,6 +1,6 @@
 # ADR-0003: Use tiered execution instead of one compiler
 
-- **Status:** Accepted for Phase 0 planning.
+- **Status:** Accepted for Phase 0 planning. Backend choice and tier numbering for the 0.1.0 implementation are superseded by [ADR-0009](0009-tiered-execution-implementation.md); the decision below is kept unchanged as the original planning record.
 - **Date:** 2026-12-07
 - **Deciders:** Project owner
 - **Supersedes:** none

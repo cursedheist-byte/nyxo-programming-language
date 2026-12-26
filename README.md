@@ -2,7 +2,7 @@
 
 **A Python-compatible language with a native compiler, an integrated runtime, and built-in application and AI tooling.**
 
-> **Status: bootstrap implementation.** A Rust front end (lexer, parser, diagnostics) and a tree-walking interpreter live under `crates/`; `nyxo run examples/hello.nyx` prints `Hello, World!` and the test corpus passes. This is the bootstrap tier only: there is no JIT, no LLVM back end, no Python interop and no AI engine, and the licence is still unresolved. Every performance number in these documents is a target or a constraint — not a result.
+> **Status: 0.1.0 tiered runtime.** A Rust front end (lexer, parser, diagnostics) and runtime live under `crates/`. The original tree-walking interpreter is retained as **Tier 0** (reference/fallback); the default build adds a verified bytecode VM and integer specialization (Tiers 1-2), a native x86-64 JIT for hot pure-integer functions (Tier 3), and a scalar-subset AOT compiler (`nyxo build --aot`). `nyxo run examples/hello.nyx` prints `Hello, World!` and the test corpus passes. Performance is measured against CPython, optimized C++ and Rust in [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md); planned features (full Cranelift/LLVM tiers, package manager, LSP/DAP, AI engine, Python interop) are not implemented, and the licence is still unresolved.
 
 ## Getting started
 
@@ -19,6 +19,36 @@ Building on Windows needs the GNU target with llvm-mingw on `PATH`; see
 still missing is tracked in [docs/dev/implementation-log.md](docs/dev/implementation-log.md),
 and the diagnostic codes the front end emits are listed in
 [docs/dev/diagnostics.md](docs/dev/diagnostics.md).
+
+## Performance (0.1.0)
+
+```powershell
+# `cargo build --release --offline`; workspace .cargo/config.toml redirects target-dir to E:/nyxo-target
+E:\nyxo-target\x86_64-pc-windows-gnu\release\nyxo.exe --version
+nyxo run --tier 3 examples\hello.nyx     # default: VM + specialization + native JIT
+nyxo run --tier 0 examples\hello.nyx     # original tree-walking interpreter
+nyxo run --no-jit examples\hello.nyx     # same as --tier 2
+nyxo build --aot examples\hello.nyx -o hello.exe
+```
+
+- **Speedup:** 10.44x geometric mean over the frozen original 0.1.0 interpreter
+  across 18 suites (18/18 faster, 1.17x–431.21x; 9.42x vs the same-session
+  original binary).
+- **vs CPython 3.14.7:** faster on 5/18 suites (`fibonacci_recursive` 18.44x,
+  `loops_nested` 1.54x, `integer_arithmetic` 1.34x, `branch_heavy` 1.21x,
+  `sorting` 1.04x); 1.45x slower geometric mean overall.
+- **vs optimized C++/Rust:** slower on all 18 suites; the AOT-compiled
+  `loops_nested` is 1.20x C++ time, the closest result. No C++ win is claimed.
+- **Native paths:** the Tier 3 JIT covers hot pure-integer functions (no loops,
+  floats, containers, classes or general calls); AOT covers a scalar subset
+  (6/18 benchmark suites) and rejects everything else with `error[NYX0001]`.
+- **Docs:** [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md),
+  [`docs/performance/ARCHITECTURE_AUDIT.md`](docs/performance/ARCHITECTURE_AUDIT.md),
+  [`docs/performance/BENCHMARK_AUDIT.md`](docs/performance/BENCHMARK_AUDIT.md),
+  [`docs/performance/OPTIMIZATION_LOG.md`](docs/performance/OPTIMIZATION_LOG.md),
+  [`docs/adr/0009-tiered-execution-implementation.md`](docs/adr/0009-tiered-execution-implementation.md),
+  [`benchmarks/README.md`](benchmarks/README.md),
+  [`docs/spec/08-cli-and-tooling.md`](docs/spec/08-cli-and-tooling.md).
 
 ## The contract in one paragraph
 
@@ -91,7 +121,7 @@ Architecture decisions are recorded as [ADRs](docs/adr/). The specification is n
         +--> AI engine (Rust supervisor + pinned PyTorch sidecar)
 ```
 
-The dynamic and native execution profiles differ only in how aggressively the compiler specializes. They do not differ in language semantics.
+The diagram above is the long-term specification architecture (the Phase 0 design). For the **0.1.0 implementation**, [ADR-0009](docs/adr/0009-tiered-execution-implementation.md) supersedes the planned backend names and tier numbering: Tier 0 is the original tree-walking interpreter (AOT fallback/reference), Tier 1 is the verified stack bytecode VM (with slot frames and guarded top-level loop promotion), Tier 2 adds runtime integer specialization, Tier 3 is a narrow x86-64 JIT for hot pure-integer functions, and AOT is a standalone-C scalar subset compiled by the host C compiler. No Cranelift or LLVM backend is linked. The tiers differ only in how aggressively execution is specialized; they do not differ in language semantics.
 
 ## Key decisions
 
@@ -99,7 +129,7 @@ The dynamic and native execution profiles differ only in how aggressively the co
 |---|---|---|
 | Implementation language | Rust for compiler, runtime, CLI, and service layers | [0001](docs/adr/0001-implementation-language-rust.md) |
 | Compatibility anchor | CPython 3.13 semantics, with a versioned upgrade process | [0002](docs/adr/0002-python-3-13-semantics-target.md) |
-| Execution | Tier 0 interpreter, Tier 1 Cranelift, Tier 2 LLVM JIT/AOT | [0003](docs/adr/0003-tiered-execution.md) |
+| Execution | 0.1.0: Tier 0 tree-walking interpreter, Tier 1 bytecode VM, Tier 2 integer specialization, Tier 3 x86-64 JIT, C-transpiled scalar AOT (planning: Tier 0/1/2 + Cranelift/LLVM per ADR-0003) | [0003](docs/adr/0003-tiered-execution.md), [0009](docs/adr/0009-tiered-execution-implementation.md) |
 | Memory | Non-moving objects, reference counting plus cycle collection; 16-byte tagged `Value`; unboxed specialized paths | [0004](docs/adr/0004-memory-model-refcount-cycle-gc.md) |
 | Extensions | `.py` is strict Python; `.nyx` adds statement grammar only where Python is invalid, plus directive built-ins that use ordinary decorator resolution | [0005](docs/adr/0005-dialect-model-and-extensions.md) |
 | AI backend | Rust supervisor launching a pinned Python/PyTorch sidecar over a versioned local protocol | [0006](docs/adr/0006-ai-engine-python-sidecar.md) |
@@ -117,23 +147,23 @@ The dynamic and native execution profiles differ only in how aggressively the co
 
 See [02 — Python compatibility](docs/spec/02-python-compatibility.md) for the divergence list and the testing oracle.
 
-## What the bootstrap does not claim
+## What the 0.1.0 runtime does not claim
 
-- Only the subset recorded in the implementation log has been parsed and executed. `match`, PEP 695 type parameters and `except*` are not parsed; several parsed constructs raise `NotImplementedError`.
-- No performance target has been demonstrated. The targets in the benchmark document are engineering goals with acceptance tests attached, and the bootstrap interpreter is not the tier they will be measured on.
-- The AI engine has not trained a model. Its workflow, safety rules, and integration architecture are specified; implementation begins in Phase 8.
-- The built-in web, database, display, and UI specifications define intended semantics. They do not certify FastAPI/Flask, SQLAlchemy, or GUI-toolkit parity, and no directive is compiled or dispatched yet.
+- The tiered paths are partial by design: the Tier 3 JIT covers hot pure-integer functions only (no loops, floats, containers, classes, exceptions or non-self calls); `nyxo build --aot` covers a documented scalar subset (6 of 18 benchmark suites) and rejects everything else with line-numbered `error[NYX0001]` diagnostics. Generators and `async` stay on Tier 0. See `benchmarks/NYXO_PERFORMANCE_REPORT.md` for measured results and limits.
+- Performance is measured honestly against CPython 3.14.7, optimized C++ and Rust: NYXO is 10.44x faster (geometric mean) than the original 0.1.0 interpreter, beats CPython on 5 of 18 suites, and is slower than C++ and Rust on all 18. No C++ wins are claimed.
+- The planned Cranelift/LLVM tiers, typed MIR pipeline, package manager, LSP/DAP, profiler, and the AI engine (`@display`, `@web`, `@database`, `@ui`, `@gpu`, `@test`, `@speed` directives and PyTorch sidecar) are not implemented.
 - Python interop does not exist. `.py` files parse under the `python` dialect, but nothing imports a CPython module or shares a C ABI.
+- The licence is unresolved (ADR-0008).
 
 ## Repository status
 
-The Rust workspace has three crates: `nyx_frontend` (source model, lexer, parser, diagnostics), `nyx_runtime` (values, built-ins, tree-walking interpreter) and `nyxo_cli` (the `nyxo` binary). A corpus harness under `crates/nyx_runtime/tests` runs every `.nyx` fixture and compares its output byte-for-byte. `tools/validate_docs.py` still checks links, YAML, EBNF and traceability for the documentation set.
+The Rust workspace has three crates: `nyx_frontend` (source model, lexer, parser, diagnostics), `nyx_runtime` (values, built-ins, tree-walking interpreter, `vm.rs` bytecode VM + verifier, `jit.rs` Tier 3 x86-64 JIT, `aot.rs` scalar-subset C backend) and `nyxo_cli` (the `nyxo` binary). A corpus harness under `crates/nyx_runtime/tests` runs every `.nyx` fixture byte-for-byte, and `tests/tiers.rs` checks tiers 0–3 for matching output and errors on 22 inline programs. The 18-suite four-language benchmark and raw results live under `benchmarks/`; findings are in [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md). `tools/validate_docs.py` checks links, YAML, EBNF and traceability for the documentation set.
 
-The traceability tables in the specification still describe the design baseline, not the bootstrap: they are updated only when a requirement has a passing test that asserts the specified behaviour, and the mapping from requirement to test is not yet written.
+The traceability tables in the specification still describe the design baseline rather than every 0.1.0 implementation detail.
 
 ## Next milestone
 
-Broaden the tested L1 subset before any JIT work: `match` parsing, `with` against a built-in context manager, multi-module imports, and differential runs of the corpus against CPython 3.13 to catch semantic drift. The Tier 1 Cranelift back end waits on decisions D5 and D6.
+Extend native coverage and close the remaining gaps: a general optimizing JIT (Cranelift/LLVM or an expanded emitter with GC safepoints and loop support), wider AOT coverage, faster BigInt/containers/objects/strings (the suites still behind CPython and native code), and the remaining L1/CLI specification items. The JIT/AOT engineering record and revisit criteria are in [ADR-0009](docs/adr/0009-tiered-execution-implementation.md).
 
 ## License
 

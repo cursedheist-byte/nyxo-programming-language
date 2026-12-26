@@ -8,12 +8,13 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 |---|---|---|
 | [0001](0001-implementation-language-rust.md) | Implement the compiler and runtime in Rust | Accepted for planning |
 | [0002](0002-python-3-13-semantics-target.md) | Anchor compatibility to CPython 3.13 | Accepted for planning |
-| [0003](0003-tiered-execution.md) | Tier 0 interpreter, Tier 1 Cranelift, Tier 2 LLVM, AOT | Accepted for planning |
+| [0003](0003-tiered-execution.md) | Tier 0 interpreter, Tier 1 Cranelift, Tier 2 LLVM, AOT | Accepted for planning; backend/tier naming superseded by ADR-0009 |
 | [0004](0004-memory-model-refcount-cycle-gc.md) | Non-moving objects, reference counting, cycle collector, 16-byte values | Accepted for planning |
 | [0005](0005-dialect-model-and-extensions.md) | `.py` strict Python; `.nyx` superset with constrained extensions | Accepted for planning |
 | [0006](0006-ai-engine-python-sidecar.md) | AI training in a pinned Python/PyTorch sidecar | Accepted for planning; revisit after Phase 8 |
 | [0007](0007-concurrency-single-threaded-semantics.md) | GIL-equivalent execution lock; opt-in checked parallelism | Accepted for planning |
 | [0008](0008-upstream-reuse-and-licensing.md) | Upstream reuse, attribution, and proposed Apache-2.0 license | Proposed; owner approval required |
+| [0009](0009-tiered-execution-implementation.md) | 0.1.0 implementation: Tier 0 tree-walker, Tier 1 bytecode VM (with slot frames and top-level loop promotion), Tier 2 integer specialization, Tier 3 x86-64 JIT, C AOT | Accepted (implementation record; supersedes ADR-0003 backend/tier naming) |
 
 ## Adding an ADR
 

@@ -1,0 +1,758 @@
+{
+  "bigint_arithmetic": {
+    "nyxo": {
+      "checksum": "938352618294116740888179862084136608415004535873061580733608",
+      "elapsed_ns": [
+        495363473,
+        549497842,
+        395798206,
+        599790096,
+        455324649
+      ],
+      "wall_ns": [
+        515440600,
+        592947800,
+        419223300,
+        650328500,
+        480887200
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 495363473,
+        "mean": 499154853.2,
+        "min": 395798206,
+        "max": 599790096,
+        "stdev": 79498312.08772893,
+        "p95": 599790096
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 515440600,
+        "mean": 531765480.0,
+        "min": 419223300,
+        "max": 650328500,
+        "stdev": 91270626.92075145,
+        "p95": 650328500
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\bigint_arithmetic\\bench.nyx"
+      ]
+    }
+  },
+  "branch_heavy": {
+    "nyxo": {
+      "checksum": "120000",
+      "elapsed_ns": [
+        367259740,
+        635012626,
+        493805646,
+        580181121,
+        696400165
+      ],
+      "wall_ns": [
+        384918200,
+        651264300,
+        530280400,
+        615618600,
+        720320600
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 580181121,
+        "mean": 554531859.6,
+        "min": 367259740,
+        "max": 696400165,
+        "stdev": 128471956.32260966,
+        "p95": 696400165
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 615618600,
+        "mean": 580480420.0,
+        "min": 384918200,
+        "max": 720320600,
+        "stdev": 129000919.7673877,
+        "p95": 720320600
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\branch_heavy\\bench.nyx"
+      ]
+    }
+  },
+  "builtin_bulk": {
+    "nyxo": {
+      "checksum": "3996018989",
+      "elapsed_ns": [
+        6153583,
+        6656646,
+        16341209,
+        10590314,
+        3999948
+      ],
+      "wall_ns": [
+        1540030700,
+        1446905800,
+        2013369200,
+        1868023100,
+        559626900
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 6656646,
+        "mean": 8748340.0,
+        "min": 3999948,
+        "max": 16341209,
+        "stdev": 4865688.598034866,
+        "p95": 16341209
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 1540030700,
+        "mean": 1485591140.0,
+        "min": 559626900,
+        "max": 2013369200,
+        "stdev": 567158240.6237019,
+        "p95": 2013369200
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\builtin_bulk\\bench.nyx"
+      ]
+    }
+  },
+  "dict_ops": {
+    "nyxo": {
+      "checksum": "3123751250",
+      "elapsed_ns": [
+        85898160,
+        104284524,
+        100136280,
+        65149307,
+        106289625
+      ],
+      "wall_ns": [
+        112548300,
+        128208300,
+        125970300,
+        85232100,
+        137066200
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 100136280,
+        "mean": 92351579.2,
+        "min": 65149307,
+        "max": 106289625,
+        "stdev": 17167382.5253159,
+        "p95": 106289625
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 125970300,
+        "mean": 117805040.0,
+        "min": 85232100,
+        "max": 137066200,
+        "stdev": 20214606.78390752,
+        "p95": 137066200
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\dict_ops\\bench.nyx"
+      ]
+    }
+  },
+  "fibonacci_recursive": {
+    "nyxo": {
+      "checksum": "46368",
+      "elapsed_ns": [
+        514594316,
+        447204113,
+        358355045,
+        344669103,
+        339590787
+      ],
+      "wall_ns": [
+        547220100,
+        472645500,
+        385129300,
+        375474500,
+        365553600
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 358355045,
+        "mean": 400882672.8,
+        "min": 339590787,
+        "max": 514594316,
+        "stdev": 77138306.70024027,
+        "p95": 514594316
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 385129300,
+        "mean": 429204600.0,
+        "min": 365553600,
+        "max": 547220100,
+        "stdev": 78574448.05749513,
+        "p95": 547220100
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\fibonacci_recursive\\bench.nyx"
+      ]
+    }
+  },
+  "file_io": {
+    "nyxo": {
+      "checksum": "45321400",
+      "elapsed_ns": [
+        67798137,
+        48004150,
+        40640354,
+        31580686,
+        64612627
+      ],
+      "wall_ns": [
+        657431400,
+        555786700,
+        383379800,
+        361514300,
+        436310100
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 48004150,
+        "mean": 50527190.8,
+        "min": 31580686,
+        "max": 67798137,
+        "stdev": 15490080.83026269,
+        "p95": 67798137
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 436310100,
+        "mean": 478884460.0,
+        "min": 361514300,
+        "max": 657431400,
+        "stdev": 125002434.94621615,
+        "p95": 657431400
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\file_io\\bench.nyx"
+      ]
+    }
+  },
+  "float_ops": {
+    "nyxo": {
+      "checksum": "9286515",
+      "elapsed_ns": [
+        747872829,
+        543746232,
+        508499145,
+        506716012,
+        602505922
+      ],
+      "wall_ns": [
+        774808000,
+        565032000,
+        527316800,
+        524125200,
+        619666800
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 543746232,
+        "mean": 581868028.0,
+        "min": 506716012,
+        "max": 747872829,
+        "stdev": 100582809.73357525,
+        "p95": 747872829
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 565032000,
+        "mean": 602189760.0,
+        "min": 524125200,
+        "max": 774808000,
+        "stdev": 103902885.55092202,
+        "p95": 774808000
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\float_ops\\bench.nyx"
+      ]
+    }
+  },
+  "function_calls": {
+    "nyxo": {
+      "checksum": "637",
+      "elapsed_ns": [
+        330311775,
+        418143510,
+        488121271,
+        654230356,
+        587571382
+      ],
+      "wall_ns": [
+        344667100,
+        433222100,
+        510601500,
+        676932600,
+        608818100
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 488121271,
+        "mean": 495675658.8,
+        "min": 330311775,
+        "max": 654230356,
+        "stdev": 129419794.54920404,
+        "p95": 654230356
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 510601500,
+        "mean": 514848280.0,
+        "min": 344667100,
+        "max": 676932600,
+        "stdev": 132988868.2264873,
+        "p95": 676932600
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\function_calls\\bench.nyx"
+      ]
+    }
+  },
+  "integer_arithmetic": {
+    "nyxo": {
+      "checksum": "4268485751",
+      "elapsed_ns": [
+        765631914,
+        853892803,
+        724765300,
+        700952291,
+        614227056
+      ],
+      "wall_ns": [
+        788853200,
+        903096900,
+        778747600,
+        770952700,
+        639117800
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 724765300,
+        "mean": 731893872.8,
+        "min": 614227056,
+        "max": 853892803,
+        "stdev": 87857373.34488939,
+        "p95": 853892803
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 778747600,
+        "mean": 776153640.0,
+        "min": 639117800,
+        "max": 903096900,
+        "stdev": 93659582.97671947,
+        "p95": 903096900
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\integer_arithmetic\\bench.nyx"
+      ]
+    }
+  },
+  "list_ops": {
+    "nyxo": {
+      "checksum": "9599460",
+      "elapsed_ns": [
+        340974569,
+        377302885,
+        521358728,
+        526374340,
+        518332958
+      ],
+      "wall_ns": [
+        640796600,
+        614169200,
+        746495500,
+        904058100,
+        858128000
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 518332958,
+        "mean": 456868696.0,
+        "min": 340974569,
+        "max": 526374340,
+        "stdev": 90180404.2345124,
+        "p95": 526374340
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 746495500,
+        "mean": 752729480.0,
+        "min": 614169200,
+        "max": 904058100,
+        "stdev": 128234143.82946922,
+        "p95": 904058100
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\list_ops\\bench.nyx"
+      ]
+    }
+  },
+  "loops_nested": {
+    "nyxo": {
+      "checksum": "2159980",
+      "elapsed_ns": [
+        397635936,
+        435837984,
+        473204135,
+        367970466,
+        455510139
+      ],
+      "wall_ns": [
+        420879800,
+        472386400,
+        493604000,
+        394012800,
+        474027300
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 435837984,
+        "mean": 426031732.0,
+        "min": 367970466,
+        "max": 473204135,
+        "stdev": 42917963.9030556,
+        "p95": 473204135
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 472386400,
+        "mean": 450982060.0,
+        "min": 394012800,
+        "max": 493604000,
+        "stdev": 41705818.74544606,
+        "p95": 493604000
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\loops_nested\\bench.nyx"
+      ]
+    }
+  },
+  "matrix_multiply": {
+    "nyxo": {
+      "checksum": "414623",
+      "elapsed_ns": [
+        48491477,
+        55797100,
+        44782638,
+        41213274,
+        34547567
+      ],
+      "wall_ns": [
+        77641500,
+        101865600,
+        72057500,
+        65685100,
+        69081300
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 44782638,
+        "mean": 44966411.2,
+        "min": 34547567,
+        "max": 55797100,
+        "stdev": 7943582.860896442,
+        "p95": 55797100
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 72057500,
+        "mean": 77266200.0,
+        "min": 65685100,
+        "max": 101865600,
+        "stdev": 14435341.62533052,
+        "p95": 101865600
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\matrix_multiply\\bench.nyx"
+      ]
+    }
+  },
+  "method_calls": {
+    "nyxo": {
+      "checksum": "50000",
+      "elapsed_ns": [
+        2483132123,
+        1390975713,
+        1939863204,
+        1691401004,
+        1813798904
+      ],
+      "wall_ns": [
+        2507906200,
+        1418194300,
+        1979511800,
+        1718252700,
+        1839287200
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 1813798904,
+        "mean": 1863834189.6,
+        "min": 1390975713,
+        "max": 2483132123,
+        "stdev": 401603726.80599487,
+        "p95": 2483132123
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 1839287200,
+        "mean": 1892630440.0,
+        "min": 1418194300,
+        "max": 2507906200,
+        "stdev": 401389891.4890396,
+        "p95": 2507906200
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\method_calls\\bench.nyx"
+      ]
+    }
+  },
+  "object_alloc": {
+    "nyxo": {
+      "checksum": "3112068",
+      "elapsed_ns": [
+        1603278160,
+        1047867774,
+        502212524,
+        663542032,
+        621940612
+      ],
+      "wall_ns": [
+        1623858400,
+        1067713900,
+        513370000,
+        671815400,
+        633293500
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 663542032,
+        "mean": 887768220.4,
+        "min": 502212524,
+        "max": 1603278160,
+        "stdev": 449216327.8165265,
+        "p95": 1603278160
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 671815400,
+        "mean": 902010240.0,
+        "min": 513370000,
+        "max": 1623858400,
+        "stdev": 454082056.4333312,
+        "p95": 1623858400
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\object_alloc\\bench.nyx"
+      ]
+    }
+  },
+  "primes_sieve": {
+    "nyxo": {
+      "checksum": "324529989",
+      "elapsed_ns": [
+        68672657,
+        64006805,
+        56641340,
+        50911903,
+        43448686
+      ],
+      "wall_ns": [
+        90856300,
+        79785400,
+        71488800,
+        63311000,
+        54680200
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 56641340,
+        "mean": 56736278.2,
+        "min": 43448686,
+        "max": 68672657,
+        "stdev": 10072613.427163564,
+        "p95": 68672657
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 71488800,
+        "mean": 72024340.0,
+        "min": 54680200,
+        "max": 90856300,
+        "stdev": 14070403.860159807,
+        "p95": 90856300
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\primes_sieve\\bench.nyx"
+      ]
+    }
+  },
+  "set_ops": {
+    "nyxo": {
+      "checksum": "15102500",
+      "elapsed_ns": [
+        1194238,
+        1042604,
+        1077175,
+        1059770,
+        1838207
+      ],
+      "wall_ns": [
+        11591700,
+        11707300,
+        11548300,
+        10946400,
+        12585300
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 1077175,
+        "mean": 1242398.8,
+        "min": 1042604,
+        "max": 1838207,
+        "stdev": 338333.0528587179,
+        "p95": 1838207
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 11591700,
+        "mean": 11675800.0,
+        "min": 10946400,
+        "max": 12585300,
+        "stdev": 588119.0185668204,
+        "p95": 12585300
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\set_ops\\bench.nyx"
+      ]
+    }
+  },
+  "sorting": {
+    "nyxo": {
+      "checksum": "168320975",
+      "elapsed_ns": [
+        4310131,
+        4460573,
+        5385160,
+        6174325,
+        6121397
+      ],
+      "wall_ns": [
+        16009700,
+        17007200,
+        19384400,
+        22901300,
+        23898100
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 5385160,
+        "mean": 5290317.2,
+        "min": 4310131,
+        "max": 6174325,
+        "stdev": 884646.6816256081,
+        "p95": 6174325
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 19384400,
+        "mean": 19840140.0,
+        "min": 16009700,
+        "max": 23898100,
+        "stdev": 3490818.617888933,
+        "p95": 23898100
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\sorting\\bench.nyx"
+      ]
+    }
+  },
+  "string_ops": {
+    "nyxo": {
+      "checksum": "78892400890",
+      "elapsed_ns": [
+        37083148,
+        32666444,
+        70293188,
+        55105447,
+        54742097
+      ],
+      "wall_ns": [
+        59590600,
+        52977800,
+        94651000,
+        92918800,
+        97881200
+      ],
+      "elapsed_summary": {
+        "n": 5,
+        "median": 54742097,
+        "mean": 49978064.8,
+        "min": 32666444,
+        "max": 70293188,
+        "stdev": 15228766.986041637,
+        "p95": 70293188
+      },
+      "wall_summary": {
+        "n": 5,
+        "median": 92918800,
+        "mean": 79603880.0,
+        "min": 52977800,
+        "max": 97881200,
+        "stdev": 21489781.605497994,
+        "p95": 97881200
+      },
+      "command": [
+        "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+        "run",
+        "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\suites\\string_ops\\bench.nyx"
+      ]
+    }
+  }
+}

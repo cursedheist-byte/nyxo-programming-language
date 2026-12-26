@@ -1,0 +1,249 @@
+{
+  "base": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\results\\raw\\baseline-0.1.0",
+  "new": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\results\\raw\\optimized-0.1.0",
+  "threshold": 0.05,
+  "langs": [
+    "nyxo"
+  ],
+  "geomean_ratio": 10.438136637629094,
+  "regressions": 0,
+  "checksum_mismatches": 0,
+  "rows": [
+    {
+      "suite": "bigint_arithmetic",
+      "language": "nyxo",
+      "base_ms": 122.587442,
+      "new_ms": 71.395874,
+      "ratio": 1.717010173445037,
+      "delta_pct": -41.75922685457455,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "938352618294116740888179862084136608415004535873061580733608",
+      "new_checksum": "938352618294116740888179862084136608415004535873061580733608"
+    },
+    {
+      "suite": "branch_heavy",
+      "language": "nyxo",
+      "base_ms": 249.907016,
+      "new_ms": 58.885574,
+      "ratio": 4.243942939233301,
+      "delta_pct": -76.43700647444007,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "120000",
+      "new_checksum": "120000"
+    },
+    {
+      "suite": "builtin_bulk",
+      "language": "nyxo",
+      "base_ms": 350.58999,
+      "new_ms": 2.003669,
+      "ratio": 174.97400518748356,
+      "delta_pct": -99.42848653494072,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "3996018989",
+      "new_checksum": "3996018989"
+    },
+    {
+      "suite": "dict_ops",
+      "language": "nyxo",
+      "base_ms": 250.967264,
+      "new_ms": 6.700754,
+      "ratio": 37.453585671105074,
+      "delta_pct": -97.33002866859958,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "3123751250",
+      "new_checksum": "3123751250"
+    },
+    {
+      "suite": "fibonacci_recursive",
+      "language": "nyxo",
+      "base_ms": 426.656484,
+      "new_ms": 0.989437,
+      "ratio": 431.21136969812125,
+      "delta_pct": -99.76809516857126,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "46368",
+      "new_checksum": "46368"
+    },
+    {
+      "suite": "file_io",
+      "language": "nyxo",
+      "base_ms": 10.685205,
+      "new_ms": 9.121179,
+      "ratio": 1.1714719116903638,
+      "delta_pct": -14.637304572069512,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "45321400",
+      "new_checksum": "45321400"
+    },
+    {
+      "suite": "float_ops",
+      "language": "nyxo",
+      "base_ms": 363.207101,
+      "new_ms": 110.526561,
+      "ratio": 3.286152194674726,
+      "delta_pct": -69.56927309634291,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "9286515",
+      "new_checksum": "9286515"
+    },
+    {
+      "suite": "function_calls",
+      "language": "nyxo",
+      "base_ms": 511.268854,
+      "new_ms": 63.527345,
+      "ratio": 8.04801230084462,
+      "delta_pct": -87.57457167535576,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "637",
+      "new_checksum": "637"
+    },
+    {
+      "suite": "integer_arithmetic",
+      "language": "nyxo",
+      "base_ms": 323.945283,
+      "new_ms": 76.409816,
+      "ratio": 4.239576797305729,
+      "delta_pct": -76.41274004906563,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "4268485751",
+      "new_checksum": "4268485751"
+    },
+    {
+      "suite": "list_ops",
+      "language": "nyxo",
+      "base_ms": 197.565317,
+      "new_ms": 85.971355,
+      "ratio": 2.298036561131321,
+      "delta_pct": -56.48459137187526,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "9599460",
+      "new_checksum": "9599460"
+    },
+    {
+      "suite": "loops_nested",
+      "language": "nyxo",
+      "base_ms": 269.477605,
+      "new_ms": 56.448698,
+      "ratio": 4.7738497883511855,
+      "delta_pct": -79.05254575793043,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "2159980",
+      "new_checksum": "2159980"
+    },
+    {
+      "suite": "matrix_multiply",
+      "language": "nyxo",
+      "base_ms": 16.779422,
+      "new_ms": 8.672952,
+      "ratio": 1.93468406143606,
+      "delta_pct": -48.311974035816014,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "414623",
+      "new_checksum": "414623"
+    },
+    {
+      "suite": "method_calls",
+      "language": "nyxo",
+      "base_ms": 748.068571,
+      "new_ms": 39.807081,
+      "ratio": 18.79234930589359,
+      "delta_pct": -94.67868554525866,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "50000",
+      "new_checksum": "50000"
+    },
+    {
+      "suite": "object_alloc",
+      "language": "nyxo",
+      "base_ms": 559.399366,
+      "new_ms": 41.042089,
+      "ratio": 13.629895057242335,
+      "delta_pct": -92.66318635763344,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "3112068",
+      "new_checksum": "3112068"
+    },
+    {
+      "suite": "primes_sieve",
+      "language": "nyxo",
+      "base_ms": 55.162429,
+      "new_ms": 25.939464,
+      "ratio": 2.1265832246957763,
+      "delta_pct": -52.97621139924785,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "324529989",
+      "new_checksum": "324529989"
+    },
+    {
+      "suite": "set_ops",
+      "language": "nyxo",
+      "base_ms": 261.423826,
+      "new_ms": 0.883817,
+      "ratio": 295.7895424052717,
+      "delta_pct": -99.6619217867311,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "15102500",
+      "new_checksum": "15102500"
+    },
+    {
+      "suite": "sorting",
+      "language": "nyxo",
+      "base_ms": 370.293378,
+      "new_ms": 3.462076,
+      "ratio": 106.95703329447419,
+      "delta_pct": -99.06504512214096,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "168320975",
+      "new_checksum": "168320975"
+    },
+    {
+      "suite": "string_ops",
+      "language": "nyxo",
+      "base_ms": 72.072505,
+      "new_ms": 32.951116,
+      "ratio": 2.1872553572995828,
+      "delta_pct": -54.28060118071378,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "78892400890",
+      "new_checksum": "78892400890"
+    }
+  ],
+  "startup_rows": [
+    {
+      "program": "empty",
+      "language": "nyxo",
+      "base_ms": 6.4878,
+      "new_ms": 6.6626,
+      "ratio": 0.9737639960375829,
+      "delta_pct": 2.69428774006597,
+      "status": "same"
+    },
+    {
+      "program": "imports",
+      "language": "nyxo",
+      "base_ms": 7.5719,
+      "new_ms": 7.8089,
+      "ratio": 0.9696500147267861,
+      "delta_pct": 3.129993792839314,
+      "status": "same"
+    }
+  ]
+}
