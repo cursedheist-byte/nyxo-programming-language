@@ -15,6 +15,7 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0007](0007-concurrency-single-threaded-semantics.md) | GIL-equivalent execution lock; opt-in checked parallelism | Accepted for planning |
 | [0008](0008-upstream-reuse-and-licensing.md) | Upstream reuse, attribution, and proposed Apache-2.0 license | Proposed; owner approval required |
 | [0009](0009-tiered-execution-implementation.md) | 0.1.0 implementation: Tier 0 tree-walker, Tier 1 bytecode VM (with slot frames and top-level loop promotion), Tier 2 integer specialization, Tier 3 x86-64 JIT, C AOT | Accepted (implementation record; supersedes ADR-0003 backend/tier naming) |
+| [0010](0010-native-compiler-backend.md) | Native AOT compiler: typed SSA IR + optimization passes + C low-level codegen via clang 23.1.7, with embedded native runtime | Accepted (implementation record; amends ADR-0009 AOT row) |
 
 ## Adding an ADR
 
