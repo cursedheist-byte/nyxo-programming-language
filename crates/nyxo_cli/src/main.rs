@@ -6,9 +6,10 @@ const USAGE: &str = "usage: nyxo <command> [options]\n\
 \n\
 commands:\n\
   run <file>        parse and execute a .nyx or .py file\n\
+  profile <file>    run a file and print tier/JIT profile stats on stderr\n\
   check <file>      parse a file and report diagnostics\n\
   build <path>      check every .nyx/.py file under a directory (or one file)\n\
-  build --aot <file>  compile a numeric-subset program to a native executable\n\
+  build --aot <file>  compile a program to a standalone native executable\n\
   fmt <path>        print formatted source for a file, or rewrite files under a directory\n\
   test <dir>        run recorded corpus cases under a directory\n\
   repl              interactive read-eval loop over stdin\n\
@@ -17,10 +18,12 @@ commands:\n\
 options:\n\
   -h, --help        show this help\n\
   --version         print the tool version\n\
-  --tier <0-3>      execution tier ceiling for `run`: 0 tree-walking\n\
+  --tier <0-3>      execution tier ceiling for `run`/`profile`: 0 tree-walking\n\
                     interpreter, 1 bytecode VM, 2 VM + specialization,\n\
                     3 VM + specialization + native JIT (default 3)\n\
   --no-jit          disable Tier 3 native compilation (same as --tier 2)\n\
+  --json            with `profile`, print the profile report as JSON on stderr\n\
+  --cache-limit N   with `profile`, set the JIT code-cache byte budget\n\
   --aot             with `build`, compile to a native executable";
 
 /// Stack reserved for the interpreter thread.
@@ -112,6 +115,76 @@ fn run(args: Vec<String>) -> i32 {
             nyx_runtime::set_tier(tier);
             nyx_runtime::run_file(&PathBuf::from(target))
         }
+        "profile" => {
+            let mut tier: u8 = 3;
+            let mut target: Option<String> = None;
+            let mut json = false;
+            let mut cache_limit: Option<usize> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = &args[i];
+                if a == "--no-jit" {
+                    tier = tier.min(2);
+                } else if a == "--json" {
+                    json = true;
+                } else if a == "--tier" {
+                    i += 1;
+                    match args.get(i).and_then(|s| s.parse::<u8>().ok()) {
+                        Some(t) if t <= 3 => tier = t,
+                        _ => {
+                            eprintln!("error[NYX0001]: `--tier` expects 0, 1, 2 or 3");
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if let Some(rest) = a.strip_prefix("--tier=") {
+                    match rest.parse::<u8>() {
+                        Ok(t) if t <= 3 => tier = t,
+                        _ => {
+                            eprintln!("error[NYX0001]: `--tier` expects 0, 1, 2 or 3");
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if a == "--cache-limit" {
+                    i += 1;
+                    match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                        Some(n) if n >= 4096 => cache_limit = Some(n),
+                        _ => {
+                            eprintln!("error[NYX0001]: `--cache-limit` expects a byte count >= 4096");
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if let Some(rest) = a.strip_prefix("--cache-limit=") {
+                    match rest.parse::<usize>() {
+                        Ok(n) if n >= 4096 => cache_limit = Some(n),
+                        _ => {
+                            eprintln!("error[NYX0001]: `--cache-limit` expects a byte count >= 4096");
+                            return nyx_runtime::EXIT_USAGE;
+                        }
+                    }
+                } else if a.starts_with("--") {
+                    eprintln!("error[NYX0001]: unknown option `{}`", a);
+                    return nyx_runtime::EXIT_USAGE;
+                } else if target.is_none() {
+                    target = Some(a.clone());
+                } else {
+                    eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+                i += 1;
+            }
+            let Some(target) = target else {
+                eprintln!("error[NYX0001]: `nyxo profile` needs a file");
+                return nyx_runtime::EXIT_USAGE;
+            };
+            nyx_runtime::set_tier(tier);
+            if let Some(limit) = cache_limit {
+                nyx_runtime::jit::set_code_cache_limit(limit);
+            }
+            nyx_runtime::jit::reset_stats();
+            let code = nyx_runtime::run_file(&PathBuf::from(target));
+            print_profile(tier, json);
+            code
+        }
         "check" => {
             let Some(target) = args.get(1) else {
                 eprintln!("error[NYX0001]: `nyxo check` needs a file");
@@ -184,6 +257,80 @@ fn run(args: Vec<String>) -> i32 {
             eprintln!("error[NYX0001]: unknown command `{}`", other);
             eprintln!("{}", USAGE);
             nyx_runtime::EXIT_USAGE
+        }
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn print_profile(tier: u8, json: bool) {
+    let s = nyx_runtime::jit::stats();
+    if json {
+        let funcs: Vec<String> = s
+            .functions
+            .iter()
+            .map(|f| {
+                format!(
+                    "{{\"name\":\"{}\",\"code_bytes\":{},\"executions\":{},\"bailouts\":{},\"cooldowns\":{}}}",
+                    json_escape(&f.name),
+                    f.code_bytes,
+                    f.executions,
+                    f.bailouts,
+                    f.cooldowns
+                )
+            })
+            .collect();
+        eprintln!(
+            "{{\"tier\":{},\"jit\":{{\"enabled\":{},\"compiled\":{},\"compile_failures\":{},\"executions\":{},\"bailouts\":{},\"cooldowns\":{},\"recursion_errors\":{},\"evictions\":{},\"cache_bytes\":{},\"cache_entries\":{},\"cache_limit\":{},\"functions\":[{}]}}}}",
+            tier,
+            s.enabled,
+            s.compiled,
+            s.compile_failures,
+            s.executions,
+            s.bailouts,
+            s.cooldowns,
+            s.recursion_errors,
+            s.evictions,
+            s.cache_bytes,
+            s.cache_entries,
+            s.cache_limit,
+            funcs.join(",")
+        );
+    } else {
+        eprintln!(
+            "profile: tier={} jit={} compiled={} compile_failures={} executions={} bailouts={} cooldowns={} recursion_errors={} evictions={} cache_entries={} cache_bytes={} cache_limit={}",
+            tier,
+            if s.enabled { "on" } else { "off" },
+            s.compiled,
+            s.compile_failures,
+            s.executions,
+            s.bailouts,
+            s.cooldowns,
+            s.recursion_errors,
+            s.evictions,
+            s.cache_entries,
+            s.cache_bytes,
+            s.cache_limit
+        );
+        for f in &s.functions {
+            eprintln!(
+                "profile: fn {} code_bytes={} executions={} bailouts={} cooldowns={}",
+                f.name, f.code_bytes, f.executions, f.bailouts, f.cooldowns
+            );
         }
     }
 }
