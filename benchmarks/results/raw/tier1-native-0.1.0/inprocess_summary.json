@@ -1,0 +1,80 @@
+[
+  {
+    "suite": "branch_heavy",
+    "language": "nyxo",
+    "checksum": "120000",
+    "n": 15,
+    "median_ns": 57770490,
+    "mean_ns": 58432991.733333334,
+    "min_ns": 46606540,
+    "max_ns": 81011533,
+    "stdev_ns": 8477473.124778772,
+    "p95_ns": 81011533,
+    "median_ms": 57.77049
+  },
+  {
+    "suite": "dict_ops",
+    "language": "nyxo",
+    "checksum": "3123751250",
+    "n": 15,
+    "median_ns": 6622314,
+    "mean_ns": 6608215.533333333,
+    "min_ns": 6281614,
+    "max_ns": 6975412,
+    "stdev_ns": 224150.16105181005,
+    "p95_ns": 6975412,
+    "median_ms": 6.622314
+  },
+  {
+    "suite": "fibonacci_recursive",
+    "language": "nyxo",
+    "checksum": "46368",
+    "n": 15,
+    "median_ns": 57763099,
+    "mean_ns": 57502348.666666664,
+    "min_ns": 50126791,
+    "max_ns": 64163923,
+    "stdev_ns": 4578239.471557391,
+    "p95_ns": 64163923,
+    "median_ms": 57.763099
+  },
+  {
+    "suite": "function_calls",
+    "language": "nyxo",
+    "checksum": "637",
+    "n": 15,
+    "median_ns": 100388288,
+    "mean_ns": 99413394.33333333,
+    "min_ns": 84945201,
+    "max_ns": 104982376,
+    "stdev_ns": 5511935.170515779,
+    "p95_ns": 104982376,
+    "median_ms": 100.388288
+  },
+  {
+    "suite": "integer_arithmetic",
+    "language": "nyxo",
+    "checksum": "4268485751",
+    "n": 15,
+    "median_ns": 73858261,
+    "mean_ns": 73394886.2,
+    "min_ns": 70134162,
+    "max_ns": 76875448,
+    "stdev_ns": 1792322.93332038,
+    "p95_ns": 76875448,
+    "median_ms": 73.858261
+  },
+  {
+    "suite": "loops_nested",
+    "language": "nyxo",
+    "checksum": "2159980",
+    "n": 15,
+    "median_ns": 53750276,
+    "mean_ns": 54189315.86666667,
+    "min_ns": 49695014,
+    "max_ns": 58070659,
+    "stdev_ns": 2224660.30555177,
+    "p95_ns": 58070659,
+    "median_ms": 53.750276
+  }
+]

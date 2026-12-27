@@ -1,0 +1,164 @@
+{
+  "timestamp_utc": "2026-12-27T09:04:00.385923+00:00",
+  "label": "tier3-native-0.1.0",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "machine": "AMD64",
+  "processor": "Intel64 Family 6 Model 58 Stepping 9, GenuineIntel",
+  "cpu_count": 8,
+  "python_version": "3.14.7 (tags/v3.14.7:823f032, Aug  5 2026, 10:51:32) [MSC v.1944 64 bit (AMD64)]",
+  "python_executable": "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+  "nyxo_executable": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+  "nyxo_sha256": "ac77afc6d4441a0de621b69ff41232e334e46a5883c6c7b4f620d4e8d942db13",
+  "nyxo_args": "--tier 3",
+  "nyxo_base_executable": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\baselines\\nyxo-0.1.0-original.exe",
+  "nyxo_base_sha256": "d7e98ac58e340b7da45fcc3e03bec103bf910980487b6d5f0bc2b8e641baee2a",
+  "nyxo_version_output": "nyxo 0.1.0 (tiered: interpreter, bytecode VM, specialization, native JIT)",
+  "runs": 15,
+  "warmups": 3,
+  "timeout_seconds": 120.0,
+  "interleaved": true,
+  "cxx": "E:\\llvm-mingw\\full\\llvm-mingw-20261202-ucrt-x86_64\\bin\\x86_64-w64-mingw32-clang++.exe",
+  "cxx_version": "clang version 23.1.7 (https://github.com/llvm/llvm-project.git 6532c21545b74e8dbc62183785d397da73e2442e)",
+  "cxx_flags": [
+    "-O3",
+    "-march=native",
+    "-std=c++20",
+    "-static",
+    "-fno-exceptions",
+    "-fno-rtti"
+  ],
+  "rustc": "C:\\Users\\hp\\.cargo\\bin\\rustc.EXE",
+  "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "rust_flags": [
+    "-C",
+    "opt-level=3",
+    "-C",
+    "target-cpu=native",
+    "-C",
+    "lto=thin",
+    "-C",
+    "codegen-units=1"
+  ],
+  "aot": {
+    "nyxo": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
+    "nyxo_version": "nyxo 0.1.0 (tiered: interpreter, bytecode VM, specialization, native JIT)",
+    "cc": "E:\\llvm-mingw\\full\\llvm-mingw-20261202-ucrt-x86_64\\bin\\x86_64-w64-mingw32-clang.exe",
+    "aot_flags": [
+      "-O3",
+      "-march=native",
+      "-std=gnu11",
+      "-static"
+    ],
+    "suites": {
+      "bigint_arithmetic": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\bigint_arithmetic.exe",
+        "sha256": "970f7c8af4f02d150e88b46f9e4232ce38dc560111ac52d8776189ea608ca4f7",
+        "compile_seconds": 1.123135599999955
+      },
+      "branch_heavy": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\branch_heavy.exe",
+        "sha256": "904a261f03ba7d999617f105ef10bb32bcf5f14a62c73aa185c3b87fa8340b06",
+        "compile_seconds": 1.0344961000000694
+      },
+      "builtin_bulk": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\builtin_bulk.exe",
+        "sha256": "4599ce774a200ae4cfe95b3f3541a7a5bcdd3f887f37ae92e8f1839fdc0a64dc",
+        "compile_seconds": 1.4441329999999653
+      },
+      "dict_ops": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\dict_ops.exe",
+        "sha256": "d58b42d3e6f0ae0a66153861cd05f01035b82a5c6e242f7678723c935eb78e5a",
+        "compile_seconds": 1.30495140000005
+      },
+      "fibonacci_recursive": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\fibonacci_recursive.exe",
+        "sha256": "c8aa9f9497bebadee205496adf306792a8cd3fe7386096ec1502f46f89d35138",
+        "compile_seconds": 1.134401099999991
+      },
+      "file_io": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\file_io.exe",
+        "sha256": "e9aa899161e71026b6053649f0a89cac3b26cb6cd79b1da9a27105d86c565b4d",
+        "compile_seconds": 1.3925474000000122
+      },
+      "float_ops": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\float_ops.exe",
+        "sha256": "f8420faa46aba7e860b03afa87101ba8413562662c761c77fa2ae96358a5eb32",
+        "compile_seconds": 1.062406200000055
+      },
+      "function_calls": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\function_calls.exe",
+        "sha256": "27faaad0605700f5fdfa6476c8182250a193bec6370543cb0db8d94317fb81c8",
+        "compile_seconds": 1.0757006999999703
+      },
+      "integer_arithmetic": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\integer_arithmetic.exe",
+        "sha256": "a645e8f0eba2fd2662f03d1d4c8159483f8e13019cd8c061c77aa091b6e921bf",
+        "compile_seconds": 1.0687987999999677
+      },
+      "list_ops": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\list_ops.exe",
+        "sha256": "65473cc45447b962568dcf51f32e43756056aa3ac674bc4c943c20c177343649",
+        "compile_seconds": 1.128178700000035
+      },
+      "loops_nested": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\loops_nested.exe",
+        "sha256": "f997c85feecfa273565a1b5afcf5444ba7a80f7fb8bc48874351aea0f8a16f92",
+        "compile_seconds": 1.1327274000000216
+      },
+      "matrix_multiply": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\matrix_multiply.exe",
+        "sha256": "621bfdcd4bd2b59fcbe27b2a0e038f708c633de4692ca593a6464583cce36997",
+        "compile_seconds": 1.307078899999965
+      },
+      "method_calls": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\method_calls.exe",
+        "sha256": "442b1ec8cddce1bec9205cdef08ddf82791d1e6ff845ae046f11c99d13635860",
+        "compile_seconds": 1.2965825999999652
+      },
+      "object_alloc": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\object_alloc.exe",
+        "sha256": "d4cf19a24fd0284ff46bcb7654c0f97c789a88ae57af16e78ff5ce85698a2d03",
+        "compile_seconds": 1.2167888000000175
+      },
+      "primes_sieve": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\primes_sieve.exe",
+        "sha256": "1bb6f71085042bfd8419fa79002ec00c878bd90a062ef6b988b2ebd46de5ef96",
+        "compile_seconds": 1.1688239000000067
+      },
+      "set_ops": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\set_ops.exe",
+        "sha256": "957ff4a04c776b1f3efda92a6b2a39598d7e98a7900919a6e575d14b25c8fcaa",
+        "compile_seconds": 1.2471566000000394
+      },
+      "sorting": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\sorting.exe",
+        "sha256": "a322dca1fa1158c7a653740ee4d9caf1157000871ba839aa2983118ef8f72601",
+        "compile_seconds": 1.9359579000000622
+      },
+      "string_ops": {
+        "supported": true,
+        "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\string_ops.exe",
+        "sha256": "9d23921c764a54dff77deeada23d9703d9df18627ac36580869fe95b14d02529",
+        "compile_seconds": 1.9341039999999339
+      }
+    }
+  },
+  "note": "In-process suites time only the workload with each language's monotonic clock; startup programs are timed externally (process wall clock). Repetitions are interleaved across languages to spread machine drift evenly."
+}

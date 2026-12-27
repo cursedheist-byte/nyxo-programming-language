@@ -1,0 +1,122 @@
+[
+  {
+    "program": "empty",
+    "language": "nyxo",
+    "n": 31,
+    "median_ns": 6127300,
+    "mean_ns": 6172803.225806451,
+    "min_ns": 5169600,
+    "max_ns": 7358400,
+    "stdev_ns": 352374.8453790565,
+    "p95_ns": 6674300,
+    "median_ms": 6.1273
+  },
+  {
+    "program": "empty",
+    "language": "nyxo-base",
+    "n": 31,
+    "median_ns": 6277700,
+    "mean_ns": 6384551.612903226,
+    "min_ns": 5898300,
+    "max_ns": 7946400,
+    "stdev_ns": 376140.21399026876,
+    "p95_ns": 6854200,
+    "median_ms": 6.2777
+  },
+  {
+    "program": "empty",
+    "language": "python",
+    "n": 31,
+    "median_ns": 31346000,
+    "mean_ns": 31458570.967741936,
+    "min_ns": 30913300,
+    "max_ns": 32636400,
+    "stdev_ns": 350900.1160763068,
+    "p95_ns": 32177000,
+    "median_ms": 31.346
+  },
+  {
+    "program": "empty",
+    "language": "cpp",
+    "n": 31,
+    "median_ns": 6085600,
+    "mean_ns": 6095058.064516129,
+    "min_ns": 5817200,
+    "max_ns": 6431400,
+    "stdev_ns": 163937.03216823534,
+    "p95_ns": 6352600,
+    "median_ms": 6.0856
+  },
+  {
+    "program": "empty",
+    "language": "rust",
+    "n": 31,
+    "median_ns": 5272500,
+    "mean_ns": 5268487.096774193,
+    "min_ns": 4900200,
+    "max_ns": 5640700,
+    "stdev_ns": 184150.3058951853,
+    "p95_ns": 5527400,
+    "median_ms": 5.2725
+  },
+  {
+    "program": "imports",
+    "language": "nyxo",
+    "n": 31,
+    "median_ns": 7245200,
+    "mean_ns": 7323429.0322580645,
+    "min_ns": 7012200,
+    "max_ns": 8423000,
+    "stdev_ns": 278105.7007608778,
+    "p95_ns": 7682300,
+    "median_ms": 7.2452
+  },
+  {
+    "program": "imports",
+    "language": "nyxo-base",
+    "n": 31,
+    "median_ns": 7351500,
+    "mean_ns": 7347364.516129033,
+    "min_ns": 6320500,
+    "max_ns": 7806500,
+    "stdev_ns": 291276.70526881836,
+    "p95_ns": 7738000,
+    "median_ms": 7.3515
+  },
+  {
+    "program": "imports",
+    "language": "python",
+    "n": 31,
+    "median_ns": 51811200,
+    "mean_ns": 51877351.61290322,
+    "min_ns": 49967400,
+    "max_ns": 54037900,
+    "stdev_ns": 805781.3726940113,
+    "p95_ns": 53272500,
+    "median_ms": 51.8112
+  },
+  {
+    "program": "imports",
+    "language": "cpp",
+    "n": 31,
+    "median_ns": 6132300,
+    "mean_ns": 6131012.903225807,
+    "min_ns": 5852500,
+    "max_ns": 6462800,
+    "stdev_ns": 166915.10764844003,
+    "p95_ns": 6425500,
+    "median_ms": 6.1323
+  },
+  {
+    "program": "imports",
+    "language": "rust",
+    "n": 31,
+    "median_ns": 5227100,
+    "mean_ns": 5212893.548387097,
+    "min_ns": 4677600,
+    "max_ns": 6121800,
+    "stdev_ns": 256137.18321176234,
+    "p95_ns": 5516800,
+    "median_ms": 5.2271
+  }
+]

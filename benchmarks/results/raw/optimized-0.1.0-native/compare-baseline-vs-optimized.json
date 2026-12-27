@@ -1,0 +1,249 @@
+{
+  "base": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\results\\raw\\baseline-0.1.0",
+  "new": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\results\\raw\\optimized-0.1.0-native",
+  "threshold": 0.05,
+  "langs": [
+    "nyxo"
+  ],
+  "geomean_ratio": 10.009234756073392,
+  "regressions": 1,
+  "checksum_mismatches": 0,
+  "rows": [
+    {
+      "suite": "bigint_arithmetic",
+      "language": "nyxo",
+      "base_ms": 122.587442,
+      "new_ms": 99.52712,
+      "ratio": 1.2316988776526439,
+      "delta_pct": -18.81132489900556,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "938352618294116740888179862084136608415004535873061580733608",
+      "new_checksum": "938352618294116740888179862084136608415004535873061580733608"
+    },
+    {
+      "suite": "branch_heavy",
+      "language": "nyxo",
+      "base_ms": 249.907016,
+      "new_ms": 58.903217,
+      "ratio": 4.242671771220916,
+      "delta_pct": -76.4299466486367,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "120000",
+      "new_checksum": "120000"
+    },
+    {
+      "suite": "builtin_bulk",
+      "language": "nyxo",
+      "base_ms": 350.58999,
+      "new_ms": 2.137184,
+      "ratio": 164.04296026921406,
+      "delta_pct": -99.39040358796325,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "3996018989",
+      "new_checksum": "3996018989"
+    },
+    {
+      "suite": "dict_ops",
+      "language": "nyxo",
+      "base_ms": 250.967264,
+      "new_ms": 6.661653,
+      "ratio": 37.67342189693759,
+      "delta_pct": -97.34560878824419,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "3123751250",
+      "new_checksum": "3123751250"
+    },
+    {
+      "suite": "fibonacci_recursive",
+      "language": "nyxo",
+      "base_ms": 426.656484,
+      "new_ms": 1.012086,
+      "ratio": 421.56149180998455,
+      "delta_pct": -99.76278668250592,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "46368",
+      "new_checksum": "46368"
+    },
+    {
+      "suite": "file_io",
+      "language": "nyxo",
+      "base_ms": 10.685205,
+      "new_ms": 12.016773,
+      "ratio": 0.8891908834426681,
+      "delta_pct": 12.461791795290779,
+      "status": "REGRESSION",
+      "checksum_ok": true,
+      "base_checksum": "45321400",
+      "new_checksum": "45321400"
+    },
+    {
+      "suite": "float_ops",
+      "language": "nyxo",
+      "base_ms": 363.207101,
+      "new_ms": 132.436513,
+      "ratio": 2.742499728907843,
+      "delta_pct": -63.53691526532131,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "9286515",
+      "new_checksum": "9286515"
+    },
+    {
+      "suite": "function_calls",
+      "language": "nyxo",
+      "base_ms": 511.268854,
+      "new_ms": 69.812059,
+      "ratio": 7.323503436562443,
+      "delta_pct": -86.34533309553021,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "637",
+      "new_checksum": "637"
+    },
+    {
+      "suite": "integer_arithmetic",
+      "language": "nyxo",
+      "base_ms": 323.945283,
+      "new_ms": 71.457862,
+      "ratio": 4.533374969992805,
+      "delta_pct": -77.94137906925474,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "4268485751",
+      "new_checksum": "4268485751"
+    },
+    {
+      "suite": "list_ops",
+      "language": "nyxo",
+      "base_ms": 197.565317,
+      "new_ms": 87.125539,
+      "ratio": 2.2675936271682633,
+      "delta_pct": -55.90038761712412,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "9599460",
+      "new_checksum": "9599460"
+    },
+    {
+      "suite": "loops_nested",
+      "language": "nyxo",
+      "base_ms": 269.477605,
+      "new_ms": 53.438901,
+      "ratio": 5.042723558255811,
+      "delta_pct": -80.16944636271351,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "2159980",
+      "new_checksum": "2159980"
+    },
+    {
+      "suite": "matrix_multiply",
+      "language": "nyxo",
+      "base_ms": 16.779422,
+      "new_ms": 8.546829,
+      "ratio": 1.963233615648564,
+      "delta_pct": -49.063626863905085,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "414623",
+      "new_checksum": "414623"
+    },
+    {
+      "suite": "method_calls",
+      "language": "nyxo",
+      "base_ms": 748.068571,
+      "new_ms": 40.170907,
+      "ratio": 18.622147889267225,
+      "delta_pct": -94.63005016421148,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "50000",
+      "new_checksum": "50000"
+    },
+    {
+      "suite": "object_alloc",
+      "language": "nyxo",
+      "base_ms": 559.399366,
+      "new_ms": 44.317245,
+      "ratio": 12.622611491305472,
+      "delta_pct": -92.07770911202641,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "3112068",
+      "new_checksum": "3112068"
+    },
+    {
+      "suite": "primes_sieve",
+      "language": "nyxo",
+      "base_ms": 55.162429,
+      "new_ms": 25.279521,
+      "ratio": 2.1820994551281254,
+      "delta_pct": -54.17257459782998,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "324529989",
+      "new_checksum": "324529989"
+    },
+    {
+      "suite": "set_ops",
+      "language": "nyxo",
+      "base_ms": 261.423826,
+      "new_ms": 0.66328,
+      "ratio": 394.1379598359667,
+      "delta_pct": -99.74628173332603,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "15102500",
+      "new_checksum": "15102500"
+    },
+    {
+      "suite": "sorting",
+      "language": "nyxo",
+      "base_ms": 370.293378,
+      "new_ms": 3.663539,
+      "ratio": 101.0753203391584,
+      "delta_pct": -99.01063880218781,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "168320975",
+      "new_checksum": "168320975"
+    },
+    {
+      "suite": "string_ops",
+      "language": "nyxo",
+      "base_ms": 72.072505,
+      "new_ms": 35.841226,
+      "ratio": 2.010882802948761,
+      "delta_pct": -50.27059764330378,
+      "status": "faster",
+      "checksum_ok": true,
+      "base_checksum": "78892400890",
+      "new_checksum": "78892400890"
+    }
+  ],
+  "startup_rows": [
+    {
+      "program": "empty",
+      "language": "nyxo",
+      "base_ms": 6.4878,
+      "new_ms": 6.1273,
+      "ratio": 1.0588350496956245,
+      "delta_pct": -5.55658312525047,
+      "status": "faster"
+    },
+    {
+      "program": "imports",
+      "language": "nyxo",
+      "base_ms": 7.5719,
+      "new_ms": 7.2452,
+      "ratio": 1.0450919229282836,
+      "delta_pct": -4.314637013167104,
+      "status": "same"
+    }
+  ]
+}
