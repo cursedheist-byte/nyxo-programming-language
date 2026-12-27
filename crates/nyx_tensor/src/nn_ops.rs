@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::ops::{unary_map, BinaryOp};
 use crate::{
-    broadcast_shape, contiguous_strides, DType, Device, Result, Storage, Tensor, TensorError,
+    broadcast_shape, contiguous_strides, AlignedVec, DType, Device, Result, Storage, Tensor,
+    TensorError,
 };
 
 // ---------------------------------------------------------------------------
@@ -21,25 +22,81 @@ fn float_out(a: &Tensor) -> DType {
     }
 }
 
+/// Apply a scalar f32 function to a contiguous tensor without f64
+/// round-trips.  Closure inlining produces tight vectorisable loops.
+fn map_f32(a: &Tensor, f: impl Fn(f32) -> f32) -> Tensor {
+    let src = a.contiguous();
+    let n = src.numel();
+    let mut st = Storage::F32(AlignedVec::zeros(n));
+    if n > 0 {
+        let xs = src.storage.as_f32_slice().expect("F32 storage");
+        let out = st.as_f32_slice_mut().expect("F32 output storage");
+        let x = &xs[src.offset..src.offset + n];
+        for i in 0..n {
+            out[i] = f(x[i]);
+        }
+    }
+    Tensor::from_storage(
+        st,
+        src.shape.clone(),
+        contiguous_strides(&src.shape),
+        0,
+        Device::Cpu,
+    )
+}
+
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    // Stable logistic: for x >= 0 use 1/(1+e^-x); for x < 0 use e^x/(1+e^x).
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn erf_approx_f32(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };
+    let x = x.abs();
+    let t = 1.0f32 / (1.0f32 + 0.3275911f32 * x);
+    let y = 1.0f32
+        - (((((1.061405429f32 * t - 1.453152027f32) * t) + 1.421413741f32) * t - 0.284496736f32)
+            * t
+            + 0.254829592f32)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
 pub fn sigmoid(a: &Tensor) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        return Ok(map_f32(a, sigmoid_f32));
+    }
     let out = float_out(a);
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
     for i in 0..src.numel() {
-        let x = src.storage.get_f64(i);
-        // Stable logistic: for x >= 0 use 1/(1+e^-x); for x < 0 use e^x/(1+e^x).
-        let y = if x >= 0.0 {
-            1.0 / (1.0 + (-x).exp())
-        } else {
-            let e = x.exp();
-            e / (1.0 + e)
-        };
-        t.storage_mut().set_f64(i, y);
+        t.storage_mut().set_f64(i, sigmoid_f64(src.storage.get_f64(i)));
     }
     Ok(t)
 }
 
+#[inline]
+fn sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
 pub fn tanh(a: &Tensor) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        return Ok(map_f32(a, |x| x.tanh()));
+    }
     let out = float_out(a);
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
@@ -50,6 +107,9 @@ pub fn tanh(a: &Tensor) -> Result<Tensor> {
 }
 
 pub fn relu(a: &Tensor) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        return Ok(map_f32(a, |x| if x > 0.0 { x } else { 0.0 }));
+    }
     if a.dtype().is_float() {
         unary_map(a, |x| if x > 0.0 { x } else { 0.0 })
     } else {
@@ -63,6 +123,10 @@ pub fn relu(a: &Tensor) -> Result<Tensor> {
 }
 
 pub fn leaky_relu(a: &Tensor, negative_slope: f64) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        let slope = negative_slope as f32;
+        return Ok(map_f32(a, move |x| if x > 0.0 { x } else { x * slope }));
+    }
     let out = float_out(a);
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
@@ -89,6 +153,17 @@ pub fn erf_approx(x: f64) -> f64 {
 
 /// Exact GELU (using erf approximation) or the tanh approximation.
 pub fn gelu(a: &Tensor, approximate_tanh: bool) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        let c = (2.0f32 / std::f32::consts::PI).sqrt();
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        return Ok(map_f32(a, move |x| {
+            if approximate_tanh {
+                0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+            } else {
+                0.5 * x * (1.0 + erf_approx_f32(x * inv_sqrt2))
+            }
+        }));
+    }
     let out = float_out(a);
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
@@ -106,27 +181,30 @@ pub fn gelu(a: &Tensor, approximate_tanh: bool) -> Result<Tensor> {
 }
 
 pub fn silu(a: &Tensor) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        return Ok(map_f32(a, |x| x * sigmoid_f32(x)));
+    }
     let out = float_out(a);
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
     for i in 0..src.numel() {
         let x = src.storage.get_f64(i);
-        let s = if x >= 0.0 {
-            1.0 / (1.0 + (-x).exp())
-        } else {
-            let e = x.exp();
-            e / (1.0 + e)
-        };
-        t.storage_mut().set_f64(i, x * s);
+        t.storage_mut().set_f64(i, x * sigmoid_f64(x));
     }
     Ok(t)
 }
 
 pub fn exp(a: &Tensor) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        return Ok(map_f32(a, |x| x.exp()));
+    }
     unary_map(a, |x| x.exp())
 }
 
 pub fn log(a: &Tensor) -> Result<Tensor> {
+    if a.dtype() == DType::F32 {
+        return Ok(map_f32(a, |x| x.ln()));
+    }
     unary_map(a, |x| x.ln())
 }
 
@@ -150,6 +228,103 @@ fn normalize_axis(axis: isize, ndim: usize) -> Result<usize> {
     Ok(a as usize)
 }
 
+/// Contiguous last-axis f32 softmax/log-softmax: one pass for max, one for
+/// exp/sum, one for output; f32 math with no f64 scratch and row parallelism
+/// through the shared tensor thread pool.
+fn softmax_last_axis_f32(src: &Tensor, axis_len: usize, outer: usize, log: bool) -> Tensor {
+    let n = src.numel();
+    let mut st = Storage::F32(AlignedVec::zeros(n));
+    if n > 0 {
+        let xs = src.storage.as_f32_slice().expect("F32 storage");
+        let base = src.offset;
+        let out = st.as_f32_slice_mut().expect("F32 output storage");
+        crate::cpu::parallel_rows_f32(out, outer, axis_len, |r, dst| {
+            let x = &xs[base + r * axis_len..base + (r + 1) * axis_len];
+            // Four independent accumulators hide the f32 add/max latency
+            // chains (512 dependent adds would otherwise dominate runtime).
+            let mut m0 = f32::NEG_INFINITY;
+            let mut m1 = f32::NEG_INFINITY;
+            let mut m2 = f32::NEG_INFINITY;
+            let mut m3 = f32::NEG_INFINITY;
+            let body = axis_len - axis_len % 4;
+            let mut j = 0usize;
+            while j < body {
+                m0 = m0.max(x[j]);
+                m1 = m1.max(x[j + 1]);
+                m2 = m2.max(x[j + 2]);
+                m3 = m3.max(x[j + 3]);
+                j += 4;
+            }
+            let mut m = (m0.max(m1)).max(m2.max(m3));
+            while j < axis_len {
+                m = m.max(x[j]);
+                j += 1;
+            }
+            let mut sum = 0.0f32;
+            if m == f32::NEG_INFINITY {
+                // All -inf (or empty) slice: exp gives 0; normalisation yields NaN.
+                for d in dst.iter_mut() {
+                    *d = 0.0;
+                }
+            } else {
+                let mut s0 = 0.0f32;
+                let mut s1 = 0.0f32;
+                let mut s2 = 0.0f32;
+                let mut s3 = 0.0f32;
+                let mut j = 0usize;
+                while j < body {
+                    let e0 = (x[j] - m).exp();
+                    let e1 = (x[j + 1] - m).exp();
+                    let e2 = (x[j + 2] - m).exp();
+                    let e3 = (x[j + 3] - m).exp();
+                    dst[j] = e0;
+                    dst[j + 1] = e1;
+                    dst[j + 2] = e2;
+                    dst[j + 3] = e3;
+                    s0 += e0;
+                    s1 += e1;
+                    s2 += e2;
+                    s3 += e3;
+                    j += 4;
+                }
+                sum = (s0 + s1) + (s2 + s3);
+                while j < axis_len {
+                    let e = (x[j] - m).exp();
+                    dst[j] = e;
+                    sum += e;
+                    j += 1;
+                }
+            }
+            if log {
+                // Compute (x - max) - log(sum) rather than x - (max + log(sum)):
+                // identical mathematically, but avoids catastrophic cancellation
+                // when |max| is large (e.g. logits around -1000).
+                if m == f32::NEG_INFINITY {
+                    for d in dst.iter_mut() {
+                        *d = f32::NAN;
+                    }
+                } else {
+                    let log_sum = sum.ln();
+                    for j in 0..axis_len {
+                        dst[j] = (x[j] - m) - log_sum;
+                    }
+                }
+            } else {
+                for j in 0..axis_len {
+                    dst[j] = dst[j] / sum;
+                }
+            }
+        });
+    }
+    Tensor::from_storage(
+        st,
+        src.shape.clone(),
+        contiguous_strides(&src.shape),
+        0,
+        Device::Cpu,
+    )
+}
+
 /// Numerically stable softmax along `axis` (negative axes allowed).
 /// Subtracting the per-slice maximum makes overflow impossible for finite
 /// inputs; all-`-inf` slices produce NaN like PyTorch/NumPy.
@@ -161,6 +336,9 @@ pub fn softmax(a: &Tensor, axis: isize) -> Result<Tensor> {
     let axis_len = shape[axis];
     let outer: usize = shape[..axis].iter().product();
     let inner: usize = shape[axis + 1..].iter().product();
+    if src.dtype() == DType::F32 && inner == 1 {
+        return Ok(softmax_last_axis_f32(&src, axis_len, outer, false));
+    }
     let mut out = Tensor::zeros(&shape, out_dtype);
     // Work in f64 scratch so float32 inputs do not lose precision in the
     // normalisation step, then round once to the output dtype.
@@ -203,6 +381,9 @@ pub fn log_softmax(a: &Tensor, axis: isize) -> Result<Tensor> {
     let axis_len = shape[axis];
     let outer: usize = shape[..axis].iter().product();
     let inner: usize = shape[axis + 1..].iter().product();
+    if src.dtype() == DType::F32 && inner == 1 {
+        return Ok(softmax_last_axis_f32(&src, axis_len, outer, true));
+    }
     let mut out = Tensor::zeros(&shape, out_dtype);
     let mut slice = vec![0.0f64; axis_len];
     for o in 0..outer {
@@ -273,6 +454,120 @@ pub fn layer_norm(
     let batch: usize = a.shape[..lead].iter().product();
     let out_dtype = float_out(a);
     let src = a.contiguous();
+    // Native f32 LayerNorm: f32 statistics and affine transform, row-parallel.
+    if src.dtype() == DType::F32 && out_dtype == DType::F32 {
+        let n = src.numel();
+        let mut st = Storage::F32(AlignedVec::zeros(n));
+        if n > 0 {
+            let wv32 = match weight {
+                Some(w) => {
+                    let v = w.contiguous().to_vec_f32();
+                    if v.len() != group {
+                        return Err(TensorError::ShapeMismatch(format!(
+                            "layer_norm weight has {} elements, expected {}",
+                            v.len(),
+                            group
+                        )));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let bv32 = match bias {
+                Some(b) => {
+                    let v = b.contiguous().to_vec_f32();
+                    if v.len() != group {
+                        return Err(TensorError::ShapeMismatch(format!(
+                            "layer_norm bias has {} elements, expected {}",
+                            v.len(),
+                            group
+                        )));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let xs = src.storage.as_f32_slice().expect("F32 storage");
+            let base = src.offset;
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            let eps32 = eps as f32;
+            let inv_group = 1.0f32 / group as f32;
+            crate::cpu::parallel_rows_f32(out, batch, group, |r, dst| {
+                let x = &xs[base + r * group..base + (r + 1) * group];
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let mut a3 = 0.0f32;
+                let mut i = 0usize;
+                while i + 4 <= group {
+                    a0 += x[i];
+                    a1 += x[i + 1];
+                    a2 += x[i + 2];
+                    a3 += x[i + 3];
+                    i += 4;
+                }
+                let mut mean = (a0 + a1) + (a2 + a3);
+                while i < group {
+                    mean += x[i];
+                    i += 1;
+                }
+                mean *= inv_group;
+                let mut v0 = 0.0f32;
+                let mut v1 = 0.0f32;
+                let mut v2 = 0.0f32;
+                let mut v3 = 0.0f32;
+                let mut i = 0usize;
+                while i + 4 <= group {
+                    let d0 = x[i] - mean;
+                    let d1 = x[i + 1] - mean;
+                    let d2 = x[i + 2] - mean;
+                    let d3 = x[i + 3] - mean;
+                    v0 += d0 * d0;
+                    v1 += d1 * d1;
+                    v2 += d2 * d2;
+                    v3 += d3 * d3;
+                    i += 4;
+                }
+                let mut var = (v0 + v1) + (v2 + v3);
+                while i < group {
+                    let d = x[i] - mean;
+                    var += d * d;
+                    i += 1;
+                }
+                var *= inv_group;
+                let inv = 1.0f32 / (var + eps32).sqrt();
+                match (&wv32, &bv32) {
+                    (Some(w), Some(b)) => {
+                        for i in 0..group {
+                            dst[i] = (x[i] - mean) * inv * w[i] + b[i];
+                        }
+                    }
+                    (Some(w), None) => {
+                        for i in 0..group {
+                            dst[i] = (x[i] - mean) * inv * w[i];
+                        }
+                    }
+                    (None, Some(b)) => {
+                        for i in 0..group {
+                            dst[i] = (x[i] - mean) * inv + b[i];
+                        }
+                    }
+                    (None, None) => {
+                        for i in 0..group {
+                            dst[i] = (x[i] - mean) * inv;
+                        }
+                    }
+                }
+            });
+        }
+        return Ok(Tensor::from_storage(
+            st,
+            src.shape.clone(),
+            contiguous_strides(&src.shape),
+            0,
+            Device::Cpu,
+        ));
+    }
     let mut out = Tensor::zeros(&src.shape, out_dtype);
     let wv = match weight {
         Some(w) => Some(w.contiguous().to_vec_f64()),
@@ -353,6 +648,81 @@ pub fn rms_norm(
     let batch: usize = a.shape[..lead].iter().product();
     let out_dtype = float_out(a);
     let src = a.contiguous();
+    if group == 0 {
+        return Err(TensorError::InvalidArgument(
+            "rms_norm over zero-sized dimension".to_string(),
+        ));
+    }
+    // Native f32 RMSNorm: sum of squares in f32, row-parallel.
+    if src.dtype() == DType::F32 && out_dtype == DType::F32 {
+        let n = src.numel();
+        let mut st = Storage::F32(AlignedVec::zeros(n));
+        if n > 0 {
+            let wv32 = match weight {
+                Some(w) => {
+                    let v = w.contiguous().to_vec_f32();
+                    if v.len() != group {
+                        return Err(TensorError::ShapeMismatch(format!(
+                            "rms_norm weight has {} elements, expected {}",
+                            v.len(),
+                            group
+                        )));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let xs = src.storage.as_f32_slice().expect("F32 storage");
+            let base = src.offset;
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            let eps32 = eps as f32;
+            let inv_group = 1.0f32 / group as f32;
+            crate::cpu::parallel_rows_f32(out, batch, group, |r, dst| {
+                let x = &xs[base + r * group..base + (r + 1) * group];
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let mut a3 = 0.0f32;
+                let mut i = 0usize;
+                while i + 4 <= group {
+                    let d0 = x[i];
+                    let d1 = x[i + 1];
+                    let d2 = x[i + 2];
+                    let d3 = x[i + 3];
+                    a0 += d0 * d0;
+                    a1 += d1 * d1;
+                    a2 += d2 * d2;
+                    a3 += d3 * d3;
+                    i += 4;
+                }
+                let mut ss = (a0 + a1) + (a2 + a3);
+                while i < group {
+                    ss += x[i] * x[i];
+                    i += 1;
+                }
+                let inv = 1.0f32 / (ss * inv_group + eps32).sqrt();
+                match &wv32 {
+                    Some(w) => {
+                        for i in 0..group {
+                            dst[i] = x[i] * inv * w[i];
+                        }
+                    }
+                    None => {
+                        for i in 0..group {
+                            dst[i] = x[i] * inv;
+                        }
+                    }
+                }
+            });
+        }
+        return Ok(Tensor::from_storage(
+            st,
+            src.shape.clone(),
+            contiguous_strides(&src.shape),
+            0,
+            Device::Cpu,
+        ));
+    }
     let mut out = Tensor::zeros(&src.shape, out_dtype);
     let wv = match weight {
         Some(w) => {
@@ -524,6 +894,33 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
     let n = indices.numel();
     let mut out_shape = indices.shape.clone();
     out_shape.extend_from_slice(&weight.shape[1..]);
+    // Native f32 gather: validate indices, then copy raw row slices.
+    if wc.dtype() == DType::F32 && !indices.dtype().is_float() {
+        let ids = indices.to_vec_i64();
+        let ws = wc.storage.as_f32_slice().expect("F32 storage");
+        let base = wc.offset;
+        let mut st = Storage::F32(AlignedVec::zeros(n * row));
+        if n > 0 && row > 0 {
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            for (k, &id) in ids.iter().enumerate() {
+                if id < 0 || id as usize >= vocab {
+                    return Err(TensorError::IndexOutOfBounds(format!(
+                        "embedding index {} out of range for vocab size {}",
+                        id, vocab
+                    )));
+                }
+                let src = base + id as usize * row;
+                out[k * row..(k + 1) * row].copy_from_slice(&ws[src..src + row]);
+            }
+        }
+        return Ok(Tensor::from_storage(
+            st,
+            out_shape.clone(),
+            contiguous_strides(&out_shape),
+            0,
+            Device::Cpu,
+        ));
+    }
     let mut out = Tensor::zeros(&out_shape, weight.dtype());
     let idx_contig = indices.contiguous();
     for k in 0..n {

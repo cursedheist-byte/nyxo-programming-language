@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::cpu::{self, dot_f32};
+use crate::cpu;
 use crate::{
     broadcast_shape, contiguous_strides, promote_dtype, AlignedVec, DType, Device, Result, Storage,
     Tensor, TensorError,
@@ -128,6 +128,161 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
         ));
     }
 
+    // Native f32 elementwise path: contiguous loops without per-element f64
+    // round-trips or index recomputation on the common shapes.
+    if out_dtype == DType::F32 && a.dtype() == DType::F32 && b.dtype() == DType::F32 {
+        let av = a.storage.as_f32_slice().expect("F32 storage");
+        let bv = b.storage.as_f32_slice().expect("F32 storage");
+        let mut store = Storage::F32(AlignedVec::zeros(n));
+        {
+            let out = store.as_f32_slice_mut().expect("F32 output storage");
+            macro_rules! bin_rows {
+                ($f:expr) => {{
+                    let cols = *out_shape.last().expect("rank >= 1");
+                    let rows = n / cols;
+                    for r in 0..rows {
+                        let base = r * cols;
+                        let orow = &mut out[base..base + cols];
+                        let xrow = &av[oa + base..oa + base + cols];
+                        let yrow = &bv[ob..ob + cols];
+                        for j in 0..cols {
+                            orow[j] = $f(xrow[j], yrow[j]);
+                        }
+                    }
+                }};
+            }
+            macro_rules! bin_same {
+                ($f:expr) => {{
+                    let x = &av[oa..oa + n];
+                    let y = &bv[ob..ob + n];
+                    for i in 0..n {
+                        out[i] = $f(x[i], y[i]);
+                    }
+                }};
+            }
+            macro_rules! bin_bcast {
+                () => {{
+                    let ndim = out_shape.len();
+                    let mut idx = vec![0usize; ndim];
+                    for flat in 0..n {
+                        let mut pa = oa;
+                        let mut pb = ob;
+                        for d in 0..ndim {
+                            pa += idx[d] * sa[d];
+                            pb += idx[d] * sb[d];
+                        }
+                        let x = av[pa];
+                        let y = bv[pb];
+                        out[flat] = match op {
+                            BinaryOp::Add => x + y,
+                            BinaryOp::Sub => x - y,
+                            BinaryOp::Mul => x * y,
+                            BinaryOp::Div => x / y,
+                            BinaryOp::Pow => x.powf(y),
+                            BinaryOp::Max => x.max(y),
+                            BinaryOp::Min => x.min(y),
+                        };
+                        for d in (0..ndim).rev() {
+                            idx[d] += 1;
+                            if idx[d] < out_shape[d] {
+                                break;
+                            }
+                            idx[d] = 0;
+                        }
+                    }
+                }};
+            }
+            let a_full = a.shape == out_shape && a.is_contiguous();
+            let b_full = b.shape == out_shape && b.is_contiguous();
+            let cols = out_shape.last().copied().unwrap_or(0);
+            let b_bias = a_full
+                && b.ndim() == 1
+                && b.shape[0] == cols
+                && b.is_contiguous();
+            let a_bias = b_full
+                && a.ndim() == 1
+                && a.shape[0] == cols
+                && a.is_contiguous();
+            if a_full && b_full {
+                match op {
+                    BinaryOp::Add => bin_same!(|x: f32, y: f32| x + y),
+                    BinaryOp::Sub => bin_same!(|x: f32, y: f32| x - y),
+                    BinaryOp::Mul => bin_same!(|x: f32, y: f32| x * y),
+                    BinaryOp::Div => bin_same!(|x: f32, y: f32| x / y),
+                    BinaryOp::Pow => bin_same!(|x: f32, y: f32| x.powf(y)),
+                    BinaryOp::Max => bin_same!(|x: f32, y: f32| x.max(y)),
+                    BinaryOp::Min => bin_same!(|x: f32, y: f32| x.min(y)),
+                }
+            } else if b_bias {
+                // Row-wise bias add (transformer linear layers, MLP, ...).
+                match op {
+                    BinaryOp::Add => bin_rows!(|x: f32, y: f32| x + y),
+                    BinaryOp::Sub => bin_rows!(|x: f32, y: f32| x - y),
+                    BinaryOp::Mul => bin_rows!(|x: f32, y: f32| x * y),
+                    BinaryOp::Div => bin_rows!(|x: f32, y: f32| x / y),
+                    BinaryOp::Pow => bin_rows!(|x: f32, y: f32| x.powf(y)),
+                    BinaryOp::Max => bin_rows!(|x: f32, y: f32| x.max(y)),
+                    BinaryOp::Min => bin_rows!(|x: f32, y: f32| x.min(y)),
+                }
+            } else if a_bias {
+                // Left-hand 1-D bias against full right operand.
+                let rows = n / cols;
+                for r in 0..rows {
+                    let base = r * cols;
+                    let xrow = &av[oa..oa + cols];
+                    let yrow = &bv[ob + base..ob + base + cols];
+                    let orow = &mut out[base..base + cols];
+                    match op {
+                        BinaryOp::Add => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j] + yrow[j];
+                            }
+                        }
+                        BinaryOp::Sub => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j] - yrow[j];
+                            }
+                        }
+                        BinaryOp::Mul => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j] * yrow[j];
+                            }
+                        }
+                        BinaryOp::Div => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j] / yrow[j];
+                            }
+                        }
+                        BinaryOp::Pow => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j].powf(yrow[j]);
+                            }
+                        }
+                        BinaryOp::Max => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j].max(yrow[j]);
+                            }
+                        }
+                        BinaryOp::Min => {
+                            for j in 0..cols {
+                                orow[j] = xrow[j].min(yrow[j]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                bin_bcast!();
+            }
+        }
+        return Ok(Tensor {
+            storage: Arc::new(store),
+            shape: out_shape.clone(),
+            strides: contiguous_strides(&out_shape),
+            offset: 0,
+            device: Device::Cpu,
+        });
+    }
+
     let mut off = 0usize;
     let ndim = out_shape.len();
     let mut idx = vec![0usize; ndim];
@@ -214,6 +369,59 @@ pub fn scalar_op(a: &Tensor, scalar: f64, op: BinaryOp) -> Result<Tensor> {
     };
     let n = a.numel();
     let src = a.contiguous();
+    if out_dtype == DType::F32 && src.dtype() == DType::F32 {
+        let xs = src.storage.as_f32_slice().expect("F32 storage");
+        let s = scalar as f32;
+        let mut st = Storage::F32(AlignedVec::zeros(n));
+        if n > 0 {
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            let x = &xs[src.offset..src.offset + n];
+            match op {
+                BinaryOp::Add => {
+                    for i in 0..n {
+                        out[i] = x[i] + s;
+                    }
+                }
+                BinaryOp::Sub => {
+                    for i in 0..n {
+                        out[i] = x[i] - s;
+                    }
+                }
+                BinaryOp::Mul => {
+                    for i in 0..n {
+                        out[i] = x[i] * s;
+                    }
+                }
+                BinaryOp::Div => {
+                    for i in 0..n {
+                        out[i] = x[i] / s;
+                    }
+                }
+                BinaryOp::Pow => {
+                    for i in 0..n {
+                        out[i] = x[i].powf(s);
+                    }
+                }
+                BinaryOp::Max => {
+                    for i in 0..n {
+                        out[i] = x[i].max(s);
+                    }
+                }
+                BinaryOp::Min => {
+                    for i in 0..n {
+                        out[i] = x[i].min(s);
+                    }
+                }
+            }
+        }
+        return Ok(Tensor {
+            storage: Arc::new(st),
+            shape: src.shape.clone(),
+            strides: contiguous_strides(&src.shape),
+            offset: 0,
+            device: Device::Cpu,
+        });
+    }
     let mut storage = Storage::zeros(out_dtype, n);
     let integer_math = !out_dtype.is_float()
         && out_dtype != DType::Bool
@@ -379,76 +587,6 @@ pub enum CompareKind {
     Ne,
 }
 
-/// Matrix multiplication for f32 contiguous 2-D buffers using runtime AVX1.
-fn matmul_f32_2d(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    // Transpose B into a reusable scratch buffer so every dot product reads
-    // both rows sequentially.
-    let mut bt = cpu::take_f32_scratch(n * k);
-    for j in 0..n {
-        for p in 0..k {
-            bt[j * k + p] = b[p * n + j];
-        }
-    }
-    let mut out = vec![0.0f32; m * n];
-    let threads = if m * n * k >= 200_000 {
-        std::thread::available_parallelism()
-            .map(|v| v.get())
-            .unwrap_or(1)
-            .min(4)
-            .min(m)
-    } else {
-        1
-    };
-    if threads <= 1 {
-        for i in 0..m {
-            let ar = &a[i * k..(i + 1) * k];
-            let orow = &mut out[i * n..(i + 1) * n];
-            for j in 0..n {
-                let br = &bt[j * k..(j + 1) * k];
-                orow[j] = dot_f32(ar, br);
-            }
-        }
-    } else {
-        let rows_per = (m + threads - 1) / threads;
-        let mut results: Vec<Vec<f32>> = Vec::with_capacity(threads);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for t in 0..threads {
-                let start = t * rows_per;
-                if start >= m {
-                    break;
-                }
-                let end = ((t + 1) * rows_per).min(m);
-                let a_slice = &a[start * k..end * k];
-                let bt_ref = &bt[..];
-                handles.push(scope.spawn(move || {
-                    let rows = end - start;
-                    let mut local = vec![0.0f32; rows * n];
-                    for i in 0..rows {
-                        let ar = &a_slice[i * k..(i + 1) * k];
-                        let orow = &mut local[i * n..(i + 1) * n];
-                        for j in 0..n {
-                            let br = &bt_ref[j * k..(j + 1) * k];
-                            orow[j] = dot_f32(ar, br);
-                        }
-                    }
-                    local
-                }));
-            }
-            for h in handles {
-                results.push(h.join().expect("matmul worker panicked"));
-            }
-        });
-        let mut pos = 0;
-        for chunk in results {
-            out[pos..pos + chunk.len()].copy_from_slice(&chunk);
-            pos += chunk.len();
-        }
-    }
-    cpu::give_f32_scratch(bt);
-    out
-}
-
 fn matmul_f64_2d(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
     let mut bt = cpu::take_f64_scratch(n * k);
     for j in 0..n {
@@ -528,10 +666,22 @@ fn matmul_2d_dtype(
     {
         let ac = a.contiguous();
         let bc = b.contiguous();
-        let av = ac.to_vec_f32();
-        let bv = bc.to_vec_f32();
-        let out = matmul_f32_2d(&av, &bv, m, k, n);
-        let storage = Storage::F32(AlignedVec::from_slice(&out));
+        let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
+        let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
+        let mut storage = Storage::F32(AlignedVec::zeros(m * n));
+        {
+            let out = storage.as_f32_slice_mut().expect("F32 output storage");
+            let a_off = ac.offset;
+            let b_off = bc.offset;
+            cpu::gemm_f32(
+                &av[a_off..a_off + m * k],
+                &bv[b_off..b_off + k * n],
+                out,
+                m,
+                k,
+                n,
+            );
+        }
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
     if out_dtype == DType::F64 && a.dtype() == DType::F64 && b.dtype() == DType::F64 {
@@ -630,6 +780,65 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     // packed layout; this also gives a single code path for transposed views.
     let a2 = a2.contiguous();
     let b2 = b2.contiguous();
+    if out_dtype == DType::F32 && a2.dtype() == DType::F32 && b2.dtype() == DType::F32 {
+        let am = a2.storage.as_f32_slice().expect("contiguous F32 storage");
+        let bm = b2.storage.as_f32_slice().expect("contiguous F32 storage");
+        let a_bstrides = if a_batch.is_empty() {
+            vec![0usize; batch_dims]
+        } else {
+            broadcast_batch_strides(a_batch, &a2.strides[..a_batch.len()], &out_batch)?
+        };
+        let b_bstrides = if b_batch.is_empty() {
+            vec![0usize; batch_dims]
+        } else {
+            broadcast_batch_strides(b_batch, &b2.strides[..b_batch.len()], &out_batch)?
+        };
+        let mut cstore = Storage::F32(AlignedVec::zeros(out_total));
+        {
+            let cm = cstore.as_f32_slice_mut().expect("F32 output storage");
+            let mut a_offs = Vec::with_capacity(batch_n);
+            let mut b_offs = Vec::with_capacity(batch_n);
+            let mut out_idx = vec![0usize; batch_dims];
+            for _flat_b in 0..batch_n {
+                let mut a_off = a2.offset;
+                let mut b_off = b2.offset;
+                for d in 0..batch_dims {
+                    a_off += out_idx[d] * a_bstrides[d];
+                    b_off += out_idx[d] * b_bstrides[d];
+                }
+                if a_off + m * k > am.len() || b_off + k * n > bm.len() {
+                    return Err(TensorError::ShapeMismatch(
+                        "internal batched matmul offset out of range".to_string(),
+                    ));
+                }
+                a_offs.push(a_off);
+                b_offs.push(b_off);
+                for d in (0..batch_dims).rev() {
+                    out_idx[d] += 1;
+                    if out_idx[d] < out_batch[d] {
+                        break;
+                    }
+                    out_idx[d] = 0;
+                }
+            }
+            cpu::gemm_f32_batched(am, bm, cm, &a_offs, &b_offs, m, k, n);
+        }
+        let mut final_shape = out_batch.clone();
+        if !a_was_1d {
+            final_shape.push(m);
+        }
+        if !b_was_1d {
+            final_shape.push(n);
+        }
+        let strides = contiguous_strides(&final_shape);
+        return Ok(Tensor::from_storage(
+            cstore,
+            final_shape,
+            strides,
+            0,
+            Device::Cpu,
+        ));
+    }
     let mut storage = Storage::zeros(out_dtype, out_total);
     let a_bstrides = if a_batch.is_empty() {
         vec![0usize; batch_dims]

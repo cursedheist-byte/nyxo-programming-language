@@ -9,7 +9,8 @@
 //! evaluation order relative to the scalar loop when FMA is absent.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Features relevant to the tensor backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -270,4 +271,779 @@ pub fn axpy_f32_scalar(alpha: f32, x: &[f32], y: &mut [f32]) {
     for (yi, xi) in y.iter_mut().zip(x.iter()) {
         *yi += alpha * *xi;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable work-sharing thread pool
+// ---------------------------------------------------------------------------
+
+type Job = Arc<dyn Fn(usize) + Send + Sync + 'static>;
+
+struct PoolState {
+    job: Option<Job>,
+    participants: usize,
+    busy: bool,
+}
+
+struct ThreadPool {
+    state: Mutex<PoolState>,
+    start_cv: Condvar,
+    done_cv: Condvar,
+    generation: AtomicU64,
+    /// Number of participating workers that have not yet finished the current
+    /// job.  The dispatching thread spins on this counter instead of sleeping
+    /// on a condvar, avoiding an OS wake-up on the critical path.
+    remaining: AtomicUsize,
+    workers: AtomicUsize,
+}
+
+fn lock_state(m: &Mutex<PoolState>) -> std::sync::MutexGuard<'_, PoolState> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn wait_state<'a>(
+    cv: &Condvar,
+    g: std::sync::MutexGuard<'a, PoolState>,
+) -> std::sync::MutexGuard<'a, PoolState> {
+    match cv.wait(g) {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Number of CPU worker threads used by tensor kernels.  Honours
+/// `NYXO_NUM_THREADS` (a positive integer) and otherwise uses the logical CPU
+/// count reported by the operating system.
+pub fn configured_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let env = std::env::var("NYXO_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        env.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+    })
+}
+
+fn pool() -> &'static Arc<ThreadPool> {
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let planned = configured_threads().saturating_sub(1);
+        let p = Arc::new(ThreadPool {
+            state: Mutex::new(PoolState {
+                job: None,
+                participants: 1,
+                busy: false,
+            }),
+            start_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+            generation: AtomicU64::new(0),
+            remaining: AtomicUsize::new(0),
+            workers: AtomicUsize::new(planned),
+        });
+        for idx in 0..planned {
+            let pc = Arc::clone(&p);
+            let spawned = std::thread::Builder::new()
+                .name(format!("nyx-tensor-{}", idx + 1))
+                .spawn(move || worker_loop(pc, idx + 1));
+            if spawned.is_err() {
+                p.workers.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        p
+    })
+}
+
+/// Workers spin briefly before parking on the condvar.  A hot pool avoids the
+/// OS wake-up cost for back-to-back dispatches inside a single op (GEMM pack +
+/// compute, batched matmul, attention) and across repeated calls; when idle for
+/// longer than the window they park and consume no CPU.
+const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(500);
+
+fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
+    let mut seen = 0u64;
+    loop {
+        let deadline = std::time::Instant::now() + WORKER_SPIN_WINDOW;
+        loop {
+            if pool.generation.load(Ordering::Acquire) != seen {
+                break;
+            }
+            let mut spins = 0u32;
+            let mut ready = false;
+            while spins < 256 {
+                if pool.generation.load(Ordering::Acquire) != seen {
+                    ready = true;
+                    break;
+                }
+                spins += 1;
+                std::hint::spin_loop();
+            }
+            if ready {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let mut st = lock_state(&pool.state);
+                while pool.generation.load(Ordering::Acquire) == seen {
+                    st = wait_state(&pool.start_cv, st);
+                }
+                break;
+            }
+        }
+        let gen = pool.generation.load(Ordering::Acquire);
+        if gen == seen {
+            continue;
+        }
+        seen = gen;
+        let (job, participants) = {
+            let st = lock_state(&pool.state);
+            match st.job.clone() {
+                Some(j) => (j, st.participants),
+                None => continue,
+            }
+        };
+        if id < participants {
+            // Only participating workers run and complete the job; idle workers
+            // that merely observed the new generation must not count down.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(id)));
+            pool.remaining.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn dispatch_pool(threads: usize, job: Job) {
+    let p = pool();
+    let capacity = p.workers.load(Ordering::Relaxed).saturating_add(1);
+    let participants = threads.min(capacity).max(1);
+    if participants <= 1 {
+        job(0);
+        return;
+    }
+    let mut st = lock_state(&p.state);
+    while st.busy {
+        st = wait_state(&p.done_cv, st);
+    }
+    st.busy = true;
+    st.participants = participants;
+    st.job = Some(Arc::clone(&job));
+    p.remaining.store(participants - 1, Ordering::Release);
+    p.generation.fetch_add(1, Ordering::Release);
+    p.start_cv.notify_all();
+    drop(st);
+
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0))).is_err();
+
+    // Spin until every participating worker has completed its share.  The
+    // worker finishing a job is already hot; waiting on a condvar here would
+    // add OS wake-up latency to every parallel op.
+    while p.remaining.load(Ordering::Acquire) != 0 {
+        std::hint::spin_loop();
+    }
+    let mut st = lock_state(&p.state);
+    st.job = None;
+    st.busy = false;
+    p.done_cv.notify_all();
+    drop(st);
+    if panicked {
+        panic!("nyx_tensor parallel job panicked");
+    }
+}
+
+/// Run `f(task)` for `task` in `0..n_tasks` across at most `threads` threads.
+/// Tasks are claimed dynamically from a shared atomic counter, so uneven tile
+/// costs balance automatically.  The caller blocks until every task finishes,
+/// which also keeps borrowed closure captures valid for the whole call.
+pub fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, threads: usize, f: F) {
+    if n_tasks == 0 {
+        return;
+    }
+    let threads = threads.max(1).min(n_tasks);
+    if threads == 1 {
+        for t in 0..n_tasks {
+            f(t);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    // SAFETY: `dispatch_pool` does not return until all workers have finished,
+    // so the borrowed closure outlives every use of the erased reference.
+    let f_dyn: &(dyn Fn(usize) + Sync) = &f;
+    let f_static: &'static (dyn Fn(usize) + Sync + 'static) =
+        unsafe { std::mem::transmute(f_dyn) };
+    let job: Job = Arc::new(move |_wid: usize| loop {
+        let t = next.fetch_add(1, Ordering::Relaxed);
+        if t >= n_tasks {
+            break;
+        }
+        f_static(t);
+    });
+    dispatch_pool(threads, job);
+}
+
+// ---------------------------------------------------------------------------
+// Native f32 GEMM: packed B panels + 4x16 AVX1 register-blocked microkernels
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct SendConstF32(*const f32);
+// SAFETY: the pointee is an immutable slice that outlives the synchronous job.
+unsafe impl Send for SendConstF32 {}
+unsafe impl Sync for SendConstF32 {}
+impl SendConstF32 {
+    #[inline]
+    fn get(self) -> *const f32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendMutF32(*mut f32);
+// SAFETY: workers write disjoint row blocks of the output buffer.
+unsafe impl Send for SendMutF32 {}
+unsafe impl Sync for SendMutF32 {}
+impl SendMutF32 {
+    #[inline]
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// Multiply a 4-row by 16-column tile.  `b` points at a packed panel with row
+/// stride `bs` (16 for packed panels); `c` has row stride `cs`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn micro_4x16_avx1(
+    a: *const f32,
+    b: *const f32,
+    c: *mut f32,
+    k: usize,
+    bs: usize,
+    cs: usize,
+) {
+    use std::arch::x86_64::*;
+    let a1 = a.add(k);
+    let a2 = a.add(2 * k);
+    let a3 = a.add(3 * k);
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut bp = b;
+    let mut p = 0usize;
+    while p + 2 <= k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let av0 = _mm256_broadcast_ss(&*a.add(p));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+        let av1 = _mm256_broadcast_ss(&*a1.add(p));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+        let av2 = _mm256_broadcast_ss(&*a2.add(p));
+        c20 = _mm256_add_ps(c20, _mm256_mul_ps(av2, b0));
+        c21 = _mm256_add_ps(c21, _mm256_mul_ps(av2, b1));
+        let av3 = _mm256_broadcast_ss(&*a3.add(p));
+        c30 = _mm256_add_ps(c30, _mm256_mul_ps(av3, b0));
+        c31 = _mm256_add_ps(c31, _mm256_mul_ps(av3, b1));
+        let bp1 = bp.add(bs);
+        let b0 = _mm256_loadu_ps(bp1);
+        let b1 = _mm256_loadu_ps(bp1.add(8));
+        let p1 = p + 1;
+        let av0 = _mm256_broadcast_ss(&*a.add(p1));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+        let av1 = _mm256_broadcast_ss(&*a1.add(p1));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+        let av2 = _mm256_broadcast_ss(&*a2.add(p1));
+        c20 = _mm256_add_ps(c20, _mm256_mul_ps(av2, b0));
+        c21 = _mm256_add_ps(c21, _mm256_mul_ps(av2, b1));
+        let av3 = _mm256_broadcast_ss(&*a3.add(p1));
+        c30 = _mm256_add_ps(c30, _mm256_mul_ps(av3, b0));
+        c31 = _mm256_add_ps(c31, _mm256_mul_ps(av3, b1));
+        bp = bp1.add(bs);
+        p += 2;
+    }
+    if p < k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let av0 = _mm256_broadcast_ss(&*a.add(p));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+        let av1 = _mm256_broadcast_ss(&*a1.add(p));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+        let av2 = _mm256_broadcast_ss(&*a2.add(p));
+        c20 = _mm256_add_ps(c20, _mm256_mul_ps(av2, b0));
+        c21 = _mm256_add_ps(c21, _mm256_mul_ps(av2, b1));
+        let av3 = _mm256_broadcast_ss(&*a3.add(p));
+        c30 = _mm256_add_ps(c30, _mm256_mul_ps(av3, b0));
+        c31 = _mm256_add_ps(c31, _mm256_mul_ps(av3, b1));
+    }
+    _mm256_storeu_ps(c, c00);
+    _mm256_storeu_ps(c.add(8), c01);
+    _mm256_storeu_ps(c.add(cs), c10);
+    _mm256_storeu_ps(c.add(cs + 8), c11);
+    _mm256_storeu_ps(c.add(2 * cs), c20);
+    _mm256_storeu_ps(c.add(2 * cs + 8), c21);
+    _mm256_storeu_ps(c.add(3 * cs), c30);
+    _mm256_storeu_ps(c.add(3 * cs + 8), c31);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn micro_1x16_avx1(
+    a: *const f32,
+    b: *const f32,
+    c: *mut f32,
+    k: usize,
+    bs: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    let mut bp = b;
+    for p in 0..k {
+        let av = _mm256_broadcast_ss(&*a.add(p));
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(av, b0));
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(av, b1));
+        bp = bp.add(bs);
+    }
+    _mm256_storeu_ps(c, c0);
+    _mm256_storeu_ps(c.add(8), c1);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn micro_4x8_avx1(
+    a: *const f32,
+    b: *const f32,
+    c: *mut f32,
+    k: usize,
+    bs: usize,
+    cs: usize,
+) {
+    use std::arch::x86_64::*;
+    let a1 = a.add(k);
+    let a2 = a.add(2 * k);
+    let a3 = a.add(3 * k);
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    let mut c2 = _mm256_setzero_ps();
+    let mut c3 = _mm256_setzero_ps();
+    let mut bp = b;
+    for p in 0..k {
+        let b0 = _mm256_loadu_ps(bp);
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(_mm256_broadcast_ss(&*a.add(p)), b0));
+        c1 = _mm256_add_ps(c1, _mm256_mul_ps(_mm256_broadcast_ss(&*a1.add(p)), b0));
+        c2 = _mm256_add_ps(c2, _mm256_mul_ps(_mm256_broadcast_ss(&*a2.add(p)), b0));
+        c3 = _mm256_add_ps(c3, _mm256_mul_ps(_mm256_broadcast_ss(&*a3.add(p)), b0));
+        bp = bp.add(bs);
+    }
+    _mm256_storeu_ps(c, c0);
+    _mm256_storeu_ps(c.add(cs), c1);
+    _mm256_storeu_ps(c.add(2 * cs), c2);
+    _mm256_storeu_ps(c.add(3 * cs), c3);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn micro_1x8_avx1(a: *const f32, b: *const f32, c: *mut f32, k: usize, bs: usize) {
+    use std::arch::x86_64::*;
+    let mut c0 = _mm256_setzero_ps();
+    let mut bp = b;
+    for p in 0..k {
+        let av = _mm256_broadcast_ss(&*a.add(p));
+        c0 = _mm256_add_ps(c0, _mm256_mul_ps(av, _mm256_loadu_ps(bp)));
+        bp = bp.add(bs);
+    }
+    _mm256_storeu_ps(c, c0);
+}
+
+/// Scalar 4x16 microkernel preserving left-to-right k accumulation.  Used on
+/// CPUs without AVX.
+#[inline]
+unsafe fn micro_4x16_scalar(
+    a: *const f32,
+    b: *const f32,
+    c: *mut f32,
+    k: usize,
+    bs: usize,
+    cs: usize,
+) {
+    let mut acc = [[0.0f32; 16]; 4];
+    let mut bp = b;
+    for p in 0..k {
+        let av = [*a.add(p), *a.add(k + p), *a.add(2 * k + p), *a.add(3 * k + p)];
+        for j in 0..16 {
+            let bv = *bp.add(j);
+            acc[0][j] += av[0] * bv;
+            acc[1][j] += av[1] * bv;
+            acc[2][j] += av[2] * bv;
+            acc[3][j] += av[3] * bv;
+        }
+        bp = bp.add(bs);
+    }
+    for r in 0..4 {
+        for j in 0..16 {
+            *c.add(r * cs + j) = acc[r][j];
+        }
+    }
+}
+
+unsafe fn micro_1x16_scalar(a: *const f32, b: *const f32, c: *mut f32, k: usize, bs: usize) {
+    let mut acc = [0.0f32; 16];
+    let mut bp = b;
+    for p in 0..k {
+        let av = *a.add(p);
+        for j in 0..16 {
+            acc[j] += av * *bp.add(j);
+        }
+        bp = bp.add(bs);
+    }
+    for j in 0..16 {
+        *c.add(j) = acc[j];
+    }
+}
+
+unsafe fn gemm_f32_task(
+    a: *const f32,
+    b: *const f32,
+    packed_b: *const f32,
+    c: *mut f32,
+    k: usize,
+    n: usize,
+    n_full: usize,
+    row_start: usize,
+    row_end: usize,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let use_avx = is_x86_feature_detected!("avx");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let use_avx = false;
+
+    // Packed full 16-column panels: B rows are contiguous (stride 16), so the
+    // microkernel streams sequentially through L1 instead of striding by `n`.
+    let panels = n_full / 16;
+    for jp in 0..panels {
+        let bp = packed_b.add(jp * k * 16);
+        let j0 = jp * 16;
+        let mut i = row_start;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx {
+            while i + 4 <= row_end {
+                micro_4x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n);
+                i += 4;
+            }
+            while i < row_end {
+                micro_1x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16);
+                i += 1;
+            }
+        }
+        if !use_avx || cfg!(not(any(target_arch = "x86", target_arch = "x86_64"))) {
+            while i + 4 <= row_end {
+                micro_4x16_scalar(a.add(i * k), bp, c.add(i * n + j0), k, 16, n);
+                i += 4;
+            }
+            while i < row_end {
+                micro_1x16_scalar(a.add(i * k), bp, c.add(i * n + j0), k, 16);
+                i += 1;
+            }
+        }
+    }
+
+    let mut j0 = n_full;
+    if j0 + 8 <= n {
+        let bp = b.add(j0);
+        let mut i = row_start;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx {
+            while i + 4 <= row_end {
+                micro_4x8_avx1(a.add(i * k), bp, c.add(i * n + j0), k, n, n);
+                i += 4;
+            }
+            while i < row_end {
+                micro_1x8_avx1(a.add(i * k), bp, c.add(i * n + j0), k, n);
+                i += 1;
+            }
+        }
+        if !use_avx || cfg!(not(any(target_arch = "x86", target_arch = "x86_64"))) {
+            for i in row_start..row_end {
+                for j in 0..8 {
+                    let mut s = 0.0f32;
+                    for p in 0..k {
+                        s += *a.add(i * k + p) * *b.add(p * n + j0 + j);
+                    }
+                    *c.add(i * n + j0 + j) = s;
+                }
+            }
+        }
+        j0 += 8;
+    }
+    // Scalar column tails.
+    while j0 < n {
+        for i in row_start..row_end {
+            let mut s = 0.0f32;
+            for p in 0..k {
+                s += *a.add(i * k + p) * *b.add(p * n + j0);
+            }
+            *c.add(i * n + j0) = s;
+        }
+        j0 += 1;
+    }
+}
+
+/// Pack the full 16-column panels of `b` (k x n row-major) into a panel-major
+/// buffer of `k * n_full` floats: panel `jp` holds rows `p` with 16 contiguous
+/// columns, so microkernels stream sequentially through each panel.
+fn pack_b_panels_into(b: &[f32], k: usize, n: usize, n_full: usize, packed: &mut [f32]) {
+    let panels = n_full / 16;
+    for jp in 0..panels {
+        let dst = &mut packed[jp * k * 16..(jp + 1) * k * 16];
+        let src_col = jp * 16;
+        for p in 0..k {
+            let s = p * n + src_col;
+            dst[p * 16..p * 16 + 16].copy_from_slice(&b[s..s + 16]);
+        }
+    }
+}
+
+/// Serial native f32 matrix multiply (never touches the thread pool).  Used
+/// for small products and inside batch-parallel jobs.
+pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    debug_assert!(a.len() >= m * k);
+    debug_assert!(b.len() >= k * n);
+    debug_assert!(c.len() >= m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for v in c[..m * n].iter_mut() {
+            *v = 0.0;
+        }
+        return;
+    }
+    let n_full = (n / 16) * 16;
+    let mut packed = take_f32_scratch(n_full * k);
+    pack_b_panels_into(b, k, n, n_full, &mut packed);
+    // SAFETY: pointers come from live slices sized above; `packed` has
+    // `n_full * k` floats and `gemm_f32_task` only reads full panels from it.
+    unsafe {
+        gemm_f32_task(
+            a.as_ptr(),
+            b.as_ptr(),
+            packed.as_ptr(),
+            c.as_mut_ptr(),
+            k,
+            n,
+            n_full,
+            0,
+            m,
+        );
+    }
+    give_f32_scratch(packed);
+}
+
+/// Native f32 matrix multiply: `c[m, n] = a[m, k] * b[k, n]`, all row-major
+/// contiguous.  Large products pack B into 16-column panels, then use the
+/// reusable thread pool with AVX1 4x16 register-blocked microkernels and
+/// dynamic row-band scheduling; small products stay on the calling thread.
+pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    debug_assert!(a.len() >= m * k);
+    debug_assert!(b.len() >= k * n);
+    debug_assert!(c.len() >= m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for v in c[..m * n].iter_mut() {
+            *v = 0.0;
+        }
+        return;
+    }
+    let work = m * n * k;
+    let threads = if work >= 100_000 {
+        configured_threads().min((m + 3) / 4).max(1)
+    } else {
+        1
+    };
+    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let n_tasks = (m + task_rows - 1) / task_rows;
+
+    // Pack B into 16-column panels (panel-major layout).  Only full panels are
+    // packed; the remaining <16 columns are handled directly from `b`.
+    let n_full = (n / 16) * 16;
+    let panels = n_full / 16;
+    let mut packed = vec![0.0f32; n_full * k];
+    if panels > 0 {
+        let bptr = SendConstF32(b.as_ptr());
+        let pptr = SendMutF32(packed.as_mut_ptr());
+        let pack_threads = if n_full * k >= 65_536 {
+            configured_threads().min(panels).max(1)
+        } else {
+            1
+        };
+        parallel_for(panels, pack_threads, move |jp: usize| {
+            // SAFETY: each panel owns a disjoint range of `packed`, and `b`
+            // is immutable for the duration of this synchronous call.
+            unsafe {
+                let dst = pptr.get().add(jp * k * 16);
+                let src_col = jp * 16;
+                for p in 0..k {
+                    std::ptr::copy_nonoverlapping(
+                        bptr.get().add(p * n + src_col),
+                        dst.add(p * 16),
+                        16,
+                    );
+                }
+            }
+        });
+    }
+
+    let a_ptr = SendConstF32(a.as_ptr());
+    let b_ptr = SendConstF32(b.as_ptr());
+    let pb_ptr = SendConstF32(packed.as_ptr());
+    let c_ptr = SendMutF32(c.as_mut_ptr());
+    parallel_for(n_tasks, threads, move |t: usize| {
+        let r0 = t * task_rows;
+        let r1 = (r0 + task_rows).min(m);
+        if r0 < r1 {
+            // SAFETY: a, b and packed are immutable inputs alive for the whole
+            // call; output row ranges of distinct tasks never overlap.
+            unsafe {
+                gemm_f32_task(
+                    a_ptr.get(),
+                    b_ptr.get(),
+                    pb_ptr.get(),
+                    c_ptr.get(),
+                    k,
+                    n,
+                    n_full,
+                    r0,
+                    r1,
+                );
+            }
+        }
+    });
+}
+
+/// Batched f32 matrix multiply: for each `bi`, `c[bi] = a[a_off[bi]] *
+/// b[b_off[bi]]`.  Batch-parallel when each matrix is small enough that one
+/// matrix per worker balances well; a single large matrix falls back to
+/// intra-matrix `gemm_f32`.
+pub fn gemm_f32_batched(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    a_offsets: &[usize],
+    b_offsets: &[usize],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    let batch = a_offsets.len();
+    if batch == 0 || m == 0 || n == 0 {
+        return;
+    }
+    let mat = m * n;
+    let work_per = m * k * n;
+    let total_work = work_per * batch;
+    if batch == 1 {
+        if total_work >= 100_000 {
+            let ao = a_offsets[0];
+            let bo = b_offsets[0];
+            gemm_f32(
+                &a[ao..ao + m * k],
+                &b[bo..bo + k * n],
+                &mut c[..mat],
+                m,
+                k,
+                n,
+            );
+        } else {
+            gemm_f32_serial(&a[..m * k], &b[..k * n], &mut c[..mat], m, k, n);
+        }
+        return;
+    }
+    let threads = if total_work >= 100_000 {
+        configured_threads().min(batch).max(1)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        for bi in 0..batch {
+            let ao = a_offsets[bi];
+            let bo = b_offsets[bi];
+            gemm_f32_serial(
+                &a[ao..ao + m * k],
+                &b[bo..bo + k * n],
+                &mut c[bi * mat..(bi + 1) * mat],
+                m,
+                k,
+                n,
+            );
+        }
+        return;
+    }
+    let a_ptr = SendConstF32(a.as_ptr());
+    let b_ptr = SendConstF32(b.as_ptr());
+    let c_ptr = SendMutF32(c.as_mut_ptr());
+    parallel_for(batch, threads, move |bi: usize| {
+        let ao = a_offsets[bi];
+        let bo = b_offsets[bi];
+        // SAFETY: batch index `bi` is claimed by exactly one worker; offsets
+        // were bounds-checked by the caller; buffers outlive the job.
+        unsafe {
+            let aslice = std::slice::from_raw_parts(a_ptr.get().add(ao), m * k);
+            let bslice = std::slice::from_raw_parts(b_ptr.get().add(bo), k * n);
+            let cslice = std::slice::from_raw_parts_mut(c_ptr.get().add(bi * mat), mat);
+            gemm_f32_serial(aslice, bslice, cslice, m, k, n);
+        }
+    });
+}
+
+/// Parallel row-wise helper: calls `f(row, &mut out[row*row_len..])` for every
+/// row.  Used by softmax / normalisation kernels so they share the persistent
+/// pool with GEMM instead of spawning threads per call.
+pub fn parallel_rows_f32<F>(out: &mut [f32], rows: usize, row_len: usize, f: F)
+where
+    F: Fn(usize, &mut [f32]) + Sync,
+{
+    let threads = if rows * row_len >= 32_768 {
+        configured_threads().min(rows).max(1)
+    } else {
+        1
+    };
+    let out_ptr = SendMutF32(out.as_mut_ptr());
+    let next = AtomicUsize::new(0);
+    // SAFETY: closure reference is alive until dispatch_pool returns.
+    let f_dyn: &(dyn Fn(usize, &mut [f32]) + Sync) = &f;
+    let f_static: &'static (dyn Fn(usize, &mut [f32]) + Sync + 'static) =
+        unsafe { std::mem::transmute(f_dyn) };
+    let job: Job = Arc::new(move |_wid: usize| {
+        loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= rows {
+                break;
+            }
+            // SAFETY: every row index is claimed by exactly one worker, and the
+            // output slice is alive for the duration of the synchronous job.
+            let row = unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(r * row_len), row_len) };
+            f_static(r, row);
+        }
+    });
+    dispatch_pool(threads, job);
 }

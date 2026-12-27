@@ -518,6 +518,42 @@ impl Storage {
         self.len() == 0
     }
 
+    /// Borrow the raw f32 buffer when this storage is F32.
+    #[inline]
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match self {
+            Storage::F32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrow the raw f32 buffer when this storage is F32.
+    #[inline]
+    pub fn as_f32_slice_mut(&mut self) -> Option<&mut [f32]> {
+        match self {
+            Storage::F32(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    /// Borrow the raw f64 buffer when this storage is F64.
+    #[inline]
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        match self {
+            Storage::F64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrow the raw f64 buffer when this storage is F64.
+    #[inline]
+    pub fn as_f64_slice_mut(&mut self) -> Option<&mut [f64]> {
+        match self {
+            Storage::F64(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn get_f64(&self, i: usize) -> f64 {
         match self {
@@ -1009,11 +1045,41 @@ impl Tensor {
             return self.clone();
         }
         let n = self.numel();
+        let ndim = self.ndim();
+        // Native f32 gather: copies raw values without per-element f64
+        // round-trips.  This is the hot path for transposed attention views.
+        if let Some(src) = self.storage.as_f32_slice() {
+            let mut st = Storage::F32(AlignedVec::zeros(n));
+            if n > 0 {
+                let dst = st.as_f32_slice_mut().expect("F32 output storage");
+                let mut idx = vec![0usize; ndim];
+                for flat in 0..n {
+                    let mut off = self.offset;
+                    for d in 0..ndim {
+                        off += idx[d] * self.strides[d];
+                    }
+                    dst[flat] = src[off];
+                    for d in (0..ndim).rev() {
+                        idx[d] += 1;
+                        if idx[d] < self.shape[d] {
+                            break;
+                        }
+                        idx[d] = 0;
+                    }
+                }
+            }
+            return Tensor::from_storage(
+                st,
+                self.shape.clone(),
+                contiguous_strides(&self.shape),
+                0,
+                self.device,
+            );
+        }
         let mut out = Tensor::zeros(&self.shape, self.dtype());
         if n == 0 {
             return out;
         }
-        let ndim = self.ndim();
         let mut idx = vec![0usize; ndim];
         for flat in 0..n {
             let mut off = self.offset;
@@ -1051,6 +1117,17 @@ impl Tensor {
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {
+        if let Some(src) = self.storage.as_f32_slice() {
+            let n = self.numel();
+            if n == 0 {
+                return Vec::new();
+            }
+            if self.is_contiguous() {
+                return src[self.offset..self.offset + n].to_vec();
+            }
+            let c = self.contiguous();
+            return c.storage.as_f32_slice().expect("F32 storage").to_vec();
+        }
         self.to_vec_f64().into_iter().map(|x| x as f32).collect()
     }
 
