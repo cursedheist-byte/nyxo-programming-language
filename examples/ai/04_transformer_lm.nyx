@@ -1,0 +1,135 @@
+# NYXO AI example 04 — tokenizers, a causal transformer LM, training with
+# checkpoint/resume, KV-cached generation and sampling.
+#
+# Run from the repository root (training logs go to stderr via `[train]`):
+#   nyxo run examples/ai/04_transformer_lm.nyx
+import os
+from nyx_ai import Tensor, nn, train_bpe, generate, generate_greedy, split_tokens
+
+def r4(v):
+    return round(float(v), 4)
+
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+
+# ---------------------------------------------------------------------------
+# 1. Tokenizers: byte-level round-trip and a small BPE trained on the corpus
+# ---------------------------------------------------------------------------
+tok = nn.Tokenizer.byte_level()
+hello = tok.encode("hello, nyxo!")
+print("byte tokenizer:", str(tok), "vocab:", tok.vocab_size(), "ids:", hello, "roundtrip:", tok.decode(hello))
+
+corpus = [
+    "the quick brown fox jumps over the lazy dog",
+    "the lazy dog sleeps while the quick fox runs",
+    "nyxo runs tensors, autograd and tiny language models",
+    "the tiny language model learns from the tiny corpus",
+    "the quick fox learns from the lazy dog",
+]
+bpe = train_bpe(corpus, 300, ["<eos>"])
+bpe_ids = bpe.encode("the quick fox learns from the tiny model")
+print("bpe vocab:", bpe.vocab_size(), "tokens:", len(bpe_ids), "characters:", len("the quick fox learns from the tiny model"))
+print("bpe roundtrip:", bpe.decode(bpe_ids) == "the quick fox learns from the tiny model", "eos id:", bpe.token_id("<eos>"))
+
+# ---------------------------------------------------------------------------
+# 2. Model configuration and a tiny causal language model
+# ---------------------------------------------------------------------------
+cfg = nn.ModelConfig(
+    vocab_size=256,
+    hidden_size=24,
+    intermediate_size=48,
+    num_layers=2,
+    num_heads=3,
+    num_kv_heads=1,      # grouped-query attention: 3 query heads share 1 KV head
+    max_seq_len=32,
+    rope_theta=10000.0,
+    rms_norm=True,
+    use_rope=True,
+    tie_embeddings=True,
+    activation="gelu",
+    seed=5,
+)
+cfg.validate()
+model = nn.CausalLM(cfg, seed=7)
+print("model:", str(model))
+print("parameters:", model.num_parameters(), "tensors:", len(model.state_dict()), "head_dim:", cfg.head_dim)
+
+# Causal masking: changing a future token must not change an earlier logit.
+xa = Tensor([[1, 2, 3, 4]], dtype="int64")
+xb = Tensor([[1, 2, 3, 9]], dtype="int64")
+la = model.forward_tokens(xa).tolist()[0][1]
+lb = model.forward_tokens(xb).tolist()[0][1]
+print("causal mask preserved at position 1:", max(abs(la[i] - lb[i]) for i in range(256)) < 1e-5)
+
+# ---------------------------------------------------------------------------
+# 3. Dataset, DataLoader and training for two epochs with checkpointing
+# ---------------------------------------------------------------------------
+text = " ".join(corpus) + " "
+all_tokens = tok.encode(text)
+split = split_tokens(all_tokens, 16, 0.2)
+train_ds = split["train"]
+val_ds = split["val"]
+print("dataset split:", len(train_ds), len(all_tokens), "val sequences:", len(val_ds))
+train_loader = nn.DataLoader(train_ds, batch_size=4, shuffle=True, seed=2)
+val_loader = nn.DataLoader(val_ds, batch_size=4, shuffle=False, seed=0)
+print("batches train/val:", train_loader.num_batches, val_loader.num_batches)
+
+ckpt_dir = ".tmp/nyxo_examples/lm_ckpt"
+tcfg = nn.TrainConfig(
+    base_lr=0.01,
+    weight_decay=0.01,
+    max_grad_norm=1.0,
+    grad_accum_steps=1,
+    total_steps=12,
+    log_every=50,
+    checkpoint_every_steps=2,
+    schedule={"kind": "constant"},
+)
+trainer = nn.Trainer(model, tcfg)
+summary = trainer.train(train_loader, val_loader, 2, ckpt_dir, tok)
+h0 = summary["history"][0]
+print("epoch 1:", "train_loss", r4(h0["train_loss"]), "val_loss", r4(h0["val_loss"]), "samples/sec", round(h0["samples_per_sec"], 1), "tokens/sec", round(h0["tokens_per_sec"], 1))
+print("trained tokens:", summary["tokens_seen"], "samples:", summary["samples_seen"], "optimizer steps:", summary["optimizer_steps"])
+
+resumed = nn.Trainer.load_checkpoint(ckpt_dir)
+state_before = resumed.train_summary()
+print("checkpoint restored: epoch", state_before["epoch"], "tokens seen", state_before["tokens_seen"], "optimizer steps", resumed.step_count)
+summary2 = resumed.train(train_loader, val_loader, 1)
+print("resumed training: epochs_run", summary2["epochs_run"], "optimizer_steps", summary2["optimizer_steps"], "val_loss", r4(summary2["history"][0]["val_loss"]))
+
+trained = resumed.model
+trained.eval()
+model_dir = ".tmp/nyxo_examples/tiny_lm"
+trained.save(model_dir)
+reloaded = nn.CausalLM.load(model_dir)
+probe = Tensor([[104, 101, 108, 108, 111]], dtype="int64")  # "hello" in byte-level ids
+logits_a = trained.forward_tokens(probe).tolist()[0][4]
+logits_b = reloaded.forward_tokens(probe).tolist()[0][4]
+print("save/load logits identical:", max(abs(logits_a[i] - logits_b[i]) for i in range(256)) < 1e-4)
+
+# ---------------------------------------------------------------------------
+# 4. Generation: greedy, seeded sampling, prompt processing vs decode stats
+# ---------------------------------------------------------------------------
+greedy = generate(trained, tok, "the quick ", nn.GenerationConfig.greedy(16))
+print("greedy finish:", greedy["finish_reason"], "tokens:", len(greedy["tokens"]), "prompt tokens:", len(greedy["prompt_tokens"]))
+print("greedy text:", greedy["text"])
+print("greedy latency ms: first_token", r4(greedy["first_token_ms"]), "decode tok/s", round(greedy["decode_tokens_per_sec"], 1), "e2e tok/s", round(greedy["end_to_end_tokens_per_sec"], 1), "kv bytes", greedy["kv_cache_bytes"])
+print("greedy helper agrees:", generate_greedy(trained, tok, "the quick ", 16)["tokens"] == greedy["tokens"])
+
+s1 = generate(trained, tok, "the ", max_new_tokens=12, temperature=0.9, top_k=8, top_p=0.95, repetition_penalty=1.1, seed=42)
+s2 = generate(trained, tok, "the ", max_new_tokens=12, temperature=0.9, top_k=8, top_p=0.95, repetition_penalty=1.1, seed=42)
+s3 = generate(trained, tok, "the ", max_new_tokens=12, temperature=0.9, top_k=8, top_p=0.95, repetition_penalty=1.1, seed=43)
+print("sampling deterministic by seed:", s1["tokens"] == s2["tokens"], "different seed differs:", s1["tokens"] != s3["tokens"])
+print("sampled text:", s1["text"])
+
+# ---------------------------------------------------------------------------
+# 5. KV cache: stepwise decoding must equal a full forward pass
+# ---------------------------------------------------------------------------
+cache = nn.KvCache.new(cfg.num_layers)
+prefill = trained.forward_cached([116, 104, 101], cache)   # "the"
+step = trained.forward_cached([32], cache)                 # " "
+full = trained.forward_tokens(Tensor([[116, 104, 101, 32]], dtype="int64")).tolist()[0][3]
+print("kv cache prefill/step shapes:", prefill.shape, step.shape, "seq_len:", cache.seq_len, "bytes:", cache.memory_bytes)
+print("kv cache matches full forward:", max(abs(full[i] - step.tolist()[0][0][i]) for i in range(256)) < 1e-4)
+cache.reset()
+print("kv cache reset:", cache.seq_len, cache.memory_bytes)

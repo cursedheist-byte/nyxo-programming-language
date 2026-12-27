@@ -1,0 +1,122 @@
+# NYXO AI example 07 — the nyx_aig dataflow graph: constant folding,
+# elementwise fusion, CSE, dead-code elimination, memory planning, kernel
+# selection, shape specialization, serialization and explicit device handling.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/07_compiled_graph.nyx
+#
+# The same graph IR is used by the native SSA bridge (set NYXO_AI_PLAN=1 when
+# running `nyxo build --aot` on a float-heavy program to see planning output).
+import os
+from nyx_ai import Tensor, zeros, ones, graph as G
+
+def r3(v):
+    return round(float(v), 3)
+
+def r3l(xs):
+    return [r3(v) for v in xs]
+
+# ---------------------------------------------------------------------------
+# 1. Build an MLP graph: x -> Linear(3,4) -> ReLU -> Linear(4,2) -> Softmax
+# ---------------------------------------------------------------------------
+g = G.Graph()
+x = g.input("x", [2, 3], "float32")
+w1_data = Tensor([[0.1, 0.2, -0.3, 0.4], [0.5, -0.6, 0.7, 0.8], [-0.9, 1.0, 0.2, -0.1]])
+b1_data = Tensor([0.05, -0.05, 0.1, 0.0])
+w2_data = Tensor([[0.3, -0.4], [0.5, 0.6], [-0.2, 0.1], [0.7, -0.8]])
+b2_data = Tensor([0.01, -0.02])
+w1 = g.constant(w1_data)
+b1 = g.constant(b1_data)
+w2 = g.constant(w2_data)
+b2 = g.constant(b2_data)
+h = g.relu(g.add(g.matmul(x, w1), b1))
+z = g.add(g.matmul(h, w2), b2)
+y = g.softmax(z, -1)
+g.set_outputs([y])
+print("source graph:", str(g), "nodes:", len(g), "stats:", g.stats())
+
+xin = Tensor([[1.0, -2.0, 0.5], [0.25, 3.0, -1.5]])
+reference = ((xin @ w1_data + b1_data).relu() @ w2_data + b2_data).softmax(axis=-1)
+
+# Add simplifiable/train-dead clutter before optimizing.
+g2 = G.Graph()
+x2 = g2.input("x", [2, 3], "float32")
+w1n = g2.constant(w1_data)
+b1n = g2.constant(b1_data)
+w2n = g2.constant(w2_data)
+b2n = g2.constant(b2_data)
+pre = g2.add(g2.add(g2.matmul(x2, w1n), b1n), g2.constant(zeros([4], dtype="float32")))  # + 0
+act = g2.mul_scalar(g2.relu(pre), 1.0)                                                  # * 1
+out = g2.softmax(g2.add(g2.matmul(act, w2n), b2n), -1)
+dead = g2.tanh(g2.exp(g2.neg(out)))                                                     # never used
+g2.set_outputs([out])
+report = g2.optimize()
+print("optimize:", report["nodes_before"], "->", report["nodes_after"], "simplified:", report["simplified"], "dead:", report["dead"], "folded:", report["folded"], "fused:", report["fused"], "changes:", report["total_changes"])
+print("optimized stats:", g2.stats())
+print("optimized equivalent:", G.run_graph(g2, [xin])[0].allclose(reference, 1e-4, 1e-5))
+
+# ---------------------------------------------------------------------------
+# 2. Compile, execute, memory plan and kernel selection
+# ---------------------------------------------------------------------------
+compiled = g2.compile()
+result = compiled.run([xin])
+print("compiled:", str(compiled), "cpu_only:", compiled.is_cpu_only())
+print("output matches tensor reference:", result[0].allclose(reference, 1e-4, 1e-5), "values:", [[r3(v) for v in row] for row in result[0].tolist()])
+st = compiled.last_stats()
+print("run stats: nodes_executed", st["nodes_executed"], "fused_nodes", st["fused_nodes"], "intermediate_bytes", st["intermediate_bytes"], "peak_live_bytes", st["peak_live_bytes"])
+mem = compiled.memory()
+print("memory plan: peak", mem["peak_bytes"], "naive", mem["naive_bytes"], "slots", mem["slot_count"], "saved", mem["saved_bytes"])
+kp = compiled.kernel_plan()
+print("kernel plan classes:", [(c["class"], c["count"]) for c in kp["class_counts"]])
+print("first selected kernel:", kp["selected"][0]["label"], kp["selected"][0]["shape"], kp["selected"][0]["dtype"], kp["selected"][0]["implementation"])
+
+# ---------------------------------------------------------------------------
+# 3. Elementwise chain fusion and CSE
+# ---------------------------------------------------------------------------
+gf = G.Graph()
+xf = gf.input("x", [4], "float32")
+a = gf.add(xf, xf)
+a2 = gf.add(xf, xf)          # duplicate of `a`: CSE
+b = gf.exp(gf.mul(a, gf.constant(Tensor([0.5, 0.25, 0.125, 1.0]))))
+c = gf.relu(gf.add(b, gf.constant(ones([4], dtype="float32"))))
+gf.set_outputs([c, gf.add(a2, a2)])
+rep_f = G.optimize(gf)
+xfv = Tensor([-1.0, 0.0, 1.0, 2.0])
+ref_f = ((xfv * 2.0) * Tensor([0.5, 0.25, 0.125, 1.0])).exp().relu() + 1.0
+out_f = G.run_graph(gf, [xfv])
+print("fusion/CSE:", rep_f["nodes_before"], "->", rep_f["nodes_after"], "cse:", rep_f["cse"], "fused_groups:", rep_f["fused_groups"], "fused:", rep_f["fused"])
+print("fused chain equivalent:", out_f[0].allclose(ref_f, 1e-4, 1e-5), "outputs:", r3l(out_f[0].tolist()), r3l(out_f[1].tolist()))
+
+# ---------------------------------------------------------------------------
+# 4. Specialization: bake one input in as a constant
+# ---------------------------------------------------------------------------
+src = G.Graph()
+sx = src.input("x", [3], "float32")
+sy = src.input("y", [3], "float32")
+so = src.mul(src.add(sx, sy), src.constant(Tensor([2.0, 2.0, 2.0])))
+src.set_outputs([so])
+spec = G.specialize(src, {"y": Tensor([1.0, 2.0, 3.0])})
+print("specialize:", len(src), "->", len(spec), "inputs:", spec.stats()["inputs"], "result:", G.run_graph(spec, [Tensor([5.0, 5.0, 5.0])])[0].tolist())
+
+# ---------------------------------------------------------------------------
+# 5. Serialization roundtrip
+# ---------------------------------------------------------------------------
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+path = ".tmp/nyxo_examples/graph_mlp.json"
+g2.save(path)
+loaded = G.Graph.load(path)
+print("saved/loaded nodes:", len(g2), len(loaded), "format:", G.graph_to_json(g2)["format"], "equivalent:", G.run_graph(loaded, [xin])[0].allclose(reference, 1e-4, 1e-5))
+
+# ---------------------------------------------------------------------------
+# 6. Explicit device handling: CUDA is requested, never silently faked
+# ---------------------------------------------------------------------------
+gd = G.Graph()
+gx = gd.input("x", [2], "float32")
+gd.set_outputs([gx])
+try:
+    gd.set_device("cuda")
+    gd.validate_device()
+    print("cuda graph compiled")
+except RuntimeError as e:
+    print("cuda unavailable (explicit error):", "cuda" in str(e).lower(), "graph device still:", gd.node_info(gx)["device"])

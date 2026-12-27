@@ -1,0 +1,88 @@
+# NYXO AI example 08 — interoperable model/tensor formats: Safetensors, GGUF
+# (float32 and Q8_0), ONNX MLP graphs and tokenizer JSON. Each format is
+# validated by round-tripping and comparing against direct NYXO tensor math.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/08_interop_formats.nyx
+import os
+from nyx_ai import Tensor, nn, formats
+
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+
+def r4(v):
+    return round(float(v), 4)
+
+# ---------------------------------------------------------------------------
+# 1. Safetensors: tensor dictionary <-> bytes / file
+# ---------------------------------------------------------------------------
+weights = {
+    "linear.weight": Tensor([[1.0, -2.0, 0.5], [0.25, 3.0, -1.5]], dtype="float32"),
+    "linear.bias": Tensor([0.5, -0.5, 0.25], dtype="float32"),
+    "lm_head.tied": Tensor([0.0, 0.1, 0.2, 0.3], dtype="float64"),
+}
+raw = formats.safetensors_to_bytes(weights)
+loaded = formats.safetensors_from_bytes(raw)
+print("safetensors keys:", sorted(loaded.keys()), "bytes:", len(raw))
+print("safetensors roundtrip:", all(loaded[k].allclose(weights[k], 0.0, 0.0) for k in weights.keys()))
+formats.safetensors_save(".tmp/nyxo_examples/weights.safetensors", weights)
+from_file = formats.safetensors_load(".tmp/nyxo_examples/weights.safetensors")
+print("safetensors file:", sorted(from_file.keys()), from_file["linear.bias"].tolist())
+
+# ---------------------------------------------------------------------------
+# 2. GGUF: metadata + tensors, save/load and Q8_0 quantisation
+# ---------------------------------------------------------------------------
+gguf = formats.GgufFile.new()
+gguf.set_meta("general.architecture", "nyxo")
+gguf.set_meta("general.name", "example-tiny")
+gguf.set_meta("nyxo.context_length", 128)
+gguf.set_meta("nyxo.rope.freq_base", 10000.0)
+gguf.add_tensor("token_embd.weight", weights["linear.weight"])
+gguf.add_tensor("output_norm.weight", Tensor.ones([3]) * 0.5)
+gguf_bytes = gguf.to_bytes()
+gguf2 = formats.GgufFile.from_bytes(gguf_bytes)
+print("gguf bytes:", len(gguf_bytes), "architecture:", gguf2.get_meta("general.architecture"), "context:", gguf2.get_meta("nyxo.context_length"))
+print("gguf tensors:", gguf2.tensor_names(), "weight match:", gguf2.get_tensor("token_embd.weight").allclose(weights["linear.weight"], 0.0, 0.0))
+print("gguf missing tensor:", gguf2.get_tensor("missing.weight") is None)
+gguf.save(".tmp/nyxo_examples/model.gguf")
+gguf_file = formats.gguf_load(".tmp/nyxo_examples/model.gguf")
+print("gguf file:", gguf_file.get_meta("general.name"), gguf_file.tensor_names())
+f32_view = formats.gguf_to_f32(gguf2.get_tensor("token_embd.weight"))
+print("gguf f32 view:", f32_view.dtype, f32_view.shape)
+
+block = Tensor.ones([4, 32]) * 0.75
+q8 = formats.gguf_quantize_q8_0(block)
+deq = formats.gguf_dequantize_q8_0(q8, [4, 32])
+print("q8_0: raw bytes", len(q8), "shape", deq.shape, "max abs error", r4(max(abs(a - b) for a, b in zip(block.flatten().tolist(), deq.flatten().tolist()))))
+
+# ---------------------------------------------------------------------------
+# 3. ONNX: a 2 -> 2 (ReLU) -> 1 (ReLU) MLP, exported and executed
+# ---------------------------------------------------------------------------
+w1 = Tensor([[1.0, -1.0], [0.5, 0.5]], dtype="float32")
+b1 = Tensor([0.0, 1.0], dtype="float32")
+w2 = Tensor([[2.0, -1.0]], dtype="float32")
+b2 = Tensor([0.25], dtype="float32")
+onnx = formats.OnnxModel.mlp("input", 2, [[w1, b1], [w2, b2]], ["Relu", "Relu"])
+onnx.validate()
+blob = onnx.to_bytes()
+parsed = formats.OnnxModel.from_bytes(blob)
+x = Tensor([[2.0, -1.0], [1.0, 3.0]], dtype="float32")
+y_graph = parsed.execute({"input": x})["output"]
+y_manual = ((x @ w1.t() + b1).relu() @ w2.t() + b2).relu()
+print("onnx model:", str(parsed), "bytes:", len(blob), "opset:", parsed.opset_version)
+print("onnx graph == tensor math:", y_graph.allclose(y_manual, 1e-5, 1e-5), "values:", [[r4(v) for v in row] for row in y_graph.tolist()])
+onnx.save(".tmp/nyxo_examples/mlp.onnx")
+reloaded = formats.onnx_load(".tmp/nyxo_examples/mlp.onnx")
+print("onnx file reload:", reloaded.execute([x])["output"].allclose(y_manual, 1e-5, 1e-5))
+node = formats.OnnxNode("Relu", "relu_0", ["x"], ["y"])
+print("onnx node:", node.op_type, node.name, node.inputs, node.outputs)
+
+# ---------------------------------------------------------------------------
+# 4. Tokenizer JSON roundtrip (byte-level + special tokens)
+# ---------------------------------------------------------------------------
+tok = nn.Tokenizer.byte_level_with_special(["<bos>", "<eos>", "<pad>"], "<eos>")
+restored = nn.Tokenizer(tok.to_json())
+# JSON serializes the vocabulary/merges; dynamically added special tokens are
+# re-registered explicitly after loading.
+restored.add_special_tokens(["<bos>", "<eos>", "<pad>"])
+print("tokenizer json:", tok.vocab_size(), restored.vocab_size(), restored.decode(restored.encode("hello nyxo")), restored.token_id("<eos>") == tok.token_id("<eos>"))

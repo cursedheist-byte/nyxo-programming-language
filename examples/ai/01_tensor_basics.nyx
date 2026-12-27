@@ -1,0 +1,82 @@
+# NYXO AI example 01 — tensors, layouts, dtypes, broadcasting and kernels.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/01_tensor_basics.nyx
+from nyx_ai import Tensor, zeros, ones, full, arange, eye, randn
+from nyx_ai import concat, stack, layer_norm, rms_norm, softmax, embedding, cuda_available
+
+def r4(v):
+    return round(float(v), 4)
+
+def r4l(xs):
+    return [r4(v) for v in xs]
+
+print("== construction and metadata ==")
+a = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+print("a:", a.shape, a.dtype, a.strides, "contiguous:", a.is_contiguous, "ndim:", a.ndim, "numel:", a.numel)
+print("zeros/ones/full:", zeros([2, 2]).tolist(), ones([2], dtype="float64").dtype, full([2, 3], 7.0).shape)
+print("eye:", eye(3, dtype="float32").tolist())
+print("arange:", arange(0, 10, 2, dtype="int64").tolist())
+
+print("== views (no copy) and layout ops ==")
+t = a.t()
+print("transpose:", t.shape, t.tolist(), "strides:", t.strides, "contiguous:", t.is_contiguous)
+print("contiguous copy:", t.contiguous().is_contiguous, t.contiguous().tolist() == t.tolist())
+print("slice:", a.slice([[0, 2], [1, 3]]).tolist())
+print("narrow:", a.narrow(1, 1, 2).tolist(), "select:", a.select(0, 1).tolist())
+print("reshape:", a.reshape([3, 2]).tolist(), "flatten:", a.flatten().shape)
+cube = arange(0, 24, 1, dtype="float32").reshape([2, 3, 4])
+print("permute [2,0,1]:", cube.permute([2, 0, 1]).shape)
+print("unsqueeze/squeeze:", a.unsqueeze(0).shape, a.unsqueeze(0).squeeze().shape)
+
+print("== dtypes (no silent precision loss) ==")
+for dt in ["float32", "float64", "float16", "bfloat16", "int32", "int64", "uint8", "bool"]:
+    x = Tensor([1, 2, 3], dtype=dt)
+    print(" ", dt, "->", x.dtype, x.tolist())
+print("promotion:", (Tensor([1, 2]) + Tensor([0.5, 0.5])).dtype, (Tensor([7]) / Tensor([2])).dtype, (Tensor([2]) ** 3).dtype)
+print("cast back:", Tensor([1.75, -2.5]).cast("int64").tolist(), Tensor([1, 2]).cast("float32").dtype)
+
+print("== broadcasting and elementwise arithmetic ==")
+col = Tensor([[1.0], [2.0], [3.0]])
+row = Tensor([10.0, 20.0, 30.0])
+print("col+row:", (col + row).shape, (col + row).tolist())
+print("broadcast_to:", Tensor([1.0, 2.0, 3.0]).broadcast_to([2, 3]).tolist())
+print("scalar ops:", (a + 1.0).tolist(), (a * 2.0 - 1.0).tolist(), r4l((a / 4.0).flatten().tolist()))
+print("max/min:", Tensor([1.0, 5.0]).maximum(Tensor([3.0, 2.0])).tolist(), Tensor([1.0, 5.0]).minimum(Tensor([3.0, 2.0])).tolist())
+print("matmul:", a.matmul(Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])).tolist())
+print("dot:", Tensor([1.0, 2.0, 3.0]).dot(Tensor([4.0, 5.0, 6.0])).item())
+batch_a = arange(0, 24, 1, dtype="float32").reshape([2, 3, 4])
+print("batched matmul:", (batch_a @ ones([2, 4, 2])).shape)
+
+print("== reductions ==")
+m = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+print("sum:", m.sum().item(), "mean:", r4(m.mean().item()), "max:", m.max().item(), "min:", m.min().item())
+print("sum axis 0:", m.sum(axis=0).tolist(), "mean axis 1 keepdim:", r4l(m.mean(axis=1, keepdim=True).flatten().tolist()))
+print("argmax:", m.argmax(), m.argmax(axis=1))
+
+print("== activations, softmax and normalisation ==")
+z = Tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 0.0]])
+print("relu:", z.relu().tolist())
+print("sigmoid:", [[r4(v) for v in r] for r in z.sigmoid().tolist()])
+print("tanh:", [[r4(v) for v in r] for r in z.tanh().tolist()])
+print("gelu:", [[r4(v) for v in r] for r in z.gelu().tolist()])
+print("silu:", [[r4(v) for v in r] for r in z.silu().tolist()])
+print("softmax:", [[r4(v) for v in r] for r in softmax(z, -1).tolist()], "row sums:", [r4(v) for v in softmax(z, -1).sum(axis=1).tolist()])
+w = ones([3], dtype="float32")
+b = zeros([3], dtype="float32")
+print("layer_norm:", [[r4(v) for v in r] for r in layer_norm(z, [3], w, b, 1e-5).tolist()])
+print("rms_norm:", [[r4(v) for v in r] for r in rms_norm(z, [3], w, 1e-6).tolist()])
+
+print("== concat, stack and embedding ==")
+print("concat axis 0:", concat([Tensor([1.0, 2.0]), Tensor([3.0])], 0).tolist())
+print("concat axis 1:", concat([Tensor([[1.0], [2.0]]), Tensor([[3.0, 4.0], [5.0, 6.0]])], 1).tolist())
+print("stack:", stack([Tensor([1.0, 2.0]), Tensor([3.0, 4.0])], 0).tolist())
+table = Tensor([[0.0, 0.1, 0.2], [1.0, 1.1, 1.2], [2.0, 2.1, 2.2], [3.0, 3.1, 3.2]])
+print("embedding:", [[r4(v) for v in row] for row in embedding(table, Tensor([[0, 2], [3, 1]], dtype="int64")).tolist()[0]])
+
+print("== randomness, reproducibility and devices ==")
+r1 = randn([2, 3], seed=42)
+r2 = randn([2, 3], seed=42)
+print("randn deterministic:", r1.allclose(r2, 0.0, 0.0), r1.shape)
+print("cuda available:", cuda_available(), "— explicit CUDA requests raise instead of silently using CPU")
+print("device:", a.device)

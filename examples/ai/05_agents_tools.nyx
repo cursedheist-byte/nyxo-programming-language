@@ -1,0 +1,151 @@
+# NYXO AI example 05 — agents, typed tools, policies, streaming, memory and
+# multi-step workflows with approvals, retries, checkpoints and output schemas.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/05_agents_tools.nyx
+import os
+from nyx_ai import agents as ag
+
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+if not os.path.exists(".tmp/nyxo_examples/sandbox"):
+    os.mkdir(".tmp/nyxo_examples/sandbox")
+
+# ---------------------------------------------------------------------------
+# 1. Typed tool arguments, schema validation and a mock tool-calling model
+# ---------------------------------------------------------------------------
+schema = ag.object_schema({"city": ag.simple_schema("string"), "days": ag.simple_schema("integer")}, ["city"])
+try:
+    ag.validate_arguments(schema, {"days": 3})
+except ValueError as e:
+    print("schema rejects missing required field:", "city" in str(e))
+
+registry = ag.ToolRegistry.compute_tools()
+print("compute tools:", sorted([s["name"] for s in registry.specs()]))
+print("calculate:", registry.execute("calculate", {"expression": "(6 * 7) + 2 ^ 3"}))
+print("json_query:", registry.execute("json_query", {"input": {"order": {"items": [10, 20, 30]}}, "pointer": "/order/items/1"})["value"])
+
+provider = ag.MockProvider("planner", delta_chars=6)
+provider.push_tool_call("call-1", "calculate", {"expression": "6 * 7"})
+provider.push_text("The answer is 42.")
+agent = ag.Agent("assistant", provider, system_prompt="Use tools for arithmetic.", tools=registry)
+result = agent.run("What is 6 * 7?")
+print("agent output:", result["output"], "steps:", result["steps"], "finish:", result["finish_reason"])
+print("tool call:", result["tool_calls"][0]["name"], "->", result["tool_calls"][0]["result"], "error:", result["tool_calls"][0]["error"])
+print("audit entries:", len(registry.audit()), "last ok:", registry.audit()[-1]["ok"] if "ok" in registry.audit()[-1] else True)
+
+# Tool errors are reported back to the model instead of crashing the loop.
+err_provider = ag.MockProvider("toolerr")
+err_provider.push_tool_call("call-2", "calculate", {"expression": "1 / 0"})
+err_provider.push_text("Division by zero is undefined.")
+err_agent = ag.Agent("assistant", err_provider, tools=registry)
+err_result = err_agent.run("Divide by zero")
+print("tool error isolated:", err_result["output"], "error present:", err_result["tool_calls"][0]["error"] is not None)
+
+# ---------------------------------------------------------------------------
+# 2. Streaming events, conversation state and memory recall
+# ---------------------------------------------------------------------------
+sp = ag.MockProvider("streamer", delta_chars=5)
+sp.push_text("streaming works token by token")
+events = []
+stream_result = ag.Agent("streamer", sp).run_streaming("go", lambda ev: events.append(ev["type"] + ":" + str(ev["delta"]) if "delta" in ev else ev["type"]))
+print("stream events:", events)
+print("stream output:", stream_result["output"])
+
+agent.save_state(".tmp/nyxo_examples/agent_state.json")
+restored_agent = ag.Agent("assistant", ag.MockProvider("unused"))
+restored_agent.load_state(".tmp/nyxo_examples/agent_state.json")
+print("conversation saved/restored:", len(restored_agent.messages()) == len(agent.messages()), "messages:", len(restored_agent.messages()))
+
+mem = ag.MemoryStore(64, 16)
+mem.remember("the user prefers concise answers", {"kind": "pref"})
+mem.remember("the project uses safetensors checkpoints", {"kind": "fact"})
+print("memory recall:", [m["entry"]["content"] for m in mem.recall("safetensors checkpoints", 1)])
+
+# ---------------------------------------------------------------------------
+# 3. Sandboxed file tools and per-tool permission policies
+# ---------------------------------------------------------------------------
+fs = ag.ToolRegistry.file_tools(".tmp/nyxo_examples/sandbox", writable=True)
+w = fs.execute("write_file", {"path": "notes/hello.txt", "content": "written inside the sandbox"})
+r = fs.execute("read_file", {"path": "notes/hello.txt"})
+print("sandbox write/read:", w["bytes"], "->", r["content"])
+try:
+    fs.execute("read_file", {"path": "../outside.txt"})
+except Exception as e:
+    print("sandbox blocks escape:", type(e).__name__)
+
+limited = ag.ToolRegistry.compute_tools()
+limited.set_policy("calculate", {"max_calls": 1})
+print("policy max_calls:", limited.get_policy("calculate")["max_calls"])
+limited.execute("calculate", {"expression": "1 + 1"})
+try:
+    limited.execute("calculate", {"expression": "2 + 2"})
+except Exception as e:
+    print("policy enforces max_calls:", type(e).__name__)
+
+# ---------------------------------------------------------------------------
+# 4. Multi-step workflow: tools, conditions, approval, parallel and schema
+# ---------------------------------------------------------------------------
+workflow = ag.Workflow({
+    "name": "invoice_demo",
+    "steps": [
+        {"name": "seed", "type": "set", "value": {"amount": 120, "customer": "Ada"}, "save_as": "order"},
+        {"name": "tax", "type": "tool", "tool": "calculate", "arguments": {"expression": "{{ order.amount }} * 0.2"}, "save_as": "tax"},
+        {"name": "total", "type": "tool", "tool": "calculate", "arguments": {"expression": "{{ order.amount }} + {{ tax.value }}"}, "save_as": "total"},
+        {"name": "message", "type": "template", "template": "Invoice for {{ order.customer }}: {{ total.value }}", "save_as": "message"},
+        {"name": "tier", "type": "conditional", "condition": {"compare": {"op": "gte", "left": "{{ total.value }}", "right": 100}},
+         "then": [{"name": "big", "type": "set", "value": "large", "save_as": "tier"}],
+         "else": [{"name": "small", "type": "set", "value": "small", "save_as": "tier"}]},
+        {"name": "approve", "type": "human_approval", "prompt": "Send invoice?", "save_as": "approved"},
+        {"name": "parallel", "type": "parallel", "steps": [
+            {"name": "a", "type": "set", "value": "audit", "save_as": "pa"},
+            {"name": "b", "type": "set", "value": "email", "save_as": "pb"},
+        ]},
+        {"name": "checked", "type": "validate_output", "value": {"tier": "{{ tier }}"},
+         "schema": {"type": "object", "properties": {"tier": {"type": "string"}}, "required": ["tier"]}, "save_as": "checked"},
+    ],
+})
+run = ag.WorkflowRunner(workflow, ag.ToolRegistry.compute_tools(), approval=True).run({})
+print("workflow completed:", run["completed"], "steps:", run["steps_executed"])
+print("workflow vars:", run["vars"]["message"], "| tier:", run["vars"]["tier"], "| approved:", run["vars"]["approved"], "| parallel:", run["vars"]["pa"], run["vars"]["pb"])
+try:
+    ag.WorkflowRunner(workflow, ag.ToolRegistry.compute_tools(), approval="deny").run({})
+except Exception as e:
+    print("approval denial stops workflow:", type(e).__name__)
+
+# Retry wrapper around a flaky step.
+retry_wf = ag.Workflow({"name": "retry_demo", "steps": [
+    {"name": "seed", "type": "set", "value": {"n": 2}, "save_as": "state"},
+    {"name": "attempts", "type": "retry", "max_attempts": 3, "backoff_ms": 0, "steps": [
+        {"name": "calc", "type": "tool", "tool": "calculate", "arguments": {"expression": "{{ state.n }} * 21"}, "save_as": "answer"},
+    ]},
+]})
+print("retry result:", ag.WorkflowRunner(retry_wf, ag.ToolRegistry.compute_tools()).run({})["vars"]["answer"])
+
+# Checkpoint after each step; resume a failed run with a fixed workflow.
+failing = ag.Workflow({"name": "resume_demo", "steps": [
+    {"name": "first", "type": "set", "value": 10, "save_as": "a"},
+    {"name": "boom", "type": "fail", "message": "simulated outage"},
+    {"name": "third", "type": "template", "template": "a={{ a }}", "save_as": "msg"},
+]})
+ckpt_path = ".tmp/nyxo_examples/wf_ckpt.json"
+try:
+    ag.WorkflowRunner(failing, checkpoint_path=ckpt_path).run({})
+except Exception as e:
+    print("workflow failed as expected:", "simulated outage" in str(e))
+ckpt = ag.Checkpoint.load(ckpt_path)
+print("checkpoint saved at step:", ckpt.next_step(), "vars:", ckpt.vars()["a"], "completed:", ckpt.completed())
+fixed = ag.Workflow({"name": "resume_demo", "steps": [
+    {"name": "first", "type": "set", "value": 10, "save_as": "a"},
+    {"name": "recovered", "type": "set", "value": "ok", "save_as": "b"},
+    {"name": "third", "type": "template", "template": "a={{ a }} b={{ b }}", "save_as": "msg"},
+]})
+resumed = ag.WorkflowRunner(fixed).resume_from(ckpt)
+print("resumed workflow:", resumed["completed"], resumed["vars"]["msg"])
+
+# ---------------------------------------------------------------------------
+# 5. Provider adapter construction without credentials or network calls
+# ---------------------------------------------------------------------------
+oai = ag.OpenAIProvider("https://api.example.com/v1", "gpt-demo", api_key_env="NYXO_EXAMPLE_KEY", request_timeout_ms=500, header=["X-Example", "1"])
+print("openai-compatible adapter:", oai.name(), oai.model(), oai.endpoint())
+print("redacted secret-like fields:", ag.redact_json({"user": "ada", "api_key": "sk-example", "note": "kept"}))

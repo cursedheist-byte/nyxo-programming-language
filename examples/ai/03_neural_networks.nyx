@@ -1,0 +1,136 @@
+# NYXO AI example 03 — modules, losses, optimizers, training and checkpoints.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/03_neural_networks.nyx
+import os
+from nyx_ai import Tensor, Var, nn, optim, losses, formats
+
+def r4(v):
+    return round(float(v), 4)
+
+def r4l(xs):
+    return [r4(v) for v in xs]
+
+def r4m(m):
+    return [[r4(v) for v in row] for row in m]
+
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+
+# ---------------------------------------------------------------------------
+# 1. A two-layer MLP regressor: y = 2 * x + 1 (fit from scratch)
+# ---------------------------------------------------------------------------
+model = nn.Sequential([
+    nn.Linear(1, 16, seed=1),
+    nn.ReLU(),
+    nn.Linear(16, 1, seed=2),
+])
+print("model:", str(model))
+print("layers:", [layer.kind for layer in model], "parameters:", model.num_parameters())
+
+x_train = Tensor([[float(i)] for i in range(16)])
+y_train = Tensor([[2.0 * float(i) + 1.0] for i in range(16)])
+opt = optim.AdamW(model.parameters(), lr=0.05, weight_decay=0.001)
+train_x = Var(x_train)
+train_y = Var(y_train)
+
+first_loss = 0.0
+last_loss = 0.0
+for step in range(200):
+    opt.zero_grad()
+    pred = model(train_x)
+    loss = losses.mse_loss(pred, train_y)
+    loss.backward()
+    opt.step()
+    if step == 0:
+        first_loss = loss.item()
+    last_loss = loss.item()
+print("mse loss:", r4(first_loss), "->", r4(last_loss), "converged:", last_loss < 0.01, "steps:", opt.step_count)
+
+model.eval()
+probe = Var(Tensor([[3.0], [7.5], [-1.0]]))
+with_pred = model(probe).tolist()
+print("predictions x=3,7.5,-1:", r4l([row[0] for row in with_pred]), "targets:", [7.0, 16.0, -1.0])
+
+# ---------------------------------------------------------------------------
+# 2. state_dict save / restore into a freshly initialised model
+# ---------------------------------------------------------------------------
+state = model.state_dict()
+clone = nn.Sequential([nn.Linear(1, 16, seed=77), nn.ReLU(), nn.Linear(16, 1, seed=78)])
+clone.eval()
+before = model(probe).tolist()[0][0] - clone(probe).tolist()[0][0]
+clone.load_state_dict(state)
+after = [abs(model(probe).tolist()[i][0] - clone(probe).tolist()[i][0]) for i in range(3)]
+print("state_dict keys:", sorted(state.keys()))
+print("restored weights identical:", abs(before) > 1e-6, max(after) < 1e-6)
+
+# ---------------------------------------------------------------------------
+# 3. A small classifier with LayerNorm, GELU, Dropout and cross entropy
+# ---------------------------------------------------------------------------
+classifier = nn.Sequential([
+    nn.Linear(4, 8, seed=3),
+    nn.LayerNorm([8]),
+    nn.GELU(),
+    nn.Dropout(0.1, seed=9),
+    nn.Linear(8, 3, seed=4),
+])
+inputs = Tensor([
+    [1.0, 0.0, 1.0, 0.0], [0.9, 0.1, 0.8, 0.2], [0.0, 1.0, 0.0, 1.0],
+    [0.1, 0.9, 0.2, 0.8], [1.0, 1.0, 0.9, 0.9], [0.8, 0.9, 1.0, 0.8],
+    [0.0, 0.0, 0.1, 0.1], [0.1, 0.0, 0.0, 0.2],
+])
+labels = Tensor([0, 0, 1, 1, 2, 2, 2, 2], dtype="int64")
+clf_opt = optim.AdamW(classifier.parameters(), lr=0.05)
+classifier.train()
+for step in range(80):
+    clf_opt.zero_grad()
+    logits = classifier(Var(inputs))
+    loss = losses.cross_entropy_loss(logits, labels)
+    loss.backward()
+    clf_opt.step()
+classifier.eval()
+eval_logits = classifier(Var(inputs))
+print("classifier loss:", r4(loss.item()), "accuracy:", losses.accuracy(eval_logits.data, labels))
+print("classifier argmax:", eval_logits.data.argmax(axis=1).tolist())
+
+# ---------------------------------------------------------------------------
+# 4. Other layers: Embedding, Conv2d, pooling, RNN and LSTM
+# ---------------------------------------------------------------------------
+emb = nn.Embedding(10, 4, padding_idx=0, seed=5)
+tokens = Tensor([[1, 4, 7], [2, 0, 9]], dtype="int64")
+print("embedding:", emb(tokens).shape, "padding_idx:", emb.padding_idx)
+
+conv = nn.Conv2d(1, 2, kernel_size=(3, 3), padding=(1, 1), seed=6)
+image = Tensor.ones([1, 1, 6, 6]) * 0.5
+features = conv(image)
+pooled = nn.AvgPool2d(kernel_size=(2, 2), stride=(2, 2))(features)
+print("conv -> avgpool:", features.shape, "->", pooled.shape)
+
+seq = Tensor.randn([1, 5, 4], seed=13) * 0.5
+rnn = nn.RNN(4, 3, seed=7)
+lstm = nn.LSTM(4, 3, seed=8)
+print("rnn/lstm:", rnn(seq).shape, lstm(seq).shape)
+rnn(seq).sum().backward()
+print("rnn parameter grads present:", [p.grad is not None for p in rnn.parameters()])
+
+# ---------------------------------------------------------------------------
+# 5. Optimizer / LR schedule / gradient clipping / checkpointing helpers
+# ---------------------------------------------------------------------------
+cfg = nn.TrainConfig(
+    base_lr=0.01,
+    weight_decay=0.01,
+    max_grad_norm=1.0,
+    grad_accum_steps=2,
+    total_steps=100,
+    log_every=10,
+    checkpoint_every_steps=20,
+    schedule={"kind": "cosine", "warmup_steps": 5, "total_steps": 100, "min_lr_ratio": 0.1},
+)
+print("train config json keys:", sorted(cfg.to_json().keys()), "schedule:", cfg.to_json()["schedule"]["kind"])
+# Sequential modules are checkpointed with safetensors state dictionaries.
+formats.safetensors_save(".tmp/nyxo_examples/mlp_model.safetensors", model.state_dict())
+restored = nn.Sequential([nn.Linear(1, 16, seed=11), nn.ReLU(), nn.Linear(16, 1, seed=12)])
+restored.load_state_dict(formats.safetensors_load(".tmp/nyxo_examples/mlp_model.safetensors"))
+restored.eval()
+diff = abs(model(probe).tolist()[0][0] - restored(probe).tolist()[0][0])
+print("safetensors checkpoint restored:", diff < 1e-6, "params:", restored.num_parameters())

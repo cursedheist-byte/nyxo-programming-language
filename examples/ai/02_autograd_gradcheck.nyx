@@ -1,0 +1,165 @@
+# NYXO AI example 02 — reverse-mode autograd, broadcasting gradients and a
+# finite-difference gradient check.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/02_autograd_gradcheck.nyx
+from nyx_ai import Tensor, Var, var, no_grad, is_grad_enabled
+
+def r4(v):
+    return round(float(v), 4)
+
+def r4l(xs):
+    return [r4(v) for v in xs]
+
+def maxdiff(a, b):
+    m = 0.0
+    for i in range(len(a)):
+        d = abs(a[i] - b[i])
+        if d > m:
+            m = d
+    return m
+
+# ---------------------------------------------------------------------------
+# 1. A scalar polynomial with broadcasting: f(x, y) = sum((x * y + x)^2)
+#    x: [2, 3], y: [3] (broadcast across rows)
+# ---------------------------------------------------------------------------
+x = var(Tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]], dtype="float64"), requires_grad=True)
+y = var(Tensor([0.5, -1.5, 2.0], dtype="float64"), requires_grad=True)
+
+def f(xv, yv):
+    h = xv * yv + xv          # broadcast yv [3] over xv [2, 3]
+    return (h * h).sum()
+
+loss = f(x, y)
+loss.backward()
+gx = x.grad.tolist()
+gy = y.grad.tolist()
+print("f(x, y) =", r4(loss.item()))
+print("dL/dx =", [[r4(v) for v in row] for row in gx])
+print("dL/dy =", r4l(gy))
+
+# Analytical derivatives: h = x * (y + 1); dL/dx = 2 * h * (y + 1); dL/dy = sum_rows(2 * h * x)
+x_l = [[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]]
+y_l = [0.5, -1.5, 2.0]
+gx_ref = [[2.0 * (x_l[i][j] * (y_l[j] + 1.0)) * (y_l[j] + 1.0) for j in range(3)] for i in range(2)]
+gy_ref = [sum(2.0 * (x_l[i][j] * (y_l[j] + 1.0)) * x_l[i][j] for i in range(2)) for j in range(3)]
+print("analytical dL/dx match:", maxdiff(gx[0] + gx[1], gx_ref[0] + gx_ref[1]) < 1e-10)
+print("analytical dL/dy match:", maxdiff(gy, gy_ref) < 1e-10)
+
+# Finite differences on the same function (float64, central difference).
+eps = 1e-6
+def f_values(xs, ys):
+    xv = Var(xs, dtype="float64")
+    yv = Var(ys, dtype="float64")
+    return f(xv, yv).item()
+
+fd_x = []
+flat_x = x_l[0] + x_l[1]
+for k in range(len(flat_x)):
+    plus = list(flat_x)
+    plus[k] += eps
+    minus = list(flat_x)
+    minus[k] -= eps
+    fp = f_values([plus[0:3], plus[3:6]], y_l)
+    fm = f_values([minus[0:3], minus[3:6]], y_l)
+    fd_x.append((fp - fm) / (2.0 * eps))
+fd_y = []
+for k in range(3):
+    plus = list(y_l)
+    plus[k] += eps
+    minus = list(y_l)
+    minus[k] -= eps
+    fp = f_values(x_l, plus)
+    fm = f_values(x_l, minus)
+    fd_y.append((fp - fm) / (2.0 * eps))
+print("finite-diff vs autograd (x, y):", round(maxdiff(fd_x, gx[0] + gx[1]), 10), round(maxdiff(fd_y, gy), 10))
+
+# ---------------------------------------------------------------------------
+# 2. A tiny MLP-style expression: matmul, additions, activation, reductions.
+# ---------------------------------------------------------------------------
+w1 = var(Tensor.randn([4, 5], seed=11, dtype="float64") * 0.5, requires_grad=True)
+b1 = var(Tensor.zeros([5], dtype="float64"), requires_grad=True)
+w2 = var(Tensor.randn([5, 2], seed=12, dtype="float64") * 0.5, requires_grad=True)
+b2 = var(Tensor.zeros([2], dtype="float64"), requires_grad=True)
+xb = Tensor.randn([3, 4], seed=13, dtype="float64")
+target = Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]], dtype="float64")
+
+def mlp_loss(w1v, b1v, w2v, b2v):
+    h = (xb @ w1v + b1v).gelu()
+    logits = h @ w2v + b2v
+    diff = logits - target
+    return (diff * diff).mean()
+
+l = mlp_loss(w1, b1, w2, b2)
+l.backward()
+print("mlp loss:", r4(l.item()))
+print("gradient tensors:", [p.grad is not None and p.grad.shape == p.data.shape for p in [w1, b1, w2, b2]])
+# Every parameter gradient must agree with central differences on sampled entries.
+def flat(xs):
+    out = []
+    for row in xs:
+        if type(row) == list:
+            out = out + flat(row)
+        else:
+            out.append(row)
+    return out
+
+def rebuild(flat_vals, idx, delta):
+    return [flat_vals[i] + (delta if i == idx else 0.0) for i in range(len(flat_vals))]
+
+checks = []
+targets = [
+    (w1, [0, 11, 19], [4, 5]),
+    (b1, [0, 4], [5]),
+    (w2, [6, 9], [5, 2]),
+    (b2, [0, 1], [2]),
+]
+for entry in targets:
+    p = entry[0]
+    flat_idxs = entry[1]
+    shape = entry[2]
+    base = flat(p.data.tolist())
+    for idx in flat_idxs:
+        plus = rebuild(base, idx, eps)
+        p.set_data(Tensor(plus, dtype="float64").reshape(shape))
+        lp = mlp_loss(w1, b1, w2, b2).item()
+        minus = rebuild(base, idx, -eps)
+        p.set_data(Tensor(minus, dtype="float64").reshape(shape))
+        lm = mlp_loss(w1, b1, w2, b2).item()
+        p.set_data(Tensor(base, dtype="float64").reshape(shape))
+        num = (lp - lm) / (2.0 * eps)
+        ana = flat(p.grad.tolist())[idx]
+        checks.append(abs(num - ana) < 1e-5)
+print("mlp finite-diff checks:", checks, "all pass:", all(checks))
+
+# ---------------------------------------------------------------------------
+# 3. Gradient accumulation, zero_grad, no_grad and detach.
+# ---------------------------------------------------------------------------
+p = var(Tensor([2.0, -3.0], dtype="float64"), requires_grad=True)
+acc = []
+for step in range(3):
+    p.zero_grad()
+    part = (p * p * (step + 1.0)).sum()
+    part.backward()
+    acc.append(r4l(p.grad.tolist()))
+print("zero_grad + backward per step:", acc)
+
+p.zero_grad()
+for step in range(3):
+    part = (p * p * (step + 1.0)).sum()
+    part.backward()
+print("accumulated grad (3 backwards):", r4l(p.grad.tolist()), "expected:", r4l([2.0 * 2.0 * 6.0, 2.0 * -3.0 * 6.0]))
+
+with no_grad():
+    q = p * 3.0 + 1.0
+    print("inside no_grad: enabled =", is_grad_enabled(), "requires_grad =", q.requires_grad, "grad =", q.grad is None, "value =", r4l(q.tolist()))
+outside = p * 2.0
+print("outside no_grad: enabled =", is_grad_enabled(), "requires_grad =", outside.requires_grad, "is_leaf =", outside.is_leaf, "p.is_leaf =", p.is_leaf)
+
+d = outside.detach()
+print("detach: requires_grad =", d.requires_grad, "is_leaf =", d.is_leaf, "values equal =", d.allclose(outside.data, 0.0, 0.0))
+print("retain_grad on non-leaf:")
+hidden = p * p
+hidden.retain_grad()
+(hidden.sum() * 2.0).backward()
+print("hidden.grad:", r4l(hidden.grad.tolist()), "p.grad:", r4l(p.grad.tolist()))

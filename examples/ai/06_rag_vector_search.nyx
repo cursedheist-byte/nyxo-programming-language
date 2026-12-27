@@ -1,0 +1,93 @@
+# NYXO AI example 06 — document loading, chunking, hashing embeddings,
+# vector search (cosine / dot / euclidean), metadata filters and RAG context.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/06_rag_vector_search.nyx
+import os
+from json import dumps
+from nyx_ai import agents as ag
+
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+
+def r4(v):
+    return round(float(v), 4)
+
+# ---------------------------------------------------------------------------
+# 1. Documents and chunking
+# ---------------------------------------------------------------------------
+docs = [
+    ag.Document("d1", "NYXO is a programming language with native tensors and autograd. Tensors support many dimensions, strided views and explicit devices."),
+    ag.Document("d2", "The retriever chunks documents, embeds them with a hashing embedder and searches by cosine similarity."),
+    ag.Document("d3", "Agents can call tools with explicit permissions, sandboxing and audit logs. Tool calls are validated against schemas."),
+    ag.Document("d4", "Safetensors stores tensors with a JSON header and raw bytes for fast model loading. GGUF stores quantised weights."),
+    ag.Document("d5", "A causal language model predicts the next token using grouped-query attention and a KV cache for fast decoding."),
+]
+chunks = ag.chunk_text(docs[0], {"kind": "words", "max_words": 8, "overlap_words": 2})
+print("chunks for d1:", len(chunks), "first:", chunks[0]["text"])
+print("chunk metadata keys:", sorted(chunks[0]["metadata"].keys()))
+
+# ---------------------------------------------------------------------------
+# 2. Retriever: embed -> index -> search -> context construction
+# ---------------------------------------------------------------------------
+embedder = ag.HashingEmbedder(128)
+v1 = embedder.embed("native tensors and autograd")
+v2 = embedder.embed("native tensors and autograd")
+v3 = embedder.embed("safetensors bytes")
+print("embedder:", embedder.dim(), "deterministic:", v1 == v2, "unit norm:", abs(sum(x * x for x in v1) - 1.0) < 1e-4, "different text differs:", v1 != v3)
+
+retriever = ag.Retriever(embedder, "cosine")
+indexed = retriever.index_documents(docs, {"kind": "words", "max_words": 12, "overlap_words": 2})
+print("indexed chunks:", indexed, "index size:", len(retriever), "dim:", retriever.dim(), "metric:", retriever.metric())
+
+for query in ["agents tools permissions sandboxing", "native tensors autograd", "KV cache decoding"]:
+    hits = retriever.search(query, 2)
+    print("query:", query)
+    for h in hits:
+        print("  ", r4(h["score"]), h["chunk"]["doc_id"], h["chunk"]["text"][:64])
+
+ctx = retriever.build_context("native tensors autograd", 3, 240)
+print("context sources:", [s["doc_id"] for s in ctx["sources"]], "chars:", ctx["chars"], "truncated:", ctx["truncated"])
+print("context:", ctx["text"])
+
+# Indexing one extra chunk and removing a document.
+extra = ag.chunk_text(ag.Document("d6", "Vector search latency matters for retrieval augmented generation."), {"kind": "words", "max_words": 8, "overlap_words": 0})
+retriever.index_chunk(extra[0])
+print("after extra chunk:", len(retriever), "removed:", retriever.remove_document("d6"), "remaining:", len(retriever))
+
+# ---------------------------------------------------------------------------
+# 3. VectorIndex: three metrics, metadata filters, upsert, batch search
+# ---------------------------------------------------------------------------
+for metric in ["cosine", "dot", "euclidean"]:
+    index = ag.VectorIndex(3, metric)
+    index.add("a", [1.0, 0.0, 0.0], {"tag": "x", "n": 1})
+    index.add("b", [0.0, 1.0, 0.0], {"tag": "y", "n": 2})
+    index.add("c", [0.9, 0.1, 0.0], {"tag": "x", "n": 3})
+    top = index.search([1.0, 0.0, 0.0], 2)
+    filtered = index.search([1.0, 0.0, 0.0], 5, {"tag": "y"})
+    print(metric, "top:", [(h["id"], r4(h["score"])) for h in top], "filtered:", [h["id"] for h in filtered])
+
+vec = ag.VectorIndex(3, "dot")
+vec.add("a", [1.0, 0.0, 0.0], {"tag": "old"})
+vec.add("b", [0.0, 1.0, 0.0], {"tag": "y"})
+vec.upsert("a", [0.5, 0.5, 0.0], {"tag": "new"})
+print("upsert metadata:", vec.metadata("a"), "batch:", [[h["id"] for h in res] for res in vec.search_batch([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 1)])
+vec.remove("b")
+print("after remove:", len(vec), "contains b:", vec.contains("b"))
+
+# ---------------------------------------------------------------------------
+# 4. Data loading: CSV records/documents, JSONL, streaming and batching
+# ---------------------------------------------------------------------------
+csv_text = "id,text,label\n1,native tensors run on the cpu,ai\n2,\"agents call tools, with audit logs\",agents\n3,safetensors stores raw tensor bytes,formats\n"
+records = ag.parse_csv_records(csv_text)
+csv_docs = ag.parse_csv(csv_text)
+print("csv records:", len(records), records[1])
+print("csv docs:", [(d["id"], d["text"], d["metadata"]["label"]) for d in csv_docs])
+print("normalise/pretokenise:", ag.normalize_whitespace("  a   b \n c  "), ag.preprocess_text("  Hello,   WORLD!  "))
+
+jsonl_path = ".tmp/nyxo_examples/docs.jsonl"
+open(jsonl_path, "w").write(dumps({"id": "l1", "text": "line one"}) + "\n" + dumps({"id": "l2", "text": "line two"}) + "\n" + dumps({"id": "l3", "text": "line three"}) + "\n")
+stream = ag.DocumentStream.open(jsonl_path)
+print("stream batch 1:", [d["id"] for d in stream.next_batch(2)], "batch 2:", [d["id"] for d in stream.next_batch(2)], "done:", stream.next_batch(2), "lines read:", stream.lines_read())
+print("loaded jsonl:", [d["id"] for d in ag.load_jsonl_file(jsonl_path)])
+print("batched docs:", [len(b) for b in ag.batch_documents(docs[:4], 3)])
