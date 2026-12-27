@@ -1,0 +1,56 @@
+# NYXO AI example 09 - AOT-compiled tensor programs (`nyxo build --aot`).
+# The native compiler specialises device queries, folds tensor introspection,
+# rejects statically-known shape/dtype errors at compile time, and fuses
+# elementwise float32 chains into single-pass kernels.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/09_aot_tensors.nyx
+#   nyxo build --aot examples/ai/09_aot_tensors.nyx -o .tmp/example09.exe
+from nyx_ai import Tensor, zeros, cuda_available, relu, clamp, leaky_relu, maximum, minimum
+
+
+def affine(x):
+    return x * 2.0 + 1.0
+
+
+def cell(x, bias):
+    h = affine(x) + bias
+    g = clamp(relu(h) * 0.5 + h * 0.25, -3.0, 3.0)
+    return g - h / 4.0
+
+
+def neg_abs(x):
+    return -x + abs(x)
+
+
+x = Tensor([[1.0, -2.0], [3.0, -4.0]])
+bias = Tensor([[0.5], [-0.5]])
+y = cell(x, bias)
+print("fused cell:", y.shape, y.tolist())
+print("fused chain:", (x * 2.0 + 1.0).relu().tolist())
+print("reflected sub:", (2.0 - x).tolist())
+print("neg_abs:", neg_abs(x).tolist())
+print("max/min:", (maximum(x, bias) + minimum(x, bias)).tolist())
+print("leaky:", leaky_relu(x, 0.1).tolist())
+
+# Static introspection is folded to constants; non-contiguous views work too.
+xt = x.t()
+z = xt * 3.0 - 1.0
+print("view:", xt.shape, xt.is_contiguous, xt.ndim, xt.numel, xt.dtype, xt.device)
+print("view fused:", z.shape, z.tolist())
+print("view strides:", xt.strides)
+
+# Zero-sized tensors fuse and run without entering the element loop.
+empty = zeros([0, 3]) * 2.0 + 1.0
+print("empty:", empty.shape, empty.numel, empty.tolist())
+
+# Device queries specialise to CPU in AOT; CUDA requests never fall back.
+if cuda_available():
+    fallback = x.cuda()
+else:
+    fallback = x.cpu() * 10.0
+print("cpu path:", fallback.tolist(), fallback.device)
+
+# Elementwise equality of fused result vs eager reference.
+ref = relu(x * 2.0 + 1.0)
+print("allclose:", ref.allclose((x * 2.0 + 1.0).relu(), 0.0, 0.0))

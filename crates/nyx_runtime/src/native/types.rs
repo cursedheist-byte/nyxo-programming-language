@@ -245,6 +245,19 @@ impl<'a> Infer<'a> {
             Builtin::SetNew => Ty::set(Ty::Undef),
             Builtin::DictNew => Ty::dict(Ty::Undef, Ty::Undef),
             Builtin::Abs | Builtin::AbsNum => a0,
+            Builtin::Round => match &a0 {
+                Ty::Int | Ty::Bool => Ty::Int,
+                Ty::Float => {
+                    if args.len() >= 2 {
+                        Ty::Float
+                    } else {
+                        Ty::Int
+                    }
+                }
+                Ty::Any => Ty::Any,
+                _ => Ty::Undef,
+            },
+            Builtin::All | Builtin::Any => Ty::Bool,
             Builtin::Ord => Ty::Int,
             Builtin::Id => Ty::Int,
             Builtin::RangeCond => {
@@ -501,6 +514,9 @@ impl<'a> Infer<'a> {
                 }
                 InstKind::MethodCall { obj, method, args } => {
                     self.method_type(&mut func, v, *obj, method, args);
+                }
+                InstKind::AiCall { .. } | InstKind::AiMethod { .. } | InstKind::AiFused { .. } => {
+                    self.join_value(&mut func, v, &Ty::Any);
                 }
                 InstKind::MakeList { elems } => {
                     let mut t = Ty::Undef;

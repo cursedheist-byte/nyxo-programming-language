@@ -579,6 +579,20 @@ fn uses_phi(f: &Func, x: ValueId, phi: ValueId, visiting: &mut HashSet<ValueId>,
             uses_phi(f, *obj, phi, visiting, depth + 1)
                 || args.iter().any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
         }
+        Some(InstKind::AiCall { args, kwargs, .. }) => args
+            .iter()
+            .chain(kwargs.iter().map(|(_, v2)| v2))
+            .any(|a| uses_phi(f, *a, phi, visiting, depth + 1)),
+        Some(InstKind::AiMethod { obj, args, kwargs, .. }) => {
+            uses_phi(f, *obj, phi, visiting, depth + 1)
+                || args
+                    .iter()
+                    .chain(kwargs.iter().map(|(_, v2)| v2))
+                    .any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
+        }
+        Some(InstKind::AiFused { inputs, .. }) => {
+            inputs.iter().any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
+        }
         Some(InstKind::GetItem { obj, key: k })
         | Some(InstKind::GetItemUnchecked { obj, key: k }) => {
             uses_phi(f, *obj, phi, visiting, depth + 1)

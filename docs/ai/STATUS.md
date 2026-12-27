@@ -73,7 +73,8 @@ compiled, never silently substituted.
 | Optimiser: constant folding, simplify, CSE, elementwise fusion, dead elimination; static specialisation | Implemented | aig_test.rs, example 07 (17→11 nodes) | Scope: straight-line tensor graphs; no automatic loop/control-flow lowering |
 | Kernel selection/cache, memory plan, `CompiledGraph` | Implemented | aig_test.rs, example 07 | Kernel plan chooses among CPU implementations only |
 | CPU↔GPU dispatch | **Unavailable** | — | `nyx_aig` executor is CPU-only; `nyx_tensor::gpu` is an explicit separate GPU API not yet dispatched by `nyx_aig` (ADR-0014) |
-| Native SSA scalar CSE (`local_cse_pass`) + SSA→`nyx_aig` float-region planning (`NYXO_AI_PLAN=1`) | Implemented | 3 regression tests in `native_passes.rs` | Planning is diagnostics-only; codegen unchanged; AOT cannot import `nyx_ai` |
+| Native SSA scalar CSE (`local_cse_pass`) + SSA→`nyx_aig` float-region planning (`NYXO_AI_PLAN=1`) | Implemented | 3 regression tests in `native_passes.rs` | Planning is diagnostics-only; codegen unchanged |
+| AOT tensor compiler (`import nyx_ai` in `nyxo build --aot`) | Implemented | 4 `p3_aot_*` regression tests in `native_passes.rs`, `examples/ai/09_aot_tensors.nyx`, 24-case static-validation batch | Boxed `NxV`/`NxTensor*` C runtime (`nx_ai_call_fn`, `nx_ai_method_t`, `nx_ai_fused_f32`); static shape/dtype validation, `cuda_available`/`gpu_available` and CPU device folds, tensor introspection folding, f32 elementwise fusion into one C loop; no `Var`/`nn`/formats/agents, no OpenCL in AOT, no exceptions/slices; 18/18 ordinary AOT checksums unchanged |
 
 ## Benchmarks
 
@@ -96,8 +97,8 @@ compiled, never silently substituted.
 | `nyx_aig` integration tests | 27 |
 | `nyx_runtime` AI cases (`.nyx`, byte-exact expected output) | 7 programs + harness test |
 | `nyx_runtime` AI runtime unit tests in `src/ai/*` | included in crate test total |
-| Native AI integration tests (`native_passes.rs`) | 3 |
-| Executable `.nyx` examples (`examples/ai/`) | 8 |
+| Native AI integration tests (`native_passes.rs`) | 7 (3 CSE/planning + 4 AOT tensor compiler) |
+| Executable `.nyx` examples (`examples/ai/`) | 9 (09 runs under interpreter and AOT) |
 | Benchmark harness rows (NYXO CPU + GPU) / matched Python rows | 32 + 12 / 12 |
 
 The exact total workspace test count is reported in the final report after

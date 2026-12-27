@@ -47,6 +47,13 @@ pub struct LowerCtx {
     pub os_aliases: HashMap<String, String>,
     pub class_fields: HashMap<String, Vec<String>>,
     pub class_methods: HashMap<String, Vec<String>>,
+    /// Names bound to the `nyx_ai` module (`import nyx_ai [as x]`).
+    pub ai_modules: HashSet<String>,
+    /// Names bound to supported `nyx_ai` tensor functions, mapped to their
+    /// runtime dispatch name (e.g. `bmm` -> `matmul`).
+    pub ai_aliases: HashMap<String, String>,
+    /// Names bound to the `nyx_ai.Tensor` class (`from nyx_ai import Tensor`).
+    pub ai_classes: HashMap<String, String>,
 }
 
 pub struct Lowerer<'a> {
@@ -397,6 +404,145 @@ fn parse_time_builtin(name: &str) -> Option<Builtin> {
     }
 }
 
+/// Runtime dispatch name for a `nyx_ai` root symbol supported by AOT.
+/// Returns `None` for classes, autograd symbols and unsupported modules.
+fn ai_fn_dispatch(public: &str) -> Option<String> {
+    if public == "Tensor" || public == "Var" {
+        return None;
+    }
+    for (p, d) in crate::ai::tensor::api_items() {
+        if p == public && !d.starts_with('@') {
+            return Some(d.to_string());
+        }
+    }
+    // Deterministic RNG controls backed by the native runtime's SplitMix64
+    // state.  They are listed under autograd items in the interpreter but do
+    // not depend on the autograd engine.
+    if matches!(public, "manual_seed" | "default_seed" | "set_default_seed") {
+        return Some(public.to_string());
+    }
+    None
+}
+
+/// Runtime dispatch name for a `Tensor.<static>` method supported by AOT.
+fn ai_static_dispatch(public: &str) -> Option<String> {
+    for (p, d) in crate::ai::tensor::static_methods("Tensor") {
+        if p == public {
+            return Some(d.to_string());
+        }
+    }
+    None
+}
+
+/// True for `nyx_ai` root symbols that belong to the interpreter-only
+/// autograd API.
+fn ai_is_autograd_only(public: &str) -> bool {
+    matches!(
+        public,
+        "Var" | "var" | "no_grad" | "is_grad_enabled" | "nll_loss" | "cross_entropy"
+    )
+}
+
+/// True when `public` names a known `nyx_ai` symbol outside the AOT tensor
+/// subset (nn, optim, losses, formats, agents, data or graph).
+fn ai_is_other_module_symbol(public: &str) -> bool {
+    let groups: [Vec<(&'static str, &'static str)>; 7] = [
+        crate::ai::nn::nn_items(),
+        crate::ai::nn::optim_items(),
+        crate::ai::nn::losses_items(),
+        crate::ai::nn::formats_items(),
+        crate::ai::agents::api_items(),
+        crate::ai::agents::data_items(),
+        crate::ai::graph::api_items(),
+    ];
+    groups.iter().any(|items| items.iter().any(|(p, _)| *p == public))
+}
+
+/// Error message for a `nyx_ai` symbol that AOT cannot compile.
+fn ai_unsupported_msg(public: &str) -> String {
+    if ai_is_autograd_only(public) {
+        format!(
+            "nyx_ai.{} is not supported by native AOT (autograd is interpreter-only)",
+            public
+        )
+    } else if ai_is_other_module_symbol(public) {
+        format!(
+            "nyx_ai.{} is not supported by native AOT (only the nyx_ai tensor API is available in AOT-compiled code)",
+            public
+        )
+    } else {
+        format!("nyx_ai has no symbol '{}'", public)
+    }
+}
+
+/// Bind `from nyx_ai import public [as local]` into `ctx`.
+fn bind_nyx_ai_from(ctx: &mut LowerCtx, public: &str, local: &str) -> Result<(), String> {
+    if public == "*" {
+        return Err(
+            "from nyx_ai import * is not supported by native AOT; import names explicitly"
+                .to_string(),
+        );
+    }
+    if public == "Tensor" {
+        ctx.ai_classes.insert(local.to_string(), "Tensor".to_string());
+        return Ok(());
+    }
+    if let Some(d) = ai_fn_dispatch(public) {
+        ctx.ai_aliases.insert(local.to_string(), d);
+        return Ok(());
+    }
+    Err(ai_unsupported_msg(public))
+}
+
+/// Make top-level `import` / `from ... import` bindings visible to every
+/// function, method and to main, so module-level imports behave like Python
+/// module globals.  Unsupported imports are left for the main-body lowering
+/// to diagnose at their original statement.
+fn prescan_top_imports(
+    file: &SourceFile,
+    module: &Module,
+    ctx: &mut LowerCtx,
+) -> Result<(), String> {
+    for s in &module.body {
+        let line = line_of(file, s.span);
+        match &s.kind {
+            StmtKind::Import(names) => {
+                for (m, alias) in names {
+                    let local = alias
+                        .clone()
+                        .unwrap_or_else(|| m.split('.').next().unwrap_or(m).to_string());
+                    if m == "time" || m == "os" {
+                        ctx.modules.insert(local, m.clone());
+                    } else if m == "nyx_ai" {
+                        ctx.ai_modules.insert(local);
+                    }
+                }
+            }
+            StmtKind::ImportFrom {
+                module: m,
+                names,
+                level: 0,
+            } => {
+                for (nm, alias) in names {
+                    let local = alias.clone().unwrap_or_else(|| nm.clone());
+                    if m == "time" {
+                        if let Some(b) = parse_time_builtin(nm) {
+                            ctx.time_aliases.insert(local, b);
+                        }
+                    } else if m == "os" && nm == "remove" {
+                        ctx.os_aliases.insert(local, "remove".to_string());
+                    } else if m == "nyx_ai" {
+                        bind_nyx_ai_from(ctx, nm, &local)
+                            .map_err(|e| format!("line {}: {}", line, e))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn param_default_name(p: &Param) -> bool {
     matches!(
         p.kind,
@@ -676,6 +822,16 @@ impl<'a> Lowerer<'a> {
                     });
                     if module == "time" || module == "os" {
                         self.ctx.modules.insert(local, module.clone());
+                    } else if module == "nyx_ai" {
+                        self.ctx.ai_modules.insert(local);
+                    } else if module.starts_with("nyx_ai.") {
+                        self.err(
+                            s.span,
+                            &format!(
+                                "import '{}' is not supported by native AOT (only the nyx_ai root tensor API is available in AOT-compiled code)",
+                                module
+                            ),
+                        );
                     } else {
                         self.err(
                             s.span,
@@ -695,7 +851,19 @@ impl<'a> Lowerer<'a> {
                 }
                 for (name, alias) in names {
                     let local = alias.clone().unwrap_or_else(|| name.clone());
-                    if module == "time" {
+                    if module == "nyx_ai" {
+                        if let Err(msg) = bind_nyx_ai_from(&mut self.ctx, name, &local) {
+                            self.err(s.span, &msg);
+                        }
+                    } else if module.starts_with("nyx_ai.") {
+                        self.err(
+                            s.span,
+                            &format!(
+                                "from {} import {} is not supported by native AOT (only the nyx_ai root tensor API is available in AOT-compiled code)",
+                                module, name
+                            ),
+                        );
+                    } else if module == "time" {
                         if let Some(b) = parse_time_builtin(name) {
                             self.ctx.time_aliases.insert(local, b);
                         } else {
@@ -802,6 +970,57 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_augassign(&mut self, target: &Expr, op: AstBinOp, value: &Expr, span: Span) {
+        if matches!(op, AstBinOp::MatMul) {
+            // `a @= b` is `a = a @ b` (nyx_ai matmul on tensors).
+            match &target.kind {
+                ExprKind::Name(n) => {
+                    let old = self.get_def(n, span).unwrap_or_else(|| self.undef());
+                    let rhs = self.lower_expr(value);
+                    let res = self.emit(InstKind::AiCall {
+                        name: "matmul".to_string(),
+                        args: vec![old, rhs],
+                        kwargs: Vec::new(),
+                    });
+                    self.set_def(n, res);
+                }
+                ExprKind::Subscript(obj, key) => {
+                    let o = self.lower_expr(obj);
+                    let k = self.lower_expr(key);
+                    let old = self.emit(InstKind::GetItem { obj: o, key: k });
+                    let rhs = self.lower_expr(value);
+                    let res = self.emit(InstKind::AiCall {
+                        name: "matmul".to_string(),
+                        args: vec![old, rhs],
+                        kwargs: Vec::new(),
+                    });
+                    self.emit(InstKind::SetItem {
+                        obj: o,
+                        key: k,
+                        val: res,
+                    });
+                }
+                ExprKind::Attribute(obj, name) => {
+                    let o = self.lower_expr(obj);
+                    let old = self.emit(InstKind::GetAttr {
+                        obj: o,
+                        name: name.clone(),
+                    });
+                    let rhs = self.lower_expr(value);
+                    let res = self.emit(InstKind::AiCall {
+                        name: "matmul".to_string(),
+                        args: vec![old, rhs],
+                        kwargs: Vec::new(),
+                    });
+                    self.emit(InstKind::SetAttr {
+                        obj: o,
+                        name: name.clone(),
+                        val: res,
+                    });
+                }
+                _ => self.err(span, "unsupported augmented assignment target"),
+            }
+            return;
+        }
         let ir_op = match op {
             AstBinOp::Add => BinOp::Add,
             AstBinOp::Sub => BinOp::Sub,
@@ -815,10 +1034,7 @@ impl<'a> Lowerer<'a> {
             AstBinOp::BitOr => BinOp::BitOr,
             AstBinOp::BitXor => BinOp::BitXor,
             AstBinOp::BitAnd => BinOp::BitAnd,
-            AstBinOp::MatMul => {
-                self.err(span, "matrix multiplication is not supported by native AOT");
-                return;
-            }
+            AstBinOp::MatMul => unreachable!(),
         };
         match &target.kind {
             ExprKind::Name(n) => {
@@ -1505,7 +1721,15 @@ impl<'a> Lowerer<'a> {
                         e.span,
                         &format!("using function/class '{}' as a value is not supported by native AOT", n),
                     );
-                } else if self.ctx.modules.contains_key(n) {
+                } else if self.ctx.ai_aliases.contains_key(n) || self.ctx.ai_classes.contains_key(n) {
+                    self.err(
+                        e.span,
+                        &format!(
+                            "nyx_ai symbol '{}' used as a value is not supported by native AOT (call it directly)",
+                            n
+                        ),
+                    );
+                } else if self.ctx.modules.contains_key(n) || self.ctx.ai_modules.contains(n) {
                     self.err(
                         e.span,
                         &format!("module '{}' used as a value is not supported by native AOT", n),
@@ -1536,6 +1760,16 @@ impl<'a> Lowerer<'a> {
                 self.emit(InstKind::ConstNone)
             }
             ExprKind::BinOp(op, a, b) => {
+                if matches!(op, AstBinOp::MatMul) {
+                    // `@` is nyx_ai matmul (tensor batched/2-D matrix product).
+                    let av = self.lower_expr(a);
+                    let bv = self.lower_expr(b);
+                    return self.emit(InstKind::AiCall {
+                        name: "matmul".to_string(),
+                        args: vec![av, bv],
+                        kwargs: Vec::new(),
+                    });
+                }
                 let ir_op = match op {
                     AstBinOp::Add => BinOp::Add,
                     AstBinOp::Sub => BinOp::Sub,
@@ -1549,10 +1783,7 @@ impl<'a> Lowerer<'a> {
                     AstBinOp::BitOr => BinOp::BitOr,
                     AstBinOp::BitXor => BinOp::BitXor,
                     AstBinOp::BitAnd => BinOp::BitAnd,
-                    AstBinOp::MatMul => {
-                        self.err(e.span, "matrix multiplication is not supported by native AOT");
-                        return self.emit(InstKind::Undef);
-                    }
+                    AstBinOp::MatMul => unreachable!(),
                 };
                 let av = self.lower_expr(a);
                 let bv = self.lower_expr(b);
@@ -1576,6 +1807,28 @@ impl<'a> Lowerer<'a> {
             ExprKind::Compare(left, ops) => self.lower_compare(left, ops, e.span),
             ExprKind::Call { func, args, .. } => self.lower_call(func, args, e.span),
             ExprKind::Attribute(obj, name) => {
+                if let ExprKind::Name(mname) = &obj.kind {
+                    if self.ctx.ai_modules.contains(mname) && !self.defs.contains_key(mname) {
+                        self.err(
+                            e.span,
+                            &format!(
+                                "nyx_ai.{} used as a value is not supported by native AOT (call it directly or import it with `from nyx_ai import ...`)",
+                                name
+                            ),
+                        );
+                        return self.emit(InstKind::Undef);
+                    }
+                }
+                if let Some(cls) = self.ai_class_of_expr(obj) {
+                    self.err(
+                        e.span,
+                        &format!(
+                            "static method '{}.{}' used as a value is not supported by native AOT",
+                            cls, name
+                        ),
+                    );
+                    return self.emit(InstKind::Undef);
+                }
                 let o = self.lower_expr(obj);
                 self.emit(InstKind::GetAttr {
                     obj: o,
@@ -1639,9 +1892,9 @@ impl<'a> Lowerer<'a> {
                 self.emit(InstKind::MakeDict { pairs: vals })
             }
             ExprKind::ListComp(elt, comps) => self.lower_list_comp(elt, comps, e.span),
-            ExprKind::GeneratorExp(_, _) => {
-                self.err(e.span, "generator expressions are not supported by native AOT");
-                self.emit(InstKind::Undef)
+            ExprKind::GeneratorExp(elt, comps) => {
+                // Materialise eagerly as a list; AOT has no generator frames.
+                self.lower_list_comp(elt, comps, e.span)
             }
             ExprKind::SetComp(_, _) => {
                 self.err(e.span, "set comprehensions are not supported by native AOT");
@@ -1945,15 +2198,82 @@ impl<'a> Lowerer<'a> {
         res
     }
 
+    /// Lower call arguments into positional and keyword values (left-to-right).
+    /// Starred arguments are rejected by the caller.
+    fn lower_call_args(&mut self, args: &[Arg]) -> (Vec<ValueId>, Vec<(String, ValueId)>) {
+        let mut pos = Vec::new();
+        let mut kw = Vec::new();
+        for a in args {
+            let v = self.lower_expr(&a.value);
+            match &a.name {
+                Some(k) => kw.push((k.clone(), v)),
+                None => pos.push(v),
+            }
+        }
+        (pos, kw)
+    }
+
+    fn emit_ai_call(&mut self, dispatch: &str, args: &[Arg]) -> ValueId {
+        let (pos, kw) = self.lower_call_args(args);
+        self.emit(InstKind::AiCall {
+            name: dispatch.to_string(),
+            args: pos,
+            kwargs: kw,
+        })
+    }
+
+    /// If `e` names the `nyx_ai.Tensor` class, return `Some("Tensor")`.
+    fn ai_class_of_expr(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Name(n) => {
+                if self.defs.contains_key(n) {
+                    return None;
+                }
+                self.ctx.ai_classes.get(n).cloned()
+            }
+            ExprKind::Attribute(obj, attr) => {
+                if attr == "Tensor" {
+                    if let ExprKind::Name(m) = &obj.kind {
+                        if self.ctx.ai_modules.contains(m) && !self.defs.contains_key(m) {
+                            return Some("Tensor".to_string());
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn lower_call(&mut self, func: &Expr, args: &[Arg], span: Span) -> ValueId {
-        if args.iter().any(|a| a.starred || a.double_starred || a.name.is_some()) {
+        if args.iter().any(|a| a.starred || a.double_starred) {
             self.err(span, "keyword/starred arguments are not supported by native AOT");
             return self.emit(InstKind::Undef);
         }
+        let has_kwargs = args.iter().any(|a| a.name.is_some());
         match &func.kind {
             ExprKind::Name(name) => {
+                // nyx_ai symbols imported with `from nyx_ai import ...` are
+                // shadowed by local definitions of the same name.
+                if !self.defs.contains_key(name) {
+                    if let Some(dispatch) = self.ctx.ai_aliases.get(name).cloned() {
+                        return self.emit_ai_call(&dispatch, args);
+                    }
+                    if let Some(cls) = self.ctx.ai_classes.get(name).cloned() {
+                        if cls == "Tensor" {
+                            // `Tensor(...)` is the tensor constructor.
+                            return self.emit_ai_call("Tensor", args);
+                        }
+                        self.err(span, &ai_unsupported_msg(&cls));
+                        return self.emit(InstKind::Undef);
+                    }
+                }
                 // time/os aliases imported with from-import
                 if let Some(b) = self.ctx.time_aliases.get(name).cloned() {
+                    if has_kwargs {
+                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        return self.emit(InstKind::Undef);
+                    }
                     if !args.is_empty() {
                         self.err(span, "time functions take no arguments");
                     }
@@ -1963,6 +2283,10 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 if self.ctx.os_aliases.contains_key(name) && name == "remove" {
+                    if has_kwargs {
+                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        return self.emit(InstKind::Undef);
+                    }
                     if args.len() != 1 {
                         self.err(span, "os.remove takes one argument");
                     }
@@ -1989,6 +2313,9 @@ impl<'a> Lowerer<'a> {
                     "str" => Some(Builtin::StrCast),
                     "bool" => Some(Builtin::BoolCast),
                     "abs" => Some(Builtin::Abs),
+                    "round" => Some(Builtin::Round),
+                    "all" => Some(Builtin::All),
+                    "any" => Some(Builtin::Any),
                     "repr" => Some(Builtin::Repr),
                     "id" => Some(Builtin::Id),
                     "ord" => Some(Builtin::Ord),
@@ -2000,7 +2327,21 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 };
                 if let Some(b) = builtin {
-                    // Special-case `print` etc. arg count not strictly checked here.
+                    if has_kwargs {
+                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        return self.emit(InstKind::Undef);
+                    }
+                    match b {
+                        Builtin::Round if args.is_empty() || args.len() > 2 => {
+                            self.err(span, "round() takes one or two arguments");
+                            return self.emit(InstKind::Undef);
+                        }
+                        Builtin::All | Builtin::Any if args.len() != 1 => {
+                            self.err(span, &format!("{}() takes exactly one argument", name));
+                            return self.emit(InstKind::Undef);
+                        }
+                        _ => {}
+                    }
                     let mut vals = Vec::new();
                     for a in args {
                         vals.push(self.lower_expr(&a.value));
@@ -2011,6 +2352,10 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 if self.ctx.class_names.contains(name) {
+                    if has_kwargs {
+                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        return self.emit(InstKind::Undef);
+                    }
                     let mut vals = Vec::new();
                     for a in args {
                         vals.push(self.lower_expr(&a.value));
@@ -2029,6 +2374,10 @@ impl<'a> Lowerer<'a> {
                     );
                     return self.emit(InstKind::Undef);
                 }
+                if has_kwargs {
+                    self.err(span, "keyword/starred arguments are not supported by native AOT");
+                    return self.emit(InstKind::Undef);
+                }
                 let mut vals = Vec::new();
                 for a in args {
                     vals.push(self.lower_expr(&a.value));
@@ -2039,9 +2388,43 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Attribute(obj, attr) => {
+                // nyx_ai module calls: ai.zeros(...), ai.Tensor(...), ai.bmm(...)
+                if let ExprKind::Name(mname) = &obj.kind {
+                    if self.ctx.ai_modules.contains(mname) && !self.defs.contains_key(mname) {
+                        if attr == "Tensor" {
+                            return self.emit_ai_call("Tensor", args);
+                        }
+                        if let Some(dispatch) = ai_fn_dispatch(attr) {
+                            return self.emit_ai_call(&dispatch, args);
+                        }
+                        self.err(span, &ai_unsupported_msg(attr));
+                        return self.emit(InstKind::Undef);
+                    }
+                }
+                // Static constructors: Tensor.zeros(...), Tensor.arange(...),
+                // ai.Tensor.ones(...).
+                if let Some(cls) = self.ai_class_of_expr(obj) {
+                    if cls == "Tensor" {
+                        if let Some(dispatch) = ai_static_dispatch(attr) {
+                            return self.emit_ai_call(&dispatch, args);
+                        }
+                    }
+                    self.err(
+                        span,
+                        &format!(
+                            "static method '{}.{}' is not supported by native AOT",
+                            cls, attr
+                        ),
+                    );
+                    return self.emit(InstKind::Undef);
+                }
                 // Module calls: time.perf_counter(), os.remove(...)
                 if let ExprKind::Name(mname) = &obj.kind {
                     if let Some(module) = self.ctx.modules.get(mname).cloned() {
+                        if has_kwargs {
+                            self.err(span, "keyword/starred arguments are not supported by native AOT");
+                            return self.emit(InstKind::Undef);
+                        }
                         if module == "time" {
                             if let Some(b) = parse_time_builtin(attr) {
                                 if !args.is_empty() {
@@ -2077,12 +2460,13 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let o = self.lower_expr(obj);
-                let mut vals = Vec::new();
-                for a in args {
-                    vals.push(self.lower_expr(&a.value));
-                }
+                let (vals, kw) = self.lower_call_args(args);
                 // `sep.join(parts)`: receiver is separator, arg is list.
                 if attr == "join" {
+                    if has_kwargs {
+                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        return self.emit(InstKind::Undef);
+                    }
                     if vals.len() != 1 {
                         self.err(span, "str.join() takes one argument");
                     }
@@ -2092,6 +2476,17 @@ impl<'a> Lowerer<'a> {
                     return self.emit(InstKind::Builtin {
                         kind: Builtin::StrJoin,
                         args: vec![sep, parts],
+                    });
+                }
+                if has_kwargs {
+                    // Keyword arguments are only meaningful on nyx_ai tensors;
+                    // the runtime helper forwards other receivers to the
+                    // existing method table (which rejects keywords).
+                    return self.emit(InstKind::AiMethod {
+                        obj: o,
+                        name: attr.clone(),
+                        args: vals,
+                        kwargs: kw,
                     });
                 }
                 self.emit(InstKind::MethodCall {
@@ -2284,7 +2679,7 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
         }
     }
 
-    let base_ctx = LowerCtx {
+    let mut base_ctx = LowerCtx {
         func_names,
         class_names,
         globals: globals.clone(),
@@ -2293,7 +2688,11 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
         os_aliases: HashMap::new(),
         class_fields,
         class_methods,
+        ai_modules: HashSet::new(),
+        ai_aliases: HashMap::new(),
+        ai_classes: HashMap::new(),
     };
+    prescan_top_imports(file, module, &mut base_ctx)?;
 
     let mut funcs: Vec<Func> = Vec::new();
 
@@ -2326,17 +2725,20 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
             f.param_values.push(v);
             f.param_tys.push(Ty::Undef);
         }
-        let mut ctx = LowerCtx {
+        let ctx = LowerCtx {
             func_names: base_ctx.func_names.clone(),
             class_names: base_ctx.class_names.clone(),
             globals: base_ctx.globals.clone(),
-            modules: HashMap::new(),
-            time_aliases: HashMap::new(),
-            os_aliases: HashMap::new(),
+            modules: base_ctx.modules.clone(),
+            time_aliases: base_ctx.time_aliases.clone(),
+            os_aliases: base_ctx.os_aliases.clone(),
             class_fields: base_ctx.class_fields.clone(),
             class_methods: base_ctx.class_methods.clone(),
+            ai_modules: base_ctx.ai_modules.clone(),
+            ai_aliases: base_ctx.ai_aliases.clone(),
+            ai_classes: base_ctx.ai_classes.clone(),
         };
-        let mut l = Lowerer::new(file, ctx.clone(), f);
+        let mut l = Lowerer::new(file, ctx, f);
         l.cur = Some(entry);
         for (i, p) in params.iter().enumerate() {
             l.defs.insert(p.name.clone(), i);
@@ -2349,7 +2751,6 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
         let mut lowered = l.finish()?;
         lowered.param_values = (0..params.len()).collect();
         funcs.push(lowered);
-        let _ = &mut ctx;
     }
 
     // Lower methods.
@@ -2390,11 +2791,14 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
                         func_names: base_ctx.func_names.clone(),
                         class_names: base_ctx.class_names.clone(),
                         globals: base_ctx.globals.clone(),
-                        modules: HashMap::new(),
-                        time_aliases: HashMap::new(),
-                        os_aliases: HashMap::new(),
+                        modules: base_ctx.modules.clone(),
+                        time_aliases: base_ctx.time_aliases.clone(),
+                        os_aliases: base_ctx.os_aliases.clone(),
                         class_fields: base_ctx.class_fields.clone(),
                         class_methods: base_ctx.class_methods.clone(),
+                        ai_modules: base_ctx.ai_modules.clone(),
+                        ai_aliases: base_ctx.ai_aliases.clone(),
+                        ai_classes: base_ctx.ai_classes.clone(),
                     };
                     let mut l = Lowerer::new(file, ctx, f);
                     l.cur = Some(entry);
@@ -2424,61 +2828,24 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
     mainf.is_main = true;
     let entry = mainf.new_block("entry");
     mainf.entry = entry;
-    // Module-level imports are visible in functions? time/os imports are
-    // handled per-function by lowering imports inside function bodies; the
-    // top-level imports are processed in main. Functions calling time directly
-    // need the module mapping; pre-scan imports for base context.
-    let mut main_ctx = LowerCtx {
+    // Top-level imports were pre-scanned into `base_ctx`; start main with the
+    // same bindings so module imports are visible everywhere, then let the
+    // import statements lower (idempotently) in source order.
+    let main_ctx = LowerCtx {
         func_names: base_ctx.func_names.clone(),
         class_names: base_ctx.class_names.clone(),
         globals: base_ctx.globals.clone(),
-        modules: HashMap::new(),
-        time_aliases: HashMap::new(),
-        os_aliases: HashMap::new(),
+        modules: base_ctx.modules.clone(),
+        time_aliases: base_ctx.time_aliases.clone(),
+        os_aliases: base_ctx.os_aliases.clone(),
         class_fields: base_ctx.class_fields.clone(),
         class_methods: base_ctx.class_methods.clone(),
+        ai_modules: base_ctx.ai_modules.clone(),
+        ai_aliases: base_ctx.ai_aliases.clone(),
+        ai_classes: base_ctx.ai_classes.clone(),
     };
-    let mut ml = Lowerer::new(file, main_ctx.clone(), mainf);
+    let mut ml = Lowerer::new(file, main_ctx, mainf);
     ml.cur = Some(entry);
-    // Make module aliases from top-level imports visible in all functions by
-    // pre-scanning import statements.
-    let mut top_modules: HashMap<String, String> = HashMap::new();
-    let mut top_time: HashMap<String, Builtin> = HashMap::new();
-    let mut top_os: HashMap<String, String> = HashMap::new();
-    for s in &module.body {
-        match &s.kind {
-            StmtKind::Import(names) => {
-                for (m, alias) in names {
-                    let local = alias
-                        .clone()
-                        .unwrap_or_else(|| m.split('.').next().unwrap_or(m).to_string());
-                    if m == "time" || m == "os" {
-                        top_modules.insert(local, m.clone());
-                    }
-                }
-            }
-            StmtKind::ImportFrom {
-                module: m,
-                names,
-                level: 0,
-            } => {
-                for (nm, alias) in names {
-                    let local = alias.clone().unwrap_or_else(|| nm.clone());
-                    if m == "time" {
-                        if let Some(b) = parse_time_builtin(nm) {
-                            top_time.insert(local, b);
-                        }
-                    } else if m == "os" && nm == "remove" {
-                        top_os.insert(local, "remove".to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    ml.ctx.modules = top_modules.clone();
-    ml.ctx.time_aliases = top_time.clone();
-    ml.ctx.os_aliases = top_os.clone();
     for s in &module.body {
         if ml.cur.is_none() {
             break;
@@ -2520,7 +2887,6 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
         .collect();
     globals_info.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let _ = &mut main_ctx;
     Ok(IrModule {
         funcs,
         classes: class_infos_final,

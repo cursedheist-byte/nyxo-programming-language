@@ -425,3 +425,245 @@ fn ai_passes_preserve_ordinary_program_outputs() {
         assert_eq!(out, "nyxo!|nyxo!\n");
     }
 }
+
+fn optimize_result(src: &str) -> Result<String, String> {
+    let file = source("test.nyx", src);
+    let parsed = nyx_frontend::parse(&file);
+    assert!(parsed.diagnostics.is_empty(), "parse diagnostics: {:?}", parsed.diagnostics);
+    let ir = nyx_runtime::native::lower_and_optimize(&file, &parsed.module)?;
+    Ok(nyx_runtime::native::dump_ir(&ir))
+}
+
+fn interp_stdout(src: &str) -> String {
+    let file = source("interp.nyx", src);
+    let parsed = nyx_frontend::parse(&file);
+    assert!(parsed.diagnostics.is_empty(), "parse diagnostics: {:?}", parsed.diagnostics);
+    let mut interp = nyx_runtime::Interp::new(file.clone());
+    interp
+        .run_body(&parsed.module.body)
+        .unwrap_or_else(|e| panic!("interpreter failed: {:?}", e));
+    String::from_utf8_lossy(&interp.stdout).replace("\r\n", "\n")
+}
+
+#[test]
+fn p3_aot_tensor_static_validation_rejects_known_errors() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "from nyx_ai import Tensor\nx = Tensor([[1.0, 2.0], [3.0, 4.0]])\ny = x.reshape([3, 2])\nprint(y.shape)\n",
+            "cannot reshape",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([[1.0, 2.0], [3.0, 4.0]])\ny = Tensor([[1.0, 2.0, 3.0]])\nprint((x @ y).shape)\n",
+            "matmul dimension mismatch",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([1.0, 2.0, 3.0])\nprint(x[5].item())\n",
+            "index 5 out of range",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([1.0, 2.0, 3.0])\nx[0] = 4.0\nprint(x.tolist())\n",
+            "tensors do not support item assignment",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([1.0, 2.0, 3.0])\nprint((x + Tensor([1.0, 2.0])).tolist())\n",
+            "broadcast",
+        ),
+        (
+            "from nyx_ai import arange\nprint(arange(5).tolist())\n",
+            "missing required argument: 'end'",
+        ),
+        (
+            "from nyx_ai import zeros\nprint(zeros([-1, 2]).shape)\n",
+            "non-negative",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([[1.0, 2.0], [3.0, 4.0]])\nprint(x.permute([0, 0]).shape)\n",
+            "invalid permutation",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([1.0, 2.0])\nprint(x.t().shape)\n",
+            "T requires a 2-D tensor",
+        ),
+        (
+            "from nyx_ai import Tensor\nx = Tensor([1.0, 2.0])\nprint(x.cuda().tolist())\n",
+            "unsupported device",
+        ),
+        (
+            "from nyx_ai import Tensor, to_device\nx = Tensor([1.0, 2.0])\nprint(to_device(x, 'cuda:0').tolist())\n",
+            "unsupported device",
+        ),
+        (
+            "from nyx_ai import Tensor, exp\nx = Tensor([1.0])\nprint(exp(x, 1.0).tolist())\n",
+            "",
+        ),
+    ];
+    for (i, (src, needle)) in cases.iter().enumerate() {
+        let got = optimize_result(src);
+        if needle.is_empty() {
+            // The eager runtime ignores extra positional arguments on unary
+            // elementwise calls, so the compiler must accept them too.
+            assert!(got.is_ok(), "case {} should be accepted: {:?}", i, got.err());
+        } else {
+            let err = match got {
+                Ok(_) => panic!("case {} should be rejected (expected '{}')", i, needle),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains(needle),
+                "case {} error {:?} did not contain {:?}",
+                i,
+                err,
+                needle
+            );
+        }
+    }
+}
+
+#[test]
+fn p3_aot_tensor_device_and_introspection_fold() {
+    let src = r#"from nyx_ai import Tensor, cuda_available, gpu_available, to_device
+x = Tensor([[1.0, 2.0], [3.0, 4.0]])
+if cuda_available():
+    y = x.to("cuda:0")
+else:
+    y = x.cpu() * 2.0 + 1.0
+if gpu_available():
+    z = to_device(x, "cuda:0")
+else:
+    z = to_device(x, "cpu").relu()
+print(y.shape, y.ndim, y.numel, y.dtype, y.device, y.tolist())
+print(z.tolist(), z.size(1))
+"#;
+    let dump = optimize_dump(src);
+    assert!(
+        !dump.contains("cuda_available") && !dump.contains("gpu_available"),
+        "device queries should be folded away:\n{}",
+        dump
+    );
+    assert!(
+        !dump.contains("method: \"cpu\"") && !dump.contains("term: Branch"),
+        "cpu copies and constant branches should be folded:\n{}",
+        dump
+    );
+    assert!(
+        dump.contains("ops: [Input(0), Relu]"),
+        "cpu to_device should fold to its input before relu fusion:\n{}",
+        dump
+    );
+    assert!(dump.contains("ConstInt(4)"), "numel should fold:\n{}", dump);
+    assert!(dump.contains("ConstStr(\"float32\")"), "dtype should fold:\n{}", dump);
+    assert!(dump.contains("ConstStr(\"cpu\")"), "device should fold:\n{}", dump);
+    assert!(dump.contains("AiFused"), "elementwise chain should fuse:\n{}", dump);
+    if let Some(out) = aot_run("p3_device", src) {
+        assert_eq!(
+            out,
+            "(2, 2) 2 4 float32 cpu [[3.0, 5.0], [7.0, 9.0]]\n[[1.0, 2.0], [3.0, 4.0]] 2\n"
+        );
+    }
+
+    // A constant-false device branch is eliminated before validation; a live
+    // CUDA request is still rejected at compile time.
+    let dead = "from nyx_ai import Tensor, cuda_available\nx = Tensor([1.0, 2.0])\nif cuda_available():\n    x.cuda()\nprint((x * 2.0).tolist())\n";
+    assert!(optimize_result(dead).is_ok());
+    if let Some(out) = aot_run("p3_dead_cuda", dead) {
+        assert_eq!(out, "[2.0, 4.0]\n");
+    }
+    let live = "from nyx_ai import Tensor, default_seed\nx = Tensor([1.0, 2.0])\nif default_seed() > 0:\n    x.cuda()\nprint(x.tolist())\n";
+    let err = optimize_result(live).expect_err("live cuda branch must be rejected");
+    assert!(err.contains("unsupported device"), "{}", err);
+}
+
+#[test]
+fn p3_aot_tensor_fusion_ir_and_exact_parity() {
+    let src = r#"from nyx_ai import Tensor, relu, sigmoid, gelu, leaky_relu, clamp, maximum, minimum, add, neg, abs as aiabs
+x = Tensor([[1.0, -2.0], [3.0, -4.0]])
+col = Tensor([[1.0], [2.0]])
+row = Tensor([10.0, 20.0])
+y = (x * 2.0 + 1.0).relu()
+z = (col + row) * 0.5 - col
+w = (2.0 - x) * 0.5 + (-x)
+u = x ** 2.0 - 2.0 * x + 1.0
+v = clamp(leaky_relu(gelu(x), 0.1), -1.0, 2.0)
+r = maximum(x, row) + minimum(x, row)
+m = add(x, x) * 2.0 + aiabs(neg(x))
+p = x + (1.0 + 2.0 * 3.0) / 4.0
+q = x.clamp(min=-1.0).clamp(max=2.0)
+print(y.shape, y.tolist())
+print(z.shape, z.tolist())
+print(w.tolist())
+print(u.tolist())
+print(v.tolist())
+print(r.tolist())
+print(m.tolist())
+print(p.tolist())
+print(q.tolist())
+"#;
+    let dump = optimize_dump(src);
+    assert!(dump.contains("AiFused"), "expected fused regions:\n{}", dump);
+    assert!(
+        dump.contains("ops: [Input(0), Const(2.0), Mul, Const(1.0), Add, Relu]"),
+        "expected fused mul/add/relu program:\n{}",
+        dump
+    );
+    assert!(
+        dump.contains("Clamp(-1.0, 2.0)"),
+        "expected clamp in fused program:\n{}",
+        dump
+    );
+    if let Some(out) = aot_run("p3_fusion_exact", src) {
+        assert_eq!(out, interp_stdout(src));
+    }
+
+    // Reflected scalar div/pow and scalar maximum/minimum are excluded from
+    // fusion because the eager runtime evaluates them in double precision.
+    let excluded = r#"from nyx_ai import Tensor, maximum, minimum
+x = Tensor([0.0, -0.0, 1.0, -2.0, 3.0])
+a = (2.0 - x).tolist()
+b = (2.0 / x).tolist()
+c = maximum(2.0, x).tolist()
+print(a, b, c)
+"#;
+    let dump = optimize_dump(excluded);
+    assert!(dump.contains("AiCall { name: \"maximum\""), "scalar maximum must stay eager:\n{}", dump);
+    if let Some(out) = aot_run("p3_reflected", excluded) {
+        assert_eq!(out, interp_stdout(excluded));
+    }
+}
+
+#[test]
+fn p3_aot_tensor_fusion_edges_and_transcendentals() {
+    // Non-finite values, signed zeros, zero-sized shapes, dynamic scalars and
+    // transcendental chains must all compile and preserve eager results
+    // (transcendentals are compared against the interpreter by value later;
+    // here only deterministic structure/values are asserted).
+    let edges = r#"from nyx_ai import Tensor, zeros, relu, clamp, default_seed
+x = Tensor([float("nan"), float("inf"), float("-inf"), -0.0, 0.0])
+print((x * 2.0 + 1.0).tolist())
+print(relu(x).tolist(), clamp(x, -1.0, 1.0).tolist())
+print((-x).tolist())
+print((x / Tensor([0.0, 2.0, 3.0, 0.0, 0.0])).tolist())
+z = zeros([0, 3]) * 2.0 + 1.0
+print(z.shape, z.ndim, z.numel, z.tolist())
+s = default_seed() + 1
+d = Tensor([1.0, 2.0]) * s + 1.0
+print(d.shape, d.tolist())
+"#;
+    if let Some(out) = aot_run("p3_edges", edges) {
+        assert_eq!(out, interp_stdout(edges));
+    }
+
+    let trans = r#"from nyx_ai import Tensor, exp, log, sigmoid, tanh, gelu, leaky_relu
+x = Tensor([[0.5, -0.25], [8.0, -0.0]])
+a = exp(x * 0.1).log().abs()
+b = x.relu().mul(3.0).sigmoid() + tanh(x) - gelu(x, approximate="tanh")
+c = leaky_relu(x.clamp(-1.0, 2.0), 0.2)
+print(a.shape, a.dtype)
+print(b.shape, b.dtype)
+print(c.shape, c.dtype)
+"#;
+    let dump = optimize_dump(trans);
+    assert!(dump.contains("AiFused"), "transcendental chain should fuse:\n{}", dump);
+    if let Some(out) = aot_run("p3_trans", trans) {
+        assert_eq!(out, "(2, 2) float32\n(2, 2) float32\n(2, 2) float32\n");
+    }
+}

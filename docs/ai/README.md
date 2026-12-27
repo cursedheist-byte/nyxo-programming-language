@@ -120,8 +120,14 @@ that do not import `nyx_ai` do not enter that code path.
 
 - CUDA is not compiled or tested; `Device.parse("cuda")`, `Tensor.to_device`
   and `Graph.set_device("cuda")` all fail with explicit errors.
-- The native AOT compiler (`nyxo build --aot`) cannot compile programs that
-  `import nyx_ai`; the examples and AI tests run on the tiered interpreter/VM.
+- The native AOT compiler (`nyxo build --aot`) accepts a CPU-only subset of
+  `nyx_ai`: tensors, creation functions, elementwise operators/activations,
+  views, reductions, softmax, matmul, concat/split and introspection, with
+  static validation, device/branch folding and f32 elementwise fusion
+  (`examples/ai/09_aot_tensors.nyx`). `Var`/autograd, `nn`, `optim`, `losses`,
+  `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
+  tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
+  `False`).
 - Tensor kernels lose to NumPy/OpenBLAS on 8/8 kernel rows on the reference
   host (see `benchmarks/ai/RESULTS.md`); no GPU or PyTorch comparison exists.
 - Model formats are validated subsets (see [INTEROP.md](INTEROP.md)) and were

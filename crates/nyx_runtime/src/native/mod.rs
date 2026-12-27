@@ -13,6 +13,7 @@ pub mod ir;
 pub mod lower;
 pub mod opt;
 pub mod range;
+pub mod tensor_opt;
 pub mod types;
 pub mod unroll;
 
@@ -27,7 +28,7 @@ use nyx_frontend::source::SourceFile;
 pub fn lower_and_optimize(file: &SourceFile, module: &Module) -> Result<IrModule, String> {
     let mut ir = lower::lower_module(file, module)?;
     types::infer_types(&mut ir);
-    opt::optimize_and_assign(&mut ir);
+    opt::optimize_and_assign(&mut ir)?;
     Ok(ir)
 }
 

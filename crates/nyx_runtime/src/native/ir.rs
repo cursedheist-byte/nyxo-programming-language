@@ -158,6 +158,25 @@ pub enum InstKind {
     Builtin { kind: Builtin, args: Vec<ValueId> },
     /// Method call on a value (class method, list/str/dict/set/file method).
     MethodCall { obj: ValueId, method: String, args: Vec<ValueId> },
+    /// Call into the `nyx_ai` tensor runtime (constructor or module function).
+    AiCall {
+        name: String,
+        args: Vec<ValueId>,
+        kwargs: Vec<(String, ValueId)>,
+    },
+    /// Method call on a `nyx_ai` tensor/value, with optional keyword arguments.
+    AiMethod {
+        obj: ValueId,
+        name: String,
+        args: Vec<ValueId>,
+        kwargs: Vec<(String, ValueId)>,
+    },
+    /// Fused elementwise f32 kernel produced by the tensor optimiser.
+    AiFused {
+        out_shape: Vec<i64>,
+        inputs: Vec<ValueId>,
+        ops: Vec<FusedOp>,
+    },
     MakeList { elems: Vec<ValueId> },
     MakeDict { pairs: Vec<(ValueId, ValueId)> },
     MakeSet { elems: Vec<ValueId> },
@@ -183,6 +202,36 @@ pub enum InstKind {
 pub struct Inst {
     pub kind: InstKind,
     pub debug: Option<String>,
+}
+
+/// Stack-machine opcode for a fused elementwise f32 kernel.  Numeric literals
+/// are carried inline so a fused region needs no side tables at runtime.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FusedOp {
+    /// Push operand `index` of the `AiFused` input list.
+    Input(u32),
+    /// Push a constant (rounded to f32 by the runtime).
+    Const(f64),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Max,
+    Min,
+    Neg,
+    Abs,
+    Sqrt,
+    Exp,
+    Log,
+    Relu,
+    Sigmoid,
+    Tanh,
+    Silu,
+    Gelu,
+    GeluTanh,
+    LeakyRelu(f64),
+    Clamp(f64, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -285,6 +334,12 @@ pub enum Builtin {
     /// Ordered reciprocal sum over the guarded arithmetic progression.
     /// args = [s0, x0, step, i0, end].
     RecipApSum,
+    /// Python `round(x)` / `round(x, ndigits)`.
+    Round,
+    /// Python `all(iterable)`.
+    All,
+    /// Python `any(iterable)`.
+    Any,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -184,6 +184,15 @@ fn set_call_u(er: &Rep, list: &str, key: &str, val: &str) -> String {
 }
 
 fn any_from(expr: &str, from: &Rep) -> Result<String, String> {
+    any_from_depth(expr, from, 0)
+}
+
+/// Box a typed list into a generic `LX_V` list.  Typed lists of strings or
+/// nested lists are `LX_PTR` lists whose raw pointers carry no runtime tag, so
+/// handing them to a generic `NxV` consumer would turn every element into an
+/// opaque `<object>`.  Copying the elements into a fresh `LX_V` list keeps
+/// them usable by generic code (printing, `nyx_ai` calls, dict/set keys...).
+fn any_from_depth(expr: &str, from: &Rep, depth: usize) -> Result<String, String> {
     Ok(match from {
         Rep::Any => expr.to_string(),
         Rep::I8 | Rep::I64 | Rep::I32 => format!("nxv_from_i64((int64_t)({}))", expr),
@@ -193,7 +202,25 @@ fn any_from(expr: &str, from: &Rep) -> Result<String, String> {
         Rep::Float => format!("nxv_from_f64({})", expr),
         Rep::Bool => format!("nxv_from_bool({})", expr),
         Rep::Str => format!("nxv_from_str({})", expr),
-        Rep::List(_) => format!("nxv_from_list({})", expr),
+        Rep::List(er) => {
+            if matches!(**er, Rep::Any) {
+                format!("nxv_from_list({})", expr)
+            } else {
+                let s = format!("_s{}", depth);
+                let d = format!("_d{}", depth);
+                let i = format!("_i{}", depth);
+                let elem = get_call(er, &s, &i);
+                let boxed = any_from_depth(&elem, er, depth + 1)?;
+                format!(
+                    "({{ NxList* {s} = ({e}); NxList* {d} = nx_list_new_cap(LX_V, {s}->len); for (int64_t {i} = 0; {i} < {s}->len; {i}++) {{ nx_list_append_v({d}, {boxed}); }} nxv_from_list({d}); }})",
+                    s = s,
+                    e = expr,
+                    d = d,
+                    i = i,
+                    boxed = boxed,
+                )
+            }
+        }
         Rep::Dict(..) => format!("nxv_from_dict({})", expr),
         Rep::Set(_) => format!("nxv_from_set({})", expr),
         Rep::Object(_) => format!("nxv_from_obj((void*)({}))", expr),
@@ -877,7 +904,7 @@ impl<'a> Cg<'a> {
                 }
                 if matches!(ra, Rep::Any) {
                     let aa = convert_expr(&ae, &ra, &Rep::Any)?;
-                    let e = format!("nxv_bin(1, nxv_from_i64(0), {})", aa);
+                    let e = format!("nxv_neg({})", aa);
                     return convert_expr(&e, &Rep::Any, res);
                 }
                 if matches!(ra, Rep::Big) || matches!(res, Rep::Big) {
@@ -1291,6 +1318,72 @@ impl<'a> Cg<'a> {
             InstKind::MethodCall { obj, method, args } => {
                 self.emit_method(f, &lv, *obj, method, args, &res_rep)?;
             }
+            InstKind::AiCall { name, args, kwargs } => {
+                let a = self.ai_args_c(f, args)?;
+                let (kn, kv) = self.ai_kwargs_c(f, kwargs)?;
+                let call = format!(
+                    "nx_ai_call_fn({}, {}, {}, {}, {}, {})",
+                    c_lit(name.as_bytes()),
+                    args.len(),
+                    a,
+                    kwargs.len(),
+                    kn,
+                    kv
+                );
+                let e = convert_expr(&call, &Rep::Any, &res_rep)?;
+                self.assign(&lv, &e);
+            }
+            InstKind::AiMethod { obj, name, args, kwargs } => {
+                let o = self.any(f, *obj)?;
+                let a = self.ai_args_c(f, args)?;
+                let (kn, kv) = self.ai_kwargs_c(f, kwargs)?;
+                let call = format!(
+                    "nx_ai_method_t({}, {}, {}, {}, {}, {}, {})",
+                    o,
+                    c_lit(name.as_bytes()),
+                    args.len(),
+                    a,
+                    kwargs.len(),
+                    kn,
+                    kv
+                );
+                let e = convert_expr(&call, &Rep::Any, &res_rep)?;
+                self.assign(&lv, &e);
+            }
+            InstKind::AiFused { out_shape, inputs, ops } => {
+                let inarr = if inputs.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    let mut iv = Vec::new();
+                    for x in inputs {
+                        iv.push(self.any(f, *x)?);
+                    }
+                    format!("(const NxV[]){{{}}}", iv.join(", "))
+                };
+                let opsarr = if ops.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    let parts: Vec<String> = ops.iter().map(fused_op_code).collect();
+                    format!("(const NxFusedOp[]){{{}}}", parts.join(", "))
+                };
+                let shp = if out_shape.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    let parts: Vec<String> = out_shape.iter().map(|d| i64_lit(*d)).collect();
+                    format!("(const int64_t[]){{{}}}", parts.join(", "))
+                };
+                let call = format!(
+                    "nx_ai_fused_f32({}, {}, {}, {}, {}, {})",
+                    inarr,
+                    inputs.len(),
+                    opsarr,
+                    ops.len(),
+                    shp,
+                    out_shape.len()
+                );
+                let e = convert_expr(&call, &Rep::Any, &res_rep)?;
+                self.assign(&lv, &e);
+            }
             InstKind::MakeList { elems } => {
                 let er = match &res_rep {
                     Rep::List(er) => (**er).clone(),
@@ -1352,14 +1445,20 @@ impl<'a> Cg<'a> {
             }
             InstKind::GetAttr { obj, name } => {
                 let orep = f.values[*obj].rep.clone();
-                let cls = match &orep {
-                    Rep::Object(c) => c.clone(),
-                    _ => return Err(format!("attribute access on non-object rep {:?}", orep)),
-                };
-                let freq = self.field_rep(&cls, name)?;
-                let expr = format!("v{}->f_{}", obj, c_ident(name));
-                let e = convert_expr(&expr, &freq, &res_rep)?;
-                self.assign(&lv, &e);
+                if matches!(orep, Rep::Any) {
+                    let expr = format!("nx_getattr_v(v{}, {})", obj, c_lit(name.as_bytes()));
+                    let e = convert_expr(&expr, &Rep::Any, &res_rep)?;
+                    self.assign(&lv, &e);
+                } else {
+                    let cls = match &orep {
+                        Rep::Object(c) => c.clone(),
+                        _ => return Err(format!("attribute access on non-object rep {:?}", orep)),
+                    };
+                    let freq = self.field_rep(&cls, name)?;
+                    let expr = format!("v{}->f_{}", obj, c_ident(name));
+                    let e = convert_expr(&expr, &freq, &res_rep)?;
+                    self.assign(&lv, &e);
+                }
             }
             InstKind::SetAttr { obj, name, val } => {
                 let orep = f.values[*obj].rep.clone();
@@ -1939,16 +2038,45 @@ impl<'a> Cg<'a> {
                 let a = args.first().ok_or("abs() takes one argument")?;
                 let r = f.values[*a].rep.clone();
                 let e = format!("v{}", a);
-                let expr = match &r {
-                    Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
-                        format!("nx_abs_i64((int64_t)({}))", e)
-                    }
-                    Rep::Big => format!("nx_int_abs({})", e),
-                    Rep::Float => format!("fabs({})", e),
-                    _ => return Err(format!("abs() on rep {:?}", r)),
+                if matches!(r, Rep::Any) {
+                    let expr = format!("nxv_abs({})", e);
+                    let out = convert_expr(&expr, &Rep::Any, res_rep)?;
+                    self.assign(lv, &out);
+                } else {
+                    let expr = match &r {
+                        Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
+                            format!("nx_abs_i64((int64_t)({}))", e)
+                        }
+                        Rep::Big => format!("nx_int_abs({})", e),
+                        Rep::Float => format!("fabs({})", e),
+                        _ => return Err(format!("abs() on rep {:?}", r)),
+                    };
+                    let out = convert_expr(&expr, &r, res_rep)?;
+                    self.assign(lv, &out);
+                }
+            }
+            Builtin::Round => {
+                let a = args.first().ok_or("round() takes at least one argument")?;
+                let x = self.any(f, *a)?;
+                let (has, nd) = if args.len() >= 2 {
+                    (1, self.any(f, args[1])?)
+                } else {
+                    (0, "nxv_none()".to_string())
                 };
-                let out = convert_expr(&expr, &r, res_rep)?;
+                let expr = format!("nx_round_v({}, {}, {})", x, has, nd);
+                let out = convert_expr(&expr, &Rep::Any, res_rep)?;
                 self.assign(lv, &out);
+            }
+            Builtin::All | Builtin::Any => {
+                let a = args.first().ok_or("all()/any() takes one argument")?;
+                let x = self.any(f, *a)?;
+                let fname = if matches!(kind, Builtin::All) {
+                    "nx_all_v"
+                } else {
+                    "nx_any_v"
+                };
+                let expr = format!("{}({})", fname, x);
+                self.set_expr(lv, &expr, &Rep::Bool, res_rep)?;
             }
             Builtin::Chr => {
                 let a = args.first().ok_or("chr() takes one argument")?;
@@ -2068,7 +2196,7 @@ impl<'a> Cg<'a> {
                 let expr = if matches!(ir, Rep::Str) {
                     format!("nx_str_next({}, {})", ie, idx)
                 } else if matches!(ir, Rep::Any) {
-                    format!("((((NxV){}).kind == VK_STR) ? nx_str_next((NxV){}.u.s, {}) : (({}) + 1))", ie, ie, idx, idx)
+                    format!("((((NxV){}).kind == VK_STR) ? nx_str_next(((NxV){}).u.s, {}) : (({}) + 1))", ie, ie, idx, idx)
                 } else {
                     format!("(({}) + 1)", idx)
                 };
@@ -2241,6 +2369,41 @@ impl<'a> Cg<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Box positional arguments into a C array expression of `NxV`.
+    fn ai_args_c(&mut self, f: &Func, args: &[ValueId]) -> Result<String, String> {
+        if args.is_empty() {
+            return Ok("NULL".to_string());
+        }
+        let mut av = Vec::new();
+        for a in args {
+            av.push(self.any(f, *a)?);
+        }
+        Ok(format!("(const NxV[]){{{}}}", av.join(", ")))
+    }
+
+    /// Box keyword arguments into parallel C arrays of names and `NxV` values.
+    fn ai_kwargs_c(
+        &mut self,
+        f: &Func,
+        kwargs: &[(String, ValueId)],
+    ) -> Result<(String, String), String> {
+        if kwargs.is_empty() {
+            return Ok(("NULL".to_string(), "NULL".to_string()));
+        }
+        let names: Vec<String> = kwargs
+            .iter()
+            .map(|(k, _)| c_lit(k.as_bytes()))
+            .collect();
+        let mut vals = Vec::new();
+        for (_, v) in kwargs {
+            vals.push(self.any(f, *v)?);
+        }
+        Ok((
+            format!("(const char*[]){{{}}}", names.join(", ")),
+            format!("(const NxV[]){{{}}}", vals.join(", ")),
+        ))
     }
 
     fn emit_generic_method(
@@ -2473,6 +2636,35 @@ impl<'a> Cg<'a> {
         }
         Ok(())
     }
+}
+
+/// C initializer for one fused-kernel stack instruction (`NxFusedOp`).
+fn fused_op_code(op: &FusedOp) -> String {
+    let (code, a, b): (i32, String, String) = match op {
+        FusedOp::Input(i) => (0, format!("{}.0", i), "0.0".to_string()),
+        FusedOp::Const(c) => (1, float_lit(*c), "0.0".to_string()),
+        FusedOp::Add => (2, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Sub => (3, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Mul => (4, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Div => (5, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Pow => (6, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Max => (7, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Min => (8, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Neg => (9, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Abs => (10, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Sqrt => (11, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Exp => (12, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Log => (13, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Relu => (14, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Sigmoid => (15, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Tanh => (16, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Silu => (17, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::Gelu => (18, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::GeluTanh => (19, "0.0".to_string(), "0.0".to_string()),
+        FusedOp::LeakyRelu(s) => (20, float_lit(*s), "0.0".to_string()),
+        FusedOp::Clamp(lo, hi) => (21, float_lit(*lo), float_lit(*hi)),
+    };
+    format!("{{ {}, {}, {} }}", code, a, b)
 }
 
 /// Emit the complete C translation unit for an optimised IR module.

@@ -580,6 +580,30 @@ fn compute_escape(
                         }
                     }
                 }
+                InstKind::AiCall { args, kwargs, .. } => {
+                    for x in args.iter().chain(kwargs.iter().map(|(_, v2)| v2)) {
+                        for l in &pts[*x].locs {
+                            raw.insert(l.clone());
+                        }
+                    }
+                }
+                InstKind::AiMethod { obj, args, kwargs, .. } => {
+                    for x in std::iter::once(obj)
+                        .chain(args.iter())
+                        .chain(kwargs.iter().map(|(_, v2)| v2))
+                    {
+                        for l in &pts[*x].locs {
+                            raw.insert(l.clone());
+                        }
+                    }
+                }
+                InstKind::AiFused { inputs, .. } => {
+                    for x in inputs {
+                        for l in &pts[*x].locs {
+                            raw.insert(l.clone());
+                        }
+                    }
+                }
                 InstKind::Un { a, .. } => {
                     for l in &pts[*a].locs {
                         raw.insert(l.clone());

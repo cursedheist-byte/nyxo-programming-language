@@ -154,14 +154,15 @@ crates are mapped onto NYXO exceptions (`RuntimeError`/`TypeError`/`ValueError`
 as appropriate), so `try/except` in NYXO code behaves normally. The package is
 import-only (`import nyx_ai` or `from nyx_ai import ...`).
 
-Native AOT (`nyxo build --aot`) does **not** know this package: `import nyx_ai`
-is outside the AOT static subset and is rejected by the AOT front end. AI
-programs run on the tiered interpreter/VM.
+Native AOT (`nyxo build --aot`) accepts a CPU-only `nyx_ai` subset through the
+boxed C runtime (`NxV`/`NxTensor*`). `Var`/autograd, `nn`, `optim`, `losses`,
+`formats`, `agents`, `data` and `graph` are rejected by the AOT front end and
+run on the tiered interpreter/VM. See ADR-0015.
 
 ## Native compiler integration
 
-The native pipeline (`crates/nyx_runtime/src/native/`) has two AI-aware hooks
-that never change program semantics:
+The native pipeline (`crates/nyx_runtime/src/native/`) has three AI-aware
+components:
 
 1. **`local_cse_pass` in `ai_opt.rs`:** merges duplicate *immutable scalar*
    SSA operations and constants within a basic block. It skips containers,
@@ -172,10 +173,21 @@ that never change program semantics:
    optimised, and planned (kernels + memory) for diagnostics only. Codegen
    continues to consume the original SSA. Setting `NYXO_AI_PLAN=1` prints the
    `== ai plan:` summary during AOT builds.
+3. **Tensor optimiser (`tensor_opt.rs`, ADR-0015):** `optimize_module` runs
+   before scalar CSE and range analysis. Per function (up to 64 rounds) it
+   builds an abstract value/use analysis, specialises device queries
+   (`cuda_available`/`gpu_available` false, `.cpu()`/`to('cpu')` identity,
+   reachable CUDA requests rejected), folds tensor introspection and
+   shape-preserving methods, statically validates shapes/dtypes/indices against
+   the runtime's rules, and fuses single-use f32 elementwise chains into
+   `AiFused` stack-machine programs emitted as one C loop
+   (`nx_ai_fused_f32`). Ordinary scalar identities are skipped for `Ty::Any`
+   operands, and unary `-` on `Any` uses `nxv_neg` (fixing signed-zero parity).
 
-Three regression tests in `tests/native_passes.rs` cover CSE correctness and
-non-interference (no container merging, signed-zero/fp edge cases, and
-unchanged benchmark outputs).
+Seven regression tests in `tests/native_passes.rs` cover CSE/planning and AOT
+tensor lowering, folding, validation and fusion; `examples/ai/09_aot_tensors.nyx`
+runs identically under the interpreter and AOT, and all 18 canonical AOT
+benchmarks keep their pre-P3 checksums.
 
 ## Memory and lifetime management
 

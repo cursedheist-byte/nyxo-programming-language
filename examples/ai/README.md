@@ -1,17 +1,20 @@
 # NYXO AI examples
 
-Eight executable `.nyx` programs that use only the real `nyx_ai` API. Run any
+Nine executable `.nyx` programs that use only the real `nyx_ai` API. Run any
 of them from the repository root with a built NYXO CLI on the interpreter/VM
-tiers (the native AOT compiler does not support `import nyx_ai`):
+tiers. Example 09 (CPU tensor subset) also runs as a native AOT binary:
 
 ```powershell
 cargo build --offline -p nyxo_cli
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_basics.nyx
+# AOT-compiled tensor program (needs a C compiler via NYXO_CC):
+nyxo build --aot examples\ai\09_aot_tensors.nyx -o .tmp\example09.exe
 ```
 
-All eight examples exit with code 0 on the reference host (verified
-2026-12-27). Examples 03-08 write scratch files under `.tmp/nyxo_examples/`,
-which is git-ignored.
+All nine examples exit with code 0 on the reference host and example 09's AOT
+binary output is byte-identical to the interpreter (verified 2026-12-28).
+Examples 03-08 write scratch files under `.tmp/nyxo_examples/`, which is
+git-ignored.
 
 | Example | What it demonstrates | Highlights from the verified run |
 |---|---|---|
@@ -23,6 +26,7 @@ which is git-ignored.
 | `06_rag_vector_search.nyx` | Documents, chunking, `HashingEmbedder`, `VectorIndex` (cosine/dot/euclidean, filters), upsert/batch search/remove, `Retriever` search + context with sources and budget, CSV/JSONL loading, streaming batches, document batching | Top hits match expected docs; context has source markers and is truncated to budget; cosine top `a` score 1.0, filtered `['b']` |
 | `07_compiled_graph.nyx` | `nyx_aig` graph stats, `optimize()` (fold/simplify/CSE/fuse/dead), `CompiledGraph` execution vs tensor reference, run stats, memory plan, kernel plan (`cpu.matmul.f32.avx1`, `cpu.softmax.stable`, `cpu.elementwise.fused`), fusion/CSE graph, static specialisation, JSON save/load, CUDA device error boundary | Optimise `17 -> 11` nodes; output matches reference; memory plan saves 48 bytes (`peak 184` vs naive `232`); `cuda` request raises `RuntimeError`, graph device stays `cpu` |
 | `08_interop_formats.nyx` | Safetensors bytes/file round trip, GGUF v3 metadata + F32 tensors + Q8_0 quantise/dequantise, ONNX MLP export/parse/execute vs direct tensor math, tokenizer JSON round trip with special tokens | All round trips `True`; Q8_0 dequant max abs error `0.0` for the constant block; ONNX graph equals `((x @ w1.T + b1).relu() @ w2.T + b2).relu()`; tokenizer vocab 259 both sides |
+| `09_aot_tensors.nyx` | Native AOT tensor subset: fused elementwise chains (`AiFused`), reflected ops, non-contiguous views, zero-sized tensors, CPU device branch folding, allclose check; identical output under `nyxo run` and `nyxo build --aot` | Fused cell/chain outputs match interpreter byte-for-byte; `view strides: (1, 2)`, `is_contiguous: False`; `empty: (0, 3) 0 []`; `allclose: True` |
 
 ## Notes and limits visible in the examples
 
@@ -41,3 +45,8 @@ which is git-ignored.
   tokens.
 - Formats in example 08 are NYXO's validated subsets; no external tool
   (safetensors, llama.cpp, onnxruntime) is invoked.
+- Example 09 uses the AOT `nyx_ai` subset (CPU tensors, no `Var`/autograd,
+  `nn`, formats, agents, exceptions or slices). `cuda_available()` and
+  `gpu_available()` fold to `False` in AOT because no OpenCL/CUDA backend is
+  linked into the AOT binary; the interpreter on this host reports
+  `gpu_available() == True` through the separate OpenCL API.

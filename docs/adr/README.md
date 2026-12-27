@@ -20,6 +20,7 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0012](0012-native-ai-stack.md) | Native AI stack as zero-dependency workspace crates exposed through the `nyx_ai` runtime bridge; sidecar superseded for this release | Accepted (implementation record; amends the AI backend row of ADR-0006) |
 | [0013](0013-ai-graph-optimization-and-benchmarks.md) | AI graph optimisation boundary (explicit `nyx_aig` graphs; analysis-only compiler hooks) and AI benchmark policy | Accepted (implementation record) |
 | [0014](0014-nyxo-gpu-backend.md) | Real GPU backend via dynamically loaded OpenCL 1.1 runtime (runtime-compiled kernels, GPU-only discovery, explicit errors/transfers/streams/events, verified execution); amends ADR-0011 hardware findings | Accepted (implementation record; CUDA still not compiled) |
+| [0015](0015-aot-tensor-compiler.md) | AOT tensor compiler integration: `import nyx_ai` in `nyxo build --aot` with static analysis, device specialisation, constant-branch elimination, static validation and f32 elementwise fusion; supersedes ADR-0012 §4 | Accepted (implementation record; ordinary 18/18 AOT checksums preserved) |
 
 ## Adding an ADR
 

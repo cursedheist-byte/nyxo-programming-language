@@ -189,6 +189,28 @@ pub(crate) fn remap_uses<F: FnMut(ValueId) -> ValueId>(inst: &mut InstKind, f: &
                 *a = f(*a);
             }
         }
+        InstKind::AiCall { args, kwargs, .. } => {
+            for a in args.iter_mut() {
+                *a = f(*a);
+            }
+            for (_, v) in kwargs.iter_mut() {
+                *v = f(*v);
+            }
+        }
+        InstKind::AiMethod { obj, args, kwargs, .. } => {
+            *obj = f(*obj);
+            for a in args.iter_mut() {
+                *a = f(*a);
+            }
+            for (_, v) in kwargs.iter_mut() {
+                *v = f(*v);
+            }
+        }
+        InstKind::AiFused { inputs, .. } => {
+            for x in inputs.iter_mut() {
+                *x = f(*x);
+            }
+        }
         InstKind::MakeList { elems } | InstKind::MakeSet { elems } => {
             for e in elems.iter_mut() {
                 *e = f(*e);
@@ -254,32 +276,37 @@ fn fold_bin(f: &Func, op: BinOp, a: ValueId, b: ValueId) -> Option<InstKind> {
             return Some(InstKind::ConstStr(format!("{}{}", sa, sb)));
         }
     }
-    // Algebraic identities for numeric types
+    // Algebraic identities for numeric types.  `Ty::Any` values may be
+    // tensors, where `+ 0` / `* 1` etc. are elementwise operations with
+    // rounding/normalisation semantics (and `| 0`, `<< 0` are type errors), so
+    // identities only apply to statically known numeric operands.
     let ca = const_int(f, a);
     let cb = const_int(f, b);
-    if let Some(ca) = ca {
-        match (op, ca) {
-            (BinOp::Add, 0) => return Some(InstKind::Copy(b)),
-            (BinOp::Mul, 1) => return Some(InstKind::Copy(b)),
-            (BinOp::Mul, 0) if !matches!(tb, Ty::Float | Ty::Any) => {
-                return Some(InstKind::ConstInt(0))
+    if !matches!(ta, Ty::Any) && !matches!(tb, Ty::Any) {
+        if let Some(ca) = ca {
+            match (op, ca) {
+                (BinOp::Add, 0) => return Some(InstKind::Copy(b)),
+                (BinOp::Mul, 1) => return Some(InstKind::Copy(b)),
+                (BinOp::Mul, 0) if !matches!(tb, Ty::Float | Ty::Any) => {
+                    return Some(InstKind::ConstInt(0))
+                }
+                (BinOp::BitOr, 0) | (BinOp::BitXor, 0) => return Some(InstKind::Copy(b)),
+                (BinOp::LShift, 0) | (BinOp::RShift, 0) => return Some(InstKind::Copy(b)),
+                _ => {}
             }
-            (BinOp::BitOr, 0) | (BinOp::BitXor, 0) => return Some(InstKind::Copy(b)),
-            (BinOp::LShift, 0) | (BinOp::RShift, 0) => return Some(InstKind::Copy(b)),
-            _ => {}
         }
-    }
-    if let Some(cb) = cb {
-        match (op, cb) {
-            (BinOp::Add, 0) => return Some(InstKind::Copy(a)),
-            (BinOp::Sub, 0) => return Some(InstKind::Copy(a)),
-            (BinOp::Mul, 1) => return Some(InstKind::Copy(a)),
-            (BinOp::Mul, 0) if !matches!(ta, Ty::Float | Ty::Any) => {
-                return Some(InstKind::ConstInt(0))
+        if let Some(cb) = cb {
+            match (op, cb) {
+                (BinOp::Add, 0) => return Some(InstKind::Copy(a)),
+                (BinOp::Sub, 0) => return Some(InstKind::Copy(a)),
+                (BinOp::Mul, 1) => return Some(InstKind::Copy(a)),
+                (BinOp::Mul, 0) if !matches!(ta, Ty::Float | Ty::Any) => {
+                    return Some(InstKind::ConstInt(0))
+                }
+                (BinOp::BitOr, 0) | (BinOp::BitXor, 0) => return Some(InstKind::Copy(a)),
+                (BinOp::LShift, 0) | (BinOp::RShift, 0) => return Some(InstKind::Copy(a)),
+                _ => {}
             }
-            (BinOp::BitOr, 0) | (BinOp::BitXor, 0) => return Some(InstKind::Copy(a)),
-            (BinOp::LShift, 0) | (BinOp::RShift, 0) => return Some(InstKind::Copy(a)),
-            _ => {}
         }
     }
     // Integer constant folding (promotes beyond i64 into BigInt literals).
@@ -560,6 +587,9 @@ fn has_side_effect(kind: &InstKind) -> bool {
         kind,
         InstKind::Call { .. }
             | InstKind::MethodCall { .. }
+            | InstKind::AiCall { .. }
+            | InstKind::AiMethod { .. }
+            | InstKind::AiFused { .. }
             | InstKind::Builtin { .. }
             | InstKind::StoreGlobal { .. }
             | InstKind::SetAttr { .. }
@@ -1469,10 +1499,13 @@ fn promote_u256(module: &mut IrModule) {
 
 /// Run optimisation passes that must precede range analysis, then analyse
 /// ranges and assign representations.
-pub fn optimize_and_assign(module: &mut IrModule) {
+pub fn optimize_and_assign(module: &mut IrModule) -> Result<(), String> {
     devirt_methods(module);
     inline_pass(module);
     fold_pass(module);
+    // Tensor-aware specialisation/fusion for boxed `nyx_ai` values.  Runs
+    // before scalar CSE so fused regions are opaque to it.
+    super::tensor_opt::optimize_module(module)?;
     // AI-aware pass hook: exact scalar CSE (the SSA counterpart of the
     // nyx_aig elementwise CSE) always runs; float regions can additionally be
     // lowered into nyx_aig for kernel/memory planning when NYXO_AI_PLAN is set.
@@ -1546,4 +1579,5 @@ pub fn optimize_and_assign(module: &mut IrModule) {
         super::unroll::unroll_loops(module, &ranges);
     }
     mark_memo(module);
+    Ok(())
 }

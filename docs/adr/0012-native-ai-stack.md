@@ -1,9 +1,9 @@
 # ADR-0012: Native AI stack (workspace crates, `nyx_ai` runtime bridge)
 
-- **Status:** Accepted (implementation record; amends the "AI backend" row for the current release; the historical Python sidecar decision in ADR-0006 is superseded for the native AI stack and no PyTorch sidecar is launched).
+- **Status:** Accepted (implementation record; amends the "AI backend" row for the current release; the historical Python sidecar decision in ADR-0006 is superseded for the native AI stack and no PyTorch sidecar is launched). §4's "native AOT does not include `nyx_ai`" boundary is superseded by [ADR-0015](0015-aot-tensor-compiler.md).
 - **Date:** 2026-12-27
 - **Deciders:** NYXO AI program
-- **Related:** [ADR-0006](0006-ai-engine-python-sidecar.md) (historical sidecar design), [ADR-0008](0008-upstream-reuse-and-licensing.md) (licensing; unchanged), [ADR-0011](0011-ai-hardware-backend.md) (CPU-first hardware strategy), [ADR-0013](0013-ai-graph-optimization-and-benchmarks.md) (graph optimisation boundary and benchmark policy).
+- **Related:** [ADR-0006](0006-ai-engine-python-sidecar.md) (historical sidecar design), [ADR-0008](0008-upstream-reuse-and-licensing.md) (licensing; unchanged), [ADR-0011](0011-ai-hardware-backend.md) (CPU-first hardware strategy), [ADR-0013](0013-ai-graph-optimization-and-benchmarks.md) (graph optimisation boundary and benchmark policy), [ADR-0015](0015-aot-tensor-compiler.md) (AOT `nyx_ai` subset; supersedes §4).
 
 ## Context
 
