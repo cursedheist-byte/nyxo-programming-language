@@ -12,9 +12,10 @@ fn tensor_bench<F>(
     shape: &str,
     dtype: &str,
     warmup: usize,
-    iters: usize,
+    reps: usize,
     flops: Option<f64>,
     rate_unit: &str,
+    memory_bytes: i64,
     notes: &str,
     mut f: F,
 ) -> Result<BenchRow, String>
@@ -22,27 +23,36 @@ where
     F: FnMut() -> Result<Tensor, String>,
 {
     let mut last: Option<Tensor> = None;
-    let total_ms = time_loop(warmup, iters, || {
+    let timing = time_reps(warmup, reps, || {
         last = Some(f().expect("numeric benchmark kernel failed"));
     });
     let out = last.ok_or_else(|| format!("benchmark {} produced no output", name))?;
-    let per_iter_ms = total_ms / iters as f64;
-    Ok(BenchRow {
-        name: name.to_string(),
-        category: category.to_string(),
-        shape: shape.to_string(),
-        dtype: dtype.to_string(),
+    let rate = if timing.median_ms > 0.0 {
+        1000.0 / timing.median_ms
+    } else {
+        0.0
+    };
+    let extra = vec![
+        (
+            "working_set_bytes_estimate".to_string(),
+            Json::int(memory_bytes),
+        ),
+        ("reps".to_string(), Json::int(reps as i64)),
+    ];
+    Ok(row_from_timing(
+        name,
+        category,
+        shape,
+        dtype,
         warmup,
-        iters,
-        total_ms,
-        per_iter_ms,
-        rate: 1000.0 / per_iter_ms,
-        rate_unit: rate_unit.to_string(),
-        flops_per_iter: flops,
-        fingerprint: Some(fingerprint(&out)),
-        extra: Vec::new(),
-        notes: notes.to_string(),
-    })
+        timing,
+        rate,
+        rate_unit,
+        flops,
+        Some(fingerprint(&out)),
+        extra,
+        notes,
+    ))
 }
 
 /// Compact table of (row name, metric, value) used for per-benchmark extras.
@@ -76,9 +86,10 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             "512x512 @ 512x512",
             "float32",
             2,
-            7,
+            30,
             Some(2.0 * (n * n * n) as f64),
             "ops/s",
+            3145728,
             "nyx_tensor dense f32 matmul; 2*N^3 FLOPs",
             || nyx_tensor::matmul(&a, &b).map_err(e),
         )?;
@@ -97,9 +108,10 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             "batch=8, 128x128 @ 128x128",
             "float32",
             3,
-            15,
+            30,
             Some(batch as f64 * 2.0 * (n * n * n) as f64),
             "ops/s",
+            1572864,
             "nyx_tensor::matmul batched semantics (shared 2-D path)",
             || nyx_tensor::matmul(&a, &b).map_err(e),
         )?;
@@ -119,6 +131,7 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             30,
             None,
             "ops/s",
+            2097152,
             "stable max-subtracted softmax",
             || nyx_tensor::softmax(&x, -1).map_err(e),
         )?;
@@ -140,6 +153,7 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             30,
             None,
             "ops/s",
+            1052672,
             "layer_norm with affine weight and bias, eps=1e-5",
             || nyx_tensor::layer_norm(&x, &[512], Some(&w), Some(&b), 1e-5).map_err(e),
         )?;
@@ -157,9 +171,10 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             "table 8192x256, indices 128x64",
             "float32",
             3,
-            20,
+            30,
             None,
             "ops/s",
+            16842752,
             "nyx_tensor::embedding gather into contiguous output",
             || nyx_tensor::embedding(&table, &idx).map_err(e),
         )?;
@@ -180,9 +195,10 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             "B=4, H=4, S=128, D=64",
             "float32",
             2,
-            7,
+            30,
             Some(flops),
             "ops/s",
+            2097152,
             "Q@K^T * 1/sqrt(64), softmax(-1), P@V (batched matmul + softmax)",
             || {
                 let kt = k.transpose(2, 3).map_err(e)?;
@@ -212,9 +228,10 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             "batch=128, 512->2048->512",
             "float32",
             2,
-            5,
+            30,
             Some(flops),
             "ops/s",
+            9971712,
             "two matmuls + bias add + ReLU + bias add; matmul FLOPs only",
             || {
                 let h =
@@ -238,9 +255,10 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             "B=2, S=128, D=256, H=4, Dh=64, FF=1024",
             "float32",
             2,
-            5,
+            30,
             Some(flops),
             "ops/s",
+            5513216,
             "LayerNorm -> QKV proj -> attention -> O proj -> residual -> LayerNorm -> ReLU MLP -> residual",
             || block_forward(&x, &w),
         )?;
@@ -259,15 +277,17 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             return Err("byte-level tokenizer roundtrip mismatch".to_string());
         }
         let warmup = 2usize;
-        let iters = 20usize;
-        let total_ms = time_loop(warmup, iters, || {
+        let reps = 30usize;
+        let timing = time_reps(warmup, reps, || {
             let ids = tok.encode(&text).expect("encode");
             let decoded = tok.decode(&ids).expect("decode");
             std::hint::black_box(decoded.len());
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let per_iter_ms = timing.median_ms;
         let bytes = text.len() as f64;
         let tokens = expected_ids.len() as f64;
+        let tokens_per_sec = tokens / (per_iter_ms / 1000.0);
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "tokenizer.byte_level_encode_decode_240k".to_string(),
             category: "tokenization".to_string(),
@@ -278,33 +298,32 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
             ),
             dtype: "u32 token ids / utf-8".to_string(),
             warmup,
-            iters,
-            total_ms,
+            iters: reps,
+            total_ms: timing.total_ms,
             per_iter_ms,
             rate: bytes / (per_iter_ms / 1000.0) / 1e6,
             rate_unit: "MB/s".to_string(),
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("bytes_per_iter".to_string(), Json::int(text.len() as i64)),
                 (
                     "tokens_per_iter".to_string(),
                     Json::int(expected_ids.len() as i64),
                 ),
-                (
-                    "tokens_per_sec".to_string(),
-                    Json::float(tokens / (per_iter_ms / 1000.0)),
-                ),
+                ("tokens_per_sec".to_string(), Json::float(tokens_per_sec)),
                 ("roundtrip_ok".to_string(), Json::Bool(roundtrip == text)),
+                (
+                    "working_set_bytes_estimate".to_string(),
+                    Json::int((text.len() * 2 + expected_ids.len() * 4) as i64),
+                ),
             ],
             notes: "Tokenizer::byte_level() encode + decode of UTF-8 ASCII text".to_string(),
         };
         println!(
             "{:<36} {:>9.3} ms  {:>10.2} MB/s  tokens/s={:.0}",
-            row.name,
-            row.per_iter_ms,
-            row.rate,
-            tokens / (per_iter_ms / 1000.0)
+            row.name, row.per_iter_ms, row.rate, tokens_per_sec
         );
         rows.push(row);
     }

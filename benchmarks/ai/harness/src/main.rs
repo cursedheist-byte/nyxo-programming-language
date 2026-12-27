@@ -11,6 +11,7 @@ mod agents;
 mod common;
 mod models;
 mod numeric;
+mod train;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -63,7 +64,50 @@ fn environment_json() -> Json {
     );
     env.set("omp_num_threads_env", thread_env("OMP_NUM_THREADS"));
     env.set("rayon_num_threads_env", thread_env("RAYON_NUM_THREADS"));
-    env.set("nyx_tensor_threads", Json::int(cpu.logical_cpus as i64));
+    env.set("nyx_num_threads_env", thread_env("NYXO_NUM_THREADS"));
+    env.set(
+        "nyx_tensor_threads",
+        Json::int(nyx_tensor::cpu::configured_threads() as i64),
+    );
+    env.set("rustflags_env", thread_env("RUSTFLAGS"));
+    env.set(
+        "cargo_profile",
+        Json::str(if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }),
+    );
+    env.set(
+        "cargo_profile_settings",
+        Json::str("release: lto=\"thin\", codegen-units=1 (workspace Cargo.toml)"),
+    );
+    let rustc = std::process::Command::new("rustc").arg("-Vv").output();
+    match rustc {
+        Ok(out) if out.status.success() => {
+            env.set(
+                "rustc_version",
+                Json::str(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            );
+        }
+        _ => env.set("rustc_version", Json::Null),
+    }
+    let cargo = std::process::Command::new("cargo").arg("-V").output();
+    match cargo {
+        Ok(out) if out.status.success() => {
+            env.set(
+                "cargo_version",
+                Json::str(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            );
+        }
+        _ => env.set("cargo_version", Json::Null),
+    }
+    if let Some(m) = crate::common::process_memory() {
+        env.set(
+            "process_working_set_bytes_at_start",
+            Json::int(m.working_set as i64),
+        );
+    }
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -148,6 +192,11 @@ fn main() {
         println!();
         println!("-- models (small CausalLM inference) --");
         sections.push(("models", models::run_models()));
+    }
+    if want("train") {
+        println!();
+        println!("-- train (MLP / CausalLM training steps, AdamW) --");
+        sections.push(("train", train::run_train()));
     }
     if want("agents") {
         println!();

@@ -14,7 +14,9 @@ offline benchmark environment; those results are NYXO-only.
 """
 
 import argparse
+import ctypes
 import json
+import math
 import os
 import platform
 import sys
@@ -130,22 +132,130 @@ def build_json_doc(records: int) -> list:
     return items
 
 
+def median_of(xs):
+    s = sorted(xs)
+    n = len(s)
+    mid = n // 2
+    if n % 2:
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / 2.0
+
+
+def _binom_lower_quantile(n):
+    """max k such that P(Bin(n, 0.5) <= k) <= 0.025 (exact integer arithmetic)."""
+    if n > 1024:
+        return None
+    limit = 0.025 * (1 << n)
+    cdf = 0
+    best = 0
+    for k in range(0, n // 2):
+        cdf += math.comb(n, k)
+        if cdf <= limit:
+            best = k
+        else:
+            break
+    return best
+
+
+def describe_samples(samples):
+    s = sorted(samples)
+    n = len(s)
+    mean = sum(s) / n
+    var = sum((x - mean) ** 2 for x in s) / (n - 1) if n > 1 else 0.0
+    k = _binom_lower_quantile(n)
+    if k is not None and n >= 2 and k < n // 2:
+        lo, hi = k, n - 1 - k
+        method = "order_statistic_binomial_exact_95pct"
+    else:
+        k = max(0, int(math.floor(n / 2.0 - 0.98 * math.sqrt(n))))
+        k = min(k, n // 2 - 1)
+        lo, hi = k, n - 1 - k
+        method = "order_statistic_normal_approx_95pct"
+    return {
+        "n": n,
+        "median_ms": round(median_of(s), 6),
+        "mean_ms": round(mean, 6),
+        "std_ms": round(math.sqrt(var), 6),
+        "min_ms": round(s[0], 6),
+        "max_ms": round(s[-1], 6),
+        "ci95_low_ms": round(s[lo], 6),
+        "ci95_high_ms": round(s[hi], 6),
+        "ci95_method": method,
+        "raw_available": True,
+    }
+
+
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def process_memory():
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        pmc = _ProcessMemoryCounters()
+        pmc.cb = ctypes.sizeof(_ProcessMemoryCounters)
+        ok = k32.K32GetProcessMemoryInfo(
+            ctypes.c_void_p(k32.GetCurrentProcess()), ctypes.byref(pmc), pmc.cb
+        )
+        if ok:
+            return {
+                "working_set_bytes": int(pmc.WorkingSetSize),
+                "peak_working_set_bytes": int(pmc.PeakWorkingSetSize),
+            }
+    except Exception:
+        return None
+    return None
+
+
 class Runner:
     def __init__(self):
         self.rows = []
 
     def run(self, name, category, shape, dtype, warmup, iters, fn, rate_unit,
             notes, flops=None, fp=True, extras=None):
+        """Run `warmup` untimed iterations, then `iters` individually timed reps.
+
+        `per_iter_ms` is the median of the per-rep samples; the full raw
+        timing list and a distribution-free 95% CI for the median are emitted
+        with the same schema as the Rust harness (`harness/src/common.rs`).
+        """
         out = None
         for _ in range(warmup):
             out = fn()
-        t0 = time.perf_counter()
+        raw_ms = []
         for _ in range(iters):
+            t0 = time.perf_counter()
             out = fn()
-        total_ms = (time.perf_counter() - t0) * 1000.0
-        per_iter_ms = total_ms / iters
+            raw_ms.append((time.perf_counter() - t0) * 1000.0)
+        total_ms = sum(raw_ms)
+        per_iter_ms = median_of(raw_ms)
+        byte_field = None
+        if extras:
+            for key in ("bytes_per_iter", "bytes"):
+                if key in extras:
+                    byte_field = extras[key]
+                    break
+        if rate_unit.startswith("MB/s") and byte_field is not None:
+            rate = byte_field / (per_iter_ms / 1000.0) / 1e6
+        else:
+            rate = 1000.0 / per_iter_ms
         row = {
             "name": name,
+            "id": name,
             "category": category,
             "shape": shape,
             "dtype": dtype,
@@ -153,8 +263,10 @@ class Runner:
             "iters": iters,
             "total_ms": round(total_ms, 6),
             "per_iter_ms": round(per_iter_ms, 6),
-            "rate": round(1000.0 / per_iter_ms, 6),
+            "rate": round(rate, 6),
             "rate_unit": rate_unit,
+            "raw_timings_ms": [round(x, 6) for x in raw_ms],
+            "statistics": describe_samples(raw_ms),
             "notes": notes,
         }
         if flops is not None:
@@ -164,6 +276,9 @@ class Runner:
             row["fingerprint"] = fingerprint(out)
         if extras:
             row["extras"] = extras
+        mem = process_memory()
+        if mem is not None:
+            row["process_memory"] = mem
         self.rows.append(row)
         print("%-44s %9.3f ms  %12.2f %s" % (name, per_iter_ms, row["rate"], rate_unit), flush=True)
         return out
@@ -206,7 +321,7 @@ def main():
         a = det_f32(1, n * n, 0.5).reshape(n, n)
         b = det_f32(2, n * n, 0.5).reshape(n, n)
         r.run("tensor.matmul.512x512_f32", "tensor_cpu", "512x512 @ 512x512", "float32",
-              2, 7, lambda: a @ b, "ops/s",
+              2, 30, lambda: a @ b, "ops/s",
               "NumPy float32 @ (OpenBLAS SGEMM); 2*N^3 FLOPs", flops=2.0 * n ** 3)
 
         # 2. batched matmul [8,128,128]
@@ -214,7 +329,7 @@ def main():
         a = det_f32(11, batch * m * m, 0.5).reshape(batch, m, m)
         b = det_f32(12, batch * m * m, 0.5).reshape(batch, m, m)
         r.run("tensor.bmm.8x128x128_f32", "tensor_cpu", "batch=8, 128x128 @ 128x128",
-              "float32", 3, 15, lambda: np.matmul(a, b), "ops/s",
+              "float32", 3, 30, lambda: np.matmul(a, b), "ops/s",
               "NumPy batched float32 matmul (looped SGEMM)", flops=batch * 2.0 * m ** 3)
 
         # 3. softmax [256,1024] axis=-1
@@ -237,7 +352,7 @@ def main():
         table = det_f32(41, 8192 * 256, 1.0).reshape(8192, 256)
         idx = det_indices(128, 64, 8192)
         r.run("tensor.embedding.8192x256_idx128x64_f32", "tensor_cpu",
-              "table 8192x256, indices 128x64", "float32", 3, 20,
+              "table 8192x256, indices 128x64", "float32", 3, 30,
               lambda: table[idx], "ops/s",
               "NumPy fancy-index gather into contiguous output")
 
@@ -253,7 +368,7 @@ def main():
             return softmax(scores, axis=-1) @ v
 
         r.run("tensor.attention.4x4x128x64_f32", "tensor_cpu", "B=4, H=4, S=128, D=64",
-              "float32", 2, 7, attention, "ops/s",
+              "float32", 2, 30, attention, "ops/s",
               "NumPy batched Q@K^T*0.125, softmax(-1), P@V",
               flops=2.0 * 2.0 * B * H * S * S * D)
 
@@ -271,7 +386,7 @@ def main():
             return act @ w2 + b2
 
         r.run("tensor.mlp.128x512_2048_relu_f32", "tensor_cpu",
-              "batch=128, 512->2048->512", "float32", 2, 5, mlp, "ops/s",
+              "batch=128, 512->2048->512", "float32", 2, 30, mlp, "ops/s",
               "NumPy two SGEMMs + bias + ReLU + bias; matmul FLOPs only",
               flops=2.0 * 2.0 * batch * 512 * 2048)
 
@@ -283,7 +398,7 @@ def main():
         flops = (4.0 * 2.0 * bs * d * d + 2.0 * 2.0 * BLOCK_B * BLOCK_H * BLOCK_S * BLOCK_S * BLOCK_HD
                  + 2.0 * 2.0 * bs * d * ff)
         r.run("tensor.transformer_block.2x128x256_f32", "tensor_cpu",
-              "B=2, S=128, D=256, H=4, Dh=64, FF=1024", "float32", 2, 5,
+              "B=2, S=128, D=256, H=4, Dh=64, FF=1024", "float32", 2, 30,
               lambda: block_forward(x, w), "ops/s",
               "NumPy pre-norm transformer block: LN, QKV, attention, O proj, residual, LN, ReLU MLP, residual",
               flops=flops)
@@ -301,7 +416,7 @@ def main():
         assert out == text
         r.run("tokenizer.byte_level_encode_decode_240k", "tokenization",
               "%d bytes -> %d bytes -> text" % (len(text_bytes), len(text_bytes)),
-              "u32 token ids / utf-8", 2, 20, lambda: tokenize_roundtrip(), "ops/s",
+              "u32 token ids / utf-8", 2, 30, lambda: tokenize_roundtrip(), "MB/s",
               "pure-Python UTF-8 byte-list encode + join decode (no external tokenizer library installed offline)",
               fp=False, extras={"bytes_per_iter": len(text_bytes), "roundtrip_ok": True})
 
@@ -320,7 +435,7 @@ def main():
             return p
 
         r.run("agent.json.stringify_parse_512records", "agent_runtime",
-              "512 objects", "utf-8 JSON", 5, 60, roundtrip, "ops/s",
+              "512 objects", "utf-8 JSON", 5, 60, roundtrip, "MB/s (round trip)",
               "CPython stdlib json.dumps + json.loads round trip of the same 512-record document (compact separators)",
               fp=False, extras={"bytes": len(s.encode("utf-8")), "equality_verified": True})
 
@@ -347,7 +462,7 @@ def main():
         top = cos_search()
         r.run("agent.vector_index.cosine_2048x128_top10", "vector_search",
               "2048 vectors, dim 128, k=10, metric=cosine, no filter", "float32", 20, 400,
-              cos_search, "ops/s",
+              cos_search, "queries/s",
               "NumPy float64 dot/norm cosine + lexsort top-10 with ascending-id tie-break (OpenBLAS SGEMV); no metadata",
               fp=False, extras={"top_index": int(top[0]), "top_score": cosine_score(int(top[0]))})
 
@@ -365,7 +480,7 @@ def main():
         topf = cos_search_filtered()
         r.run("agent.vector_index.cosine_2048x128_top10_filtered", "vector_search",
               "2048 vectors, dim 128, k=10, filter group=3 (1/8 match)", "float32", 20, 400,
-              cos_search_filtered, "ops/s",
+              cos_search_filtered, "queries/s",
               "NumPy pre-masked float64 cosine + ascending-id tie-broken lexsort top-10; no metadata",
               fp=False, extras={"top_index": int(topf[0]), "top_score": cosine_score(int(topf[0]))})
 

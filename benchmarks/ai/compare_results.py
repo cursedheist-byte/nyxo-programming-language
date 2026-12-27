@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
-"""Aggregate repeated NYXO/Python benchmark runs, verify outputs and compare.
+"""Aggregate repeated NYXO/Python benchmark runs, verify outputs, compare and
+emit the Mission 2 benchmark manifest.
 
-Reads `results/raw/run{1..3}_nyxo.json` and `results/raw/run{1..3}_python.json`,
-takes the median of the three independent runs per benchmark (timings, rates
-and numeric extras), checks that deterministic fingerprints are identical
-across runs, verifies NYXO vs NumPy outputs, and writes:
+Reads `results/raw/run{1..N}_nyxo.json` and `results/raw/run{1..N}_python.json`,
+pools the per-rep raw timings of all runs per benchmark, checks deterministic
+fingerprints, verifies NYXO vs reference outputs, computes the metric triple
 
-  results/nyxo_ai_bench.json    median NYXO results (full harness output)
-  results/python_numpy_bench.json  median Python baseline results
-  results/comparison.json       machine-readable comparison + checks
-  results/comparison.md         human-readable comparison table
+    R_t          = T_NYXO / T_ref          (lower is better for NYXO)
+    S            = T_ref / T_NYXO = 1/R_t  (speedup of NYXO; > 1 NYXO faster)
+    R_throughput = P_NYXO / P_ref          (> 1 NYXO has higher throughput)
 
-Exit code is non-zero if any correctness verification fails.
+with distribution-free 95% CIs for the medians and Mann-Whitney U / Welch
+tests for close comparisons, and writes:
+
+  results/nyxo_ai_bench.json         pooled NYXO results
+  results/python_numpy_bench.json    pooled Python reference results
+  results/comparison.json            machine-readable comparison + checks
+  results/comparison.md              human-readable comparison tables
+  ../AI_BENCHMARK_MANIFEST.json      full manifest (protocol + measured data +
+                                     raw timings + checksums + memory)
+
+Exit code is non-zero if any correctness verification or manifest coverage
+check fails.
 """
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import sys
@@ -24,14 +35,157 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
+# ---------------------------------------------------------------------------
+# Statistics (stdlib only, no scipy dependency)
+# ---------------------------------------------------------------------------
+
 def median(xs):
-    xs = sorted(xs)
-    n = len(xs)
+    s = sorted(xs)
+    n = len(s)
     mid = n // 2
     if n % 2:
-        return xs[mid]
-    return (xs[mid - 1] + xs[mid]) / 2.0
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / 2.0
 
+
+def mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def variance(xs):
+    if len(xs) < 2:
+        return 0.0
+    m = mean(xs)
+    return sum((x - m) ** 2 for x in xs) / (len(xs) - 1)
+
+
+def _binom_lower_quantile(n):
+    if n > 1024:
+        return None
+    limit = 0.025 * (1 << n)
+    cdf = 0
+    best = 0
+    for k in range(0, n // 2):
+        cdf += math.comb(n, k)
+        if cdf <= limit:
+            best = k
+        else:
+            break
+    return best
+
+
+def describe_samples(samples):
+    """Median, mean, sample std, min/max and distribution-free 95% CI of the
+    median (exact order-statistic interval from the binomial distribution for
+    n <= 1024, normal approximation above that)."""
+    s = sorted(samples)
+    n = len(s)
+    if n == 0:
+        return {"n": 0}
+    k = _binom_lower_quantile(n)
+    if k is not None and n >= 2 and k < n // 2:
+        lo, hi = k, n - 1 - k
+        method = "order_statistic_binomial_exact_95pct"
+    elif n >= 2:
+        k = max(0, int(math.floor(n / 2.0 - 0.98 * math.sqrt(n))))
+        k = min(k, n // 2 - 1)
+        lo, hi = k, n - 1 - k
+        method = "order_statistic_normal_approx_95pct"
+    else:
+        lo = hi = 0
+        method = "none_n1"
+    return {
+        "n": n,
+        "median_ms": round(median(s), 6),
+        "mean_ms": round(mean(s), 6),
+        "std_ms": round(math.sqrt(variance(s)), 6),
+        "min_ms": round(s[0], 6),
+        "max_ms": round(s[-1], 6),
+        "ci95_low_ms": round(s[lo], 6),
+        "ci95_high_ms": round(s[hi], 6),
+        "ci95_method": method,
+    }
+
+
+def _normal_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _average_ranks(values):
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(values):
+        j = i
+        while j + 1 < len(values) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        for t in range(i, j + 1):
+            ranks[order[t]] = avg
+        i = j + 1
+    return ranks
+
+
+def mann_whitney(a, b):
+    """Two-sided Mann-Whitney U test (normal approximation with tie and
+    continuity correction).  Positive `rank_biserial` and positive `z` mean
+    samples in `a` tend to be larger than samples in `b`."""
+    na, nb = len(a), len(b)
+    if na == 0 or nb == 0:
+        return None
+    combined = list(a) + list(b)
+    ranks = _average_ranks(combined)
+    r_a = sum(ranks[:na])
+    u_a = r_a - na * (na + 1) / 2.0
+    mu = na * nb / 2.0
+    # Tie correction.
+    counts = {}
+    for v in combined:
+        counts[v] = counts.get(v, 0) + 1
+    n = na + nb
+    tie_term = sum(c ** 3 - c for c in counts.values())
+    var = na * nb / 12.0 * ((n + 1) - tie_term / (n * (n - 1))) if n > 1 else 0.0
+    if var <= 0:
+        return {"u_a": u_a, "z": 0.0, "p_value": 1.0, "rank_biserial": 0.0,
+                "method": "mann_whitney_u_normal_approx_tie_corrected"}
+    diff = u_a - mu
+    z = (diff - 0.5 * (1 if diff > 0 else -1)) / math.sqrt(var)
+    p = 2.0 * (1.0 - _normal_cdf(abs(z)))
+    return {
+        "u_a": round(u_a, 3),
+        "z": round(z, 4),
+        "p_value": round(p, 6),
+        "rank_biserial": round(2.0 * u_a / (na * nb) - 1.0, 4),
+        "method": "mann_whitney_u_normal_approx_tie_corrected",
+    }
+
+
+def welch_test(a, b):
+    na, nb = len(a), len(b)
+    if na < 2 or nb < 2:
+        return None
+    va, vb = variance(a), variance(b)
+    se2 = va / na + vb / nb
+    if se2 <= 0:
+        return {"t": 0.0, "df": na + nb - 2, "p_value": 1.0, "method": "welch_t_normal_approx_p"}
+    t = (mean(a) - mean(b)) / math.sqrt(se2)
+    denom = (va / na) ** 2 / (na - 1) + (vb / nb) ** 2 / (nb - 1)
+    df = (se2 ** 2) / denom if denom > 0 else na + nb - 2
+    # n >= 30 per side in practice; normal approximation to Student-t is used
+    # and disclosed.  The rank test above is the primary robustness check.
+    p = 2.0 * (1.0 - _normal_cdf(abs(t)))
+    return {
+        "t": round(t, 4),
+        "df": round(df, 2),
+        "p_value": round(p, 6),
+        "mean_diff_ms": round(mean(a) - mean(b), 6),
+        "method": "welch_t_normal_approx_p",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Loading and pooling
+# ---------------------------------------------------------------------------
 
 def load_runs(results_dir: Path, prefix: str, runs: int):
     out = []
@@ -47,12 +201,36 @@ def is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def extra(row, key, default=None):
+    if key in row:
+        return row[key]
+    ex = row.get("extras")
+    if isinstance(ex, dict) and key in ex:
+        return ex[key]
+    return default
+
+
+def raw_samples(rows):
+    """Pool per-rep timings from all runs; fall back to per_iter_ms."""
+    pooled = []
+    used_raw = True
+    for r in rows:
+        raw = r.get("raw_timings_ms")
+        if isinstance(raw, list) and raw:
+            pooled.extend(float(x) for x in raw)
+        else:
+            used_raw = False
+            pooled.append(float(r["per_iter_ms"]))
+    return pooled, used_raw
+
+
 def aggregate_dict(dicts):
     """Median numeric values that differ between runs; keep constants."""
     base = copy.deepcopy(dicts[0])
     for key, first in list(base.items()):
         vals = [d.get(key) for d in dicts]
-        if key == "fingerprint" or key in ("warmup", "iters", "flops_per_iter"):
+        if key in ("fingerprint", "warmup", "iters", "flops_per_iter",
+                   "raw_timings_ms", "statistics", "process_memory", "reps"):
             continue
         if isinstance(first, dict) and all(isinstance(v, dict) for v in vals):
             base[key] = aggregate_dict(vals)
@@ -80,6 +258,29 @@ def merge_runs(runs, label):
     for idx, name in enumerate(names):
         rows = [run["benchmarks"][idx] for run in runs]
         merged_row = aggregate_dict(rows)
+        samples, used_raw = raw_samples(rows)
+        stats = describe_samples(samples)
+        # Work performed per timed rep is rate * per_iter_ms.  It is constant
+        # across runs (e.g. 1000 ops, 8000 concurrent calls, 24 decode tokens,
+        # 240000 tokenizer bytes, 71967 JSON bytes) and lets the pooled rate be
+        # recomputed with the correct unit for every row.
+        works = [float(r["rate"]) * float(r["per_iter_ms"]) for r in rows]
+        work_per_ms = median(works)
+        merged_row["raw_timings_ms"] = [round(x, 6) for x in samples]
+        merged_row["statistics"] = dict(stats, raw_available=used_raw,
+                                        pooled_across_runs=len(runs))
+        merged_row["reps"] = len(samples)
+        merged_row["per_iter_ms"] = round(stats["median_ms"], 6)
+        merged_row["total_ms"] = round(sum(samples), 6)
+        if merged_row["per_iter_ms"] > 0 and "rate_unit" in merged_row:
+            merged_row["rate"] = round(work_per_ms / merged_row["per_iter_ms"], 6)
+        # Process memory: report the peak seen across runs.
+        mems = [r.get("process_memory") for r in rows if r.get("process_memory")]
+        if mems:
+            merged_row["process_memory"] = {
+                "working_set_bytes_max": max(m["working_set_bytes"] for m in mems),
+                "peak_working_set_bytes_max": max(m["peak_working_set_bytes"] for m in mems),
+            }
         fps = [r.get("fingerprint") for r in rows]
         if fps[0] is not None:
             if any(f is None for f in fps):
@@ -102,21 +303,11 @@ def merge_runs(runs, label):
     return merged, fp_drift
 
 
-def extra(row, key, default=None):
-    if key in row:
-        return row[key]
-    ex = row.get("extras")
-    if isinstance(ex, dict) and key in ex:
-        return ex[key]
-    return default
+# ---------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------
 
-
-def numel_of(row):
-    fp = row.get("fingerprint")
-    return fp["numel"] if fp else None
-
-
-def compare(nyxo_rows, py_rows):
+def compare(nyxo_rows, py_rows, protocol_map):
     nm = {r["name"]: r for r in nyxo_rows}
     pm = {r["name"]: r for r in py_rows}
     results = []
@@ -125,6 +316,7 @@ def compare(nyxo_rows, py_rows):
             results.append({"name": name, "matched": False, "reason": "missing in NYXO results"})
             continue
         nx = nm[name]
+        proto = protocol_map.get(name, {})
         checks = []
         ok = True
 
@@ -180,18 +372,64 @@ def compare(nyxo_rows, py_rows):
                 check("top_score", abs(float(ns) - float(ps)) <= 1e-5,
                       "NYXO %r, Python %r" % (ns, ps))
 
-        ratio = py["per_iter_ms"] / nx["per_iter_ms"]
+        t_nyxo = nx["statistics"]["median_ms"]
+        t_ref = py["statistics"]["median_ms"]
+        R_t = t_nyxo / t_ref
+        S = t_ref / t_nyxo
+        p_nyxo = nx.get("rate")
+        p_ref = py.get("rate")
+        R_throughput = (p_nyxo / p_ref) if (p_nyxo and p_ref) else None
+        ns = nx.get("raw_timings_ms") or [float(nx["per_iter_ms"])]
+        ps = py.get("raw_timings_ms") or [float(py["per_iter_ms"])]
+        mw = mann_whitney(ns, ps)
+        wt = welch_test(ns, ps)
+        close = 0.95 <= S <= 1.05
+        if R_throughput is not None:
+            check(
+                "throughput_consistency",
+                abs(R_throughput - 1.0 / R_t) <= 1e-3 * max(1.0, R_throughput),
+                "R_throughput=%.6f, 1/R_t=%.6f" % (R_throughput, 1.0 / R_t),
+            )
+        if mw is not None:
+            if mw["p_value"] < 0.05:
+                verdict = "NYXO_faster_statistically_significant" if S > 1.0 else "reference_faster_statistically_significant"
+            else:
+                verdict = "statistically_indistinguishable_at_0.05"
+        else:
+            verdict = "insufficient_samples_for_test"
         results.append(
             {
                 "name": name,
+                "id": name,
+                "domain": proto.get("domain"),
+                "domain_code": proto.get("domain_code"),
                 "category": nx.get("category"),
                 "matched": True,
                 "shape": nx.get("shape"),
                 "dtype": nx.get("dtype"),
-                "nyxo_ms": nx["per_iter_ms"],
-                "python_ms": py["per_iter_ms"],
-                "time_ratio_python_over_nyxo": ratio,
-                "nyxo_faster": ratio > 1.0,
+                "nyxo_ms": t_nyxo,
+                "python_ms": t_ref,
+                "T_NYXO_ms": t_nyxo,
+                "T_ref_ms": t_ref,
+                "R_t": round(R_t, 6),
+                "S": round(S, 6),
+                "P_NYXO": p_nyxo,
+                "P_ref": p_ref,
+                "rate_unit": nx.get("rate_unit"),
+                "R_throughput": round(R_throughput, 6) if R_throughput is not None else None,
+                "throughput_inverse_consistent": (
+                    abs(R_throughput - 1.0 / R_t) <= 1e-3 * max(1.0, R_throughput)
+                    if R_throughput is not None else None
+                ),
+                "nyxo_faster": R_t < 1.0,
+                "close_comparison": close,
+                "nyxo_statistics": nx["statistics"],
+                "python_statistics": py["statistics"],
+                "mann_whitney": mw,
+                "welch": wt,
+                "verdict": verdict,
+                # Deprecated alias kept for older scripts: S = T_ref / T_NYXO.
+                "time_ratio_python_over_nyxo": round(S, 6),
                 "verified": ok,
                 "checks": checks,
                 "nyxo_fingerprint": fnx,
@@ -223,13 +461,39 @@ def fmt_ms(x):
     return "%.4f" % x
 
 
-def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, fp_drift, nyxo_rows):
+def fmt_val(v):
+    if isinstance(v, float):
+        a = abs(v)
+        if a >= 100:
+            return "%.1f" % v
+        if a >= 1:
+            return "%.3f" % v
+        if a >= 0.001 or a == 0:
+            return "%.5f" % v
+        return "%.3e" % v
+    return str(v)
+
+
+# ---------------------------------------------------------------------------
+# Markdown
+# ---------------------------------------------------------------------------
+
+def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, fp_drift, nyxo_rows, protocol_map):
     lines = []
     lines.append("# NYXO vs Python/NumPy AI benchmark comparison")
     lines.append("")
     lines.append("Generated by `benchmarks/ai/compare_results.py` from three independent runs per")
-    lines.append("harness (median of the three runs). Both harnesses use identical deterministic")
-    lines.append("inputs, float32 precision, shapes, warmup and iteration counts.")
+    lines.append("harness. Raw per-rep timings of all runs are pooled (n = 90 samples for most")
+    lines.append("rows); the reported time is the pooled median with a distribution-free 95%")
+    lines.append("confidence interval for the median. Both harnesses use identical deterministic")
+    lines.append("inputs, float32 precision, shapes, warmup and per-rep iteration counts (>= 30).")
+    lines.append("")
+    lines.append("Metric definitions (unambiguous):")
+    lines.append("")
+    lines.append("- `T_NYXO`, `T_ref`: pooled median per-iteration wall time in milliseconds.")
+    lines.append("- `R_t = T_NYXO / T_ref`: time ratio. `R_t < 1` means NYXO is faster; `R_t > 1` slower.")
+    lines.append("- `S = T_ref / T_NYXO = 1 / R_t`: speedup of NYXO over the reference. `S > 1` NYXO faster.")
+    lines.append("- `R_throughput = P_NYXO / P_ref`: throughput ratio. `> 1` NYXO has higher throughput.")
     lines.append("")
     lines.append("## Environment")
     lines.append("")
@@ -237,43 +501,74 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
                  % (nyxo_env.get("os"), nyxo_env.get("arch"), nyxo_env.get("logical_cpus"),
                     nyxo_env.get("simd_backend"), nyxo_env.get("cpu_avx"), nyxo_env.get("cpu_avx2"),
                     nyxo_env.get("cpu_fma"), nyxo_env.get("cuda_available"), nyxo_env.get("cuda_reason")))
+    rustc_line = (nyxo_env.get("rustc_version") or "").splitlines()
+    lines.append("- Compiler: %s; build profile `%s` (%s)"
+                 % (rustc_line[0] if rustc_line else "unknown", nyxo_env.get("cargo_profile"),
+                    nyxo_env.get("cargo_profile_settings")))
     lines.append("- Python baseline: Python %s, NumPy %s, %s %s, OPENBLAS_NUM_THREADS=%s, OMP_NUM_THREADS=%s, logical CPUs=%s"
                  % (py_env.get("python_version"), py_env.get("numpy_version"), py_env.get("blas_name"),
                     py_env.get("blas_version"), py_env.get("openblas_num_threads_env"),
                     py_env.get("omp_num_threads_env"), py_env.get("logical_cpus")))
-    lines.append("- Build profile: `%s`" % nyxo_env.get("build_profile"))
     lines.append("")
     lines.append("## Matched comparisons")
     lines.append("")
-    lines.append("`NumPy/NYXO time` is `python_median_ms / nyxo_median_ms`: values below 1.0 mean")
-    lines.append("NumPy/OpenBLAS is faster than NYXO; values above 1.0 mean NYXO is faster.")
-    lines.append("")
-    lines.append("| Benchmark | Shape | NYXO ms | NumPy ms | NumPy/NYXO time | Verification |")
-    lines.append("|---|---|---:|---:|---:|---|")
+    lines.append("| Benchmark | NYXO ms (95% CI) | Ref ms (95% CI) | R_t = T_NYXO/T_ref | S = T_ref/T_NYXO | R_throughput | p (Mann-Whitney) | Verdict | Verification |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---|---|")
     for r in matched:
         ver = "PASS" if r["verified"] else "FAIL"
         if r["fingerprint_detail"]:
             d = r["fingerprint_detail"]
-            ver += " fp (max abs d_sum=%.2e, abs d_abs_sum=%.2e)" % (
+            ver += " fp (max |d_sum|=%.2e, |d_abs_sum|=%.2e)" % (
                 abs(d["sum"]["diff"]), abs(d["abs_sum"]["diff"]))
         extras = r.get("nyxo_extra") or {}
         if "top_id" in extras:
             ver += " top_id=%s" % extras["top_id"]
-        lines.append("| `%s` | %s | %s | %s | %.3f | %s |" % (
-            r["name"], r["shape"], fmt_ms(r["nyxo_ms"]), fmt_ms(r["python_ms"]),
-            r["time_ratio_python_over_nyxo"], ver))
+        nst, pst = r["nyxo_statistics"], r["python_statistics"]
+        lines.append("| `%s` | %s [%s, %s] | %s [%s, %s] | %.3f | %.3f | %s | %.4f | %s%s | %s |" % (
+            r["name"], fmt_ms(r["nyxo_ms"]), fmt_ms(nst["ci95_low_ms"]), fmt_ms(nst["ci95_high_ms"]),
+            fmt_ms(r["python_ms"]), fmt_ms(pst["ci95_low_ms"]), fmt_ms(pst["ci95_high_ms"]),
+            r["R_t"], r["S"],
+            ("%.3f" % r["R_throughput"]) if r["R_throughput"] is not None else "n/a",
+            r["mann_whitney"]["p_value"] if r["mann_whitney"] else float("nan"),
+            r["verdict"], " (close)" if r["close_comparison"] else "", ver))
+    lines.append("")
+    # Per-domain summary.  Domains are reported separately and never combined
+    # into a single score.
+    lines.append("## Per-domain summary (no combined score)")
+    lines.append("")
+    lines.append("| Domain | Matched rows | NYXO wins | NYXO losses | Geomean S (matched) | Geomean R_t | NYXO-only rows (no ratio) |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    domain_order = sorted({r.get("domain") for r in matched if r.get("domain")} |
+                          {protocol_map.get(n, {}).get("domain") for n in nyxo_only} - {None})
+    for dom in domain_order:
+        dm = [r for r in matched if r.get("domain") == dom]
+        do = [n for n in nyxo_only if protocol_map.get(n, {}).get("domain") == dom]
+        wins = sum(1 for r in dm if r["nyxo_faster"])
+        losses = sum(1 for r in dm if not r["nyxo_faster"])
+        if dm:
+            gm_s = geomean([r["S"] for r in dm])
+            gm_rt = geomean([r["R_t"] for r in dm])
+            lines.append("| `%s` | %d | %d | %d | %.3f | %.3f | %d |" % (
+                dom, len(dm), wins, losses, gm_s, gm_rt, len(do)))
+        else:
+            lines.append("| `%s` | 0 | 0 | 0 | n/a | n/a | %d |" % (dom, len(do)))
+    lines.append("")
+    lines.append("Wins/losses count matched rows with a reference implementation on this host. Rows in the")
+    lines.append("NYXO-only column have no reference and are never counted as wins. Domain codes:")
+    lines.append("A = numerical computing, B = ML training, C = model inference, D = AI data infrastructure,")
+    lines.append("E = agents. A geomean is only computed inside a domain, never across domains.")
     lines.append("")
     tensor = [r for r in matched if r["category"] == "tensor_cpu"]
     others = [r for r in matched if r["category"] != "tensor_cpu"]
     if tensor:
-        gm = geomean([r["time_ratio_python_over_nyxo"] for r in tensor])
+        gm = geomean([r["S"] for r in tensor])
         wins = sum(1 for r in tensor if r["nyxo_faster"])
-        lines.append("- Tensor kernel rows: NYXO faster on %d/%d; geomean NumPy/NYXO time ratio %.3f (NumPy faster overall)."
-                     % (wins, len(tensor), gm))
+        lines.append("- Tensor kernel rows (domain A): NYXO faster on %d/%d; geometric mean S = %.3f, geometric mean R_t = %.3f."
+                     % (wins, len(tensor), gm, 1.0 / gm))
     if others:
-        gm = geomean([r["time_ratio_python_over_nyxo"] for r in others])
+        gm = geomean([r["S"] for r in others])
         wins = sum(1 for r in others if r["nyxo_faster"])
-        lines.append("- Tokenizer/JSON/vector rows: NYXO faster on %d/%d; geomean NumPy (or CPython json) / NYXO time ratio %.3f."
+        lines.append("- Tokenizer/JSON/vector rows (domain D): NYXO faster on %d/%d; geometric mean S = %.3f."
                      % (wins, len(others), gm))
     lines.append("- All %d matched rows verified: %s." % (
         len(matched), "PASS" if all(r["verified"] for r in matched) else "FAIL"))
@@ -283,23 +578,28 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
         lines.append("Fingerprint determinism across the three runs: worst absolute drift %.3e (`%s`)."
                      % (worst["max_abs_drift"], worst["name"]))
         lines.append("")
-    lines.append("## NYXO-only rows (no comparable Python baseline installed offline)")
+    lines.append("## NYXO-only rows (no reference implementation available on this host)")
     lines.append("")
-    lines.append("| Benchmark | Shape | NYXO ms (median) | Key metrics |")
+    lines.append("These rows are single-host NYXO measurements and are reported without any win/loss")
+    lines.append("ratio. Domains are never combined into one score.")
+    lines.append("")
+    lines.append("| Benchmark | Shape | NYXO ms (95% CI) | Key metrics |")
     lines.append("|---|---|---:|---|")
     row_map = {r["name"]: r for r in nyxo_rows}
     for name in nyxo_only:
         r = row_map[name]
+        st = r["statistics"]
         extras = []
         if "rate" in r:
             extras.append("%.2f %s" % (r["rate"], r.get("rate_unit", "")))
         for key in ("first_token_ms_avg", "decode_tokens_per_sec", "end_to_end_tokens_per_sec",
                     "per_token_ms", "prefill_ms_avg", "parameters", "kv_cache_peak_bytes",
-                    "top_id", "latency_us", "chunks_per_iter"):
+                    "top_id", "latency_us", "loss_first_measured", "loss_last_measured"):
             if key in r:
-                extras.append("%s=%s" % (key, r[key]))
-        lines.append("| `%s` | %s | %s | %s |" % (
-            name, r.get("shape", ""), fmt_ms(r["per_iter_ms"]), ", ".join(extras)))
+                extras.append("%s=%s" % (key, fmt_val(r[key])))
+        lines.append("| `%s` | %s | %s [%s, %s] | %s |" % (
+            name, r.get("shape", ""), fmt_ms(st["median_ms"]), fmt_ms(st["ci95_low_ms"]),
+            fmt_ms(st["ci95_high_ms"]), ", ".join(extras)))
     lines.append("")
     if unmatched:
         lines.append("## Unmatched Python rows")
@@ -311,8 +611,12 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("")
     lines.append("- NumPy rows measure NumPy array operations (OpenBLAS SGEMM/SGEMV for matrix products);")
     lines.append("  NYXO rows measure the dependency-free `nyx_tensor` Rust engine (AVX1 runtime kernel, scalar")
-    lines.append("  fallback, tiled multithreaded matmul for large shapes). This is a comparison against an")
-    lines.append("  established optimized CPU tensor backend, not just a language-syntax comparison.")
+    lines.append("  fallback, packed-B tiled multithreaded matmul with a persistent thread pool). This is a")
+    lines.append("  comparison against an established optimized CPU tensor backend, not a language-syntax comparison.")
+    lines.append("- Statistical tests: two-sided Mann-Whitney U (normal approximation with tie and continuity")
+    lines.append("  correction) is primary because timing samples are right-skewed; Welch's t-test (normal-approx")
+    lines.append("  p) is reported alongside. Comparisons with 0.95 <= S <= 1.05 are flagged `close`; a p-value")
+    lines.append("  >= 0.05 with S in that band is reported as statistically indistinguishable.")
     lines.append("- Python tokenizer row is a pure-Python UTF-8 byte-list round trip because no external")
     lines.append("  tokenizer library (HuggingFace tokenizers / SentencePiece) is installed offline.")
     lines.append("- Python `json` row uses the CPython stdlib C-accelerated `json` module on the same document.")
@@ -326,9 +630,242 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# ---------------------------------------------------------------------------
+# Manifest
+# ---------------------------------------------------------------------------
+
+def load_protocol(path: Path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data, {b["id"]: b for b in data["benchmarks"]}
+
+
+def sha256_json(obj):
+    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def hardware_section(nyxo_env, py_env):
+    return {
+        "host_os": nyxo_env.get("os"),
+        "host_arch": nyxo_env.get("arch"),
+        "logical_cpus": nyxo_env.get("logical_cpus"),
+        "numa": "single socket (not probed)",
+        "cpu_isa_detected": {
+            "sse2": nyxo_env.get("cpu_sse2"),
+            "sse4_1": nyxo_env.get("cpu_sse4_1"),
+            "sse4_2": nyxo_env.get("cpu_sse4_2"),
+            "avx": nyxo_env.get("cpu_avx"),
+            "avx2": nyxo_env.get("cpu_avx2"),
+            "fma": nyxo_env.get("cpu_fma"),
+            "neon": nyxo_env.get("cpu_neon"),
+        },
+        "nyxo_simd_backend": nyxo_env.get("simd_backend"),
+        "gpu_cuda_available": nyxo_env.get("cuda_available"),
+        "gpu_cuda_reason": nyxo_env.get("cuda_reason"),
+        "gpu_devices_used": 0,
+        "note": "All benchmark rows are CPU-only. No GPU execution was performed or claimed.",
+        "platform_detail": py_env.get("platform"),
+        "reference_blas": "%s %s" % (py_env.get("blas_name"), py_env.get("blas_version")),
+    }
+
+
+def compiler_section(nyxo_env, py_env):
+    return {
+        "rustc_version": nyxo_env.get("rustc_version"),
+        "cargo_version": nyxo_env.get("cargo_version"),
+        "build_profile": nyxo_env.get("build_profile"),
+        "profile_settings": nyxo_env.get("cargo_profile_settings"),
+        "rustflags_env": nyxo_env.get("rustflags_env"),
+        "target": "%s-%s" % (nyxo_env.get("arch"), nyxo_env.get("os")),
+        "nyx_tensor_threads_effective": nyxo_env.get("nyx_tensor_threads"),
+        "nyx_num_threads_env": nyxo_env.get("nyx_num_threads_env"),
+        "reference_python_version": py_env.get("python_version"),
+        "reference_numpy_version": py_env.get("numpy_version"),
+        "reference_openblas_threads_env": py_env.get("openblas_num_threads_env"),
+        "reference_omp_threads_env": py_env.get("omp_num_threads_env"),
+    }
+
+
+def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo_env, py_env, runs):
+    matched_map = {r["name"]: r for r in matched}
+    nyxo_map = {r["name"]: r for r in nyxo_rows}
+    py_map = {r["name"]: r for r in py_rows}
+    entries = []
+    missing = []
+    for row_id, proto in protocol_map.items():
+        nx = nyxo_map.get(row_id)
+        py = py_map.get(row_id)
+        m = matched_map.get(row_id)
+        if nx is None:
+            missing.append(row_id)
+            continue
+        st_nx = nx["statistics"]
+        entry = {
+            "id": row_id,
+            "domain": proto["domain"],
+            "workload": proto["workload"],
+            "shape": nx.get("shape"),
+            "framework": {
+                "nyxo": proto["framework_nyxo"],
+                "reference": proto["framework_reference"],
+                "reference_note": proto.get("framework_reference_note"),
+            },
+            "backend": {
+                "nyxo": "CPU / nyx_tensor native kernels (runtime-dispatched, thread pool); no GPU",
+                "reference": proto["backend_reference"],
+            },
+            "hardware": {
+                "cpu_logical": nyxo_env.get("logical_cpus"),
+                "simd_backend": nyxo_env.get("simd_backend"),
+                "avx": nyxo_env.get("cpu_avx"),
+                "avx2": nyxo_env.get("cpu_avx2"),
+                "fma": nyxo_env.get("cpu_fma"),
+                "gpu": "none used",
+            },
+            "dims": proto["dims"],
+            "dtype": proto["dtype"],
+            "precision": proto["precision"],
+            "batch": proto["batch"],
+            "algorithm": proto["algorithm"],
+            "threads": {
+                "nyxo_policy": proto["threads_nyxo"],
+                "nyxo_env": nyxo_env.get("nyx_num_threads_env"),
+                "reference_policy": proto["threads_reference"],
+                "reference_openblas_env": py_env.get("openblas_num_threads_env"),
+                "reference_omp_env": py_env.get("omp_num_threads_env"),
+            },
+            "compiler_config": compiler_section(nyxo_env, py_env),
+            "warmup_per_run": nx.get("warmup"),
+            "reps_per_run": nx.get("iters"),
+            "runs": runs,
+            "total_reps_pooled_nyxo": st_nx["n"],
+            "expected_output": {
+                "description": proto["expected_output"],
+                "nyxo_fingerprint": nx.get("fingerprint"),
+                "reference_fingerprint": py.get("fingerprint") if py else None,
+            },
+            "tolerance": proto["tolerance"],
+            "raw_timings_ms": {
+                "nyxo": nx.get("raw_timings_ms"),
+                "reference": py.get("raw_timings_ms") if py else None,
+            },
+            "statistics": {
+                "nyxo": st_nx,
+                "reference": py["statistics"] if py else None,
+            },
+            "memory": {
+                "working_set_bytes_estimate_inputs_outputs": proto.get("memory_bytes_estimate"),
+                "nyxo_process_memory": nx.get("process_memory"),
+                "reference_process_memory": py.get("process_memory") if py else None,
+                "kv_cache_bytes_final": nx.get("kv_cache_bytes_final") or nx.get("kv_cache_peak_bytes"),
+            },
+            "throughput": {
+                "nyxo_rate": nx.get("rate"),
+                "nyxo_unit": nx.get("rate_unit"),
+                "reference_rate": py.get("rate") if py else None,
+                "reference_unit": py.get("rate_unit") if py else None,
+                "R_throughput": m["R_throughput"] if m else None,
+            },
+            "notes": nx.get("notes"),
+            "reference_available": bool(proto.get("reference_available")) and py is not None,
+        }
+        if m:
+            entry["comparison"] = {
+                "T_NYXO_ms": m["T_NYXO_ms"],
+                "T_ref_ms": m["T_ref_ms"],
+                "R_t": m["R_t"],
+                "S": m["S"],
+                "R_throughput": m["R_throughput"],
+                "nyxo_faster": m["nyxo_faster"],
+                "close_comparison": m["close_comparison"],
+                "mann_whitney": m["mann_whitney"],
+                "welch": m["welch"],
+                "verdict": m["verdict"],
+                "verified": m["verified"],
+            }
+            checksum_fp = m.get("python_fingerprint") or m.get("nyxo_fingerprint")
+            checksum_source = "reference_fingerprint" if m.get("python_fingerprint") else "nyxo_fingerprint"
+        else:
+            entry["comparison"] = None
+            checksum_fp = nx.get("fingerprint")
+            checksum_source = "nyxo_fingerprint"
+        if checksum_fp is not None:
+            entry["checksum"] = {
+                "algorithm": "sha256",
+                "source": checksum_source,
+                "over": "canonical JSON (sorted keys, compact separators) of the fingerprint object {numel, first, sum, abs_sum}",
+                "hex": sha256_json(checksum_fp),
+            }
+        else:
+            # Rows without tensor outputs (tokenizer/JSON/agents): checksum the
+            # structural verification extras that are deterministic.
+            structural_keys = (
+                "bytes_per_iter", "bytes", "stream_events_per_run", "tool_steps", "threads",
+                "calls_per_iter", "text_bytes", "audit_entries", "result", "vectors", "dim",
+                "matching_vectors", "indexed_chunks", "context_chars", "sources", "parameters",
+                "steps_per_iter", "kv_cache_peak_bytes", "finish_reason", "input_bytes",
+                "roundtrip_ok", "equality_verified", "output_verified", "top_id", "top_doc",
+                "generated_token_ids", "loss_value", "loss_first_measured",
+                "loss_last_measured", "loss_decreased",
+            )
+            structural = {k: nx.get(k) for k in structural_keys if nx.get(k) is not None}
+            if structural:
+                entry["checksum"] = {
+                    "algorithm": "sha256",
+                    "source": "structural_verification_fields",
+                    "over": "canonical JSON of deterministic structural fields",
+                    "payload": structural,
+                    "hex": sha256_json(structural),
+                }
+            else:
+                entry["checksum"] = None
+        entries.append(entry)
+
+    manifest = {
+        "manifest_version": "2.0",
+        "suite": protocol_doc["suite"],
+        "title": "NYXO AI benchmark manifest (Mission 2)",
+        "generated_by": "benchmarks/ai/compare_results.py",
+        "protocol_source": "benchmarks/ai/benchmark_protocol.json",
+        "metric_definitions": {
+            "T_NYXO": "pooled median per-iteration wall time of the NYXO implementation in milliseconds (per-rep timings across all runs)",
+            "T_ref": "pooled median per-iteration wall time of the reference implementation under identical workload, inputs, dtype, warmup and reps",
+            "P_NYXO": "NYXO throughput in the row's rate unit, derived from T_NYXO (rate = 1 / T for ops/steps; bytes / T for tokenizer MB/s)",
+            "P_ref": "reference throughput derived from T_ref in the same unit",
+            "R_t": "T_NYXO / T_ref. Lower is better for NYXO: R_t < 1 means NYXO is faster, R_t > 1 means NYXO is slower.",
+            "S": "T_ref / T_NYXO = 1 / R_t. Speedup of NYXO over the reference: S > 1 NYXO faster, S < 1 NYXO slower.",
+            "R_throughput": "P_NYXO / P_ref. > 1 means NYXO has higher throughput; equals 1 / R_t when P = 1 / T.",
+            "S_vs_R_t": "S and R_t are exact reciprocals; reports always state which one is shown.",
+        },
+        "domains": protocol_doc["domains"],
+        "policies": {
+            "separate_domains": True,
+            "combined_score": None,
+            "combined_score_policy": "No combined score across the five domains; each domain is reported separately.",
+            "gpu_policy": "GPU vs GPU only. No GPU execution was available; no GPU results are claimed and CPU rows are never labelled GPU.",
+            "reps_policy": "Each harness run times every measured iteration individually; rows use >= 30 reps per run where practical, pooled across runs.",
+            "close_comparison_policy": "Two-sided Mann-Whitney U (normal approx, tie/continuity corrected) and Welch t (normal-approx p) are reported for every matched row; 0.95 <= S <= 1.05 is flagged close.",
+            "ci_policy": "95% confidence interval of the median via distribution-free order statistics (exact binomial for n <= 1024).",
+            "reference_policy": "Reference values exist only where the reference framework executed on this host; NYXO-only rows are never reported as wins.",
+            "cold_warm_policy": "Rows measure warm per-iteration time after warmup reps. Compilation, loading and cold start are excluded from these rows and reported separately where measured.",
+        },
+        "environment": {
+            "nyxo_harness": nyxo_env,
+            "python_reference": py_env,
+            "hardware": hardware_section(nyxo_env, py_env),
+            "compiler_config": compiler_section(nyxo_env, py_env),
+        },
+        "benchmark_count": len(entries),
+        "benchmarks": entries,
+    }
+    return manifest, missing
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-dir", default=str(HERE / "results"))
+    ap.add_argument("--protocol", default=str(HERE / "benchmark_protocol.json"))
+    ap.add_argument("--manifest", default=str(HERE / "AI_BENCHMARK_MANIFEST.json"))
     ap.add_argument("--runs", type=int, default=3)
     args = ap.parse_args()
     results_dir = Path(args.results_dir)
@@ -340,23 +877,31 @@ def main():
 
     nyxo_merged = copy.deepcopy(nyxo_runs[0])
     nyxo_merged["aggregation"] = {
-        "method": "median of %d independent runs" % args.runs,
+        "method": "pooled per-rep raw timings across %d independent runs; median + order-statistic 95%% CI" % args.runs,
         "raw_files": ["raw/run%d_nyxo.json" % i for i in range(1, args.runs + 1)],
     }
     nyxo_merged["benchmarks"] = nyxo_rows
     py_merged = copy.deepcopy(py_runs[0])
     py_merged["aggregation"] = {
-        "method": "median of %d independent runs" % args.runs,
+        "method": "pooled per-rep raw timings across %d independent runs; median + order-statistic 95%% CI" % args.runs,
         "raw_files": ["raw/run%d_python.json" % i for i in range(1, args.runs + 1)],
     }
     py_merged["benchmarks"] = py_rows
 
-    (results_dir / "nyxo_ai_bench.json").write_text(json.dumps(nyxo_merged, indent=2), encoding="utf-8")
-    (results_dir / "python_numpy_bench.json").write_text(json.dumps(py_merged, indent=2), encoding="utf-8")
+    (results_dir / "nyxo_ai_bench.json").write_text(json.dumps(nyxo_merged, indent=2) + "\n", encoding="utf-8")
+    (results_dir / "python_numpy_bench.json").write_text(json.dumps(py_merged, indent=2) + "\n", encoding="utf-8")
 
-    matched, unmatched, nyxo_only = compare(nyxo_rows, py_rows)
+    protocol_doc, protocol_map = load_protocol(Path(args.protocol))
+    matched, unmatched, nyxo_only = compare(nyxo_rows, py_rows, protocol_map)
     all_ok = all(r["verified"] for r in matched) and not unmatched
+
+    manifest, missing = build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows,
+                                       nyxo_runs[0]["environment"], py_runs[0]["environment"], args.runs)
+    manifest_ok = not missing
+    Path(args.manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
     summary = {
+        "metric_definitions": manifest["metric_definitions"],
         "environment": {"nyxo": nyxo_runs[0]["environment"], "python": py_runs[0]["environment"]},
         "runs": args.runs,
         "nyxo_fingerprint_drift": nyxo_drift,
@@ -365,21 +910,29 @@ def main():
         "unmatched_python_rows": unmatched,
         "nyxo_only_rows": nyxo_only,
         "all_verified": all_ok,
+        "manifest": str(Path(args.manifest)),
+        "manifest_benchmarks": manifest["benchmark_count"],
+        "manifest_missing_measured_rows": missing,
     }
-    (results_dir / "comparison.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (results_dir / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     write_markdown(results_dir / "comparison.md", nyxo_runs[0]["environment"], py_runs[0]["environment"],
-                   matched, unmatched, nyxo_only, nyxo_drift + py_drift, nyxo_rows)
+                   matched, unmatched, nyxo_only, nyxo_drift + py_drift, nyxo_rows, protocol_map)
 
-    print("%-58s %10s %10s %8s  %s" % ("benchmark", "NYXO ms", "NumPy ms", "py/nyx", "verified"))
+    print("%-46s %9s %9s %7s %7s %7s %8s  %s" % (
+        "benchmark", "NYXO ms", "Ref ms", "R_t", "S", "R_thr", "p(MW-U)", "verified"))
     for r in matched:
-        print("%-58s %10.4f %10.4f %8.3f  %s" % (
-            r["name"], r["nyxo_ms"], r["python_ms"], r["time_ratio_python_over_nyxo"],
-            "PASS" if r["verified"] else "FAIL"))
+        print("%-46s %9.4f %9.4f %7.3f %7.3f %7s %8.4f  %s%s" % (
+            r["name"], r["nyxo_ms"], r["python_ms"], r["R_t"], r["S"],
+            ("%.3f" % r["R_throughput"]) if r["R_throughput"] is not None else "n/a",
+            r["mann_whitney"]["p_value"] if r["mann_whitney"] else float("nan"),
+            "PASS" if r["verified"] else "FAIL",
+            " (close)" if r["close_comparison"] else ""))
     for d in nyxo_drift + py_drift:
         if d["max_abs_drift"] > 0:
             print("  fingerprint drift %s: %.3e" % (d["name"], d["max_abs_drift"]))
-    print("\nall verified: %s" % all_ok)
-    if not all_ok:
+    print("\nall verified: %s; manifest rows: %d; missing measured rows: %s" % (
+        all_ok, manifest["benchmark_count"], missing or "none"))
+    if not all_ok or not manifest_ok:
         for r in matched:
             if not r["verified"]:
                 for c in r["checks"]:
@@ -387,6 +940,8 @@ def main():
                         print("  FAILED %s %s: %s" % (r["name"], c["kind"], c["detail"]))
         for u in unmatched:
             print("  UNMATCHED %s: %s" % (u["name"], u.get("reason")))
+        for m in missing:
+            print("  MISSING MEASURED ROW for manifest protocol entry: %s" % m)
         sys.exit(1)
 
 

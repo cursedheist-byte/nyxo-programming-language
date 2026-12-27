@@ -36,6 +36,7 @@ impl BenchRow {
     pub fn to_json(&self) -> Json {
         let mut o = Json::obj();
         o.set("name", Json::str(self.name.clone()));
+        o.set("id", Json::str(self.name.clone()));
         o.set("category", Json::str(self.category.clone()));
         o.set("shape", Json::str(self.shape.clone()));
         o.set("dtype", Json::str(self.dtype.clone()));
@@ -45,6 +46,45 @@ impl BenchRow {
         o.set("per_iter_ms", Json::float(round6(self.per_iter_ms)));
         o.set("rate", Json::float(round6(self.rate)));
         o.set("rate_unit", Json::str(self.rate_unit.clone()));
+        // Per-rep raw timings (when recorded) feed a statistics block with a
+        // distribution-free order-statistic 95% confidence interval for the
+        // median.  `per_iter_ms` is the median of the raw samples.
+        let mut raw: Option<Vec<f64>> = None;
+        for (k, v) in &self.extra {
+            if k == "raw_timings_ms" {
+                if let Json::Array(items) = v {
+                    raw = Some(
+                        items
+                            .iter()
+                            .filter_map(|x| x.as_f64())
+                            .collect::<Vec<f64>>(),
+                    );
+                }
+            }
+        }
+        let stats_input: Vec<f64> = match &raw {
+            Some(r) if !r.is_empty() => r.clone(),
+            _ => vec![self.per_iter_ms],
+        };
+        let st = describe_samples(&stats_input);
+        let mut stats = Json::obj();
+        stats.set("n", Json::int(st.n as i64));
+        stats.set("median_ms", Json::float(round6(st.median_ms)));
+        stats.set("mean_ms", Json::float(round6(st.mean_ms)));
+        stats.set("std_ms", Json::float(round6(st.std_ms)));
+        stats.set("min_ms", Json::float(round6(st.min_ms)));
+        stats.set("max_ms", Json::float(round6(st.max_ms)));
+        stats.set("ci95_low_ms", Json::float(round6(st.ci95_low_ms)));
+        stats.set("ci95_high_ms", Json::float(round6(st.ci95_high_ms)));
+        stats.set("ci95_method", Json::str(st.ci95_method));
+        stats.set("raw_available", Json::Bool(raw.is_some()));
+        o.set("statistics", stats);
+        if let Some(r) = raw {
+            o.set(
+                "raw_timings_ms",
+                Json::Array(r.iter().map(|x| Json::float(round6(*x))).collect()),
+            );
+        }
         if let Some(f) = self.flops_per_iter {
             o.set("flops_per_iter", Json::float(f));
             o.set(
@@ -67,6 +107,15 @@ impl BenchRow {
         for (k, v) in &self.extra {
             o.set(k.clone(), v.clone());
         }
+        if let Some(m) = process_memory() {
+            let mut mem = Json::obj();
+            mem.set("working_set_bytes", Json::int(m.working_set as i64));
+            mem.set(
+                "peak_working_set_bytes",
+                Json::int(m.peak_working_set as i64),
+            );
+            o.set("process_memory", mem);
+        }
         o.set("notes", Json::str(self.notes.clone()));
         o
     }
@@ -79,17 +128,248 @@ pub fn round6(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
-/// Run `warmup` unmeasured iterations and `iters` measured iterations,
-/// returning the total measured milliseconds.
-pub fn time_loop(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+/// Summary statistics for a list of per-rep timings (milliseconds).
+#[derive(Clone, Debug)]
+pub struct SampleStats {
+    pub n: usize,
+    pub median_ms: f64,
+    pub mean_ms: f64,
+    pub std_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub ci95_low_ms: f64,
+    pub ci95_high_ms: f64,
+    pub ci95_method: &'static str,
+}
+
+pub fn median_sorted(xs: &[f64]) -> f64 {
+    let n = xs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        xs[n / 2]
+    } else {
+        (xs[n / 2 - 1] + xs[n / 2]) / 2.0
+    }
+}
+
+/// `max k` such that `P(Bin(n, 0.5) <= k) <= 0.025`, used for the
+/// distribution-free order-statistic confidence interval of the median.
+fn binom_lower_quantile(n: usize) -> Option<usize> {
+    if n > 1024 {
+        return None;
+    }
+    let denom = 2f64.powi(n as i32);
+    let mut cdf = 0.0f64;
+    let mut coeff = 1.0f64; // C(n, 0)
+    let mut best = 0usize;
+    let half = n / 2;
+    for k in 0..=half.saturating_sub(1) {
+        if k > 0 {
+            coeff = coeff * (n - k + 1) as f64 / k as f64;
+        }
+        cdf += coeff / denom;
+        if cdf <= 0.025 {
+            best = k;
+        } else {
+            break;
+        }
+    }
+    Some(best)
+}
+
+pub fn describe_samples(samples: &[f64]) -> SampleStats {
+    let mut xs: Vec<f64> = samples.to_vec();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = xs.len();
+    if n == 0 {
+        return SampleStats {
+            n: 0,
+            median_ms: 0.0,
+            mean_ms: 0.0,
+            std_ms: 0.0,
+            min_ms: 0.0,
+            max_ms: 0.0,
+            ci95_low_ms: 0.0,
+            ci95_high_ms: 0.0,
+            ci95_method: "none",
+        };
+    }
+    let mean = xs.iter().sum::<f64>() / n as f64;
+    let var = if n > 1 {
+        xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n as f64 - 1.0)
+    } else {
+        0.0
+    };
+    let (lo_idx, hi_idx, method) = match binom_lower_quantile(n) {
+        Some(k) if n >= 2 && k < n / 2 => (k, n - 1 - k, "order_statistic_binomial_exact_95pct"),
+        _ => {
+            // Normal approximation to the binomial for large n.
+            let k = ((n as f64) / 2.0 - 0.98 * (n as f64).sqrt())
+                .floor()
+                .max(0.0) as usize;
+            let k = k.min(n / 2 - 1);
+            (k, n - 1 - k, "order_statistic_normal_approx_95pct")
+        }
+    };
+    SampleStats {
+        n,
+        median_ms: median_sorted(&xs),
+        mean_ms: mean,
+        std_ms: var.sqrt(),
+        min_ms: xs[0],
+        max_ms: xs[n - 1],
+        ci95_low_ms: xs[lo_idx],
+        ci95_high_ms: xs[hi_idx],
+        ci95_method: method,
+    }
+}
+
+/// Per-rep timing block.  Every measured iteration is timed individually so
+/// raw samples can be published, inspected for outliers and tested
+/// statistically; `median_ms` is the row's headline per-iteration time.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    pub raw_ms: Vec<f64>,
+    pub total_ms: f64,
+    pub median_ms: f64,
+}
+
+impl Timing {
+    pub fn from_raw(raw_ms: Vec<f64>) -> Timing {
+        let total_ms: f64 = raw_ms.iter().sum();
+        let mut sorted = raw_ms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_ms = median_sorted(&sorted);
+        Timing {
+            raw_ms,
+            total_ms,
+            median_ms,
+        }
+    }
+
+    pub fn as_extra(&self) -> (String, Json) {
+        (
+            "raw_timings_ms".to_string(),
+            Json::Array(
+                self.raw_ms
+                    .iter()
+                    .map(|x| Json::float(round6(*x)))
+                    .collect(),
+            ),
+        )
+    }
+}
+
+/// Run `warmup` unmeasured iterations, then `reps` individually timed
+/// measured iterations.
+pub fn time_reps(warmup: usize, reps: usize, mut f: impl FnMut()) -> Timing {
     for _ in 0..warmup {
         f();
     }
-    let start = Instant::now();
-    for _ in 0..iters {
+    let mut raw = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let start = Instant::now();
         f();
+        raw.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    start.elapsed().as_secs_f64() * 1000.0
+    Timing::from_raw(raw)
+}
+
+/// Build a `BenchRow` from a `Timing`, deriving the rate from the median.
+pub fn row_from_timing(
+    name: &str,
+    category: &str,
+    shape: &str,
+    dtype: &str,
+    warmup: usize,
+    timing: Timing,
+    rate: f64,
+    rate_unit: &str,
+    flops_per_iter: Option<f64>,
+    fingerprint: Option<Fingerprint>,
+    mut extra: Vec<(String, Json)>,
+    notes: &str,
+) -> BenchRow {
+    let reps = timing.raw_ms.len();
+    extra.push(timing.as_extra());
+    BenchRow {
+        name: name.to_string(),
+        category: category.to_string(),
+        shape: shape.to_string(),
+        dtype: dtype.to_string(),
+        warmup,
+        iters: reps,
+        total_ms: timing.total_ms,
+        per_iter_ms: timing.median_ms,
+        rate,
+        rate_unit: rate_unit.to_string(),
+        flops_per_iter,
+        fingerprint,
+        extra,
+        notes: notes.to_string(),
+    }
+}
+
+/// Process memory counters for honest per-row memory reporting.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcMemory {
+    pub working_set: u64,
+    pub peak_working_set: u64,
+}
+
+#[cfg(windows)]
+pub fn process_memory() -> Option<ProcMemory> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut c = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: valid out-pointer with the documented `cb` size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    if ok == 0 {
+        None
+    } else {
+        Some(ProcMemory {
+            working_set: c.working_set_size as u64,
+            peak_working_set: c.peak_working_set_size as u64,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_memory() -> Option<ProcMemory> {
+    None
 }
 
 /// Deterministic pseudo-random f32 data shared bit-for-bit with

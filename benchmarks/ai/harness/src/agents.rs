@@ -89,12 +89,14 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             return Err("JSON round trip mismatch in benchmark".to_string());
         }
         let (warmup, iters) = (5usize, 60usize);
-        let total_ms = time_loop(warmup, iters, || {
+        let timing = time_reps(warmup, iters, || {
             let s = doc.stringify();
             let p = Json::parse(std::hint::black_box(&s)).expect("parse");
             std::hint::black_box(p);
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.json.stringify_parse_512records".to_string(),
             category: "agent_runtime".to_string(),
@@ -109,6 +111,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("bytes".to_string(), Json::int(bytes as i64)),
                 (
                     "roundtrips_per_sec".to_string(),
@@ -140,11 +143,13 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             return Err(format!("tool dispatch got {:?}, expected 42", out));
         }
         let (warmup, iters) = (20usize, 2000usize);
-        let total_ms = time_loop(warmup, iters, || {
+        let timing = time_reps(warmup, iters, || {
             let r = reg.execute("add", &args, &ctx).expect("execute");
             std::hint::black_box(r);
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.tool_dispatch.add_sequential".to_string(),
             category: "agent_runtime".to_string(),
@@ -159,6 +164,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("per_call_us".to_string(), Json::float(per_iter_ms * 1000.0)),
                 ("result".to_string(), Json::float(42.0)),
                 ("audit_entries".to_string(), Json::int(reg.audit_entries().len() as i64)),
@@ -213,15 +219,19 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             start.elapsed().as_secs_f64() * 1000.0
         };
         let _ = run_once();
-        let total_ms: f64 = (0..5).map(|_| run_once()).sum();
-        let per_iter_ms = total_ms / 5.0;
+        let reps = 30usize;
+        let samples: Vec<f64> = (0..reps).map(|_| run_once()).collect();
+        let timing = Timing::from_raw(samples);
+        let total_ms: f64 = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.tool_dispatch.add_concurrent_8threads".to_string(),
             category: "agent_runtime".to_string(),
             shape: format!("{} threads x {} calls = {} calls per iter", threads, per_thread, total_calls as usize),
             dtype: "nyx_json arguments/result, shared Arc<ToolRegistry>".to_string(),
             warmup: 1,
-            iters: 5,
+            iters: reps,
             total_ms,
             per_iter_ms,
             rate: total_calls / (per_iter_ms / 1000.0),
@@ -229,6 +239,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("threads".to_string(), Json::int(threads as i64)),
                 ("calls_per_iter".to_string(), Json::int(total_calls as i64)),
                 ("per_call_us_wall".to_string(), Json::float(per_iter_ms * 1000.0 / total_calls)),
@@ -267,16 +278,22 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
         if out.output != text || event_count == 0 {
             return Err("streaming benchmark output mismatch".to_string());
         }
-        let start_warm = std::time::Instant::now();
-        for _ in 0..warmup {
-            let _ = run_once();
-        }
-        let _ = start_warm;
-        let total_ms = time_loop(0, iters, || {
-            let (o, _) = run_once();
-            std::hint::black_box(o.output.len());
-        });
-        let per_iter_ms = total_ms / iters as f64;
+        let timing = {
+            for _ in 0..warmup {
+                let _ = run_once();
+            }
+            let mut raw = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                let (o, _) = run_once();
+                std::hint::black_box(o.output.len());
+                raw.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            Timing::from_raw(raw)
+        };
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: format!("agent.streaming.mock_text_{}bytes", text.len()),
             category: "agent_runtime".to_string(),
@@ -291,6 +308,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("text_bytes".to_string(), Json::int(text.len() as i64)),
                 ("stream_events_per_run".to_string(), Json::int(event_count as i64)),
                 ("events_per_sec".to_string(), Json::float(event_count as f64 * 1000.0 / per_iter_ms)),
@@ -331,11 +349,21 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             let res = runner.run(Json::obj()).expect("workflow run");
             std::hint::black_box(res.log.len());
         };
-        for _ in 0..warmup {
-            run_once();
-        }
-        let total_ms = time_loop(0, iters, run_once);
-        let per_iter_ms = total_ms / iters as f64;
+        let timing = {
+            for _ in 0..warmup {
+                run_once();
+            }
+            let mut raw = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                run_once();
+                raw.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            Timing::from_raw(raw)
+        };
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.workflow.parallel8_plus1".to_string(),
             category: "agent_runtime".to_string(),
@@ -350,6 +378,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("tool_steps".to_string(), Json::int(9)),
                 ("steps_per_sec".to_string(), Json::float(9.0 * 1000.0 / per_iter_ms)),
             ],
@@ -386,11 +415,13 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
         let top_id = hits[0].id.clone();
         let top_score = hits[0].score;
         let (warmup, iters) = (20usize, 400usize);
-        let total_ms = time_loop(warmup, iters, || {
+        let timing = time_reps(warmup, iters, || {
             let h = index.search(query, 10, None).expect("search");
             std::hint::black_box(h.len());
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.vector_index.cosine_2048x128_top10".to_string(),
             category: "vector_search".to_string(),
@@ -405,6 +436,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: Some((n * dim * 2) as f64),
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("latency_us".to_string(), Json::float(per_iter_ms * 1000.0)),
                 ("top_id".to_string(), Json::str(top_id.clone())),
                 ("top_score".to_string(), Json::float(top_score as f64)),
@@ -450,11 +482,13 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             return Err("filtered vector search failed".to_string());
         }
         let (warmup, iters) = (20usize, 400usize);
-        let total_ms = time_loop(warmup, iters, || {
+        let timing = time_reps(warmup, iters, || {
             let h = index.search(query, 10, Some(&filter)).expect("search");
             std::hint::black_box(h.len());
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.vector_index.cosine_2048x128_top10_filtered".to_string(),
             category: "vector_search".to_string(),
@@ -472,6 +506,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("latency_us".to_string(), Json::float(per_iter_ms * 1000.0)),
                 ("top_id".to_string(), Json::str(hits[0].id.clone())),
                 ("matching_vectors".to_string(), Json::int((n / 8) as i64)),
@@ -550,11 +585,13 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
         }
         let top_doc = hits[0].chunk.doc_id.clone();
         let (warmup, iters) = (10usize, 200usize);
-        let total_ms = time_loop(warmup, iters, || {
+        let timing = time_reps(warmup, iters, || {
             let h = retriever.search(query, 5, None).expect("retriever search");
             std::hint::black_box(h.len());
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.retriever.hashing256_search_top5".to_string(),
             category: "rag".to_string(),
@@ -569,6 +606,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("latency_us".to_string(), Json::float(per_iter_ms * 1000.0)),
                 ("indexed_chunks".to_string(), Json::int(indexed as i64)),
                 ("top_doc".to_string(), Json::str(top_doc)),
@@ -596,13 +634,15 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             return Err("retriever context budget violated".to_string());
         }
         let (warmup, iters) = (10usize, 200usize);
-        let total_ms = time_loop(warmup, iters, || {
+        let timing = time_reps(warmup, iters, || {
             let c = retriever
                 .build_context(query, 5, 900, None)
                 .expect("build_context");
             std::hint::black_box(c.text.len());
         });
-        let per_iter_ms = total_ms / iters as f64;
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
         let row = BenchRow {
             name: "agent.retriever.build_context_900chars".to_string(),
             category: "rag".to_string(),
@@ -617,6 +657,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             flops_per_iter: None,
             fingerprint: None,
             extra: vec![
+                timing_extra,
                 ("latency_us".to_string(), Json::float(per_iter_ms * 1000.0)),
                 ("context_chars".to_string(), Json::int(ctx_chars as i64)),
                 ("sources".to_string(), Json::int(ctx_res.sources.len() as i64)),

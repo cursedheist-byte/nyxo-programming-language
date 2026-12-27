@@ -281,6 +281,7 @@ type Job = Arc<dyn Fn(usize) + Send + Sync + 'static>;
 
 struct PoolState {
     job: Option<Job>,
+    remaining: usize,
     participants: usize,
     busy: bool,
 }
@@ -339,6 +340,7 @@ fn pool() -> &'static Arc<ThreadPool> {
         let p = Arc::new(ThreadPool {
             state: Mutex::new(PoolState {
                 job: None,
+                remaining: 0,
                 participants: 1,
                 busy: false,
             }),
@@ -365,7 +367,10 @@ fn pool() -> &'static Arc<ThreadPool> {
 /// OS wake-up cost for back-to-back dispatches inside a single op (GEMM pack +
 /// compute, batched matmul, attention) and across repeated calls; when idle for
 /// longer than the window they park and consume no CPU.
-const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(500);
+const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
+/// The dispatching thread spins this long for its helpers, then parks on the
+/// condvar instead of burning CPU on the tail of long jobs.
+const DISPATCHER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
 
 fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
     let mut seen = 0u64;
@@ -413,6 +418,14 @@ fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
             // that merely observed the new generation must not count down.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(id)));
             pool.remaining.fetch_sub(1, Ordering::AcqRel);
+            let mut st = lock_state(&pool.state);
+            if st.remaining > 0 {
+                st.remaining -= 1;
+                if st.remaining == 0 {
+                    st.busy = false;
+                    pool.done_cv.notify_all();
+                }
+            }
         }
     }
 }
@@ -431,6 +444,7 @@ fn dispatch_pool(threads: usize, job: Job) {
     }
     st.busy = true;
     st.participants = participants;
+    st.remaining = participants - 1;
     st.job = Some(Arc::clone(&job));
     p.remaining.store(participants - 1, Ordering::Release);
     p.generation.fetch_add(1, Ordering::Release);
@@ -440,16 +454,21 @@ fn dispatch_pool(threads: usize, job: Job) {
     let panicked =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0))).is_err();
 
-    // Spin until every participating worker has completed its share.  The
-    // worker finishing a job is already hot; waiting on a condvar here would
-    // add OS wake-up latency to every parallel op.
+    // Spin briefly for the helpers to finish (hot path for short parallel
+    // regions such as per-row kernels), then park on the condvar so long jobs
+    // do not waste the caller's core while waiting for the tail.
+    let deadline = std::time::Instant::now() + DISPATCHER_SPIN_WINDOW;
     while p.remaining.load(Ordering::Acquire) != 0 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         std::hint::spin_loop();
     }
     let mut st = lock_state(&p.state);
+    while st.busy {
+        st = wait_state(&p.done_cv, st);
+    }
     st.job = None;
-    st.busy = false;
-    p.done_cv.notify_all();
     drop(st);
     if panicked {
         panic!("nyx_tensor parallel job panicked");
