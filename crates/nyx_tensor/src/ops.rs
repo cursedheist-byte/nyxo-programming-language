@@ -1,0 +1,1197 @@
+//! Elementwise kernels, reductions, matrix multiplication and random fills.
+
+use std::sync::Arc;
+
+use crate::cpu::{self, dot_f32};
+use crate::{
+    broadcast_shape, contiguous_strides, promote_dtype, AlignedVec, DType, Device, Result, Storage,
+    Tensor, TensorError,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Max,
+    Min,
+}
+
+impl BinaryOp {
+    fn name(self) -> &'static str {
+        match self {
+            BinaryOp::Add => "add",
+            BinaryOp::Sub => "sub",
+            BinaryOp::Mul => "mul",
+            BinaryOp::Div => "div",
+            BinaryOp::Pow => "pow",
+            BinaryOp::Max => "maximum",
+            BinaryOp::Min => "minimum",
+        }
+    }
+}
+
+/// Map an operand view to the broadcast output shape, returning logical
+/// strides relative to the output shape (0 for broadcast dimensions).
+fn broadcast_strides(t: &Tensor, out_shape: &[usize]) -> Result<(Vec<usize>, usize)> {
+    if out_shape.len() < t.ndim() {
+        return Err(TensorError::ShapeMismatch(format!(
+            "cannot broadcast {:?} to {:?}",
+            t.shape, out_shape
+        )));
+    }
+    let lead = out_shape.len() - t.ndim();
+    let mut strides = vec![0usize; out_shape.len()];
+    for d in 0..t.ndim() {
+        let od = lead + d;
+        if t.shape[d] == out_shape[od] {
+            strides[od] = t.strides[d];
+        } else if t.shape[d] == 1 {
+            strides[od] = 0;
+        } else {
+            return Err(TensorError::ShapeMismatch(format!(
+                "operand shape {:?} is not broadcastable to {:?}",
+                t.shape, out_shape
+            )));
+        }
+    }
+    Ok((strides, t.offset))
+}
+
+/// Iterate logical indices of `shape` (row-major).  Empty shapes yield one
+/// empty index (a scalar).
+pub(crate) fn for_each_index(shape: &[usize], mut f: impl FnMut(&[usize])) {
+    let n: usize = shape.iter().product();
+    if n == 0 {
+        return;
+    }
+    if shape.is_empty() {
+        f(&[]);
+        return;
+    }
+    let mut idx = vec![0usize; shape.len()];
+    for _ in 0..n {
+        f(&idx);
+        for d in (0..shape.len()).rev() {
+            idx[d] += 1;
+            if idx[d] < shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+}
+
+#[inline]
+fn apply_binary_float(op: BinaryOp, a: f64, b: f64) -> f64 {
+    match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+        BinaryOp::Pow => a.powf(b),
+        BinaryOp::Max => a.max(b),
+        BinaryOp::Min => a.min(b),
+    }
+}
+
+#[inline]
+fn apply_binary_int(op: BinaryOp, a: i64, b: i64) -> i64 {
+    match op {
+        BinaryOp::Add => a.wrapping_add(b),
+        BinaryOp::Sub => a.wrapping_sub(b),
+        BinaryOp::Mul => a.wrapping_mul(b),
+        BinaryOp::Div => {
+            if b == 0 {
+                0
+            } else {
+                a.wrapping_div(b)
+            }
+        }
+        BinaryOp::Pow => {
+            if b < 0 {
+                0
+            } else if b > u32::MAX as i64 {
+                if a == 0 {
+                    0
+                } else if a == 1 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                a.wrapping_pow(b as u32)
+            }
+        }
+        BinaryOp::Max => a.max(b),
+        BinaryOp::Min => a.min(b),
+    }
+}
+
+/// Elementwise binary operation with NumPy broadcasting and dtype promotion.
+pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
+    let out_shape = broadcast_shape(&a.shape, &b.shape)?;
+    // True division of two integer/bool tensors promotes to float64, matching
+    // NumPy/PyTorch rather than truncating.
+    let out_dtype = if op == BinaryOp::Div && !a.dtype().is_float() && !b.dtype().is_float() {
+        DType::F64
+    } else if op == BinaryOp::Pow {
+        if a.dtype().is_float() || b.dtype().is_float() {
+            promote_dtype(a.dtype(), b.dtype())
+        } else {
+            DType::F64
+        }
+    } else {
+        promote_dtype(a.dtype(), b.dtype())
+    };
+    let (sa, oa) = broadcast_strides(a, &out_shape)?;
+    let (sb, ob) = broadcast_strides(b, &out_shape)?;
+    let n: usize = out_shape.iter().product();
+    let mut storage = Storage::zeros(out_dtype, n);
+    let int_out = !out_dtype.is_float() && out_dtype != DType::Bool;
+    let a_int = !a.dtype().is_float() && a.dtype() != DType::Bool;
+    let b_int = !b.dtype().is_float() && b.dtype() != DType::Bool;
+    let integer_math = int_out && a_int && b_int && !matches!(op, BinaryOp::Div | BinaryOp::Pow);
+
+    if n == 0 {
+        let strides = contiguous_strides(&out_shape);
+        return Ok(Tensor::from_storage(
+            storage,
+            out_shape,
+            strides,
+            0,
+            Device::Cpu,
+        ));
+    }
+
+    let mut off = 0usize;
+    let ndim = out_shape.len();
+    let mut idx = vec![0usize; ndim];
+    for flat in 0..n {
+        let mut pa = oa;
+        let mut pb = ob;
+        for d in 0..ndim {
+            pa += idx[d] * sa[d];
+            pb += idx[d] * sb[d];
+        }
+        if integer_math {
+            let av = a.storage.get_i64(pa);
+            let bv = b.storage.get_i64(pb);
+            storage.set_i64(flat, apply_binary_int(op, av, bv));
+        } else if matches!(op, BinaryOp::Max | BinaryOp::Min)
+            && a.dtype() == DType::Bool
+            && b.dtype() == DType::Bool
+        {
+            let av = a.storage.get_i64(pa);
+            let bv = b.storage.get_i64(pb);
+            storage.set_i64(
+                flat,
+                if op == BinaryOp::Max {
+                    av.max(bv)
+                } else {
+                    av.min(bv)
+                },
+            );
+        } else {
+            let av = a.storage.get_f64(pa);
+            let bv = b.storage.get_f64(pb);
+            storage.set_f64(flat, apply_binary_float(op, av, bv));
+        }
+        let _ = (off, &mut idx);
+        for d in (0..ndim).rev() {
+            idx[d] += 1;
+            if idx[d] < out_shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+        off += 1;
+    }
+    Ok(Tensor {
+        storage: Arc::new(storage),
+        shape: out_shape.clone(),
+        strides: contiguous_strides(&out_shape),
+        offset: 0,
+        device: Device::Cpu,
+    })
+}
+
+pub fn add(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Add)
+}
+pub fn sub(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Sub)
+}
+pub fn mul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Mul)
+}
+pub fn div(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Div)
+}
+pub fn pow(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Pow)
+}
+pub fn maximum(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Max)
+}
+pub fn minimum(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    binary_op(a, b, BinaryOp::Min)
+}
+
+/// Elementwise scalar operation, preserving the tensor dtype unless the op
+/// itself requires a float result (e.g. `pow` with fractional exponents).
+pub fn scalar_op(a: &Tensor, scalar: f64, op: BinaryOp) -> Result<Tensor> {
+    let out_dtype = if a.dtype().is_float() {
+        a.dtype()
+    } else if op == BinaryOp::Div {
+        DType::F64
+    } else {
+        a.dtype()
+    };
+    let n = a.numel();
+    let src = a.contiguous();
+    let mut storage = Storage::zeros(out_dtype, n);
+    let integer_math = !out_dtype.is_float()
+        && out_dtype != DType::Bool
+        && !a.dtype().is_float()
+        && !matches!(op, BinaryOp::Div | BinaryOp::Pow);
+    for i in 0..n {
+        if integer_math {
+            storage.set_i64(
+                i,
+                apply_binary_int(op, src.storage.get_i64(i), scalar as i64),
+            );
+        } else if out_dtype == DType::Bool {
+            let x = apply_binary_float(op, src.storage.get_f64(i), scalar);
+            storage.set_i64(i, (x != 0.0 && !x.is_nan()) as i64);
+        } else {
+            storage.set_f64(i, apply_binary_float(op, src.storage.get_f64(i), scalar));
+        }
+    }
+    Ok(Tensor {
+        storage: Arc::new(storage),
+        shape: src.shape.clone(),
+        strides: contiguous_strides(&src.shape),
+        offset: 0,
+        device: Device::Cpu,
+    })
+}
+
+pub fn add_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
+    scalar_op(a, s, BinaryOp::Add)
+}
+pub fn sub_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
+    scalar_op(a, s, BinaryOp::Sub)
+}
+pub fn mul_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
+    scalar_op(a, s, BinaryOp::Mul)
+}
+pub fn div_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
+    scalar_op(a, s, BinaryOp::Div)
+}
+pub fn pow_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
+    scalar_op(a, s, BinaryOp::Pow)
+}
+
+/// Unary elementwise map preserving dtype for float tensors.
+pub fn unary_map(a: &Tensor, f: impl Fn(f64) -> f64) -> Result<Tensor> {
+    let src = a.contiguous();
+    let n = src.numel();
+    let mut out = Tensor::zeros(&src.shape, src.dtype());
+    for i in 0..n {
+        out.storage_mut().set_f64(i, f(src.storage.get_f64(i)));
+    }
+    Ok(out)
+}
+
+pub fn neg(a: &Tensor) -> Result<Tensor> {
+    if a.dtype().is_float() {
+        unary_map(a, |x| -x)
+    } else {
+        let src = a.contiguous();
+        let mut out = Tensor::zeros(&src.shape, src.dtype());
+        for i in 0..src.numel() {
+            out.storage_mut()
+                .set_i64(i, src.storage.get_i64(i).wrapping_neg());
+        }
+        Ok(out)
+    }
+}
+
+pub fn abs(a: &Tensor) -> Result<Tensor> {
+    if a.dtype().is_float() {
+        unary_map(a, |x| x.abs())
+    } else {
+        let src = a.contiguous();
+        let mut out = Tensor::zeros(&src.shape, src.dtype());
+        for i in 0..src.numel() {
+            out.storage_mut()
+                .set_i64(i, src.storage.get_i64(i).saturating_abs());
+        }
+        Ok(out)
+    }
+}
+
+pub fn sqrt(a: &Tensor) -> Result<Tensor> {
+    let out_dtype = if a.dtype().is_float() {
+        a.dtype()
+    } else {
+        DType::F64
+    };
+    let src = a.contiguous();
+    let mut out = Tensor::zeros(&src.shape, out_dtype);
+    for i in 0..src.numel() {
+        out.storage_mut().set_f64(i, src.storage.get_f64(i).sqrt());
+    }
+    Ok(out)
+}
+
+/// Elementwise equality; returns a Bool tensor.
+pub fn equal(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let out_shape = broadcast_shape(&a.shape, &b.shape)?;
+    let (sa, oa) = broadcast_strides(a, &out_shape)?;
+    let (sb, ob) = broadcast_strides(b, &out_shape)?;
+    let n: usize = out_shape.iter().product();
+    let mut storage = Storage::zeros(DType::Bool, n);
+    let ndim = out_shape.len();
+    let mut idx = vec![0usize; ndim];
+    for flat in 0..n {
+        let mut pa = oa;
+        let mut pb = ob;
+        for d in 0..ndim {
+            pa += idx[d] * sa[d];
+            pb += idx[d] * sb[d];
+        }
+        let eq = if !a.dtype().is_float() && !b.dtype().is_float() {
+            a.storage.get_i64(pa) == b.storage.get_i64(pb)
+        } else {
+            a.storage.get_f64(pa) == b.storage.get_f64(pb)
+        };
+        storage.set_i64(flat, eq as i64);
+        for d in (0..ndim).rev() {
+            idx[d] += 1;
+            if idx[d] < out_shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    let strides = contiguous_strides(&out_shape);
+    Ok(Tensor::from_storage(
+        storage,
+        out_shape,
+        strides,
+        0,
+        Device::Cpu,
+    ))
+}
+
+/// Comparison against a scalar (returns Bool tensor).
+pub fn compare_scalar(a: &Tensor, s: f64, kind: CompareKind) -> Result<Tensor> {
+    let src = a.contiguous();
+    let mut out = Tensor::zeros(&src.shape, DType::Bool);
+    for i in 0..src.numel() {
+        let x = src.storage.get_f64(i);
+        let b = match kind {
+            CompareKind::Lt => x < s,
+            CompareKind::Le => x <= s,
+            CompareKind::Gt => x > s,
+            CompareKind::Ge => x >= s,
+            CompareKind::Eq => x == s,
+            CompareKind::Ne => x != s,
+        };
+        out.storage_mut().set_i64(i, b as i64);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareKind {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+/// Matrix multiplication for f32 contiguous 2-D buffers using runtime AVX1.
+fn matmul_f32_2d(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    // Transpose B into a reusable scratch buffer so every dot product reads
+    // both rows sequentially.
+    let mut bt = cpu::take_f32_scratch(n * k);
+    for j in 0..n {
+        for p in 0..k {
+            bt[j * k + p] = b[p * n + j];
+        }
+    }
+    let mut out = vec![0.0f32; m * n];
+    let threads = if m * n * k >= 200_000 {
+        std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(m)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        for i in 0..m {
+            let ar = &a[i * k..(i + 1) * k];
+            let orow = &mut out[i * n..(i + 1) * n];
+            for j in 0..n {
+                let br = &bt[j * k..(j + 1) * k];
+                orow[j] = dot_f32(ar, br);
+            }
+        }
+    } else {
+        let rows_per = (m + threads - 1) / threads;
+        let mut results: Vec<Vec<f32>> = Vec::with_capacity(threads);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..threads {
+                let start = t * rows_per;
+                if start >= m {
+                    break;
+                }
+                let end = ((t + 1) * rows_per).min(m);
+                let a_slice = &a[start * k..end * k];
+                let bt_ref = &bt[..];
+                handles.push(scope.spawn(move || {
+                    let rows = end - start;
+                    let mut local = vec![0.0f32; rows * n];
+                    for i in 0..rows {
+                        let ar = &a_slice[i * k..(i + 1) * k];
+                        let orow = &mut local[i * n..(i + 1) * n];
+                        for j in 0..n {
+                            let br = &bt_ref[j * k..(j + 1) * k];
+                            orow[j] = dot_f32(ar, br);
+                        }
+                    }
+                    local
+                }));
+            }
+            for h in handles {
+                results.push(h.join().expect("matmul worker panicked"));
+            }
+        });
+        let mut pos = 0;
+        for chunk in results {
+            out[pos..pos + chunk.len()].copy_from_slice(&chunk);
+            pos += chunk.len();
+        }
+    }
+    cpu::give_f32_scratch(bt);
+    out
+}
+
+fn matmul_f64_2d(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
+    let mut bt = cpu::take_f64_scratch(n * k);
+    for j in 0..n {
+        for p in 0..k {
+            bt[j * k + p] = b[p * n + j];
+        }
+    }
+    let mut out = vec![0.0f64; m * n];
+    for i in 0..m {
+        let ar = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            let br = &bt[j * k..(j + 1) * k];
+            let mut s = 0.0f64;
+            for p in 0..k {
+                s += ar[p] * br[p];
+            }
+            out[i * n + j] = s;
+        }
+    }
+    cpu::give_f64_scratch(bt);
+    out
+}
+
+/// Generic 2-D matmul used for dtypes other than f32/f64.  Accumulates in
+/// f64 for float dtypes and i128 for integer dtypes (two's-complement wrap on
+/// store), so there is no intermediate precision loss for int64 products.
+fn matmul_generic_2d(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    k: usize,
+    n: usize,
+    out_dtype: DType,
+) -> Tensor {
+    let ac = a.contiguous();
+    let bc = b.contiguous();
+    let mut out = Tensor::zeros(&[m, n], out_dtype);
+    let use_int = !out_dtype.is_float() && !a.dtype().is_float() && !b.dtype().is_float();
+    for i in 0..m {
+        for j in 0..n {
+            if use_int {
+                let mut acc: i128 = 0;
+                for p in 0..k {
+                    let av = ac.storage.get_i64(i * k + p) as i128;
+                    let bv = bc.storage.get_i64(p * n + j) as i128;
+                    acc = acc.wrapping_add(av.wrapping_mul(bv));
+                }
+                out.storage_mut().set_i64(i * n + j, acc as i64);
+            } else {
+                let mut acc = 0.0f64;
+                for p in 0..k {
+                    let av = ac.storage.get_f64(i * k + p);
+                    let bv = bc.storage.get_f64(p * n + j);
+                    acc += av * bv;
+                }
+                out.storage_mut().set_f64(i * n + j, acc);
+            }
+        }
+    }
+    out
+}
+
+/// 2-D matrix multiply for a specific output dtype.
+fn matmul_2d_dtype(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    k: usize,
+    n: usize,
+    out_dtype: DType,
+) -> Tensor {
+    if out_dtype == DType::F32
+        && a.dtype() == DType::F32
+        && b.dtype() == DType::F32
+        && a.device() == Device::Cpu
+        && b.device() == Device::Cpu
+    {
+        let ac = a.contiguous();
+        let bc = b.contiguous();
+        let av = ac.to_vec_f32();
+        let bv = bc.to_vec_f32();
+        let out = matmul_f32_2d(&av, &bv, m, k, n);
+        let storage = Storage::F32(AlignedVec::from_slice(&out));
+        return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
+    }
+    if out_dtype == DType::F64 && a.dtype() == DType::F64 && b.dtype() == DType::F64 {
+        let ac = a.contiguous();
+        let bc = b.contiguous();
+        let av = ac.to_vec_f64();
+        let bv = bc.to_vec_f64();
+        let out = matmul_f64_2d(&av, &bv, m, k, n);
+        let storage = Storage::F64(AlignedVec::from_slice(&out));
+        return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
+    }
+    matmul_generic_2d(a, b, m, k, n, out_dtype)
+}
+
+/// General matrix multiplication following NumPy semantics:
+/// 1-D x 1-D -> scalar, 1-D x 2-D / 2-D x 1-D promote the missing dimension,
+/// and higher ranks multiply batches with broadcasting.
+pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    if a.ndim() == 0 || b.ndim() == 0 {
+        return Err(TensorError::ShapeMismatch(
+            "matmul requires at least 1-D operands; use '*' for scalars".to_string(),
+        ));
+    }
+    let out_dtype = if a.dtype().is_float() || b.dtype().is_float() {
+        promote_dtype(a.dtype(), b.dtype())
+    } else {
+        promote_dtype(a.dtype(), b.dtype())
+    };
+    let out_dtype = if out_dtype == DType::Bool {
+        DType::I64
+    } else {
+        out_dtype
+    };
+
+    // Promote 1-D operands to matrices and remember to squeeze the added axis.
+    let mut a2 = a.clone();
+    let mut b2 = b.clone();
+    let mut a_was_1d = false;
+    let mut b_was_1d = false;
+    if a2.ndim() == 1 {
+        a2 = Tensor {
+            storage: Arc::clone(&a2.storage),
+            shape: vec![1, a2.shape[0]],
+            strides: vec![a2.shape[0], 1],
+            offset: a2.offset,
+            device: a2.device,
+        };
+        a_was_1d = true;
+    }
+    if b2.ndim() == 1 {
+        b2 = Tensor {
+            storage: Arc::clone(&b2.storage),
+            shape: vec![b2.shape[0], 1],
+            strides: vec![1, 1],
+            offset: b2.offset,
+            device: b2.device,
+        };
+        b_was_1d = true;
+    }
+    let a_nd = a2.ndim();
+    let b_nd = b2.ndim();
+    let m = a2.shape[a_nd - 2];
+    let k = a2.shape[a_nd - 1];
+    let kb = b2.shape[b_nd - 2];
+    let n = b2.shape[b_nd - 1];
+    if k != kb {
+        return Err(TensorError::ShapeMismatch(format!(
+            "matmul dimension mismatch: {:?} and {:?} (inner dimensions {} and {})",
+            a.shape, b.shape, k, kb
+        )));
+    }
+    let a_batch = &a2.shape[..a_nd - 2];
+    let b_batch = &b2.shape[..b_nd - 2];
+    let out_batch = broadcast_shape(a_batch, b_batch)?;
+    let batch_n: usize = out_batch.iter().product();
+    let mut out_shape = out_batch.clone();
+    out_shape.push(if a_was_1d { 1 } else { m });
+    out_shape.push(if b_was_1d { 1 } else { n });
+    let batch_dims = out_batch.len();
+    let out_total: usize = out_shape.iter().product();
+    if batch_dims == 0 {
+        let res = matmul_2d_dtype(&a2, &b2, m, k, n, out_dtype);
+        let mut res = res;
+        let final_shape = match (a_was_1d, b_was_1d) {
+            (true, true) => vec![],
+            (true, false) => vec![n],
+            (false, true) => vec![m],
+            (false, false) => vec![m, n],
+        };
+        res.shape = final_shape.clone();
+        res.strides = contiguous_strides(&final_shape);
+        return Ok(res);
+    }
+
+    // Make operands contiguous so batch strides are the prefix strides of the
+    // packed layout; this also gives a single code path for transposed views.
+    let a2 = a2.contiguous();
+    let b2 = b2.contiguous();
+    let mut storage = Storage::zeros(out_dtype, out_total);
+    let a_bstrides = if a_batch.is_empty() {
+        vec![0usize; batch_dims]
+    } else {
+        broadcast_batch_strides(a_batch, &a2.strides[..a_batch.len()], &out_batch)?
+    };
+    let b_bstrides = if b_batch.is_empty() {
+        vec![0usize; batch_dims]
+    } else {
+        broadcast_batch_strides(b_batch, &b2.strides[..b_batch.len()], &out_batch)?
+    };
+    let out_mat = m * n;
+    let mut out_idx = vec![0usize; batch_dims];
+    for flat_b in 0..batch_n {
+        let mut a_off = 0usize;
+        let mut b_off = 0usize;
+        for d in 0..batch_dims {
+            a_off += out_idx[d] * a_bstrides[d];
+            b_off += out_idx[d] * b_bstrides[d];
+        }
+        // Each batch matrix is contiguous (batch stride is m*k / k*n, or 0
+        // for broadcast batch dimensions).
+        let am = &a2.storage;
+        let bm = &b2.storage;
+        let mut am_f = vec![0.0f64; m * k];
+        let mut bm_f = vec![0.0f64; k * n];
+        if a_off + m * k > am.len() || b_off + k * n > bm.len() {
+            // Broadcast batch dims legitimately index zero offsets; any other
+            // out-of-range offset indicates a malformed view.
+            return Err(TensorError::ShapeMismatch(
+                "internal batched matmul offset out of range".to_string(),
+            ));
+        }
+        for idx in 0..m * k {
+            am_f[idx] = am.get_f64(a_off + idx);
+        }
+        for idx in 0..k * n {
+            bm_f[idx] = bm.get_f64(b_off + idx);
+        }
+        let ct = matmul_f64_2d(&am_f, &bm_f, m, k, n);
+        let out_base = flat_b * out_mat;
+        let use_int = !out_dtype.is_float();
+        for i in 0..m {
+            for j in 0..n {
+                if use_int {
+                    storage.set_i64(out_base + i * n + j, ct[i * n + j] as i64);
+                } else {
+                    storage.set_f64(out_base + i * n + j, ct[i * n + j]);
+                }
+            }
+        }
+        for d in (0..batch_dims).rev() {
+            out_idx[d] += 1;
+            if out_idx[d] < out_batch[d] {
+                break;
+            }
+            out_idx[d] = 0;
+        }
+    }
+    // Squeeze promoted dimensions.
+    let mut final_shape = out_batch.clone();
+    if !a_was_1d {
+        final_shape.push(m);
+    }
+    if !b_was_1d {
+        final_shape.push(n);
+    }
+    if a_was_1d && b_was_1d {
+        // handled in batch_dims == 0 branch, but keep consistent if reached
+    }
+    Ok(Tensor {
+        storage: Arc::new(storage),
+        shape: final_shape.clone(),
+        strides: contiguous_strides(&final_shape),
+        offset: 0,
+        device: Device::Cpu,
+    })
+}
+
+fn broadcast_batch_strides(
+    operand: &[usize],
+    operand_strides: &[usize],
+    out: &[usize],
+) -> Result<Vec<usize>> {
+    let lead = out.len() - operand.len();
+    let mut out_strides = vec![0usize; out.len()];
+    for d in 0..operand.len() {
+        let od = lead + d;
+        if operand[d] == out[od] {
+            out_strides[od] = operand_strides[d];
+        } else if operand[d] == 1 {
+            // A size-1 batch dimension can be broadcast; it sits at a fixed
+            // offset within the operand, so its output stride is zero.
+            out_strides[od] = 0;
+        } else {
+            return Err(TensorError::ShapeMismatch(format!(
+                "batch dimensions {:?} and {:?} are not broadcastable",
+                operand, out
+            )));
+        }
+    }
+    Ok(out_strides)
+}
+
+/// 1-D dot product.  The result is a scalar tensor with promoted dtype.
+pub fn dot(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    if a.ndim() != 1 || b.ndim() != 1 {
+        return Err(TensorError::ShapeMismatch(format!(
+            "dot expects two 1-D tensors, got {:?} and {:?}",
+            a.shape, b.shape
+        )));
+    }
+    if a.shape[0] != b.shape[0] {
+        return Err(TensorError::ShapeMismatch(format!(
+            "dot length mismatch: {} vs {}",
+            a.shape[0], b.shape[0]
+        )));
+    }
+    let mut r = matmul(&a.unsqueeze(0)?, &b.unsqueeze(1)?)?;
+    r = r.reshape(&[])?;
+    Ok(r)
+}
+
+/// Sum of all elements as a scalar tensor.  Float dtypes preserve their type;
+/// integer/bool inputs produce int64.
+pub fn sum_all(a: &Tensor) -> Result<Tensor> {
+    let src = a.contiguous();
+    let out_dtype = if a.dtype().is_float() {
+        a.dtype()
+    } else {
+        DType::I64
+    };
+    let mut out = Tensor::zeros(&[], out_dtype);
+    if out_dtype.is_float() {
+        let mut acc = 0.0f64;
+        for i in 0..src.numel() {
+            acc += src.storage.get_f64(i);
+        }
+        out.storage_mut().set_f64(0, acc);
+    } else {
+        let mut acc: i64 = 0;
+        for i in 0..src.numel() {
+            acc = acc.wrapping_add(src.storage.get_i64(i));
+        }
+        out.storage_mut().set_i64(0, acc);
+    }
+    Ok(out)
+}
+
+pub fn mean_all(a: &Tensor) -> Result<Tensor> {
+    let n = a.numel();
+    let sum = sum_all(a)?;
+    if n == 0 {
+        return Ok(Tensor::scalar(f64::NAN, DType::F64));
+    }
+    let out_dtype = if a.dtype().is_float() {
+        a.dtype()
+    } else {
+        DType::F64
+    };
+    let value = sum.item_f64()? / n as f64;
+    Ok(Tensor::scalar(value, out_dtype))
+}
+
+fn normalize_axis(axis: usize, ndim: usize) -> Result<usize> {
+    if axis >= ndim {
+        Err(TensorError::InvalidArgument(format!(
+            "axis {} out of range for rank {}",
+            axis, ndim
+        )))
+    } else {
+        Ok(axis)
+    }
+}
+
+fn reduction_shape(shape: &[usize], axis: usize, keepdim: bool) -> Vec<usize> {
+    let mut out = Vec::with_capacity(shape.len());
+    for (d, &s) in shape.iter().enumerate() {
+        if d == axis {
+            if keepdim {
+                out.push(1);
+            }
+        } else {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Sum along one axis.
+pub fn sum_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+    let axis = normalize_axis(axis, a.ndim())?;
+    let out_shape = reduction_shape(&a.shape, axis, keepdim);
+    let out_dtype = if a.dtype().is_float() {
+        a.dtype()
+    } else {
+        DType::I64
+    };
+    let out_n: usize = out_shape.iter().product();
+    let mut storage = Storage::zeros(out_dtype, out_n);
+    let src = a.contiguous();
+    let axis_len = src.shape[axis];
+    let outer: usize = src.shape[..axis].iter().product();
+    let inner: usize = src.shape[axis + 1..].iter().product();
+    for o in 0..outer {
+        for i in 0..inner {
+            if out_dtype.is_float() {
+                let mut acc = 0.0f64;
+                for p in 0..axis_len {
+                    let idx = (o * axis_len + p) * inner + i;
+                    acc += src.storage.get_f64(idx);
+                }
+                storage.set_f64(o * inner + i, acc);
+            } else {
+                let mut acc: i64 = 0;
+                for p in 0..axis_len {
+                    let idx = (o * axis_len + p) * inner + i;
+                    acc = acc.wrapping_add(src.storage.get_i64(idx));
+                }
+                storage.set_i64(o * inner + i, acc);
+            }
+        }
+    }
+    Ok(Tensor {
+        storage: Arc::new(storage),
+        shape: out_shape.clone(),
+        strides: contiguous_strides(&out_shape),
+        offset: 0,
+        device: Device::Cpu,
+    })
+}
+
+pub fn mean_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+    let axis = normalize_axis(axis, a.ndim())?;
+    let out_shape = reduction_shape(&a.shape, axis, keepdim);
+    let axis_len = a.shape[axis];
+    let sums = sum_axis(a, axis, keepdim)?;
+    let out_dtype = if a.dtype().is_float() {
+        a.dtype()
+    } else {
+        DType::F64
+    };
+    let mut out = Tensor::zeros(&out_shape, out_dtype);
+    for i in 0..sums.numel() {
+        let v = if axis_len == 0 {
+            f64::NAN
+        } else {
+            sums.storage.get_f64(i) / axis_len as f64
+        };
+        out.storage_mut().set_f64(i, v);
+    }
+    Ok(out)
+}
+
+/// Max/min along one axis (propagating NaN like NumPy: first NaN wins).
+pub fn reduce_axis_extreme(a: &Tensor, axis: usize, keepdim: bool, is_max: bool) -> Result<Tensor> {
+    let axis = normalize_axis(axis, a.ndim())?;
+    let out_shape = reduction_shape(&a.shape, axis, keepdim);
+    let out_n: usize = out_shape.iter().product();
+    let src = a.contiguous();
+    let axis_len = src.shape[axis];
+    if axis_len == 0 {
+        return Err(TensorError::InvalidArgument(
+            "zero-size array has no identity for maximum/minimum".to_string(),
+        ));
+    }
+    let mut storage = Storage::zeros(src.dtype(), out_n);
+    let outer: usize = src.shape[..axis].iter().product();
+    let inner: usize = src.shape[axis + 1..].iter().product();
+    let integer = !src.dtype().is_float();
+    for o in 0..outer {
+        for i in 0..inner {
+            if integer {
+                let mut best = src.storage.get_i64(o * axis_len * inner + i);
+                for p in 1..axis_len {
+                    let v = src.storage.get_i64((o * axis_len + p) * inner + i);
+                    best = if is_max { best.max(v) } else { best.min(v) };
+                }
+                storage.set_i64(o * inner + i, best);
+            } else {
+                let mut best = src.storage.get_f64(o * axis_len * inner + i);
+                for p in 1..axis_len {
+                    let v = src.storage.get_f64((o * axis_len + p) * inner + i);
+                    if v.is_nan() {
+                        best = v;
+                    } else if best.is_nan() {
+                        // keep NaN
+                    } else if is_max {
+                        if v > best {
+                            best = v;
+                        }
+                    } else if v < best {
+                        best = v;
+                    }
+                }
+                storage.set_f64(o * inner + i, best);
+            }
+        }
+    }
+    Ok(Tensor {
+        storage: Arc::new(storage),
+        shape: out_shape.clone(),
+        strides: contiguous_strides(&out_shape),
+        offset: 0,
+        device: Device::Cpu,
+    })
+}
+
+pub fn max_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+    reduce_axis_extreme(a, axis, keepdim, true)
+}
+
+pub fn min_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
+    reduce_axis_extreme(a, axis, keepdim, false)
+}
+
+pub fn max_all(a: &Tensor) -> Result<f64> {
+    if a.numel() == 0 {
+        return Err(TensorError::InvalidArgument(
+            "max of empty tensor".to_string(),
+        ));
+    }
+    let src = a.contiguous();
+    let mut best = src.storage.get_f64(0);
+    for i in 1..src.numel() {
+        let v = src.storage.get_f64(i);
+        if v.is_nan() {
+            best = v;
+        } else if !best.is_nan() && v > best {
+            best = v;
+        }
+    }
+    Ok(best)
+}
+
+pub fn min_all(a: &Tensor) -> Result<f64> {
+    if a.numel() == 0 {
+        return Err(TensorError::InvalidArgument(
+            "min of empty tensor".to_string(),
+        ));
+    }
+    let src = a.contiguous();
+    let mut best = src.storage.get_f64(0);
+    for i in 1..src.numel() {
+        let v = src.storage.get_f64(i);
+        if v.is_nan() {
+            best = v;
+        } else if !best.is_nan() && v < best {
+            best = v;
+        }
+    }
+    Ok(best)
+}
+
+/// Index of the maximum along `axis` (or over the flattened tensor when
+/// `axis` is `None`), returned as int64.
+pub fn argmax(a: &Tensor, axis: Option<usize>) -> Result<Tensor> {
+    let src = a.contiguous();
+    match axis {
+        None => {
+            if src.numel() == 0 {
+                return Err(TensorError::InvalidArgument(
+                    "argmax of empty tensor".to_string(),
+                ));
+            }
+            let mut best_i = 0usize;
+            let mut best = src.storage.get_f64(0);
+            for i in 1..src.numel() {
+                let v = src.storage.get_f64(i);
+                if v > best || (best.is_nan() && false) {
+                    best = v;
+                    best_i = i;
+                }
+            }
+            Ok(Tensor::scalar(best_i as f64, DType::I64))
+        }
+        Some(axis) => {
+            let axis = normalize_axis(axis, src.ndim())?;
+            let axis_len = src.shape[axis];
+            if axis_len == 0 {
+                return Err(TensorError::InvalidArgument(
+                    "argmax over empty axis".to_string(),
+                ));
+            }
+            let out_shape = reduction_shape(&src.shape, axis, false);
+            let out_n: usize = out_shape.iter().product();
+            let mut out = Tensor::zeros(&out_shape, DType::I64);
+            let outer: usize = src.shape[..axis].iter().product();
+            let inner: usize = src.shape[axis + 1..].iter().product();
+            for o in 0..outer {
+                for i in 0..inner {
+                    let mut best_p = 0usize;
+                    let mut best = src.storage.get_f64(o * axis_len * inner + i);
+                    for p in 1..axis_len {
+                        let v = src.storage.get_f64((o * axis_len + p) * inner + i);
+                        if v > best {
+                            best = v;
+                            best_p = p;
+                        }
+                    }
+                    out.storage_mut().set_i64(o * inner + i, best_p as i64);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Clip values to [min, max].
+pub fn clamp(a: &Tensor, min: f64, max: f64) -> Result<Tensor> {
+    unary_map(a, |x| x.max(min).min(max))
+}
+
+// ---------------------------------------------------------------------------
+// Random number generation (deterministic SplitMix64 + Box-Muller)
+// ---------------------------------------------------------------------------
+
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng {
+            state: seed.wrapping_add(0x9e3779b97f4a7c15),
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    pub fn normal(&mut self) -> f64 {
+        // Box-Muller with a cached second sample would need extra state; draw
+        // two uniforms each call, deterministic and simple.
+        let mut u1 = self.next_f64();
+        if u1 < 1e-300 {
+            u1 = 1e-300;
+        }
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+}
+
+/// Deterministic normal tensor (float32 by default in callers).
+pub fn randn(shape: &[usize], dtype: DType, seed: u64) -> Result<Tensor> {
+    if !dtype.is_float() {
+        return Err(TensorError::InvalidArgument(
+            "randn requires a floating-point dtype".to_string(),
+        ));
+    }
+    let n: usize = shape.iter().product();
+    let mut rng = Rng::new(seed);
+    let mut storage = Storage::zeros(dtype, n);
+    for i in 0..n {
+        storage.set_f64(i, rng.normal());
+    }
+    Ok(Tensor::from_storage(
+        storage,
+        shape.to_vec(),
+        contiguous_strides(shape),
+        0,
+        Device::Cpu,
+    ))
+}
+
+/// Deterministic uniform tensor in [0, 1).
+pub fn rand(shape: &[usize], dtype: DType, seed: u64) -> Result<Tensor> {
+    if !dtype.is_float() {
+        return Err(TensorError::InvalidArgument(
+            "rand requires a floating-point dtype".to_string(),
+        ));
+    }
+    let n: usize = shape.iter().product();
+    let mut rng = Rng::new(seed);
+    let mut storage = Storage::zeros(dtype, n);
+    for i in 0..n {
+        storage.set_f64(i, rng.next_f64());
+    }
+    Ok(Tensor::from_storage(
+        storage,
+        shape.to_vec(),
+        contiguous_strides(shape),
+        0,
+        Device::Cpu,
+    ))
+}
+
+/// Sequentially generated arange with float or integer dtype.
+pub fn arange(start: f64, end: f64, step: f64, dtype: DType) -> Result<Tensor> {
+    if step == 0.0 || step.is_nan() {
+        return Err(TensorError::InvalidArgument(
+            "arange step must be non-zero".to_string(),
+        ));
+    }
+    let mut vals = Vec::new();
+    let mut x = start;
+    let n = (((end - start) / step).ceil()).max(0.0) as usize;
+    for _ in 0..n {
+        if (step > 0.0 && x >= end) || (step < 0.0 && x <= end) {
+            break;
+        }
+        vals.push(x);
+        x += step;
+    }
+    Tensor::from_slice_with_dtype(&[vals.len()], &vals, dtype)
+}
+
+/// Identity matrix.
+pub fn eye(n: usize, m: Option<usize>, dtype: DType) -> Tensor {
+    let cols = m.unwrap_or(n);
+    let mut t = Tensor::zeros(&[n, cols], dtype);
+    for i in 0..n.min(cols) {
+        let _ = t.set_f64(&[i, i], 1.0);
+    }
+    t
+}

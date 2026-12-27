@@ -1,0 +1,541 @@
+//! NYXO reverse-mode automatic differentiation.
+//!
+//! A [`Var`] wraps a [`Tensor`] with an optional gradient and a node in a
+//! dynamically built computation graph.  Leaves created with
+//! `requires_grad = true` accumulate gradients in `.grad` when `backward()` is
+//! called.  Intermediate (non-leaf) variables keep their gradients only when
+//! `retain_grad()` was requested, so activation memory is released as soon as
+//! the backward pass has consumed it.
+//!
+//! Gradients are always checked against the input shape and cast back to the
+//! input dtype; broadcasting is reversed by summation over the broadcast axes.
+
+mod backward_ops;
+pub mod ops;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+
+use nyx_tensor::{DType, Device, Tensor, TensorError};
+
+pub use ops::*;
+
+/// Error type for autograd operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutogradError {
+    Tensor(TensorError),
+    NoGrad(String),
+    Shape(String),
+    Invalid(String),
+    IndexOutOfBounds(String),
+}
+
+impl fmt::Display for AutogradError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AutogradError::Tensor(e) => write!(f, "{}", e),
+            AutogradError::NoGrad(m) => write!(f, "autograd: {}", m),
+            AutogradError::Shape(m) => write!(f, "autograd shape error: {}", m),
+            AutogradError::Invalid(m) => write!(f, "autograd invalid argument: {}", m),
+            AutogradError::IndexOutOfBounds(m) => write!(f, "autograd index out of bounds: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for AutogradError {}
+
+impl From<TensorError> for AutogradError {
+    fn from(e: TensorError) -> Self {
+        AutogradError::Tensor(e)
+    }
+}
+
+impl From<AutogradError> for TensorError {
+    fn from(e: AutogradError) -> Self {
+        match e {
+            AutogradError::Tensor(t) => t,
+            other => TensorError::InvalidArgument(other.to_string()),
+        }
+    }
+}
+
+pub type VResult<T> = Result<T, AutogradError>;
+
+thread_local! {
+    static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether new operations record gradient history.  Enabled by default.
+pub fn is_grad_enabled() -> bool {
+    GRAD_ENABLED.with(|c| c.get())
+}
+
+/// RAII guard returned by [`no_grad`]; restores the previous setting on drop.
+pub struct NoGradGuard {
+    prev: bool,
+}
+
+impl Drop for NoGradGuard {
+    fn drop(&mut self) {
+        GRAD_ENABLED.with(|c| c.set(self.prev));
+    }
+}
+
+/// Disable gradient graph construction until the returned guard is dropped.
+pub fn no_grad() -> NoGradGuard {
+    let prev = GRAD_ENABLED.with(|c| c.replace(false));
+    NoGradGuard { prev }
+}
+
+/// Run a closure with gradient recording disabled.
+pub fn with_no_grad<T>(f: impl FnOnce() -> T) -> T {
+    let _g = no_grad();
+    f()
+}
+
+pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> VResult<Vec<Option<Tensor>>>>;
+
+pub(crate) struct Node {
+    pub op: &'static str,
+    pub inputs: Vec<Var>,
+    pub out_shape: Vec<usize>,
+    pub backward: BackwardFn,
+}
+
+pub(crate) struct VarInner {
+    pub data: Tensor,
+    pub grad: Option<Tensor>,
+    pub requires_grad: bool,
+    pub node: Option<Rc<Node>>,
+    pub retain_grad: bool,
+}
+
+/// A differentiable tensor.
+#[derive(Clone)]
+pub struct Var {
+    pub(crate) inner: Rc<RefCell<VarInner>>,
+}
+
+/// Tear down long chains iteratively.  Without this, dropping the result of a
+/// 10 000-op chain would recurse once per node through `Node::inputs` and can
+/// overflow the native stack (especially on Windows' 1 MiB test threads).
+impl Drop for VarInner {
+    fn drop(&mut self) {
+        let Some(node) = self.node.take() else {
+            return;
+        };
+        let Ok(mut node) = Rc::try_unwrap(node) else {
+            return;
+        };
+        let mut stack: Vec<Var> = std::mem::take(&mut node.inputs);
+        while let Some(v) = stack.pop() {
+            if Rc::strong_count(&v.inner) != 1 {
+                // Another node or caller still holds this variable; dropping
+                // `v` at the end of this iteration only decrements the count.
+                continue;
+            }
+            let Ok(cell) = Rc::try_unwrap(v.inner) else {
+                continue;
+            };
+            let mut inner = cell.into_inner();
+            if let Some(child) = inner.node.take() {
+                if let Ok(mut child_node) = Rc::try_unwrap(child) {
+                    stack.append(&mut child_node.inputs);
+                }
+            }
+            // `inner` now has `node == None`, so its drop cannot recurse.
+        }
+    }
+}
+
+impl fmt::Debug for Var {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let i = self.inner.borrow();
+        write!(
+            f,
+            "Var(op={:?}, shape={:?}, dtype={}, requires_grad={}, has_grad={})",
+            i.node.as_ref().map(|n| n.op).unwrap_or("leaf"),
+            i.data.shape(),
+            i.data.dtype(),
+            i.requires_grad,
+            i.grad.is_some()
+        )
+    }
+}
+
+/// Public read-only description of a graph node.
+pub struct NodeInfo {
+    pub op: &'static str,
+    pub inputs: Vec<Var>,
+    pub out_shape: Vec<usize>,
+}
+
+fn var_id(v: &Var) -> usize {
+    Rc::as_ptr(&v.inner) as usize
+}
+
+impl Var {
+    /// Create a variable.  `requires_grad` is only honoured for floating-point
+    /// tensors; integer and boolean tensors cannot carry gradients.
+    pub fn new(data: Tensor, requires_grad: bool) -> Var {
+        let rg = requires_grad && data.dtype().is_float();
+        Var {
+            inner: Rc::new(RefCell::new(VarInner {
+                data,
+                grad: None,
+                requires_grad: rg,
+                node: None,
+                retain_grad: false,
+            })),
+        }
+    }
+
+    /// A leaf variable that does not require gradients.
+    pub fn leaf(data: Tensor) -> Var {
+        Var::new(data, false)
+    }
+
+    /// A leaf variable that requires gradients (must be floating point).
+    pub fn leaf_requires_grad(data: Tensor) -> VResult<Var> {
+        if !data.dtype().is_float() {
+            return Err(AutogradError::Invalid(format!(
+                "only floating-point tensors can require gradients, got {}",
+                data.dtype()
+            )));
+        }
+        Ok(Var::new(data, true))
+    }
+
+    pub fn data(&self) -> Tensor {
+        self.inner.borrow().data.clone()
+    }
+
+    pub fn shape(&self) -> Vec<usize> {
+        self.inner.borrow().data.shape().to_vec()
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.inner.borrow().data.ndim()
+    }
+
+    pub fn numel(&self) -> usize {
+        self.inner.borrow().data.numel()
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.inner.borrow().data.dtype()
+    }
+
+    pub fn device(&self) -> Device {
+        self.inner.borrow().data.device()
+    }
+
+    pub fn requires_grad(&self) -> bool {
+        self.inner.borrow().requires_grad
+    }
+
+    /// Enable or disable gradient tracking on this variable.  Enabling on a
+    /// non-floating tensor is an error.
+    pub fn set_requires_grad(&self, flag: bool) -> VResult<()> {
+        let mut i = self.inner.borrow_mut();
+        if flag && !i.data.dtype().is_float() {
+            return Err(AutogradError::Invalid(format!(
+                "only floating-point tensors can require gradients, got {}",
+                i.data.dtype()
+            )));
+        }
+        i.requires_grad = flag;
+        if !flag {
+            i.node = None;
+        }
+        Ok(())
+    }
+
+    pub fn requires_grad_(&self) -> VResult<()> {
+        self.set_requires_grad(true)
+    }
+
+    /// Replace the underlying data in place (used by optimisers).  Shape must
+    /// match the current shape.  Gradient history is untouched.
+    pub fn set_data(&self, data: Tensor) -> VResult<()> {
+        let mut i = self.inner.borrow_mut();
+        if data.shape() != i.data.shape() {
+            return Err(AutogradError::Shape(format!(
+                "set_data shape mismatch: {:?} vs {:?}",
+                data.shape(),
+                i.data.shape()
+            )));
+        }
+        i.data = data;
+        Ok(())
+    }
+
+    /// Replace data and allow a different shape (used when loading checkpoints
+    /// into fresh variables of the same parameter name).
+    pub fn set_data_unchecked(&self, data: Tensor) {
+        self.inner.borrow_mut().data = data;
+    }
+
+    pub fn grad(&self) -> Option<Tensor> {
+        self.inner.borrow().grad.clone()
+    }
+
+    /// Clear the accumulated gradient of this variable.
+    pub fn zero_grad(&self) {
+        self.inner.borrow_mut().grad = None;
+    }
+
+    /// Request retention of the gradient for a non-leaf variable.
+    pub fn retain_grad(&self) {
+        self.inner.borrow_mut().retain_grad = true;
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        self.inner.borrow().node.is_none()
+    }
+
+    pub fn op_name(&self) -> Option<&'static str> {
+        self.inner.borrow().node.as_ref().map(|n| n.op)
+    }
+
+    pub fn node_info(&self) -> Option<NodeInfo> {
+        self.inner.borrow().node.as_ref().map(|n| NodeInfo {
+            op: n.op,
+            inputs: n.inputs.clone(),
+            out_shape: n.out_shape.clone(),
+        })
+    }
+
+    /// Detach from the graph, producing a fresh leaf with the same data.
+    pub fn detach(&self) -> Var {
+        Var::leaf(self.data())
+    }
+
+    /// Alias returning a view sharing this variable's storage.
+    pub fn alias(&self) -> Var {
+        self.clone()
+    }
+
+    pub fn item_f64(&self) -> VResult<f64> {
+        Ok(self.inner.borrow().data.item_f64()?)
+    }
+
+    /// Run backpropagation from this (usually scalar) variable, using a seed
+    /// of ones with the variable's shape.
+    pub fn backward(&self) -> VResult<()> {
+        if !self.requires_grad() {
+            return Err(AutogradError::NoGrad(
+                "backward() called on a tensor that does not require grad".to_string(),
+            ));
+        }
+        let seed = Tensor::ones(&self.shape(), self.dtype());
+        self.backward_from(&seed)
+    }
+
+    /// Run backpropagation with an explicit gradient for this variable.
+    pub fn backward_from(&self, grad_out: &Tensor) -> VResult<()> {
+        if !self.requires_grad() {
+            return Err(AutogradError::NoGrad(
+                "backward() called on a tensor that does not require grad".to_string(),
+            ));
+        }
+        let self_shape = self.shape();
+        if grad_out.shape() != self_shape.as_slice() {
+            return Err(AutogradError::Shape(format!(
+                "backward seed shape {:?} does not match output shape {:?}",
+                grad_out.shape(),
+                self_shape
+            )));
+        }
+        // Iterative post-order DFS so deep graphs do not overflow the stack.
+        let mut order: Vec<Var> = Vec::new();
+        let mut state: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<(Var, bool)> = vec![(self.clone(), false)];
+        while let Some((v, expanded)) = stack.pop() {
+            let id = var_id(&v);
+            if expanded {
+                order.push(v);
+                continue;
+            }
+            if !state.insert(id) {
+                continue;
+            }
+            stack.push((v.clone(), true));
+            let node = v.inner.borrow().node.clone();
+            if let Some(n) = node {
+                // Reversed push keeps input order deterministic in `order`.
+                for inp in n.inputs.iter().rev() {
+                    if inp.requires_grad() && !state.contains(&var_id(inp)) {
+                        stack.push((inp.clone(), false));
+                    }
+                }
+            }
+        }
+        let mut grads: HashMap<usize, Tensor> = HashMap::new();
+        grads.insert(var_id(self), grad_out.cast(self.dtype()));
+
+        for v in order.iter().rev() {
+            let id = var_id(v);
+            let g = match grads.remove(&id) {
+                Some(g) => g,
+                None => continue,
+            };
+            let (node, retain) = {
+                let i = v.inner.borrow();
+                (i.node.clone(), i.retain_grad)
+            };
+            match node {
+                None => {
+                    accumulate_grad(v, &g)?;
+                }
+                Some(n) => {
+                    if retain {
+                        accumulate_grad(v, &g)?;
+                    }
+                    let mut input_grads = (n.backward)(&g)?;
+                    if input_grads.len() != n.inputs.len() {
+                        return Err(AutogradError::Invalid(format!(
+                            "backward of '{}' returned {} gradients for {} inputs",
+                            n.op,
+                            input_grads.len(),
+                            n.inputs.len()
+                        )));
+                    }
+                    for (inp, ig) in n.inputs.iter().zip(input_grads.drain(..)) {
+                        let Some(ig) = ig else { continue };
+                        if !inp.requires_grad() {
+                            continue;
+                        }
+                        let target_shape = inp.shape();
+                        let ig = if ig.shape() == target_shape.as_slice() {
+                            ig
+                        } else {
+                            return Err(AutogradError::Shape(format!(
+                                "gradient of '{}' for input has shape {:?}, expected {:?}",
+                                n.op,
+                                ig.shape(),
+                                target_shape
+                            )));
+                        };
+                        let ig = ig.cast(inp.dtype());
+                        let iid = var_id(inp);
+                        if let Some(existing) = grads.get(&iid) {
+                            let summed = nyx_tensor::ops::add(existing, &ig)?;
+                            grads.insert(iid, summed.cast(inp.dtype()));
+                        } else {
+                            grads.insert(iid, ig);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn accumulate_grad(v: &Var, g: &Tensor) -> VResult<()> {
+    let mut i = v.inner.borrow_mut();
+    let target = &i.data;
+    if g.shape() != target.shape() {
+        return Err(AutogradError::Shape(format!(
+            "accumulated gradient shape {:?} does not match variable shape {:?}",
+            g.shape(),
+            target.shape()
+        )));
+    }
+    let g = g.cast(target.dtype());
+    match &i.grad {
+        Some(existing) => {
+            i.grad = Some(nyx_tensor::ops::add(existing, &g)?);
+        }
+        None => i.grad = Some(g),
+    }
+    Ok(())
+}
+
+/// Build an op result variable.  When no input requires grad (or grad mode is
+/// disabled) the output is a plain leaf without a graph node.
+pub(crate) fn make_op<F>(inputs: Vec<Var>, out: Tensor, name: &'static str, bwd: F) -> Var
+where
+    F: Fn(&Tensor) -> VResult<Vec<Option<Tensor>>> + 'static,
+{
+    let requires_grad = is_grad_enabled() && inputs.iter().any(|v| v.requires_grad());
+    if !requires_grad {
+        return Var::new(out, false);
+    }
+    let out_shape = out.shape().to_vec();
+    let node = Rc::new(Node {
+        op: name,
+        inputs: inputs.clone(),
+        out_shape,
+        backward: Box::new(bwd),
+    });
+    Var {
+        inner: Rc::new(RefCell::new(VarInner {
+            data: out,
+            grad: None,
+            requires_grad: true,
+            node: Some(node),
+            retain_grad: false,
+        })),
+    }
+}
+
+/// Reduce a broadcast gradient back to `target`'s shape by summing over the
+/// added leading dimensions and over dimensions that were broadcast from size 1.
+pub fn unbroadcast(grad: &Tensor, target: &[usize]) -> VResult<Tensor> {
+    let mut g = grad.contiguous();
+    if g.shape() == target {
+        return Ok(g);
+    }
+    if g.ndim() < target.len() {
+        return Err(AutogradError::Shape(format!(
+            "cannot unbroadcast gradient of shape {:?} to {:?}",
+            g.shape(),
+            target
+        )));
+    }
+    while g.ndim() > target.len() {
+        g = nyx_tensor::ops::sum_axis(&g, 0, false)?;
+    }
+    let gshape = g.shape().to_vec();
+    for d in 0..target.len() {
+        if target[d] == 1 && gshape[d] != 1 {
+            g = nyx_tensor::ops::sum_axis(&g, d, true)?;
+        } else if target[d] != gshape[d] {
+            return Err(AutogradError::Shape(format!(
+                "cannot unbroadcast gradient of shape {:?} to {:?}",
+                g.shape(),
+                target
+            )));
+        }
+    }
+    Ok(g)
+}
+
+/// Create a leaf from `f32` data.
+pub fn var_f32(shape: &[usize], data: &[f32], requires_grad: bool) -> VResult<Var> {
+    let t = Tensor::from_slice_f32(shape, data)?;
+    if requires_grad {
+        Var::leaf_requires_grad(t)
+    } else {
+        Ok(Var::leaf(t))
+    }
+}
+
+/// Create a leaf from `f64` data.
+pub fn var_f64(shape: &[usize], data: &[f64], requires_grad: bool) -> VResult<Var> {
+    let t = Tensor::from_slice_f64(shape, data)?;
+    if requires_grad {
+        Var::leaf_requires_grad(t)
+    } else {
+        Ok(Var::leaf(t))
+    }
+}
+
+/// A scalar f32 variable.
+pub fn var_scalar(x: f32, requires_grad: bool) -> VResult<Var> {
+    var_f32(&[], &[x], requires_grad)
+}

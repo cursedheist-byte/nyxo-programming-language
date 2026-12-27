@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/nyx_frontend", "crates/nyx_runtime", "crates/nyxo_cli"]
+members = [
+    "crates/nyx_frontend",
+    "crates/nyx_runtime",
+    "crates/nyxo_cli",
+    "crates/nyx_tensor",
+    "crates/nyx_autograd",
+]
 
 [workspace.package]
 version = "0.1.0"

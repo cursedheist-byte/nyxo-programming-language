@@ -37,6 +37,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyx_autograd"
+version = "0.1.0"
+dependencies = [
+ "nyx_tensor",
+]
+
+[[package]]
 name = "nyx_frontend"
 version = "0.1.0"
 
@@ -48,6 +55,10 @@ dependencies = [
  "num-traits",
  "nyx_frontend",
 ]
+
+[[package]]
+name = "nyx_tensor"
+version = "0.1.0"
 
 [[package]]
 name = "nyxo_cli"

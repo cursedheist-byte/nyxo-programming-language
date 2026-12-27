@@ -1,0 +1,1438 @@
+//! NYXO native tensor engine.
+//!
+//! The crate is dependency-free and provides:
+//! * a strided, copy-on-write tensor with views, broadcasting and reshaping;
+//! * ten numeric data types including IEEE-754 float32/float64, IEEE-754
+//!   binary16, bfloat16, signed/unsigned integers and boolean;
+//! * 64-byte aligned owned storage (`AlignedVec`);
+//! * runtime-dispatched AVX1 f32 kernels with scalar fallback, tiled and
+//!   multithreaded matrix multiplication for large shapes;
+//! * elementwise, reduction, softmax/log-softmax, activation, normalization,
+//!   convolution, pooling and embedding kernels.
+//!
+//! The engine owns no GPU runtime.  `Device::Cuda` requests fail explicitly
+//! unless a future feature-gated CUDA backend is compiled in; CPU execution is
+//! never silently presented as GPU execution.
+
+pub mod cpu;
+pub mod nn_ops;
+pub mod ops;
+
+pub use nn_ops::{
+    allclose, batch_norm, concat, conv2d, dot_flat, embedding, erf_approx, exp, gelu, layer_norm,
+    leaky_relu, log, log_softmax, max_abs_diff, pool2d, relu, rms_norm, sigmoid, silu, softmax,
+    split, stack, tanh,
+};
+pub use ops::{
+    abs, add, add_scalar, arange, argmax, clamp, compare_scalar, div, div_scalar, dot, equal, eye,
+    matmul, max_all, max_axis, maximum, mean_all, mean_axis, min_all, min_axis, minimum, mul,
+    mul_scalar, neg, pow, pow_scalar, rand, randn, scalar_op, sqrt, sub, sub_scalar, sum_all,
+    sum_axis, unary_map, BinaryOp, CompareKind, Rng,
+};
+
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::fmt;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+pub use cpu::{
+    detect_cpu, dot_f32, dot_f32_scalar, pool_stats, probe_cuda, reset_pool_stats, CpuFeatures,
+    CpuInfo, CudaDeviceInfo, CudaProbe, PoolStats,
+};
+
+/// Alignment of every owned tensor buffer, in bytes.
+pub const BUFFER_ALIGNMENT: usize = 64;
+
+/// Tensor numeric data type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DType {
+    F16,
+    BF16,
+    F32,
+    F64,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U32,
+    Bool,
+}
+
+impl DType {
+    pub const ALL: [DType; 11] = [
+        DType::F32,
+        DType::F64,
+        DType::F16,
+        DType::BF16,
+        DType::I8,
+        DType::I16,
+        DType::I32,
+        DType::I64,
+        DType::U8,
+        DType::U32,
+        DType::Bool,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DType::F16 => "float16",
+            DType::BF16 => "bfloat16",
+            DType::F32 => "float32",
+            DType::F64 => "float64",
+            DType::I8 => "int8",
+            DType::I16 => "int16",
+            DType::I32 => "int32",
+            DType::I64 => "int64",
+            DType::U8 => "uint8",
+            DType::U32 => "uint32",
+            DType::Bool => "bool",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<DType> {
+        match name.to_ascii_lowercase().as_str() {
+            "f16" | "float16" | "half" => Some(DType::F16),
+            "bf16" | "bfloat16" => Some(DType::BF16),
+            "f32" | "float" | "float32" | "single" => Some(DType::F32),
+            "f64" | "double" | "float64" => Some(DType::F64),
+            "i8" | "int8" => Some(DType::I8),
+            "i16" | "int16" => Some(DType::I16),
+            "i32" | "int" | "int32" => Some(DType::I32),
+            "i64" | "long" | "int64" => Some(DType::I64),
+            "u8" | "uint8" | "byte" => Some(DType::U8),
+            "u32" | "uint32" => Some(DType::U32),
+            "bool" | "boolean" => Some(DType::Bool),
+            _ => None,
+        }
+    }
+
+    pub fn itemsize(self) -> usize {
+        match self {
+            DType::F16 | DType::BF16 | DType::I16 => 2,
+            DType::F32 | DType::I32 | DType::U32 => 4,
+            DType::F64 | DType::I64 => 8,
+            DType::I8 | DType::U8 | DType::Bool => 1,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, DType::F16 | DType::BF16 | DType::F32 | DType::F64)
+    }
+
+    pub fn is_int(self) -> bool {
+        matches!(
+            self,
+            DType::I8 | DType::I16 | DType::I32 | DType::I64 | DType::U8 | DType::U32
+        )
+    }
+
+    /// Promotion rank used by binary elementwise operations.
+    pub fn rank(self) -> u8 {
+        match self {
+            DType::Bool => 0,
+            DType::U8 => 1,
+            DType::I8 => 2,
+            DType::I16 => 3,
+            DType::U32 => 4,
+            DType::I32 => 5,
+            DType::I64 => 6,
+            DType::BF16 => 7,
+            DType::F16 => 8,
+            DType::F32 => 9,
+            DType::F64 => 10,
+        }
+    }
+}
+
+impl fmt::Display for DType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Where a tensor's data lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Device {
+    Cpu,
+    Cuda(usize),
+}
+
+impl Device {
+    pub fn name(self) -> String {
+        match self {
+            Device::Cpu => "cpu".to_string(),
+            Device::Cuda(i) => format!("cuda:{}", i),
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Device> {
+        match name.to_ascii_lowercase().as_str() {
+            "cpu" => Ok(Device::Cpu),
+            s if s == "cuda" || s.starts_with("cuda:") => {
+                let probe = cpu::probe_cuda();
+                if !probe.available {
+                    Err(TensorError::UnsupportedDevice(probe.reason))
+                } else {
+                    let idx = s
+                        .strip_prefix("cuda:")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    Ok(Device::Cuda(idx))
+                }
+            }
+            other => Err(TensorError::InvalidArgument(format!(
+                "unknown device '{}' (expected cpu, cuda or cuda:N)",
+                other
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+/// Tensor error type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorError {
+    ShapeMismatch(String),
+    InvalidArgument(String),
+    UnsupportedDType(DType),
+    UnsupportedDevice(String),
+    IndexOutOfBounds(String),
+    Io(String),
+}
+
+impl fmt::Display for TensorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TensorError::ShapeMismatch(m) => write!(f, "shape error: {}", m),
+            TensorError::InvalidArgument(m) => write!(f, "invalid argument: {}", m),
+            TensorError::UnsupportedDType(d) => write!(f, "unsupported dtype: {}", d),
+            TensorError::UnsupportedDevice(m) => write!(f, "device unavailable: {}", m),
+            TensorError::IndexOutOfBounds(m) => write!(f, "index out of bounds: {}", m),
+            TensorError::Io(m) => write!(f, "io error: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for TensorError {}
+
+pub type Result<T> = std::result::Result<T, TensorError>;
+
+/// 64-byte aligned, owned, contiguous primitive buffer.
+///
+/// Only trivially copyable numeric types are used with this container; every
+/// element is zero-initialised on allocation, so there is no uninitialised
+/// memory to drop.
+pub struct AlignedVec<T: Copy> {
+    ptr: NonNull<T>,
+    len: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+
+// SAFETY: AlignedVec owns its allocation exclusively and exposes it only
+// through slices; T is a primitive numeric type.
+unsafe impl<T: Copy + Send> Send for AlignedVec<T> {}
+unsafe impl<T: Copy + Sync> Sync for AlignedVec<T> {}
+
+impl<T: Copy> AlignedVec<T> {
+    fn layout(len: usize) -> Layout {
+        let size = len
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("tensor allocation size overflow");
+        Layout::from_size_align(size, BUFFER_ALIGNMENT).expect("valid tensor allocation layout")
+    }
+
+    pub fn zeros(len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                _marker: std::marker::PhantomData,
+            };
+        }
+        let layout = Self::layout(len);
+        // SAFETY: layout has non-zero size; alloc_zeroed returns null on OOM.
+        let raw = unsafe { alloc_zeroed(layout) } as *mut T;
+        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self {
+            ptr,
+            len,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    pub fn from_slice(data: &[T]) -> Self {
+        let mut out = Self::zeros(data.len());
+        out.as_mut_slice().copy_from_slice(data);
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: ptr is valid for `len` initialised T values.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: unique ownership, ptr is valid for `len` T values.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    pub fn alignment(&self) -> usize {
+        (self.ptr.as_ptr() as usize) % BUFFER_ALIGNMENT
+    }
+}
+
+impl<T: Copy> Clone for AlignedVec<T> {
+    fn clone(&self) -> Self {
+        Self::from_slice(self.as_slice())
+    }
+}
+
+impl<T: Copy> Drop for AlignedVec<T> {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            let layout = Self::layout(self.len);
+            // SAFETY: allocated with the same layout in `zeros`.
+            unsafe { dealloc(self.ptr.as_ptr() as *mut u8, layout) }
+        }
+    }
+}
+
+impl<T: Copy> std::ops::Deref for AlignedVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy> std::ops::DerefMut for AlignedVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T: Copy + fmt::Debug> fmt::Debug for AlignedVec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AlignedVec(len={}, align64_rem={})",
+            self.len,
+            self.alignment()
+        )
+    }
+}
+
+/// Type-erased typed storage.  Each variant owns a 64-byte aligned buffer.
+#[derive(Clone)]
+pub enum Storage {
+    F16(AlignedVec<u16>),
+    BF16(AlignedVec<u16>),
+    F32(AlignedVec<f32>),
+    F64(AlignedVec<f64>),
+    I8(AlignedVec<i8>),
+    I16(AlignedVec<i16>),
+    I32(AlignedVec<i32>),
+    I64(AlignedVec<i64>),
+    U8(AlignedVec<u8>),
+    U32(AlignedVec<u32>),
+    Bool(AlignedVec<u8>),
+}
+
+impl fmt::Debug for Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Storage({}, len={})", self.dtype(), self.len())
+    }
+}
+
+impl Storage {
+    pub fn zeros(dtype: DType, len: usize) -> Storage {
+        match dtype {
+            DType::F16 => Storage::F16(AlignedVec::zeros(len)),
+            DType::BF16 => Storage::BF16(AlignedVec::zeros(len)),
+            DType::F32 => Storage::F32(AlignedVec::zeros(len)),
+            DType::F64 => Storage::F64(AlignedVec::zeros(len)),
+            DType::I8 => Storage::I8(AlignedVec::zeros(len)),
+            DType::I16 => Storage::I16(AlignedVec::zeros(len)),
+            DType::I32 => Storage::I32(AlignedVec::zeros(len)),
+            DType::I64 => Storage::I64(AlignedVec::zeros(len)),
+            DType::U8 => Storage::U8(AlignedVec::zeros(len)),
+            DType::U32 => Storage::U32(AlignedVec::zeros(len)),
+            DType::Bool => Storage::Bool(AlignedVec::zeros(len)),
+        }
+    }
+
+    pub fn dtype(&self) -> DType {
+        match self {
+            Storage::F16(_) => DType::F16,
+            Storage::BF16(_) => DType::BF16,
+            Storage::F32(_) => DType::F32,
+            Storage::F64(_) => DType::F64,
+            Storage::I8(_) => DType::I8,
+            Storage::I16(_) => DType::I16,
+            Storage::I32(_) => DType::I32,
+            Storage::I64(_) => DType::I64,
+            Storage::U8(_) => DType::U8,
+            Storage::U32(_) => DType::U32,
+            Storage::Bool(_) => DType::Bool,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Storage::F16(v) => v.len(),
+            Storage::BF16(v) => v.len(),
+            Storage::F32(v) => v.len(),
+            Storage::F64(v) => v.len(),
+            Storage::I8(v) => v.len(),
+            Storage::I16(v) => v.len(),
+            Storage::I32(v) => v.len(),
+            Storage::I64(v) => v.len(),
+            Storage::U8(v) => v.len(),
+            Storage::U32(v) => v.len(),
+            Storage::Bool(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get_f64(&self, i: usize) -> f64 {
+        match self {
+            Storage::F16(v) => f16_to_f32(v[i]) as f64,
+            Storage::BF16(v) => bf16_to_f32(v[i]) as f64,
+            Storage::F32(v) => v[i] as f64,
+            Storage::F64(v) => v[i],
+            Storage::I8(v) => v[i] as f64,
+            Storage::I16(v) => v[i] as f64,
+            Storage::I32(v) => v[i] as f64,
+            Storage::I64(v) => v[i] as f64,
+            Storage::U8(v) => v[i] as f64,
+            Storage::U32(v) => v[i] as f64,
+            Storage::Bool(v) => (v[i] != 0) as i64 as f64,
+        }
+    }
+
+    #[inline]
+    pub fn set_f64(&mut self, i: usize, x: f64) {
+        match self {
+            Storage::F16(v) => v[i] = f32_to_f16(x as f32),
+            Storage::BF16(v) => v[i] = f32_to_bf16(x as f32),
+            Storage::F32(v) => v[i] = x as f32,
+            Storage::F64(v) => v[i] = x,
+            Storage::I8(v) => v[i] = float_to_int(x) as i8,
+            Storage::I16(v) => v[i] = float_to_int(x) as i16,
+            Storage::I32(v) => v[i] = float_to_int(x) as i32,
+            Storage::I64(v) => v[i] = float_to_int(x),
+            Storage::U8(v) => v[i] = float_to_int(x) as u8,
+            Storage::U32(v) => v[i] = float_to_int(x) as u32,
+            Storage::Bool(v) => v[i] = (x != 0.0 && !x.is_nan()) as u8,
+        }
+    }
+
+    #[inline]
+    pub fn get_i64(&self, i: usize) -> i64 {
+        match self {
+            Storage::F16(v) => f16_to_f32(v[i]) as i64,
+            Storage::BF16(v) => bf16_to_f32(v[i]) as i64,
+            Storage::F32(v) => v[i] as i64,
+            Storage::F64(v) => v[i] as i64,
+            Storage::I8(v) => v[i] as i64,
+            Storage::I16(v) => v[i] as i64,
+            Storage::I32(v) => v[i] as i64,
+            Storage::I64(v) => v[i],
+            Storage::U8(v) => v[i] as i64,
+            Storage::U32(v) => v[i] as i64,
+            Storage::Bool(v) => (v[i] != 0) as i64,
+        }
+    }
+
+    #[inline]
+    pub fn set_i64(&mut self, i: usize, x: i64) {
+        match self {
+            Storage::I8(v) => v[i] = x as i8,
+            Storage::I16(v) => v[i] = x as i16,
+            Storage::I32(v) => v[i] = x as i32,
+            Storage::I64(v) => v[i] = x,
+            Storage::U8(v) => v[i] = x as u8,
+            Storage::U32(v) => v[i] = x as u32,
+            Storage::Bool(v) => v[i] = (x != 0) as u8,
+            // Casting an integer into a float tensor goes through f64; for
+            // f32/f16/bf16 the normal rounding rules apply.
+            Storage::F16(v) => v[i] = f32_to_f16(x as f32),
+            Storage::BF16(v) => v[i] = f32_to_bf16(x as f32),
+            Storage::F32(v) => v[i] = x as f32,
+            Storage::F64(v) => v[i] = x as f64,
+        }
+    }
+
+    pub fn raw_bytes(&self) -> Vec<u8> {
+        match self {
+            Storage::F16(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::BF16(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::F32(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::F64(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::I8(v) => v.as_slice().iter().map(|x| *x as u8).collect(),
+            Storage::I16(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::I32(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::I64(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::U8(v) => v.as_slice().to_vec(),
+            Storage::U32(v) => v.as_slice().iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Storage::Bool(v) => v.as_slice().to_vec(),
+        }
+    }
+
+    pub fn alignment(&self) -> usize {
+        match self {
+            Storage::F16(v) => v.alignment(),
+            Storage::BF16(v) => v.alignment(),
+            Storage::F32(v) => v.alignment(),
+            Storage::F64(v) => v.alignment(),
+            Storage::I8(v) => v.alignment(),
+            Storage::I16(v) => v.alignment(),
+            Storage::I32(v) => v.alignment(),
+            Storage::I64(v) => v.alignment(),
+            Storage::U8(v) => v.alignment(),
+            Storage::U32(v) => v.alignment(),
+            Storage::Bool(v) => v.alignment(),
+        }
+    }
+}
+
+#[inline]
+pub fn float_to_int(x: f64) -> i64 {
+    if x.is_nan() {
+        0
+    } else if x >= i64::MAX as f64 {
+        i64::MAX
+    } else if x <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        x.trunc() as i64
+    }
+}
+
+/// Convert an IEEE-754 binary32 to binary16 bits (round to nearest, ties to
+/// even), handling subnormals, infinities and NaN.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // Inf or NaN (keep a quiet NaN payload).
+        let payload = if frac != 0 {
+            0x0200 | ((frac >> 13) as u16 & 0x03ff)
+        } else {
+            0
+        };
+        return sign | 0x7c00 | payload;
+    }
+    let mut e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let mant = frac | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let mut half = mant >> shift;
+        let rem = mant & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway || (rem == halfway && (half & 1) == 1) {
+            half += 1;
+        }
+        return sign | half as u16;
+    }
+    let mut mant = frac >> 13;
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (mant & 1) == 1) {
+        mant += 1;
+        if mant == 0x0400 {
+            mant = 0;
+            e += 1;
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+        }
+    }
+    sign | ((e as u32) << 10) as u16 | mant as u16
+}
+
+/// Convert binary16 bits to binary32.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let frac = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            // Subnormal half: normalise it.
+            let mut e = -1i32;
+            let mut m = frac;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((127 - 15 + e + 1) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp as i32 - 15 + 127) as u32) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Convert binary32 to bfloat16 bits (round to nearest, ties to even).
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
+        // Preserve NaN payload as a quiet bf16 NaN.
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+/// Convert bfloat16 bits to binary32.
+pub fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+/// A strided, copy-on-write n-dimensional array.
+///
+/// Views (`transpose`, `slice`, `broadcast_to`) share the same `Arc<Storage>`
+/// and keep an offset plus arbitrary strides.  Any in-place mutation goes
+/// through `Arc::make_mut`, so a view can never change another tensor's data.
+#[derive(Clone)]
+pub struct Tensor {
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) strides: Vec<usize>,
+    pub(crate) offset: usize,
+    pub(crate) device: Device,
+}
+
+impl fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Tensor(shape={:?}, dtype={}, device={})",
+            self.shape,
+            self.dtype(),
+            self.device
+        )
+    }
+}
+
+impl Tensor {
+    pub(crate) fn from_storage(
+        storage: Storage,
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+        offset: usize,
+        device: Device,
+    ) -> Tensor {
+        Tensor {
+            storage: Arc::new(storage),
+            shape,
+            strides,
+            offset,
+            device,
+        }
+    }
+
+    /// Build a contiguous tensor from a storage buffer.  The storage length
+    /// must equal the product of `shape`.
+    pub fn from_storage_checked(storage: Storage, shape: &[usize]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != storage.len() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "shape {:?} needs {} elements, storage has {}",
+                shape,
+                n,
+                storage.len()
+            )));
+        }
+        let strides = contiguous_strides(shape);
+        Ok(Tensor::from_storage(
+            storage,
+            shape.to_vec(),
+            strides,
+            0,
+            Device::Cpu,
+        ))
+    }
+
+    pub fn zeros(shape: &[usize], dtype: DType) -> Tensor {
+        let n: usize = shape.iter().product();
+        Tensor::from_storage(
+            Storage::zeros(dtype, n),
+            shape.to_vec(),
+            contiguous_strides(shape),
+            0,
+            Device::Cpu,
+        )
+    }
+
+    pub fn ones(shape: &[usize], dtype: DType) -> Tensor {
+        let mut t = Tensor::zeros(shape, dtype);
+        for i in 0..t.numel() {
+            t.storage_mut().set_f64(i, 1.0);
+        }
+        t
+    }
+
+    pub fn full(shape: &[usize], value: f64, dtype: DType) -> Tensor {
+        let mut t = Tensor::zeros(shape, dtype);
+        for i in 0..t.numel() {
+            t.storage_mut().set_f64(i, value);
+        }
+        t
+    }
+
+    pub fn scalar(value: f64, dtype: DType) -> Tensor {
+        Tensor::full(&[], value, dtype)
+    }
+
+    pub fn from_slice_f32(shape: &[usize], data: &[f32]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != data.len() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "shape {:?} needs {} elements, got {}",
+                shape,
+                n,
+                data.len()
+            )));
+        }
+        Tensor::from_storage_checked(Storage::F32(AlignedVec::from_slice(data)), shape)
+    }
+
+    pub fn from_slice_f64(shape: &[usize], data: &[f64]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != data.len() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "shape {:?} needs {} elements, got {}",
+                shape,
+                n,
+                data.len()
+            )));
+        }
+        Tensor::from_storage_checked(Storage::F64(AlignedVec::from_slice(data)), shape)
+    }
+
+    pub fn from_slice_i64(shape: &[usize], data: &[i64]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != data.len() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "shape {:?} needs {} elements, got {}",
+                shape,
+                n,
+                data.len()
+            )));
+        }
+        Tensor::from_storage_checked(Storage::I64(AlignedVec::from_slice(data)), shape)
+    }
+
+    pub fn from_slice_bool(shape: &[usize], data: &[bool]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != data.len() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "shape {:?} needs {} elements, got {}",
+                shape,
+                n,
+                data.len()
+            )));
+        }
+        let bytes: Vec<u8> = data.iter().map(|b| *b as u8).collect();
+        Tensor::from_storage_checked(Storage::Bool(AlignedVec::from_slice(&bytes)), shape)
+    }
+
+    /// Build from an `f64` slice with an explicit dtype.
+    pub fn from_slice_with_dtype(shape: &[usize], data: &[f64], dtype: DType) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != data.len() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "shape {:?} needs {} elements, got {}",
+                shape,
+                n,
+                data.len()
+            )));
+        }
+        let mut storage = Storage::zeros(dtype, n);
+        for (i, x) in data.iter().enumerate() {
+            storage.set_f64(i, *x);
+        }
+        Tensor::from_storage_checked(storage, shape)
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.storage.dtype()
+    }
+
+    pub fn device(&self) -> Device {
+        self.device
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    pub fn is_scalar(&self) -> bool {
+        self.shape.is_empty()
+    }
+
+    pub fn is_contiguous(&self) -> bool {
+        if self.numel() <= 1 {
+            return true;
+        }
+        let expected = contiguous_strides(&self.shape);
+        for ((&s, &e), &dim) in self
+            .strides
+            .iter()
+            .zip(expected.iter())
+            .zip(self.shape.iter())
+        {
+            if dim != 1 && s != e {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Byte alignment of the underlying allocation (0 means 64-byte aligned).
+    pub fn alignment_remainder(&self) -> usize {
+        self.storage.alignment()
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut Storage {
+        Arc::make_mut(&mut self.storage)
+    }
+
+    /// Row-major offset of a multi-index.  Indices must be in bounds.
+    #[inline]
+    pub fn offset_of(&self, index: &[usize]) -> usize {
+        let mut off = self.offset;
+        for (i, &idx) in index.iter().enumerate() {
+            off += idx * self.strides[i];
+        }
+        off
+    }
+
+    /// Logical index -> storage index with bounds checks.
+    pub fn flat_index(&self, index: &[usize]) -> Result<usize> {
+        if index.len() != self.shape.len() {
+            return Err(TensorError::IndexOutOfBounds(format!(
+                "index has {} dimensions, tensor has {}",
+                index.len(),
+                self.shape.len()
+            )));
+        }
+        let mut off = self.offset;
+        for (dim, &idx) in index.iter().enumerate() {
+            if idx >= self.shape[dim] {
+                return Err(TensorError::IndexOutOfBounds(format!(
+                    "index {} out of bounds for axis {} with size {}",
+                    idx, dim, self.shape[dim]
+                )));
+            }
+            off += idx * self.strides[dim];
+        }
+        Ok(off)
+    }
+
+    #[inline]
+    pub(crate) fn get_f64_flat(&self, flat: usize) -> f64 {
+        self.storage.get_f64(flat)
+    }
+
+    #[inline]
+    pub(crate) fn set_f64_flat(&mut self, flat: usize, x: f64) {
+        self.storage_mut().set_f64(flat, x);
+    }
+
+    /// Read logical multi-index element as f64.
+    pub fn get_f64(&self, index: &[usize]) -> Result<f64> {
+        Ok(self.storage.get_f64(self.flat_index(index)?))
+    }
+
+    /// Set logical multi-index element.
+    pub fn set_f64(&mut self, index: &[usize], x: f64) -> Result<()> {
+        let off = self.flat_index(index)?;
+        self.storage_mut().set_f64(off, x);
+        Ok(())
+    }
+
+    /// Read logical multi-index element as i64.
+    pub fn get_i64(&self, index: &[usize]) -> Result<i64> {
+        Ok(self.storage.get_i64(self.flat_index(index)?))
+    }
+
+    /// Return a contiguous copy in the same dtype.
+    pub fn contiguous(&self) -> Tensor {
+        if self.is_contiguous() && self.offset == 0 && self.storage.len() == self.numel() {
+            return self.clone();
+        }
+        let n = self.numel();
+        let mut out = Tensor::zeros(&self.shape, self.dtype());
+        if n == 0 {
+            return out;
+        }
+        let ndim = self.ndim();
+        let mut idx = vec![0usize; ndim];
+        for flat in 0..n {
+            let mut off = self.offset;
+            for d in 0..ndim {
+                off += idx[d] * self.strides[d];
+            }
+            out.storage_mut().set_f64(flat, self.storage.get_f64(off));
+            // Advance multi-index.
+            for d in (0..ndim).rev() {
+                idx[d] += 1;
+                if idx[d] < self.shape[d] {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+        out
+    }
+
+    /// Read all logical elements in row-major order as f64.
+    pub fn to_vec_f64(&self) -> Vec<f64> {
+        let n = self.numel();
+        if n == 0 {
+            return Vec::new();
+        }
+        if self.is_contiguous() {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(self.storage.get_f64(self.offset + i));
+            }
+            return out;
+        }
+        let c = self.contiguous();
+        (0..n).map(|i| c.storage.get_f64(i)).collect()
+    }
+
+    pub fn to_vec_f32(&self) -> Vec<f32> {
+        self.to_vec_f64().into_iter().map(|x| x as f32).collect()
+    }
+
+    pub fn to_vec_i64(&self) -> Vec<i64> {
+        let n = self.numel();
+        if n == 0 {
+            return Vec::new();
+        }
+        if self.is_contiguous() {
+            return (0..n)
+                .map(|i| self.storage.get_i64(self.offset + i))
+                .collect();
+        }
+        let c = self.contiguous();
+        (0..n).map(|i| c.storage.get_i64(i)).collect()
+    }
+
+    pub fn to_vec_bool(&self) -> Vec<bool> {
+        self.to_vec_i64().into_iter().map(|x| x != 0).collect()
+    }
+
+    /// Scalar extraction: exactly one element.
+    pub fn item_f64(&self) -> Result<f64> {
+        if self.numel() != 1 {
+            return Err(TensorError::InvalidArgument(format!(
+                "only one-element tensors can be converted to a scalar (shape {:?})",
+                self.shape
+            )));
+        }
+        Ok(self.get_f64_flat(self.flat_index(&vec![0; self.ndim()])?))
+    }
+
+    pub fn item_i64(&self) -> Result<i64> {
+        if self.numel() != 1 {
+            return Err(TensorError::InvalidArgument(format!(
+                "only one-element tensors can be converted to a scalar (shape {:?})",
+                self.shape
+            )));
+        }
+        Ok(self
+            .storage
+            .get_i64(self.flat_index(&vec![0; self.ndim()])?))
+    }
+
+    /// Copy with an explicit dtype.
+    pub fn cast(&self, dtype: DType) -> Tensor {
+        if dtype == self.dtype() {
+            return self.clone();
+        }
+        let n = self.numel();
+        let mut out = Tensor::zeros(&self.shape, dtype);
+        let src = self.contiguous();
+        for i in 0..n {
+            if self.dtype().is_float() {
+                out.storage_mut().set_f64(i, src.storage.get_f64(i));
+            } else if dtype.is_float() {
+                out.storage_mut().set_f64(i, src.storage.get_f64(i));
+            } else {
+                out.storage_mut().set_i64(i, src.storage.get_i64(i));
+            }
+        }
+        out
+    }
+
+    /// Move to a device.  CPU is always available; CUDA fails loudly unless
+    /// the compiled backend supports it.
+    pub fn to_device(&self, device: Device) -> Result<Tensor> {
+        match device {
+            Device::Cpu => {
+                if self.device == Device::Cpu {
+                    Ok(self.clone())
+                } else {
+                    Ok(self.contiguous())
+                }
+            }
+            Device::Cuda(i) => {
+                let probe = cpu::probe_cuda();
+                if probe.available {
+                    Err(TensorError::UnsupportedDevice(format!(
+                        "CUDA device {} transfer is not implemented in this build",
+                        i
+                    )))
+                } else {
+                    Err(TensorError::UnsupportedDevice(probe.reason))
+                }
+            }
+        }
+    }
+
+    /// Reshape to a new shape (product must match).  Contiguous tensors share
+    /// storage; non-contiguous tensors are made contiguous first.
+    pub fn reshape(&self, shape: &[usize]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        if n != self.numel() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "cannot reshape tensor of shape {:?} ({} elements) to {:?}",
+                self.shape,
+                self.numel(),
+                shape
+            )));
+        }
+        let base = if self.is_contiguous() && self.offset == 0 && self.storage.len() == self.numel()
+        {
+            self.clone()
+        } else if self.is_contiguous() {
+            // Keep a contiguous sub-view's storage/offset only if the storage
+            // size matches; otherwise copy to a compact buffer.
+            self.contiguous()
+        } else {
+            self.contiguous()
+        };
+        Ok(Tensor {
+            storage: base.storage,
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+            offset: base.offset,
+            device: base.device,
+        })
+    }
+
+    /// Return a transposed view (dimensions swapped, no copy).
+    pub fn transpose(&self, dim0: usize, dim1: usize) -> Result<Tensor> {
+        if dim0 >= self.ndim() || dim1 >= self.ndim() {
+            return Err(TensorError::InvalidArgument(format!(
+                "transpose dimensions {},{} out of range for rank {}",
+                dim0,
+                dim1,
+                self.ndim()
+            )));
+        }
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        shape.swap(dim0, dim1);
+        strides.swap(dim0, dim1);
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset: self.offset,
+            device: self.device,
+        })
+    }
+
+    /// 2-D transpose convenience (`T`).
+    pub fn t(&self) -> Result<Tensor> {
+        if self.ndim() != 2 {
+            return Err(TensorError::InvalidArgument(format!(
+                "T requires a 2-D tensor, got shape {:?}",
+                self.shape
+            )));
+        }
+        self.transpose(0, 1)
+    }
+
+    /// Permute dimensions (view).
+    pub fn permute(&self, axes: &[usize]) -> Result<Tensor> {
+        if axes.len() != self.ndim() {
+            return Err(TensorError::InvalidArgument(format!(
+                "permute needs {} axes, got {}",
+                self.ndim(),
+                axes.len()
+            )));
+        }
+        let mut seen = vec![false; self.ndim()];
+        let mut shape = Vec::with_capacity(self.ndim());
+        let mut strides = Vec::with_capacity(self.ndim());
+        for &a in axes {
+            if a >= self.ndim() || seen[a] {
+                return Err(TensorError::InvalidArgument(format!(
+                    "invalid permutation {:?} for rank {}",
+                    axes,
+                    self.ndim()
+                )));
+            }
+            seen[a] = true;
+            shape.push(self.shape[a]);
+            strides.push(self.strides[a]);
+        }
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset: self.offset,
+            device: self.device,
+        })
+    }
+
+    /// Half-open slicing `ranges[dim] = (start, end)`.  Out-of-range bounds
+    /// are clamped to the dimension size.
+    pub fn slice(&self, ranges: &[(usize, usize)]) -> Result<Tensor> {
+        if ranges.len() != self.ndim() {
+            return Err(TensorError::InvalidArgument(format!(
+                "slice needs {} ranges, got {}",
+                self.ndim(),
+                ranges.len()
+            )));
+        }
+        let mut shape = Vec::with_capacity(self.ndim());
+        let mut strides = Vec::with_capacity(self.ndim());
+        let mut offset = self.offset;
+        for (d, &(start, end)) in ranges.iter().enumerate() {
+            let dim = self.shape[d];
+            let s = start.min(dim);
+            let e = end.min(dim).max(s);
+            shape.push(e - s);
+            strides.push(self.strides[d]);
+            offset += s * self.strides[d];
+        }
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset,
+            device: self.device,
+        })
+    }
+
+    /// Keep a contiguous range of `len` along `dim`.
+    pub fn narrow(&self, dim: usize, start: usize, len: usize) -> Result<Tensor> {
+        if dim >= self.ndim() || start + len > self.shape[dim] {
+            return Err(TensorError::IndexOutOfBounds(format!(
+                "narrow(dim={}, start={}, len={}) out of range for shape {:?}",
+                dim, start, len, self.shape
+            )));
+        }
+        let mut shape = self.shape.clone();
+        let mut offset = self.offset + start * self.strides[dim];
+        shape[dim] = len;
+        // Offset is already adjusted by start; callers must not also slice.
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides: self.strides.clone(),
+            offset,
+            device: self.device,
+        })
+    }
+
+    /// Select a single index along `dim`, removing that dimension.
+    pub fn select(&self, dim: usize, index: usize) -> Result<Tensor> {
+        if dim >= self.ndim() || index >= self.shape[dim] {
+            return Err(TensorError::IndexOutOfBounds(format!(
+                "select(dim={}, index={}) out of range for shape {:?}",
+                dim, index, self.shape
+            )));
+        }
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        let offset = self.offset + index * strides[dim];
+        shape.remove(dim);
+        strides.remove(dim);
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset,
+            device: self.device,
+        })
+    }
+
+    /// Insert a size-1 dimension (view).
+    pub fn unsqueeze(&self, dim: usize) -> Result<Tensor> {
+        if dim > self.ndim() {
+            return Err(TensorError::InvalidArgument(format!(
+                "unsqueeze dim {} out of range for rank {}",
+                dim,
+                self.ndim()
+            )));
+        }
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        shape.insert(dim, 1);
+        let stride = if dim < strides.len() {
+            strides[dim] * self.shape[dim]
+        } else {
+            1
+        };
+        strides.insert(dim, stride);
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset: self.offset,
+            device: self.device,
+        })
+    }
+
+    /// Remove all size-1 dimensions (view if no copy needed).
+    pub fn squeeze(&self) -> Tensor {
+        let mut shape = Vec::new();
+        let mut strides = Vec::new();
+        for (d, &s) in self.shape.iter().enumerate() {
+            if s != 1 {
+                shape.push(s);
+                strides.push(self.strides[d]);
+            }
+        }
+        Tensor {
+            storage: Arc::clone(&self.storage),
+            shape,
+            strides,
+            offset: self.offset,
+            device: self.device,
+        }
+    }
+
+    /// Broadcast to `shape` (view with zero strides) after standard
+    /// right-aligned NumPy broadcasting rules.
+    pub fn broadcast_to(&self, target: &[usize]) -> Result<Tensor> {
+        let out_shape = broadcast_shape(&self.shape, target)?;
+        if out_shape != target {
+            return Err(TensorError::ShapeMismatch(format!(
+                "cannot broadcast shape {:?} to {:?}",
+                self.shape, target
+            )));
+        }
+        if target.len() < self.ndim() {
+            return Err(TensorError::ShapeMismatch(format!(
+                "cannot broadcast shape {:?} to lower-rank {:?}",
+                self.shape, target
+            )));
+        }
+        let mut strides = vec![0usize; target.len()];
+        let offset = target.len() - self.ndim();
+        for d in 0..self.ndim() {
+            let td = offset + d;
+            if self.shape[d] == target[td] {
+                strides[td] = self.strides[d];
+            } else if self.shape[d] == 1 {
+                strides[td] = 0;
+            } else {
+                return Err(TensorError::ShapeMismatch(format!(
+                    "cannot broadcast shape {:?} to {:?}",
+                    self.shape, target
+                )));
+            }
+        }
+        Ok(Tensor {
+            storage: Arc::clone(&self.storage),
+            shape: target.to_vec(),
+            strides,
+            offset: self.offset,
+            device: self.device,
+        })
+    }
+
+    /// Copy-on-write mutation of one element.
+    pub fn fill_(&mut self, value: f64) {
+        let n = self.numel();
+        if self.is_contiguous() && self.offset == 0 && self.storage.len() == n {
+            let st = self.storage_mut();
+            for i in 0..n {
+                st.set_f64(i, value);
+            }
+        } else {
+            *self = Tensor::full(&self.shape, value, self.dtype());
+        }
+    }
+
+    /// Clone (deep-copying the storage only when shared is left to Arc).
+    pub fn clone_data(&self) -> Tensor {
+        let c = self.contiguous();
+        Tensor::from_storage(
+            (*c.storage).clone(),
+            c.shape.clone(),
+            c.strides.clone(),
+            0,
+            c.device,
+        )
+    }
+
+    /// Iterate logical elements as f64.
+    pub fn iter_f64(&self) -> impl Iterator<Item = f64> + '_ {
+        let v = self.to_vec_f64();
+        v.into_iter()
+    }
+
+    /// Iterate indices in row-major order for `shape`.
+    pub(crate) fn for_each_index(shape: &[usize], mut f: impl FnMut(&[usize])) {
+        let n: usize = shape.iter().product();
+        if n == 0 {
+            return;
+        }
+        let mut idx = vec![0usize; shape.len()];
+        for _ in 0..n {
+            f(&idx);
+            for d in (0..shape.len()).rev() {
+                idx[d] += 1;
+                if idx[d] < shape[d] {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+    }
+}
+
+/// Row-major contiguous strides for a shape.
+pub fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    let mut acc = 1usize;
+    for d in (0..shape.len()).rev() {
+        strides[d] = acc;
+        acc *= shape[d].max(1);
+    }
+    strides
+}
+
+/// Validate and compute the broadcast result of two shapes.
+pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let ndim = a.len().max(b.len());
+    let mut out = vec![0usize; ndim];
+    for i in 0..ndim {
+        let da = if i < ndim - a.len() {
+            1
+        } else {
+            a[i - (ndim - a.len())]
+        };
+        let db = if i < ndim - b.len() {
+            1
+        } else {
+            b[i - (ndim - b.len())]
+        };
+        if da == db {
+            out[i] = da;
+        } else if da == 1 {
+            out[i] = db;
+        } else if db == 1 {
+            out[i] = da;
+        } else {
+            return Err(TensorError::ShapeMismatch(format!(
+                "operands could not be broadcast together with shapes {:?} and {:?}",
+                a, b
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Type promotion for binary elementwise ops.
+pub fn promote_dtype(a: DType, b: DType) -> DType {
+    if a == b {
+        return a;
+    }
+    if a == DType::Bool {
+        return b;
+    }
+    if b == DType::Bool {
+        return a;
+    }
+    let a_float = a.is_float();
+    let b_float = b.is_float();
+    if a_float && !b_float {
+        return match a {
+            DType::F16 | DType::BF16 => DType::F32,
+            other => other,
+        };
+    }
+    if b_float && !a_float {
+        return match b {
+            DType::F16 | DType::BF16 => DType::F32,
+            other => other,
+        };
+    }
+    if a_float && b_float {
+        if a == DType::F64 || b == DType::F64 {
+            DType::F64
+        } else if a == DType::F32 || b == DType::F32 {
+            DType::F32
+        } else if a == DType::F16 || b == DType::F16 {
+            DType::F16
+        } else {
+            DType::BF16
+        }
+    } else if a.rank() >= b.rank() {
+        a
+    } else {
+        b
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "nyx_autograd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "NYXO reverse-mode automatic differentiation over the native tensor engine"
+
+[dependencies]
+nyx_tensor = { path = "../nyx_tensor" }
