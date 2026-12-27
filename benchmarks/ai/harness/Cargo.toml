@@ -1,0 +1,20 @@
+[package]
+name = "nyx_ai_bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Permanent CPU and model-level AI benchmark harness for NYXO"
+publish = false
+
+[[bin]]
+name = "nyx_ai_bench"
+path = "src/main.rs"
+
+[dependencies]
+nyx_tensor = { path = "../../../crates/nyx_tensor" }
+nyx_autograd = { path = "../../../crates/nyx_autograd" }
+nyx_nn = { path = "../../../crates/nyx_nn" }
+nyx_agents = { path = "../../../crates/nyx_agents" }
+nyx_json = { path = "../../../crates/nyx_json" }
+nyx_aig = { path = "../../../crates/nyx_aig" }

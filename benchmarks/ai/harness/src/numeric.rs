@@ -1,0 +1,313 @@
+//! CPU tensor-kernel and transformer-block benchmarks.
+
+use nyx_json::Json;
+use nyx_nn::tokenizer::Tokenizer;
+use nyx_tensor::{DType, Tensor};
+
+use crate::common::*;
+
+fn tensor_bench<F>(
+    name: &str,
+    category: &str,
+    shape: &str,
+    dtype: &str,
+    warmup: usize,
+    iters: usize,
+    flops: Option<f64>,
+    rate_unit: &str,
+    notes: &str,
+    mut f: F,
+) -> Result<BenchRow, String>
+where
+    F: FnMut() -> Result<Tensor, String>,
+{
+    let mut last: Option<Tensor> = None;
+    let total_ms = time_loop(warmup, iters, || {
+        last = Some(f().expect("numeric benchmark kernel failed"));
+    });
+    let out = last.ok_or_else(|| format!("benchmark {} produced no output", name))?;
+    let per_iter_ms = total_ms / iters as f64;
+    Ok(BenchRow {
+        name: name.to_string(),
+        category: category.to_string(),
+        shape: shape.to_string(),
+        dtype: dtype.to_string(),
+        warmup,
+        iters,
+        total_ms,
+        per_iter_ms,
+        rate: 1000.0 / per_iter_ms,
+        rate_unit: rate_unit.to_string(),
+        flops_per_iter: flops,
+        fingerprint: Some(fingerprint(&out)),
+        extra: Vec::new(),
+        notes: notes.to_string(),
+    })
+}
+
+/// Compact table of (row name, metric, value) used for per-benchmark extras.
+fn print_row(r: &BenchRow) {
+    println!(
+        "{:<36} {:>9.3} ms  {:>10.2} {}  fp_sum={}",
+        r.name,
+        r.per_iter_ms,
+        r.rate,
+        r.rate_unit,
+        r.fingerprint
+            .as_ref()
+            .map(|f| format!("{:.4}", f.sum))
+            .unwrap_or_else(|| "-".to_string())
+    );
+}
+
+pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
+    let mut rows = Vec::new();
+    let f = DType::F32;
+    let e = |err: nyx_tensor::TensorError| err.to_string();
+
+    // 1. Matmul 512x512 f32.
+    {
+        let n = 512usize;
+        let a = det_tensor(&[n, n], 1, 0.5, f)?;
+        let b = det_tensor(&[n, n], 2, 0.5, f)?;
+        let row = tensor_bench(
+            "tensor.matmul.512x512_f32",
+            "tensor_cpu",
+            "512x512 @ 512x512",
+            "float32",
+            2,
+            7,
+            Some(2.0 * (n * n * n) as f64),
+            "ops/s",
+            "nyx_tensor dense f32 matmul; 2*N^3 FLOPs",
+            || nyx_tensor::matmul(&a, &b).map_err(e),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 2. Batched matmul [8,128,128] x [8,128,128].
+    {
+        let (batch, n) = (8usize, 128usize);
+        let a = det_tensor(&[batch, n, n], 11, 0.5, f)?;
+        let b = det_tensor(&[batch, n, n], 12, 0.5, f)?;
+        let row = tensor_bench(
+            "tensor.bmm.8x128x128_f32",
+            "tensor_cpu",
+            "batch=8, 128x128 @ 128x128",
+            "float32",
+            3,
+            15,
+            Some(batch as f64 * 2.0 * (n * n * n) as f64),
+            "ops/s",
+            "nyx_tensor::matmul batched semantics (shared 2-D path)",
+            || nyx_tensor::matmul(&a, &b).map_err(e),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 3. Row-wise softmax [256, 1024] f32.
+    {
+        let x = det_tensor(&[256, 1024], 21, 4.0, f)?;
+        let row = tensor_bench(
+            "tensor.softmax.256x1024_f32",
+            "tensor_cpu",
+            "256 rows x 1024 cols, axis=-1",
+            "float32",
+            5,
+            30,
+            None,
+            "ops/s",
+            "stable max-subtracted softmax",
+            || nyx_tensor::softmax(&x, -1).map_err(e),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 4. LayerNorm [256, 512] f32 with affine weight/bias.
+    {
+        let x = det_tensor(&[256, 512], 31, 1.5, f)?;
+        let w = det_scaled_tensor(&[512], 32, 0.5, 1.0, f)?;
+        let b = det_tensor(&[512], 33, 0.25, f)?;
+        let row = tensor_bench(
+            "tensor.layernorm.256x512_f32",
+            "tensor_cpu",
+            "256 rows x 512 cols, normalized_shape=[512]",
+            "float32",
+            5,
+            30,
+            None,
+            "ops/s",
+            "layer_norm with affine weight and bias, eps=1e-5",
+            || nyx_tensor::layer_norm(&x, &[512], Some(&w), Some(&b), 1e-5).map_err(e),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 5. Embedding lookup table [8192, 256], indices [128, 64].
+    {
+        let table = det_tensor(&[8192, 256], 41, 1.0, f)?;
+        let idx = det_indices(128, 64, 8192);
+        let row = tensor_bench(
+            "tensor.embedding.8192x256_idx128x64_f32",
+            "tensor_cpu",
+            "table 8192x256, indices 128x64",
+            "float32",
+            3,
+            20,
+            None,
+            "ops/s",
+            "nyx_tensor::embedding gather into contiguous output",
+            || nyx_tensor::embedding(&table, &idx).map_err(e),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 6. Multi-head attention core: scores + softmax + weighted values.
+    {
+        let (b, h, s, d) = (4usize, 4usize, 128usize, 64usize);
+        let q = det_tensor(&[b, h, s, d], 51, 0.5, f)?;
+        let k = det_tensor(&[b, h, s, d], 52, 0.5, f)?;
+        let v = det_tensor(&[b, h, s, d], 53, 0.5, f)?;
+        let flops = 2.0 * 2.0 * (b * h * s * s * d) as f64;
+        let row = tensor_bench(
+            "tensor.attention.4x4x128x64_f32",
+            "tensor_cpu",
+            "B=4, H=4, S=128, D=64",
+            "float32",
+            2,
+            7,
+            Some(flops),
+            "ops/s",
+            "Q@K^T * 1/sqrt(64), softmax(-1), P@V (batched matmul + softmax)",
+            || {
+                let kt = k.transpose(2, 3).map_err(e)?;
+                let scores =
+                    nyx_tensor::mul_scalar(&nyx_tensor::matmul(&q, &kt).map_err(e)?, 0.125)
+                        .map_err(e)?;
+                let probs = nyx_tensor::softmax(&scores, -1).map_err(e)?;
+                nyx_tensor::matmul(&probs, &v).map_err(e)
+            },
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 7. MLP block: Linear(512->2048) + ReLU + Linear(2048->512), batch 128.
+    {
+        let batch = 128usize;
+        let x = det_tensor(&[batch, 512], 61, 0.5, f)?;
+        let w1 = det_tensor(&[512, 2048], 62, 0.25, f)?;
+        let b1 = det_tensor(&[2048], 63, 0.1, f)?;
+        let w2 = det_tensor(&[2048, 512], 64, 0.25, f)?;
+        let b2 = det_tensor(&[512], 65, 0.1, f)?;
+        let flops = 2.0 * 2.0 * (batch * 512 * 2048) as f64;
+        let row = tensor_bench(
+            "tensor.mlp.128x512_2048_relu_f32",
+            "tensor_cpu",
+            "batch=128, 512->2048->512",
+            "float32",
+            2,
+            5,
+            Some(flops),
+            "ops/s",
+            "two matmuls + bias add + ReLU + bias add; matmul FLOPs only",
+            || {
+                let h =
+                    nyx_tensor::add(&nyx_tensor::matmul(&x, &w1).map_err(e)?, &b1).map_err(e)?;
+                let a = nyx_tensor::relu(&h).map_err(e)?;
+                nyx_tensor::add(&nyx_tensor::matmul(&a, &w2).map_err(e)?, &b2).map_err(e)
+            },
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 8. Full pre-norm transformer block: B=2, S=128, D=256, H=4, FF=1024.
+    {
+        let x = det_tensor(&[BLOCK_B, BLOCK_S, BLOCK_D], 71, 0.5, f)?;
+        let w = block_weights()?;
+        let flops = block_flops();
+        let row = tensor_bench(
+            "tensor.transformer_block.2x128x256_f32",
+            "tensor_cpu",
+            "B=2, S=128, D=256, H=4, Dh=64, FF=1024",
+            "float32",
+            2,
+            5,
+            Some(flops),
+            "ops/s",
+            "LayerNorm -> QKV proj -> attention -> O proj -> residual -> LayerNorm -> ReLU MLP -> residual",
+            || block_forward(&x, &w),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 9. Tokenization: byte-level encode + decode round trip.
+    {
+        let tok = Tokenizer::byte_level();
+        let unit = "the quick brown fox jumps over the lazy dog 0123456789 nyxo ";
+        let text = unit.repeat(4000);
+        let expected_ids = tok.encode(&text).map_err(|e| e.to_string())?;
+        let roundtrip = tok.decode(&expected_ids).map_err(|e| e.to_string())?;
+        if roundtrip != text {
+            return Err("byte-level tokenizer roundtrip mismatch".to_string());
+        }
+        let warmup = 2usize;
+        let iters = 20usize;
+        let total_ms = time_loop(warmup, iters, || {
+            let ids = tok.encode(&text).expect("encode");
+            let decoded = tok.decode(&ids).expect("decode");
+            std::hint::black_box(decoded.len());
+        });
+        let per_iter_ms = total_ms / iters as f64;
+        let bytes = text.len() as f64;
+        let tokens = expected_ids.len() as f64;
+        let row = BenchRow {
+            name: "tokenizer.byte_level_encode_decode_240k".to_string(),
+            category: "tokenization".to_string(),
+            shape: format!(
+                "{} bytes -> {} tokens -> text",
+                text.len(),
+                expected_ids.len()
+            ),
+            dtype: "u32 token ids / utf-8".to_string(),
+            warmup,
+            iters,
+            total_ms,
+            per_iter_ms,
+            rate: bytes / (per_iter_ms / 1000.0) / 1e6,
+            rate_unit: "MB/s".to_string(),
+            flops_per_iter: None,
+            fingerprint: None,
+            extra: vec![
+                ("bytes_per_iter".to_string(), Json::int(text.len() as i64)),
+                (
+                    "tokens_per_iter".to_string(),
+                    Json::int(expected_ids.len() as i64),
+                ),
+                (
+                    "tokens_per_sec".to_string(),
+                    Json::float(tokens / (per_iter_ms / 1000.0)),
+                ),
+                ("roundtrip_ok".to_string(), Json::Bool(roundtrip == text)),
+            ],
+            notes: "Tokenizer::byte_level() encode + decode of UTF-8 ASCII text".to_string(),
+        };
+        println!(
+            "{:<36} {:>9.3} ms  {:>10.2} MB/s  tokens/s={:.0}",
+            row.name,
+            row.per_iter_ms,
+            row.rate,
+            tokens / (per_iter_ms / 1000.0)
+        );
+        rows.push(row);
+    }
+
+    Ok(rows)
+}

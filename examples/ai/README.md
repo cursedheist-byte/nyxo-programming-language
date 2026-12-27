@@ -1,0 +1,43 @@
+# NYXO AI examples
+
+Eight executable `.nyx` programs that use only the real `nyx_ai` API. Run any
+of them from the repository root with a built NYXO CLI on the interpreter/VM
+tiers (the native AOT compiler does not support `import nyx_ai`):
+
+```powershell
+cargo build --offline -p nyxo_cli
+E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_basics.nyx
+```
+
+All eight examples exit with code 0 on the reference host (verified
+2026-12-27). Examples 03-08 write scratch files under `.tmp/nyxo_examples/`,
+which is git-ignored.
+
+| Example | What it demonstrates | Highlights from the verified run |
+|---|---|---|
+| `01_tensor_basics.nyx` | Construction, dtypes (f32/f64/f16/bf16/i32/i64/u8/bool), strided views (transpose, slice, narrow, select, permute, squeeze), broadcasting, arithmetic, matmul/bmm/dot, reductions, activations, softmax, LayerNorm/RMSNorm, concat/stack/embedding, deterministic `randn`, explicit device/CUDA reporting | Transpose strides `(1, 3)` non-contiguous; softmax row sums `[1.0, 1.0]`; `cuda available: False` with the note that CUDA requests raise instead of silently using CPU |
+| `02_autograd_gradcheck.nyx` | `Var` graph, analytic gradients, finite-difference gradient check, MLP sampled gradient check, `zero_grad` vs accumulation, `no_grad`, `detach`, `retain_grad` on non-leaf | Finite-diff max error `8.4e-09`/`5.1e-09`; 9/9 MLP sampled checks pass; accumulated grad `[24.0, -36.0]` after 3 backwards |
+| `03_neural_networks.nyx` | `Sequential(Linear, ReLU, Linear)`, AdamW, MSE training, state_dict save/load via Safetensors, cross-entropy classifier, Embedding, Conv2d+AvgPool2d, RNN/LSTM shapes and grads, TrainConfig JSON (cosine schedule), checkpoint round trip | MSE `279.0093 -> 0.0038` in 200 steps; restored weights identical; classifier accuracy `1.0`; conv+pool `(1,2,6,6) -> (1,2,3,3)` |
+| `04_transformer_lm.nyx` | Byte-level and BPE (`train_bpe`) tokenizers, GQA `CausalLM` (13,944 params), causal-mask check, dataset split + trainer with checkpoint/resume, save/load logits identity, greedy/sampled generation, KV-cache prefill/step vs full forward | Causal mask preserved; resumed at epoch 2 with tokens/steps preserved; KV cache matches full forward; sampling deterministic by seed |
+| `05_agents_tools.nyx` | Schema validation, `ToolRegistry` compute tools, `MockProvider` agent with tool loop, audit log, tool error isolation, streaming events, conversation save/restore, memory recall, sandbox write/read + escape blocked, `max_calls` policy, 8-step workflow with approval/parallel, denial stops, retry, failed-output detection, checkpoint/resume, OpenAI-compatible adapter request shape, redaction | Agent output "The answer is 42." in 2 steps; sandbox escape raises `OSError`; `max_calls` raises `RuntimeError`; workflow resumed `a=10 b=ok` |
+| `06_rag_vector_search.nyx` | Documents, chunking, `HashingEmbedder`, `VectorIndex` (cosine/dot/euclidean, filters), upsert/batch search/remove, `Retriever` search + context with sources and budget, CSV/JSONL loading, streaming batches, document batching | Top hits match expected docs; context has source markers and is truncated to budget; cosine top `a` score 1.0, filtered `['b']` |
+| `07_compiled_graph.nyx` | `nyx_aig` graph stats, `optimize()` (fold/simplify/CSE/fuse/dead), `CompiledGraph` execution vs tensor reference, run stats, memory plan, kernel plan (`cpu.matmul.f32.avx1`, `cpu.softmax.stable`, `cpu.elementwise.fused`), fusion/CSE graph, static specialisation, JSON save/load, CUDA device error boundary | Optimise `17 -> 11` nodes; output matches reference; memory plan saves 48 bytes (`peak 184` vs naive `232`); `cuda` request raises `RuntimeError`, graph device stays `cpu` |
+| `08_interop_formats.nyx` | Safetensors bytes/file round trip, GGUF v3 metadata + F32 tensors + Q8_0 quantise/dequantise, ONNX MLP export/parse/execute vs direct tensor math, tokenizer JSON round trip with special tokens | All round trips `True`; Q8_0 dequant max abs error `0.0` for the constant block; ONNX graph equals `((x @ w1.T + b1).relu() @ w2.T + b2).relu()`; tokenizer vocab 259 both sides |
+
+## Notes and limits visible in the examples
+
+- `Embedding(2, 3, padding_idx=0)` is constructed in example 03; the
+  `padding_idx` attribute is stored but row 0 is **not** auto-zeroed by the
+  constructor.
+- Example 04 trains a tiny randomly initialised model on a five-sentence
+  corpus. The output text is short and repetitive; the example verifies
+  mechanics (masking, checkpoint/resume, KV-cache equivalence, deterministic
+  sampling), not language quality.
+- Example 05 uses `MockProvider` and local in-process tools. `OpenAIProvider`
+  is only inspected for its request shape; no network request is made. The
+  built-in HTTP transport supports plain `http://` only (no TLS).
+- Example 08's tokenizer JSON round trip re-registers special tokens after
+  loading because `to_json()` does not persist dynamically added special
+  tokens.
+- Formats in example 08 are NYXO's validated subsets; no external tool
+  (safetensors, llama.cpp, onnxruntime) is invoked.

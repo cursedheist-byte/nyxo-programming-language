@@ -20,8 +20,24 @@ const builtinList = [
 const runtimeModules = [
   'ast', 'cmath', 'collections', 'dataclasses', 'datetime', 'functools', 'io', 'itertools', 'json',
   'math', 'ntpath', 'operator', 'os', 'os.path', 'pathlib', 'posixpath', 'random', 're', 'string',
-  'sys', 'tempfile', 'time', 'types'
+  'sys', 'tempfile', 'time', 'types', 'nyx_ai'
 ];
+const nyxAiSymbols: Record<string, string> = {
+  Tensor: 'nyx_ai tensor: `Tensor(data, shape=..., dtype=...)` with operators, `matmul`, `reshape`, `tolist`, `dtype`, `device`.',
+  Var: 'nyx_ai autograd variable: `var(tensor, requires_grad=True)`, `backward()`, `grad()`, `zero_grad()`, `detach()`.',
+  var: 'nyx_ai helper that wraps a Tensor as an autograd Var.',
+  no_grad: 'nyx_ai helper/context manager that disables autograd graph recording.',
+  nn: 'nyx_ai neural networks: Linear, Embedding, LayerNorm, RmsNorm, Dropout, Sequential, CausalLM, ModelConfig, Tokenizer, Trainer.',
+  optim: 'nyx_ai optimizers: SGD, Adam, AdamW.',
+  losses: 'nyx_ai losses: mse_loss, l1_loss, cross_entropy_loss, nll_loss, bce_with_logits_loss.',
+  formats: 'nyx_ai model formats: Safetensors, GGUF subset, ONNX subset, tokenizer JSON.',
+  agents: 'nyx_ai agents and RAG: providers, ToolRegistry, Agent, workflows, memory, VectorIndex, Retriever.',
+  graph: 'nyx_ai graph optimizer: Graph, CompiledGraph, run_graph (CPU kernels; CUDA is unavailable in this build).',
+  generate: 'nyx_ai sampling helper for CausalLM (temperature, top-k, top-p, repetition penalty, stop sequences).',
+  generate_greedy: 'nyx_ai greedy generation helper for CausalLM.',
+  train_bpe: 'nyx_ai BPE tokenizer trainer.',
+  split_tokens: 'nyx_ai dataset split helper returning train/validation CausalLmDatasets.'
+};
 
 let activeProcess: ChildProcessWithoutNullStreams | undefined;
 let diagnostics: vscode.DiagnosticCollection;
@@ -286,7 +302,16 @@ class NyxoCompletionProvider implements vscode.CompletionItemProvider {
     if (/^\s*(?:from\s+[\w.]*|import\s+[\w.]*)$/.test(linePrefix)) {
       for (const name of runtimeModules) {
         const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Module);
-        item.detail = 'NYXO runtime module';
+        item.detail = name === 'nyx_ai' ? 'NYXO native AI stack (CPU-first; CUDA unavailable in this build)' : 'NYXO runtime module';
+        items.push(item);
+      }
+      return items;
+    }
+    if (/^\s*from\s+nyx_ai\s+import\s+[\w,\s]*$/.test(linePrefix)) {
+      for (const [name, description] of Object.entries(nyxAiSymbols)) {
+        const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Module);
+        item.detail = 'nyx_ai export';
+        item.documentation = new vscode.MarkdownString(description);
         items.push(item);
       }
       return items;
@@ -345,6 +370,9 @@ class NyxoHoverProvider implements vscode.HoverProvider {
       len: 'Returns the number of items in a sequence or collection.',
       range: 'Produces an integer range for iteration.'
     };
+    const aiKey = word.startsWith('nyx_ai.') ? word.slice('nyx_ai.'.length) : word;
+    const aiDescription = nyxAiSymbols[aiKey];
+    if (aiDescription) return new vscode.Hover(new vscode.MarkdownString(aiDescription), range);
     const description = descriptions[word];
     if (description) return new vscode.Hover(new vscode.MarkdownString(description), range);
     const builtin = builtinList.find(name => name === word);

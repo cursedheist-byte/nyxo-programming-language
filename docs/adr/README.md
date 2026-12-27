@@ -16,6 +16,9 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0008](0008-upstream-reuse-and-licensing.md) | Upstream reuse, attribution, and proposed Apache-2.0 license | Proposed; owner approval required |
 | [0009](0009-tiered-execution-implementation.md) | 0.1.0 implementation: Tier 0 tree-walker, Tier 1 bytecode VM (with slot frames and top-level loop promotion), Tier 2 integer specialization, Tier 3 x86-64 JIT, C AOT | Accepted (implementation record; supersedes ADR-0003 backend/tier naming) |
 | [0010](0010-native-compiler-backend.md) | Native AOT compiler: typed SSA IR + optimization passes + C low-level codegen via clang 23.1.7, with embedded native runtime | Accepted (implementation record; amends ADR-0009 AOT row) |
+| [0011](0011-ai-hardware-backend.md) | AI hardware backend: CPU-first with runtime AVX1/scalar dispatch; CUDA is an explicit compiled-out boundary | Accepted (implementation record; CUDA not compiled/tested) |
+| [0012](0012-native-ai-stack.md) | Native AI stack as zero-dependency workspace crates exposed through the `nyx_ai` runtime bridge; sidecar superseded for this release | Accepted (implementation record; amends the AI backend row of ADR-0006) |
+| [0013](0013-ai-graph-optimization-and-benchmarks.md) | AI graph optimisation boundary (explicit `nyx_aig` graphs; analysis-only compiler hooks) and AI benchmark policy | Accepted (implementation record) |
 
 ## Adding an ADR
 

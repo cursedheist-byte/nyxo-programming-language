@@ -1,0 +1,196 @@
+# NYXO AI architecture
+
+This document describes the native AI stack as implemented. It is an
+implementation record, not a design aspiration: anything not listed here is
+either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
+
+## Design constraints
+
+1. **Offline, zero new external dependencies.** The workspace Cargo registry
+   contains only `num-bigint`, `num-integer`, `num-traits` and `autocfg`, so
+   every AI crate is pure Rust and depends only on workspace crates and `std`.
+2. **CPU-first with honest device reporting.** `nyx_tensor` owns devices;
+   CUDA is an explicit `CudaProbe`/`Device::Cuda` boundary that fails with
+   `TensorError::UnsupportedDevice` when not compiled in (ADR-0011).
+3. **One semantic path for ordinary code.** The AI crates are separate
+   libraries; the interpreter only routes calls into them for objects tagged
+   with native AI class markers, and the native compiler only *analyses* float
+   regions for planning without altering emitted code.
+4. **Everything claimed is tested.** Each crate has its own integration tests;
+   the runtime has 7 byte-for-byte `.nyx` AI cases; `benchmarks/ai/compare_results.py`
+   verifies numerical equivalence against an independent NumPy baseline.
+
+## Crate map
+
+| Crate | Source | Responsibility |
+|---|---|---|
+| `nyx_tensor` | `crates/nyx_tensor/src/{lib,cpu,ops,nn_ops}.rs` | Dtype/device/storage/views, runtime CPU detection, aligned buffers and pooling, AVX1/scalar kernels, elementwise/broadcast/matmul/reduction ops, NN primitives |
+| `nyx_autograd` | `crates/nyx_autograd/src/{lib,ops}.rs` | `Var` (tensor + graph node), tape construction, reverse-mode backward, no-grad, grad check helpers |
+| `nyx_json` | `crates/nyx_json/src/lib.rs` | Dependency-free JSON value/parser/serializer shared by NN formats, agents and benchmarks |
+| `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer, datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, formats |
+| `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers, tools/policies/sandbox/audit, agent loop, workflows/checkpoints, memory store, documents/chunking/embedding/vector index/retriever/RAG |
+| `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation |
+| `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs` | `nyx_ai` package bridge: native class objects, attribute/method/operator dispatch for the interpreter |
+| `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` |
+
+## Tensor engine (`nyx_tensor`)
+
+- **Dtypes:** `F16`, `BF16`, `F32`, `F64`, `I8`, `I16`, `I32`, `I64`, `U8`,
+  `U32`, `Bool`. Storage is a typed enum of 64-byte-aligned `AlignedVec<T>`
+  buffers; casts are explicit, and integer conversion is checked/truncating as
+  documented in `Storage::set_f64`/`float_to_int`.
+- **Layout:** `Tensor` is `Arc<Storage>` + shape + element strides + element
+  offset + dtype + device. `transpose`, `permute`, `slice`, `narrow`,
+  `select`, `unsqueeze`, `squeeze` and `broadcast_to` return views that share
+  storage (zero-copy); `reshape` returns a view only when contiguous, else a
+  contiguous copy. `contiguous()` materialises only when needed.
+  `clone_data()` copies; mutation goes through `Arc::make_mut`.
+- **Broadcasting:** NumPy-style right-aligned broadcasting for binary ops
+  (`broadcast_shape`), including zero-stride views for expanded dims.
+- **Kernels:** `cpu::detect_cpu()` uses `is_x86_feature_detected!` and selects
+  an AVX1 f32 path at runtime when AVX is present (no `target-cpu=native`,
+  no FMA contraction); scalar reference implementations remain for every
+  kernel. Large matmuls are split across `available_parallelism()` threads via
+  scoped threads. Scratch buffers for transpose tiles are pooled per thread
+  (`pool_stats()` / `reset_pool_stats()`). Other architectures and non-x86
+  builds use the scalar path.
+- **Ops:** add/sub/mul/div/pow/maximum/minimum, comparisons, matmul, batched
+  matmul, dot, sum/mean/min/max/prod/argmax over all or one axis, softmax,
+  log-softmax, ReLU/LeakyReLU/GELU (exact and tanh approximation)/SiLU/
+  sigmoid/tanh, exp/log/sqrt/abs/clamp, LayerNorm, RMSNorm, BatchNorm
+  (inference and batch statistics), embedding gather, concat/stack/split,
+  conv2d (stride/padding/dilation/groups/bias), pool2d (max/avg),
+  `allclose`/`max_abs_diff`.
+- **Numerical stability:** softmax/log-softmax subtract the row maximum;
+  LayerNorm/RMSNorm use f64 accumulation for mean/variance; cross-entropy takes
+  logits and uses log-sum-exp. Reduced-precision inputs are upcast to f32 for
+  computation and stored back with explicit rounding.
+
+## Autograd (`nyx_autograd`)
+
+- `Var` wraps `Tensor` data, `requires_grad`, and on non-leaf nodes the
+  operation name and parent edges (an implicit reverse-mode tape built during
+  forward execution). `Var::new(data, requires_grad)`, `leaf`, `data()`,
+  `set_data()`, `requires_grad()`, `set_requires_grad()`.
+- Gradients are stored per variable; `grad()`, `set_grad()`, `accumulate_grad()`,
+  `zero_grad()`, `retain_grad()`, `backward()`, `backward_from(seed)`.
+  `backward()` on a non-scalar seeds with ones; calling `backward()` when
+  `requires_grad` is false raises an error. Gradients accumulate across calls
+  until `zero_grad()`.
+- `no_grad()` / `with_no_grad(f)` disable graph recording via a thread-local
+  depth counter; `is_grad_enabled()` reports it.
+- Differentiable operations cover arithmetic and scalar variants, powers,
+  neg/abs/clamp/sqrt/exp/log, activations (ReLU, LeakyReLU, GELU, sigmoid,
+  tanh, SiLU), softmax/log-softmax, matmul/dot, sum/mean/max over all or one
+  axis, maximum, reshape/transpose/t/permute/unsqueeze/squeeze/broadcast_to/
+  slice/select/narrow/split/concat/stack, embedding, layer_norm, rms_norm,
+  batch_norm, conv2d, pool2d, dropout, NLL/cross-entropy. Broadcasting
+  gradients are reduced back to the input shape (`unbroadcast`).
+- Verified against finite differences and analytic references in
+  `crates/nyx_autograd/tests/autograd_tests.rs` and example 02.
+
+## Neural networks, transformer and training (`nyx_nn`)
+
+- **Layers:** `Linear` (optional bias, LoRA factors), `Embedding`, `LayerNorm`,
+  `RmsNorm`, activation modules, `Dropout`, `Flatten`, `Conv2d`, `Pool2d`,
+  `Rnn`, `Lstm`, `Sequential`. Each exposes `parameters()` (mutable `Parameter`
+  handles sharing storage with the module), `forward(&Var)`, `state_dict()`
+  and `load_state_dict()`. Initialisers (Xavier/Glorot, He, normal, uniform)
+  are deterministic given a seed.
+- **Optimisers:** `Sgd` (momentum, dampening, weight decay, Nesterov),
+  `Adam`, `AdamW` with bias correction, gradient clipping (`clip_grad_norm`)
+  and learning-rate schedules (`LrSchedule`: constant, linear, cosine, warmup
+  combinations) in `optim.rs`. Optimiser state serialises to JSON values for
+  checkpointing.
+- **Losses:** `mse_loss`, `cross_entropy` (logits, optional class weights and
+  ignore index), `nll_loss`, `bce_loss`, `bce_with_logits_loss`.
+- **Transformer:** `ModelConfig`, `RopeCache`, `KvCache`, `MultiHeadAttention`
+  (causal mask, multi-head and grouped-query attention, RoPE), `FeedForward`
+  (GELU/SiLU, SwiGLU), `TransformerBlock` (pre/post-norm, residuals),
+  `CausalLM` (token embeddings, stacked blocks, final norm, tied or untied LM
+  head, `forward_tokens`, `forward_cached`, `generate*`). `KvCache` stores per
+  layer K/V for prompt prefill and single-token decode; cached and full forward
+  are verified to agree in `transformer_test.rs` and example 04.
+- **Generation:** `GenerationConfig` with `max_new_tokens`, `temperature`
+  (0 = greedy), `top_k`, `top_p`, `repetition_penalty`, `seed`,
+  `stop_sequences`, `eos_token_id`, `min_new_tokens`; `FinishReason`
+  (`Length`, `Eos`, `StopSequence`); callback-based streaming and
+  `generate_greedy`. See [TRAINING.md](TRAINING.md) for the trainer.
+
+## Agents, workflows and RAG (`nyx_agents`)
+
+See [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) for the detailed design.
+
+## AI graph optimiser (`nyx_aig`)
+
+- **IR:** `Graph` of `Node`s with typed inputs/outputs (`infer_node` computes
+  shape and dtype), ops for elementwise binary/unary/scalar expressions,
+  reductions, matmul, softmax, layer norm, embedding, reshape/transpose/
+  concat/slice and constants.
+- **Passes (`opt.rs`):** constant folding, algebraic simplification, common
+  subexpression elimination, elementwise fusion into `ElemExpr` kernels
+  (`cpu.elementwise.fused`), dead-node elimination, and `optimize()` which
+  runs them in order and reports counts. `specialize(graph, feed)` bakes known
+  input shapes/types.
+- **Execution (`exec.rs`):** `Executor`/`run_graph` execute on `nyx_tensor`
+  backing storage, dispatch fused elementwise expressions as single passes,
+  and report per-node `ExecutionStats`.
+- **Planning (`plan.rs`):** `select_kernel` chooses concrete implementations
+  (e.g. `cpu.matmul.f32.avx1`, `cpu.softmax.stable`, `cpu.elementwise.fused`)
+  from node op, dtype, layout and detected CPU; `KernelCache` memoises by
+  `KernelKey`; `plan_memory` liveness-analyses buffers into reusable `BufferSlot`s;
+  `CompiledGraph` ties validation, optimisation, planning, specialisation and
+  cached execution together. Graphs serialise to/from JSON (`serialize.rs`).
+
+## Runtime bridge (`nyx_runtime::ai`)
+
+`nyx_ai` is a native package: every exported class is registered with a
+native constructor marker and its instances carry a Rust payload
+(`Rc<dyn Any>`) in the interpreter's `Instance::native` field. The interpreter
+routes attribute reads, method calls, operators and `str`/`repr` into
+`crates/nyx_runtime/src/ai/{tensor,nn,agents,graph}.rs` when the instance has a
+native payload; ordinary instances never enter that code. Errors from the
+crates are mapped onto NYXO exceptions (`RuntimeError`/`TypeError`/`ValueError`
+as appropriate), so `try/except` in NYXO code behaves normally. The package is
+import-only (`import nyx_ai` or `from nyx_ai import ...`).
+
+Native AOT (`nyxo build --aot`) does **not** know this package: `import nyx_ai`
+is outside the AOT static subset and is rejected by the AOT front end. AI
+programs run on the tiered interpreter/VM.
+
+## Native compiler integration
+
+The native pipeline (`crates/nyx_runtime/src/native/`) has two AI-aware hooks
+that never change program semantics:
+
+1. **`local_cse_pass` in `ai_opt.rs`:** merges duplicate *immutable scalar*
+   SSA operations and constants within a basic block. It skips containers,
+   membership tests, and `Unknown`/`Any` typed values; float constants are only
+   merged when bitwise identical (including signed zero handling).
+2. **SSA-to-`nyx_aig` float region planning:** straight-line pure float
+   regions in a native module are extracted, lowered to a `nyx_aig::Graph`,
+   optimised, and planned (kernels + memory) for diagnostics only. Codegen
+   continues to consume the original SSA. Setting `NYXO_AI_PLAN=1` prints the
+   `== ai plan:` summary during AOT builds.
+
+Three regression tests in `tests/native_passes.rs` cover CSE correctness and
+non-interference (no container merging, signed-zero/fp edge cases, and
+unchanged benchmark outputs).
+
+## Memory and lifetime management
+
+- Tensors are reference counted through `Arc<Storage>`; views share storage
+  and are materialised only when needed. Gradients live on `Var` nodes and are
+  released when the graph (the last `Var` handle chain) is dropped;
+  `zero_grad()`/`set_grad(None)` clears early.
+- Cached graphs (`CompiledGraph`) pre-plan buffer slots and can reuse
+  intermediate buffers across executions according to the liveness plan.
+- The runtime's ordinary value model (refcount + cycle collector) owns the
+  native objects; dropping a `Var`/module/agent releases its Rust payload.
+
+## What is not in this architecture
+
+No CUDA/CuBLAS/cuDNN, no external BLAS/LAPACK, no ONNX Runtime, no PyTorch
+interop, no distributed training, no FlashAttention kernel, no quantisation
+training, no mixed-precision autocast/AMP. CUDA is designed for in ADR-0011
+and deliberately not claimed. See [STATUS.md](STATUS.md).

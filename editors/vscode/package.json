@@ -6,7 +6,7 @@
   "publisher": "nyxo",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Programming Languages", "Other"],
-  "keywords": ["nyxo", "language", "runtime"],
+  "keywords": ["nyxo", "language", "runtime", "ai", "tensors"],
   "main": "./out/extension.js",
   "activationEvents": ["onLanguage:nyxo", "workspaceContains:**/*.nyx"],
   "contributes": {

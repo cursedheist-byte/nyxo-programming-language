@@ -4,5 +4,10 @@
   "Class": { "prefix": "class", "body": ["class ${1:Name}:", "    ${0:pass}"], "description": "Define a NYXO class" },
   "If": { "prefix": "if", "body": ["if ${1:condition}:", "    ${0:pass}"], "description": "If block" },
   "For": { "prefix": "for", "body": ["for ${1:item} in ${2:items}:", "    ${0:pass}"], "description": "For loop" },
-  "Display block": { "prefix": "display", "body": ["@display", "${1:for item in items}:", "    ${0:print(item)}"], "description": "Execute a statement block under the NYXO display sink" }
+  "Display block": { "prefix": "display", "body": ["@display", "${1:for item in items}:", "    ${0:print(item)}"], "description": "Execute a statement block under the NYXO display sink" },
+  "AI tensor import": { "prefix": "nyxai", "body": ["from nyx_ai import Tensor, Var, var, nn, optim, losses"], "description": "Import the native NYXO AI tensor, autograd and neural-network APIs" },
+  "AI tensor": { "prefix": "tensor", "body": ["${1:t} = Tensor(${2:[[1.0, 2.0], [3.0, 4.0]]}, dtype=\"${3:float32}\")"], "description": "Create a nyx_ai Tensor" },
+  "AI training step": { "prefix": "aistep", "body": ["${1:opt}.zero_grad()", "${2:loss} = losses.${3:mse_loss}(model(${4:x}), ${5:y})", "${2:loss}.backward()", "${1:opt}.step()"], "description": "One zero_grad / forward / backward / optimizer step" },
+  "AI CausalLM": { "prefix": "causallm", "body": ["cfg = nn.ModelConfig(vocab_size=${1:256}, hidden_size=${2:64}, intermediate_size=${3:128}, num_layers=${4:2}, num_heads=${5:4}, num_kv_heads=${6:2}, max_seq_len=${7:64}, seed=${8:1})", "model = nn.CausalLM(cfg, seed=${8:1})"], "description": "Create a tiny nyx_ai CausalLM configuration and model" },
+  "AI agents import": { "prefix": "nyxagents", "body": ["from nyx_ai import agents as ag"], "description": "Import the nyx_ai agents, tools and RAG package" }
 }

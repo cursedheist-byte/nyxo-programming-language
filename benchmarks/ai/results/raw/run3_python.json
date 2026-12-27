@@ -1,0 +1,249 @@
+{
+  "suite": "python_numpy_baseline",
+  "environment": {
+    "runner": "python_baseline.py",
+    "python_version": "3.14.7",
+    "numpy_version": "2.5.2",
+    "blas_name": "scipy-openblas",
+    "blas_version": "0.3.34.0.0",
+    "blas_configuration": "OpenBLAS 0.3.34.0.0  USE64BITINT DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "logical_cpus": 8,
+    "openblas_num_threads_env": "8",
+    "omp_num_threads_env": "8",
+    "float_precision": "float32 inputs/outputs (fingerprints summed in float64)"
+  },
+  "benchmarks": [
+    {
+      "name": "tensor.matmul.512x512_f32",
+      "category": "tensor_cpu",
+      "shape": "512x512 @ 512x512",
+      "dtype": "float32",
+      "warmup": 2,
+      "iters": 7,
+      "total_ms": 14.2686,
+      "per_iter_ms": 2.038371,
+      "rate": 490.587724,
+      "rate_unit": "ops/s",
+      "notes": "NumPy float32 @ (OpenBLAS SGEMM); 2*N^3 FLOPs",
+      "flops_per_iter": 268435456.0,
+      "gflops": 131.69113942574162,
+      "fingerprint": {
+        "numel": 262144,
+        "first": -0.35418701171875,
+        "sum": 88.0,
+        "abs_sum": 101931.25
+      }
+    },
+    {
+      "name": "tensor.bmm.8x128x128_f32",
+      "category": "tensor_cpu",
+      "shape": "batch=8, 128x128 @ 128x128",
+      "dtype": "float32",
+      "warmup": 3,
+      "iters": 15,
+      "total_ms": 11.3667,
+      "per_iter_ms": 0.75778,
+      "rate": 1319.644224,
+      "rate_unit": "ops/s",
+      "notes": "NumPy batched float32 matmul (looped SGEMM)",
+      "flops_per_iter": 33554432.0,
+      "gflops": 44.27991237364461,
+      "fingerprint": {
+        "numel": 131072,
+        "first": 0.3582611083984375,
+        "sum": -37.0,
+        "abs_sum": 86635.703125
+      }
+    },
+    {
+      "name": "tensor.softmax.256x1024_f32",
+      "category": "tensor_cpu",
+      "shape": "256 rows x 1024 cols, axis=-1",
+      "dtype": "float32",
+      "warmup": 5,
+      "iters": 30,
+      "total_ms": 94.1704,
+      "per_iter_ms": 3.139013,
+      "rate": 318.571441,
+      "rate_unit": "ops/s",
+      "notes": "NumPy max-subtracted float32 softmax",
+      "fingerprint": {
+        "numel": 262144,
+        "first": 0.00035552639747038484,
+        "sum": 255.99999833843322,
+        "abs_sum": 255.99999833843322
+      }
+    },
+    {
+      "name": "tensor.layernorm.256x512_f32",
+      "category": "tensor_cpu",
+      "shape": "256 rows x 512 cols, normalized_shape=[512]",
+      "dtype": "float32",
+      "warmup": 5,
+      "iters": 30,
+      "total_ms": 32.112,
+      "per_iter_ms": 1.0704,
+      "rate": 934.230194,
+      "rate_unit": "ops/s",
+      "notes": "NumPy float32 layer norm with affine weight/bias, eps=1e-5",
+      "fingerprint": {
+        "numel": 131072,
+        "first": 2.14194393157959,
+        "sum": 1203.068684220314,
+        "abs_sum": 114672.88317263126
+      }
+    },
+    {
+      "name": "tensor.embedding.8192x256_idx128x64_f32",
+      "category": "tensor_cpu",
+      "shape": "table 8192x256, indices 128x64",
+      "dtype": "float32",
+      "warmup": 3,
+      "iters": 20,
+      "total_ms": 50.2567,
+      "per_iter_ms": 2.512835,
+      "rate": 397.956889,
+      "rate_unit": "ops/s",
+      "notes": "NumPy fancy-index gather into contiguous output",
+      "fingerprint": {
+        "numel": 2097152,
+        "first": -0.912109375,
+        "sum": -1024.0,
+        "abs_sum": 1048576.0
+      }
+    },
+    {
+      "name": "tensor.attention.4x4x128x64_f32",
+      "category": "tensor_cpu",
+      "shape": "B=4, H=4, S=128, D=64",
+      "dtype": "float32",
+      "warmup": 2,
+      "iters": 7,
+      "total_ms": 38.8067,
+      "per_iter_ms": 5.543814,
+      "rate": 180.381223,
+      "rate_unit": "ops/s",
+      "notes": "NumPy batched Q@K^T*0.125, softmax(-1), P@V",
+      "flops_per_iter": 67108864.0,
+      "gflops": 12.10517895151557,
+      "fingerprint": {
+        "numel": 131072,
+        "first": -0.013141614384949207,
+        "sum": -33.03503373172134,
+        "abs_sum": 5803.151943826117
+      }
+    },
+    {
+      "name": "tensor.mlp.128x512_2048_relu_f32",
+      "category": "tensor_cpu",
+      "shape": "batch=128, 512->2048->512",
+      "dtype": "float32",
+      "warmup": 2,
+      "iters": 5,
+      "total_ms": 27.6986,
+      "per_iter_ms": 5.53972,
+      "rate": 180.514539,
+      "rate_unit": "ops/s",
+      "notes": "NumPy two SGEMMs + bias + ReLU + bias; matmul FLOPs only",
+      "flops_per_iter": 536870912.0,
+      "gflops": 96.9130049866098,
+      "fingerprint": {
+        "numel": 65536,
+        "first": -5.106819152832031,
+        "sum": -662.4047978520393,
+        "abs_sum": 169396.4416692853
+      }
+    },
+    {
+      "name": "tensor.transformer_block.2x128x256_f32",
+      "category": "tensor_cpu",
+      "shape": "B=2, S=128, D=256, H=4, Dh=64, FF=1024",
+      "dtype": "float32",
+      "warmup": 2,
+      "iters": 5,
+      "total_ms": 58.9486,
+      "per_iter_ms": 11.78972,
+      "rate": 84.819656,
+      "rate_unit": "ops/s",
+      "notes": "NumPy pre-norm transformer block: LN, QKV, attention, O proj, residual, LN, ReLU MLP, residual",
+      "flops_per_iter": 436207616.0,
+      "gflops": 36.99898012794644,
+      "fingerprint": {
+        "numel": 65536,
+        "first": -1.7698578834533691,
+        "sum": -808.4707635641098,
+        "abs_sum": 105748.29509103298
+      }
+    },
+    {
+      "name": "tokenizer.byte_level_encode_decode_240k",
+      "category": "tokenization",
+      "shape": "240000 bytes -> 240000 bytes -> text",
+      "dtype": "u32 token ids / utf-8",
+      "warmup": 2,
+      "iters": 20,
+      "total_ms": 58.3212,
+      "per_iter_ms": 2.91606,
+      "rate": 342.928472,
+      "rate_unit": "ops/s",
+      "notes": "pure-Python UTF-8 byte-list encode + join decode (no external tokenizer library installed offline)",
+      "extras": {
+        "bytes_per_iter": 240000,
+        "roundtrip_ok": true
+      }
+    },
+    {
+      "name": "agent.json.stringify_parse_512records",
+      "category": "agent_runtime",
+      "shape": "512 objects",
+      "dtype": "utf-8 JSON",
+      "warmup": 5,
+      "iters": 60,
+      "total_ms": 168.4549,
+      "per_iter_ms": 2.807582,
+      "rate": 356.178419,
+      "rate_unit": "ops/s",
+      "notes": "CPython stdlib json.dumps + json.loads round trip of the same 512-record document (compact separators)",
+      "extras": {
+        "bytes": 71967,
+        "equality_verified": true
+      }
+    },
+    {
+      "name": "agent.vector_index.cosine_2048x128_top10",
+      "category": "vector_search",
+      "shape": "2048 vectors, dim 128, k=10, metric=cosine, no filter",
+      "dtype": "float32",
+      "warmup": 20,
+      "iters": 400,
+      "total_ms": 82.1496,
+      "per_iter_ms": 0.205374,
+      "rate": 4869.165522,
+      "rate_unit": "ops/s",
+      "notes": "NumPy float64 dot/norm cosine + lexsort top-10 with ascending-id tie-break (OpenBLAS SGEMV); no metadata",
+      "extras": {
+        "top_index": 1,
+        "top_score": 1.0
+      }
+    },
+    {
+      "name": "agent.vector_index.cosine_2048x128_top10_filtered",
+      "category": "vector_search",
+      "shape": "2048 vectors, dim 128, k=10, filter group=3 (1/8 match)",
+      "dtype": "float32",
+      "warmup": 20,
+      "iters": 400,
+      "total_ms": 35.4426,
+      "per_iter_ms": 0.088606,
+      "rate": 11285.853747,
+      "rate_unit": "ops/s",
+      "notes": "NumPy pre-masked float64 cosine + ascending-id tie-broken lexsort top-10; no metadata",
+      "extras": {
+        "top_index": 11,
+        "top_score": 0.3450035044650416
+      }
+    }
+  ]
+}

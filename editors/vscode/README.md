@@ -77,9 +77,18 @@ Syntax rules follow the current NYXO front end: its lexer is based on CPython sy
 
 Completions include the verified lexer keywords, core runtime built-ins and native modules. Function signatures and variable names are collected from the open document using lightweight source patterns. Hover provides those signatures and verified notes for directives. A full LSP is deferred until the parser exposes a stable editor-facing service; diagnostics use the real CLI in the meantime.
 
+## AI support (`nyx_ai`)
+
+The native AI stack is available to `.nyx` programs through `import nyx_ai` / `from nyx_ai import ...` when run with the current NYXO CLI on the interpreter/VM tiers (the native AOT compiler does not support `nyx_ai` imports). The extension provides editor support only; it does not bundle an AI runtime or GPU backend:
+
+- `nyx_ai` appears in module completions, and `from nyx_ai import ...` offers top-level exports (`Tensor`, `Var`, `var`, `no_grad`, `nn`, `optim`, `losses`, `formats`, `agents`, `graph`, `generate`, `generate_greedy`, `train_bpe`, `split_tokens`).
+- Hovering `nyx_ai.<name>` (or the exported names) shows a short, verified description, e.g. that CUDA is unavailable in this build.
+- Snippets (`nyxai`, `tensor`, `aistep`, `causallm`, `nyxagents`) insert working API shapes based on the executable examples in `examples/ai/`.
+- Running an AI example works through the normal **NYXO: Run File** command, e.g. `examples/ai/01_tensor_basics.nyx`. Output appears in the NYXO Output channel. Full AI documentation is in `docs/ai/` in the NYXO repository.
+
 ## Examples
 
-See the sample files `examples/hello.nyx` and `examples/display.nyx`. These use syntax and runtime behavior verified against the current NYXO CLI.
+See the sample files `examples/hello.nyx` and `examples/display.nyx`. These use syntax and runtime behavior verified against the current NYXO CLI. AI programs from the repository's `examples/ai/` directory (tensors, autograd, neural networks, transformer LM, agents, RAG, compiled graph, formats) can be run the same way.
 
 ## Troubleshooting
 
