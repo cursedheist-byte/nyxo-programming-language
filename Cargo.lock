@@ -37,6 +37,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyx_agents"
+version = "0.1.0"
+dependencies = [
+ "nyx_json",
+ "nyx_tensor",
+]
+
+[[package]]
 name = "nyx_autograd"
 version = "0.1.0"
 dependencies = [

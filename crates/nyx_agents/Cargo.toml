@@ -1,0 +1,11 @@
+[package]
+name = "nyx_agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Provider adapters, tool calling, agent loops, workflows, RAG and vector search for NYXO"
+
+[dependencies]
+nyx_json = { path = "../nyx_json" }
+nyx_tensor = { path = "../nyx_tensor" }
