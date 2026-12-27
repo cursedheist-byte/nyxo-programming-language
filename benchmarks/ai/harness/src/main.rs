@@ -4,11 +4,14 @@
 //!   cargo run --release --offline -p nyx_ai_bench -- --out benchmarks/ai/results/nyxo_ai_bench.json
 //!
 //! Sections: `numeric` (CPU tensor kernels, transformer block, tokenizer),
-//! `models` (small CausalLM forward/decode/generation) and `agents`
-//! (JSON, tool dispatch, workflows, streaming, vector search, RAG).
+//! `gpu` (real OpenCL GPU startup/compilation, transfers and kernels, only
+//! when a GPU executes the self-test), `models` (small CausalLM
+//! forward/decode/generation), `train` (MLP/CausalLM steps, AdamW) and
+//! `agents` (JSON, tool dispatch, workflows, streaming, vector search, RAG).
 
 mod agents;
 mod common;
+mod gpu;
 mod models;
 mod numeric;
 mod train;
@@ -17,8 +20,63 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nyx_json::Json;
 use nyx_tensor::cpu::{detect_cpu, probe_cuda};
+use nyx_tensor::gpu::probe_opencl;
 
 use crate::common::{write_results, BenchRow};
+
+fn opencl_devices_json() -> Json {
+    let p = probe_opencl();
+    let devices: Vec<Json> = p
+        .devices
+        .iter()
+        .map(|d| {
+            let mut o = Json::obj();
+            o.set("index", Json::int(d.index as i64));
+            o.set("name", Json::str(&d.name));
+            o.set("platform", Json::str(&d.platform_name));
+            o.set("vendor", Json::str(&d.vendor));
+            o.set("driver_version", Json::str(&d.driver_version));
+            o.set("device_version", Json::str(&d.device_version));
+            o.set("opencl_c_version", Json::str(&d.opencl_c_version));
+            o.set("compute_units", Json::int(d.compute_units as i64));
+            o.set("max_clock_mhz", Json::int(d.max_clock_mhz as i64));
+            o.set(
+                "max_work_group_size",
+                Json::int(d.max_work_group_size as i64),
+            );
+            o.set("address_bits", Json::int(d.address_bits as i64));
+            o.set(
+                "global_memory_bytes",
+                Json::int(d.global_memory_bytes as i64),
+            );
+            o.set(
+                "local_memory_bytes",
+                Json::int(d.local_memory_bytes as i64),
+            );
+            o
+        })
+        .collect();
+    Json::Array(devices)
+}
+
+fn opencl_platforms_json() -> Json {
+    let p = probe_opencl();
+    Json::Array(
+        p.platforms
+            .iter()
+            .map(|pl| {
+                let mut o = Json::obj();
+                o.set("index", Json::int(pl.index as i64));
+                o.set("name", Json::str(&pl.name));
+                o.set("vendor", Json::str(&pl.vendor));
+                o.set("version", Json::str(&pl.version));
+                o.set("gpu_devices", Json::int(pl.devices_gpu as i64));
+                o.set("cpu_devices", Json::int(pl.devices_cpu as i64));
+                o
+            })
+            .collect(),
+    )
+}
 
 fn thread_env(name: &str) -> Json {
     match std::env::var(name) {
@@ -46,6 +104,30 @@ fn environment_json() -> Json {
     env.set("cuda_available", Json::Bool(cuda.available));
     env.set("cuda_reason", Json::str(cuda.reason));
     env.set("cuda_devices", Json::int(cuda.devices.len() as i64));
+    env.set("cuda_driver_loaded", Json::Bool(cuda.driver_loaded));
+    env.set(
+        "cuda_driver_version",
+        match cuda.driver_version {
+            Some(v) => Json::int(v as i64),
+            None => Json::Null,
+        },
+    );
+    let opencl = probe_opencl();
+    env.set("gpu_backend", Json::str("opencl"));
+    env.set("opencl_available", Json::Bool(opencl.available));
+    env.set("opencl_reason", Json::str(opencl.reason.clone()));
+    env.set("opencl_devices", opencl_devices_json());
+    env.set("opencl_platforms", opencl_platforms_json());
+    env.set(
+        "opencl_excluded_cpu_devices",
+        Json::Array(
+            opencl
+                .excluded_cpu_devices
+                .iter()
+                .map(|s| Json::str(s))
+                .collect(),
+        ),
+    );
     env.set(
         "build_profile",
         Json::str(if cfg!(debug_assertions) {
@@ -177,8 +259,20 @@ fn main() {
         cuda.reason,
         cuda.devices.len()
     );
+    let opencl = probe_opencl();
+    println!("opencl gpu: available={} reason={}", opencl.available, opencl.reason);
+    for d in &opencl.devices {
+        println!(
+            "  gpu[{}]: {} | platform {} | driver {} | {} | {} compute units | {} MiB global | {} KiB local",
+            d.index, d.name, d.platform_name, d.driver_version, d.device_version,
+            d.compute_units, d.global_memory_bytes / (1024 * 1024), d.local_memory_bytes / 1024
+        );
+    }
+    if !opencl.available {
+        println!("note: the GPU section will be skipped (explicit reason above); CPU rows are never labelled GPU.");
+    }
     if !cuda.available {
-        println!("note: GPU benchmarks are skipped on this host/build; CPU results are never labelled GPU.");
+        println!("note: CUDA backend is not compiled into this build; CUDA requests fail explicitly.");
     }
     println!();
 
@@ -187,6 +281,11 @@ fn main() {
     if want("numeric") {
         println!("-- numeric (CPU tensor kernels) --");
         sections.push(("numeric", numeric::run_numeric()));
+    }
+    if want("gpu") {
+        println!();
+        println!("-- gpu (real OpenCL GPU startup, transfers, kernels) --");
+        sections.push(("gpu", gpu::run_gpu()));
     }
     if want("models") {
         println!();

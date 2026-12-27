@@ -26,8 +26,18 @@ Permanent AI benchmark suite for NYXO's native AI stack (Mission 2 protocol).
   - `results/nyxo_ai_bench.json` and `results/python_numpy_bench.json` (pooled)
   - `results/comparison.md` and `results/comparison.json`
   - `AI_BENCHMARK_MANIFEST.json` (protocol + measured data + raw timings +
-    statistics + checksums + memory + compiler/hardware config, 32 IDs)
+    statistics + checksums + memory + compiler/hardware config, 44 IDs: 32
+    CPU/NYXO rows + 12 real GPU rows)
   It exits non-zero if any verification or manifest coverage check fails.
+- `harness/src/gpu.rs` - real GPU (OpenCL 1.1, dynamically loaded runtime)
+  benchmarks: cold/warm context + program build, H2D/D2H transfers, elementwise
+  add/SiLU, GEMV, GEMM, reduction, softmax, LayerNorm and fused attention. Every
+  GPU row requires `probe_opencl()` to discover a GPU device and
+  `GpuContext::verify_execution()` to pass on the device; if not, the section
+  prints the explicit reason and emits no GPU rows. Kernel/transfer headline is
+  the OpenCL event profiling duration; host end-to-end wall time is recorded
+  separately in `e2e_raw_timings_ms`/`e2e_statistics`; every output is downloaded
+  and compared against the native CPU result.
 - `results/` - measured outputs and `raw/run{1..3}_{nyxo,python}.json`.
 - `RESULTS.md` - measured results, per-domain summaries (A-E, never combined),
   wins/losses, NYXO-only rows, environment, methodology and limitations.
@@ -69,7 +79,7 @@ python benchmarks/ai/compare_results.py
 ```
 
 Single-section runs of the Rust harness are available with `--only numeric`,
-`--only models`, `--only train` or `--only agents`.
+`--only gpu`, `--only models`, `--only train` or `--only agents`.
 
 ## Sections and domains
 
@@ -98,6 +108,13 @@ Domains are reported separately and never combined into one score.
 - **E agents** (`agents` section): `ToolRegistry` dispatch (single-threaded and
   8-thread concurrent), in-process streaming Agent via `MockProvider`, 9-step
   workflow with an 8-way parallel fan-out.
+- **Real GPU** (`gpu` section, domain A separately reported): OpenCL context
+  open + program build (cold/warm), 4 MiB H2D/D2H transfers, add 1M f32, SiLU
+  1M f32, GEMV 1024x1024, GEMM 512x512, sum 1M f32, softmax 256x1024, LayerNorm
+  256x512 and fused attention B=4/H=4/S=128/D=64. All GPU rows are NYXO-only
+  (no reference GPU framework installed). `gpu_vs_cpu_nyxo` in the manifest and
+  the generated `comparison.md` compare a GPU row to the identical NYXO CPU
+  workload as an informational NYXO-internal table, never as an external win.
 
 ## Fairness notes
 
@@ -117,5 +134,14 @@ Domains are reported separately and never combined into one score.
   hnswlib/llama.cpp runtime is installed in the offline environment, so no
   cross-framework comparison is claimed and those rows are never counted as
   wins.
-- GPU is unavailable and untested in this build/host (explicit `CudaProbe`
-  reports unavailable). CPU results are never labelled as GPU.
+- GPU execution is real OpenCL 1.1 on the discovered GPU device (NVIDIA
+  GeForce GT 730 via the dynamically loaded OpenCL runtime; the OpenCL CPU
+  device is explicitly excluded). CUDA is probed through the driver API but no
+  CUDA kernels are compiled, so CUDA requests fail explicitly. Every GPU row is
+  device-event-timed and verified against the native CPU kernel; host e2e time
+  is reported separately. GPU numbers never appear in CPU rows and CPU results
+  are never labelled as GPU.
+- GPU rows with a `cpu_counterpart` (GEMM, softmax, LayerNorm, attention) are
+  compared against the identically shaped NYXO CPU rows in `gpu_vs_cpu_nyxo`;
+  this is an internal NYXO-GPU vs NYXO-CPU comparison, not a win/loss against
+  an external framework.

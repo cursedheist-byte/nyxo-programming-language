@@ -230,7 +230,9 @@ def aggregate_dict(dicts):
     for key, first in list(base.items()):
         vals = [d.get(key) for d in dicts]
         if key in ("fingerprint", "warmup", "iters", "flops_per_iter",
-                   "raw_timings_ms", "statistics", "process_memory", "reps"):
+                   "raw_timings_ms", "statistics", "process_memory", "reps",
+                   "e2e_raw_timings_ms", "e2e_statistics", "program_build_ms_raw",
+                   "last_stage_kernel_event_ms_raw"):
             continue
         if isinstance(first, dict) and all(isinstance(v, dict) for v in vals):
             base[key] = aggregate_dict(vals)
@@ -299,6 +301,41 @@ def merge_runs(runs, label):
                     )
                 drift = max(drift, max(vals) - min(vals))
             fp_drift.append({"name": name, "max_abs_drift": drift})
+        # Pool per-rep GPU extra timings across runs (host e2e wall time,
+        # program build time, final reduction stage event) so their statistics
+        # cover every run rather than only run 1.
+        for list_key, base_key, stat_key in (
+            ("e2e_raw_timings_ms", "e2e", "e2e_statistics"),
+            ("program_build_ms_raw", "program_build_ms", None),
+            ("last_stage_kernel_event_ms_raw", "last_stage_kernel_event_ms", None),
+        ):
+            pooled_extra = []
+            all_present = True
+            for r in rows:
+                v = r.get(list_key)
+                if isinstance(v, list) and v:
+                    pooled_extra.extend(float(x) for x in v)
+                else:
+                    all_present = False
+                    break
+            if not all_present or not pooled_extra:
+                continue
+            merged_row[list_key] = [round(x, 6) for x in pooled_extra]
+            est = describe_samples(pooled_extra)
+            est["pooled_across_runs"] = len(rows)
+            if stat_key is not None:
+                est["raw_available"] = True
+                merged_row[stat_key] = est
+            # Harness key names: e2e_{min,median,max}_ms,
+            # program_build_ms_{min,median,max},
+            # last_stage_kernel_event_ms_{min,median,max}.
+            suffix = "_ms" if base_key == "e2e" else ""
+            merged_row["%s_min%s" % (base_key, suffix)] = round(est["min_ms"], 6)
+            merged_row["%s_median%s" % (base_key, suffix)] = round(est["median_ms"], 6)
+            merged_row["%s_max%s" % (base_key, suffix)] = round(est["max_ms"], 6)
+            if base_key == "e2e":
+                merged_row["e2e_ci95_low_ms"] = round(est["ci95_low_ms"], 6)
+                merged_row["e2e_ci95_high_ms"] = round(est["ci95_high_ms"], 6)
         merged.append(merged_row)
     return merged, fp_drift
 
@@ -478,7 +515,11 @@ def fmt_val(v):
 # Markdown
 # ---------------------------------------------------------------------------
 
-def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, fp_drift, nyxo_rows, protocol_map):
+def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, fp_drift, nyxo_rows, protocol_map,
+                   gpu_vs_cpu=None):
+    gpu_vs_cpu = gpu_vs_cpu or []
+    gpu_only = [n for n in nyxo_only if n.startswith("gpu.")]
+    nyxo_only_cpu = [n for n in nyxo_only if not n.startswith("gpu.")]
     lines = []
     lines.append("# NYXO vs Python/NumPy AI benchmark comparison")
     lines.append("")
@@ -509,6 +550,15 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
                  % (py_env.get("python_version"), py_env.get("numpy_version"), py_env.get("blas_name"),
                     py_env.get("blas_version"), py_env.get("openblas_num_threads_env"),
                     py_env.get("omp_num_threads_env"), py_env.get("logical_cpus")))
+    if gpu_only:
+        dev = next((d for d in (nyxo_env.get("opencl_devices") or []) if d), {})
+        lines.append("- GPU backend: OpenCL 1.1 (dynamically loaded runtime), device `%s` (%s, driver %s, %s, %s compute units, %.0f MiB global memory); execution verified by the in-harness device self-test before any GPU row."
+                     % (dev.get("name"), dev.get("device_version"), dev.get("driver_version"),
+                        dev.get("opencl_c_version"), dev.get("compute_units"),
+                        (dev.get("global_memory_bytes") or 0) / (1024.0 * 1024.0)))
+        lines.append("- Excluded OpenCL CPU device(s): %s. CUDA: available=%s (%s)"
+                     % (", ".join(nyxo_env.get("opencl_excluded_cpu_devices") or []) or "none",
+                        nyxo_env.get("cuda_available"), nyxo_env.get("cuda_reason")))
     lines.append("")
     lines.append("## Matched comparisons")
     lines.append("")
@@ -539,10 +589,10 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("| Domain | Matched rows | NYXO wins | NYXO losses | Geomean S (matched) | Geomean R_t | NYXO-only rows (no ratio) |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     domain_order = sorted({r.get("domain") for r in matched if r.get("domain")} |
-                          {protocol_map.get(n, {}).get("domain") for n in nyxo_only} - {None})
+                          {protocol_map.get(n, {}).get("domain") for n in nyxo_only_cpu} - {None})
     for dom in domain_order:
         dm = [r for r in matched if r.get("domain") == dom]
-        do = [n for n in nyxo_only if protocol_map.get(n, {}).get("domain") == dom]
+        do = [n for n in nyxo_only_cpu if protocol_map.get(n, {}).get("domain") == dom]
         wins = sum(1 for r in dm if r["nyxo_faster"])
         losses = sum(1 for r in dm if not r["nyxo_faster"])
         if dm:
@@ -586,7 +636,7 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("| Benchmark | Shape | NYXO ms (95% CI) | Key metrics |")
     lines.append("|---|---|---:|---|")
     row_map = {r["name"]: r for r in nyxo_rows}
-    for name in nyxo_only:
+    for name in nyxo_only_cpu:
         r = row_map[name]
         st = r["statistics"]
         extras = []
@@ -601,6 +651,57 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
             name, r.get("shape", ""), fmt_ms(st["median_ms"]), fmt_ms(st["ci95_low_ms"]),
             fmt_ms(st["ci95_high_ms"]), ", ".join(extras)))
     lines.append("")
+    if gpu_only:
+        lines.append("## Real GPU results (OpenCL, NYXO-only rows)")
+        lines.append("")
+        lines.append("These rows ran on the real OpenCL GPU device after `GpuContext::verify_execution()` passed")
+        lines.append("on the device; every row's output was downloaded and compared against the native CPU result")
+        lines.append("(`result_verified=true` in the manifest). No reference GPU framework (PyTorch/CuPy) is installed")
+        lines.append("on this host, so GPU rows are reported without any win/loss ratio against an external reference.")
+        lines.append("`Device ms` is the OpenCL event profiling duration of the kernel/transfer; `Host e2e ms` is the")
+        lines.append("host wall time from enqueue to completion of the same command (`e2e_*` extras, pooled across runs).")
+        lines.append("")
+        lines.append("| Benchmark | Device ms (95% CI) | Host e2e ms (95% CI) | Rate | Verified | Timing source |")
+        lines.append("|---|---:|---:|---:|---|---|")
+        for name in gpu_only:
+            r = row_map[name]
+            st = r["statistics"]
+            e2e_st = r.get("e2e_statistics") or (r.get("statistics") if "e2e_median_ms" not in r else None)
+            if e2e_st and "ci95_low_ms" in e2e_st:
+                e2e_txt = "%s [%s, %s]" % (fmt_ms(e2e_st["median_ms"]), fmt_ms(e2e_st["ci95_low_ms"]),
+                                          fmt_ms(e2e_st["ci95_high_ms"]))
+            else:
+                e2e_txt = "n/a" if r.get("e2e_median_ms") is None else fmt_ms(float(r["e2e_median_ms"]))
+            verified = r.get("result_verified")
+            if verified is None:
+                verified = r.get("roundtrip_exact")
+            if verified is None:
+                # Startup rows: the context was only counted after the device
+                # self-test executed and passed on the GPU.
+                verified = r.get("execution_verified") is True
+            ts = r.get("timing_source") or ""
+            ts_short = "host wall clock" if ts.startswith("host_wall_clock") else (
+                "OpenCL event profiling" if ts.startswith("opencl_event_profiling") else ts)
+            lines.append("| `%s` | %s [%s, %s] | %s | %s %s | %s | %s |" % (
+                name, fmt_ms(st["median_ms"]), fmt_ms(st["ci95_low_ms"]), fmt_ms(st["ci95_high_ms"]),
+                e2e_txt, fmt_val(r.get("rate", 0.0)), r.get("rate_unit", ""),
+                "PASS" if verified else "FAIL", ts_short))
+        lines.append("")
+        if gpu_vs_cpu:
+            lines.append("### NYXO GPU vs NYXO CPU on identical workloads (informational, not an external win/loss)")
+            lines.append("")
+            lines.append("CPU numbers are the pooled medians of the matching CPU rows from the same runs; GPU numbers")
+            lines.append("are the device event time (kernel) and the host end-to-end time of the same GPU row.")
+            lines.append("")
+            lines.append("| GPU row | CPU row | GPU kernel ms | GPU host e2e ms | NYXO CPU ms | S_cpu/gpu_kernel | S_cpu/gpu_e2e | GPU faster (kernel) | GPU faster (e2e) |")
+            lines.append("|---|---|---:|---:|---:|---:|---:|---|---|")
+            for g in gpu_vs_cpu:
+                lines.append("| `%s` | `%s` | %s | %s | %s | %.3f | %.3f | %s | %s |" % (
+                    g["gpu_id"], g["cpu_id"], fmt_ms(g["gpu_kernel_ms"]), fmt_ms(g["gpu_host_e2e_ms"]),
+                    fmt_ms(g["cpu_ms"]), g["S_cpu_over_gpu_kernel"], g["S_cpu_over_gpu_e2e"],
+                    "yes" if g["gpu_faster_kernel"] else "no",
+                    "yes" if g["gpu_faster_e2e"] else "no"))
+            lines.append("")
     if unmatched:
         lines.append("## Unmatched Python rows")
         lines.append("")
@@ -624,8 +725,18 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("  metadata handling; NYXO rows use `nyx_agents::vector::VectorIndex` (f32 vectors, f64 scoring,")
     lines.append("  per-entry JSON metadata filter/clone). Python numbers are therefore a lower bound on a")
     lines.append("  like-for-like metadata-aware implementation.")
-    lines.append("- GPU: not available in this build/host; no GPU results are reported and CPU runs are never")
-    lines.append("  labelled as GPU.")
+    if gpu_only:
+        lines.append("- GPU rows executed real OpenCL kernels on the device named in the Environment section; the")
+        lines.append("  CPU-only OpenCL device (Intel CPU runtime) was excluded and never used. GPU startup/compilation")
+        lines.append("  (`gpu.startup.*`), host/device transfers (`gpu.transfer.*`), device kernel time and host e2e")
+        lines.append("  time are separate rows/columns. `gpu.reduction.sum_1M_f32` is a two-launch op, so its headline")
+        lines.append("  is the host wall time of the complete op. The attention kernel is a simple fused online-softmax")
+        lines.append("  kernel and is not FlashAttention. CPU rows never include GPU numbers and CPU rows are never")
+        lines.append("  labelled as GPU.")
+    else:
+        lines.append("- GPU: no OpenCL GPU device executed in this run (%s); no GPU results are reported and CPU"
+                     % (nyxo_env.get("opencl_reason") or "unavailable"))
+        lines.append("  runs are never labelled as GPU.")
     lines.append("")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -644,7 +755,34 @@ def sha256_json(obj):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def hardware_section(nyxo_env, py_env):
+def gpu_device_summary(nyxo_env):
+    devs = nyxo_env.get("opencl_devices")
+    if isinstance(devs, list) and devs and isinstance(devs[0], dict):
+        d = devs[0]
+        return {
+            "name": d.get("name"),
+            "platform": d.get("platform"),
+            "vendor": d.get("vendor"),
+            "driver_version": d.get("driver_version"),
+            "device_version": d.get("device_version"),
+            "opencl_c_version": d.get("opencl_c_version"),
+            "compute_units": d.get("compute_units"),
+            "max_clock_mhz": d.get("max_clock_mhz"),
+            "max_work_group_size": d.get("max_work_group_size"),
+            "global_memory_bytes": d.get("global_memory_bytes"),
+            "local_memory_bytes": d.get("local_memory_bytes"),
+            "address_bits": d.get("address_bits"),
+        }
+    return None
+
+
+def hardware_section(nyxo_env, py_env, gpu_rows_count=0):
+    gpu_dev = gpu_device_summary(nyxo_env) if gpu_rows_count else None
+    if gpu_rows_count:
+        note = ("GPU rows were executed on a real OpenCL GPU device (verified by the in-harness device self-test "
+                "before any GPU row); CPU rows ran on the CPU. No CPU row is labelled as GPU.")
+    else:
+        note = "All benchmark rows are CPU-only. No GPU execution was performed or claimed."
     return {
         "host_os": nyxo_env.get("os"),
         "host_arch": nyxo_env.get("arch"),
@@ -660,10 +798,19 @@ def hardware_section(nyxo_env, py_env):
             "neon": nyxo_env.get("cpu_neon"),
         },
         "nyxo_simd_backend": nyxo_env.get("simd_backend"),
+        "gpu_backend": nyxo_env.get("gpu_backend"),
+        "gpu_opencl_available": nyxo_env.get("opencl_available"),
+        "gpu_opencl_reason": nyxo_env.get("opencl_reason"),
+        "gpu_opencl_platforms": nyxo_env.get("opencl_platforms"),
+        "gpu_opencl_devices": nyxo_env.get("opencl_devices"),
+        "gpu_opencl_excluded_cpu_devices": nyxo_env.get("opencl_excluded_cpu_devices"),
         "gpu_cuda_available": nyxo_env.get("cuda_available"),
         "gpu_cuda_reason": nyxo_env.get("cuda_reason"),
-        "gpu_devices_used": 0,
-        "note": "All benchmark rows are CPU-only. No GPU execution was performed or claimed.",
+        "gpu_cuda_driver_loaded": nyxo_env.get("cuda_driver_loaded"),
+        "gpu_cuda_driver_version": nyxo_env.get("cuda_driver_version"),
+        "gpu_devices_used": 1 if gpu_rows_count else 0,
+        "gpu_device_used": gpu_dev,
+        "note": note,
         "platform_detail": py_env.get("platform"),
         "reference_blas": "%s %s" % (py_env.get("blas_name"), py_env.get("blas_version")),
     }
@@ -686,17 +833,33 @@ def compiler_section(nyxo_env, py_env):
     }
 
 
-def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo_env, py_env, runs):
+GPU_CPU_DEFAULT_BACKEND = "CPU / nyx_tensor native kernels (runtime-dispatched, thread pool); no GPU"
+
+
+def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo_env, py_env, runs,
+                   gpu_vs_cpu=None):
+    gpu_vs_cpu = gpu_vs_cpu or []
     matched_map = {r["name"]: r for r in matched}
     nyxo_map = {r["name"]: r for r in nyxo_rows}
     py_map = {r["name"]: r for r in py_rows}
+    gpu_rows = [r for r in nyxo_rows if r["name"].startswith("gpu.")]
+    gpu_executed = len(gpu_rows) > 0
+    opencl_available = bool(nyxo_env.get("opencl_available"))
     entries = []
     missing = []
+    gpu_skipped = []
     for row_id, proto in protocol_map.items():
         nx = nyxo_map.get(row_id)
         py = py_map.get(row_id)
         m = matched_map.get(row_id)
         if nx is None:
+            if proto.get("requires_gpu") and not opencl_available:
+                gpu_skipped.append(row_id)
+            else:
+                missing.append(row_id)
+            continue
+        is_gpu = proto.get("execution_backend") == "opencl" or row_id.startswith("gpu.")
+        if is_gpu and nx.get("execution_verified") is not True:
             missing.append(row_id)
             continue
         st_nx = nx["statistics"]
@@ -711,7 +874,8 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "reference_note": proto.get("framework_reference_note"),
             },
             "backend": {
-                "nyxo": "CPU / nyx_tensor native kernels (runtime-dispatched, thread pool); no GPU",
+                "nyxo": proto.get("backend_nyxo", GPU_CPU_DEFAULT_BACKEND),
+                "execution": "gpu_opencl" if is_gpu else "cpu",
                 "reference": proto["backend_reference"],
             },
             "hardware": {
@@ -720,7 +884,14 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "avx": nyxo_env.get("cpu_avx"),
                 "avx2": nyxo_env.get("cpu_avx2"),
                 "fma": nyxo_env.get("cpu_fma"),
-                "gpu": "none used",
+                "gpu": (
+                    "%s (%s; %s; driver %s; %s compute units; %s MiB global memory; execution verified by device self-test)"
+                    % (nx.get("device"), nx.get("platform"), nx.get("device_version"),
+                       nx.get("driver_version"), nx.get("compute_units"),
+                       int((nx.get("global_memory_bytes") or 0) / (1024 * 1024)))
+                    if is_gpu else "none used"
+                ),
+                "gpu_device": gpu_device_summary(nyxo_env) if is_gpu else None,
             },
             "dims": proto["dims"],
             "dtype": proto["dtype"],
@@ -765,6 +936,24 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "reference_rate": py.get("rate") if py else None,
                 "reference_unit": py.get("rate_unit") if py else None,
                 "R_throughput": m["R_throughput"] if m else None,
+            },
+            "timing": {
+                "headline_source": nx.get("timing_source", "host_wall_clock per-iteration (warm)"),
+                "e2e_timing_source": nx.get("e2e_timing_source"),
+                "e2e_median_ms": nx.get("e2e_median_ms"),
+                "e2e_statistics": nx.get("e2e_statistics"),
+                "e2e_min_ms": nx.get("e2e_min_ms"),
+                "e2e_max_ms": nx.get("e2e_max_ms"),
+                "e2e_raw_timings_ms": nx.get("e2e_raw_timings_ms"),
+                "program_build_ms_median": nx.get("program_build_ms_median"),
+                "program_build_ms_raw": nx.get("program_build_ms_raw"),
+                "bytes_per_iter": nx.get("bytes_per_iter"),
+                "cpu_counterpart": proto.get("cpu_counterpart"),
+                "execution_verified": nx.get("execution_verified"),
+                "result_verified": nx.get("result_verified"),
+                "max_abs_diff_vs_cpu": nx.get("max_abs_diff_vs_cpu"),
+                "verified_against": nx.get("verified_against"),
+                "verification_tolerance": nx.get("verification_tolerance"),
             },
             "notes": nx.get("notes"),
             "reference_available": bool(proto.get("reference_available")) and py is not None,
@@ -842,23 +1031,82 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
             "separate_domains": True,
             "combined_score": None,
             "combined_score_policy": "No combined score across the five domains; each domain is reported separately.",
-            "gpu_policy": "GPU vs GPU only. No GPU execution was available; no GPU results are claimed and CPU rows are never labelled GPU.",
-            "reps_policy": "Each harness run times every measured iteration individually; rows use >= 30 reps per run where practical, pooled across runs.",
+            "gpu_policy": (
+                "Real GPU execution on an OpenCL 1.1 device (dynamically loaded runtime, runtime-compiled kernels) "
+                "verified by GpuContext::verify_execution() before any GPU row. GPU rows carry execution_backend='opencl', "
+                "device event time vs host e2e time vs startup/compile vs transfer separately. No reference GPU framework "
+                "is installed, so GPU rows are NYXO-only and never counted as external wins/losses; NYXO-GPU vs NYXO-CPU "
+                "comparisons (gpu_vs_cpu_nyxo) are informational. CPU rows never include GPU numbers."
+                if gpu_executed else
+                "No GPU execution was performed in this run (%s); no GPU results are claimed and CPU rows are never labelled GPU."
+                % (nyxo_env.get("opencl_reason") or "GPU unavailable")
+            ),
+            "reps_policy": "Each harness run times every measured iteration individually; rows use >= 30 reps per run where practical, pooled across runs. gpu.startup.open_context_cold is a single sample per run (cold first open cannot be repeated in-process) pooled across runs; gpu.startup.open_context_warm uses 1 warmup + 5 reps per run.",
             "close_comparison_policy": "Two-sided Mann-Whitney U (normal approx, tie/continuity corrected) and Welch t (normal-approx p) are reported for every matched row; 0.95 <= S <= 1.05 is flagged close.",
             "ci_policy": "95% confidence interval of the median via distribution-free order statistics (exact binomial for n <= 1024).",
             "reference_policy": "Reference values exist only where the reference framework executed on this host; NYXO-only rows are never reported as wins.",
-            "cold_warm_policy": "Rows measure warm per-iteration time after warmup reps. Compilation, loading and cold start are excluded from these rows and reported separately where measured.",
+            "cold_warm_policy": "CPU and GPU kernel rows measure warm per-iteration time after warmup reps. Compilation/startup (gpu.startup.*), H2D/D2H transfers (gpu.transfer.*) and host end-to-end time (e2e_* extras, e2e_statistics) are separate. Exception: gpu.reduction.sum_1M_f32 is a two-launch op, so its headline is the complete-op host wall time, as stated in its timing_source.",
         },
         "environment": {
             "nyxo_harness": nyxo_env,
             "python_reference": py_env,
-            "hardware": hardware_section(nyxo_env, py_env),
+            "hardware": hardware_section(nyxo_env, py_env, len(gpu_rows)),
             "compiler_config": compiler_section(nyxo_env, py_env),
         },
+        "gpu_execution": {
+            "executed": gpu_executed,
+            "rows_measured": len(gpu_rows),
+            "backend": "opencl" if gpu_executed else None,
+            "device": gpu_device_summary(nyxo_env) if gpu_executed else None,
+            "opencl_available": opencl_available,
+            "reason": nyxo_env.get("opencl_reason"),
+            "excluded_cpu_devices": nyxo_env.get("opencl_excluded_cpu_devices"),
+            "skipped_protocol_rows": gpu_skipped,
+            "execution_verification": "Every GPU row was emitted only after GpuContext::verify_execution() passed on the device; each row's output was downloaded and compared against the native CPU result (timing.result_verified / max_abs_diff_vs_cpu)." if gpu_executed else None,
+        },
+        "gpu_vs_cpu_nyxo": gpu_vs_cpu,
         "benchmark_count": len(entries),
         "benchmarks": entries,
     }
     return manifest, missing
+
+
+def gpu_vs_cpu_summary(protocol_map, nyxo_rows):
+    """Informational comparison of GPU rows against the matching NYXO CPU
+    rows (same engine, same workload).  Never an external reference win/loss."""
+    nyxo_map = {r["name"]: r for r in nyxo_rows}
+    out = []
+    for name, proto in protocol_map.items():
+        cp = proto.get("cpu_counterpart")
+        if not cp or name not in nyxo_map or cp not in nyxo_map:
+            continue
+        g = nyxo_map[name]
+        c = nyxo_map[cp]
+        if g.get("execution_verified") is not True:
+            continue
+        t_gpu_kernel = g["statistics"]["median_ms"]
+        t_gpu_e2e = g.get("e2e_median_ms", t_gpu_kernel)
+        t_cpu = c["statistics"]["median_ms"]
+        e2e_st = g.get("e2e_statistics")
+        if e2e_st is None and "e2e_median_ms" in g:
+            e2e_st = g.get("statistics")
+        out.append({
+            "gpu_id": name,
+            "cpu_id": cp,
+            "gpu_kernel_ms": t_gpu_kernel,
+            "gpu_host_e2e_ms": t_gpu_e2e,
+            "gpu_e2e_statistics": e2e_st,
+            "cpu_ms": t_cpu,
+            "cpu_statistics": c.get("statistics"),
+            "R_t_gpu_kernel_over_cpu": round(t_gpu_kernel / t_cpu, 6),
+            "S_cpu_over_gpu_kernel": round(t_cpu / t_gpu_kernel, 6),
+            "R_t_gpu_e2e_over_cpu": round(t_gpu_e2e / t_cpu, 6),
+            "S_cpu_over_gpu_e2e": round(t_cpu / t_gpu_e2e, 6),
+            "gpu_faster_kernel": t_gpu_kernel < t_cpu,
+            "gpu_faster_e2e": t_gpu_e2e < t_cpu,
+            "note": "NYXO GPU (OpenCL device event time / host e2e) vs NYXO CPU (host wall time) on the identical workload; informational, not an external reference win/loss",
+        })
+    return out
 
 
 def main():
@@ -894,10 +1142,22 @@ def main():
     protocol_doc, protocol_map = load_protocol(Path(args.protocol))
     matched, unmatched, nyxo_only = compare(nyxo_rows, py_rows, protocol_map)
     all_ok = all(r["verified"] for r in matched) and not unmatched
+    gpu_only = [n for n in nyxo_only if n.startswith("gpu.")]
+    nyxo_only_cpu = [n for n in nyxo_only if not n.startswith("gpu.")]
+    gpu_vs_cpu = gpu_vs_cpu_summary(protocol_map, nyxo_rows)
 
     manifest, missing = build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows,
-                                       nyxo_runs[0]["environment"], py_runs[0]["environment"], args.runs)
+                                       nyxo_runs[0]["environment"], py_runs[0]["environment"], args.runs,
+                                       gpu_vs_cpu)
     manifest_ok = not missing
+    if gpu_only:
+        # Every measured GPU row must have verified its output against CPU.
+        row_map_chk = {r["name"]: r for r in nyxo_rows}
+        for name in gpu_only:
+            r = row_map_chk[name]
+            if r.get("execution_verified") is not True or r.get("result_verified") is False:
+                print("  GPU ROW NOT VERIFIED: %s" % name)
+                manifest_ok = False
     Path(args.manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     summary = {
@@ -908,15 +1168,20 @@ def main():
         "python_fingerprint_drift": py_drift,
         "matched": matched,
         "unmatched_python_rows": unmatched,
-        "nyxo_only_rows": nyxo_only,
+        "nyxo_only_rows": nyxo_only_cpu,
+        "gpu_rows": gpu_only,
+        "gpu_execution": manifest["gpu_execution"],
+        "gpu_vs_cpu_nyxo": gpu_vs_cpu,
         "all_verified": all_ok,
         "manifest": str(Path(args.manifest)),
         "manifest_benchmarks": manifest["benchmark_count"],
         "manifest_missing_measured_rows": missing,
+        "manifest_skipped_gpu_rows": manifest["gpu_execution"]["skipped_protocol_rows"],
     }
     (results_dir / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     write_markdown(results_dir / "comparison.md", nyxo_runs[0]["environment"], py_runs[0]["environment"],
-                   matched, unmatched, nyxo_only, nyxo_drift + py_drift, nyxo_rows, protocol_map)
+                   matched, unmatched, nyxo_only, nyxo_drift + py_drift, nyxo_rows, protocol_map,
+                   gpu_vs_cpu)
 
     print("%-46s %9s %9s %7s %7s %7s %8s  %s" % (
         "benchmark", "NYXO ms", "Ref ms", "R_t", "S", "R_thr", "p(MW-U)", "verified"))
@@ -927,6 +1192,21 @@ def main():
             r["mann_whitney"]["p_value"] if r["mann_whitney"] else float("nan"),
             "PASS" if r["verified"] else "FAIL",
             " (close)" if r["close_comparison"] else ""))
+    gpu_row_map = {r["name"]: r for r in nyxo_rows}
+    for name in gpu_only:
+        r = gpu_row_map[name]
+        st = r["statistics"]
+        gv = r.get("result_verified")
+        if gv is None:
+            gv = r.get("roundtrip_exact")
+        if gv is None:
+            gv = "self-test PASS (context)" if r.get("execution_verified") is True else False
+        print("%-46s %9.4f %9s %7s %7s %7s %8s  GPU verified=%s" % (
+            name, st["median_ms"], "n/a", "n/a", "n/a", "n/a", "n/a", gv))
+    for g in gpu_vs_cpu:
+        print("  NYXO GPU vs NYXO CPU: %-32s gpu_kernel=%.4f ms gpu_e2e=%.4f ms cpu=%.4f ms S_cpu/gpu_kernel=%.3f S_cpu/gpu_e2e=%.3f"
+              % (g["gpu_id"], g["gpu_kernel_ms"], g["gpu_host_e2e_ms"], g["cpu_ms"],
+                 g["S_cpu_over_gpu_kernel"], g["S_cpu_over_gpu_e2e"]))
     for d in nyxo_drift + py_drift:
         if d["max_abs_drift"] > 0:
             print("  fingerprint drift %s: %.3e" % (d["name"], d["max_abs_drift"]))

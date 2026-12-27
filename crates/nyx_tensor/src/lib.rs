@@ -10,11 +10,15 @@
 //! * elementwise, reduction, softmax/log-softmax, activation, normalization,
 //!   convolution, pooling and embedding kernels.
 //!
-//! The engine owns no GPU runtime.  `Device::Cuda` requests fail explicitly
-//! unless a future feature-gated CUDA backend is compiled in; CPU execution is
-//! never silently presented as GPU execution.
+//! CPU [`Tensor`] operations always execute on the CPU.  Real GPU execution is
+//! provided separately by the [`gpu`] module (dynamically loaded OpenCL 1.1:
+//! `GpuContext`/`GpuTensor`, H2D/D2H, streams, event profiling and native
+//! kernels).  `Device::Cuda` requests fail explicitly because this build
+//! compiles no CUDA kernels; CPU execution is never silently presented as GPU
+//! execution.  See `docs/adr/0014-nyxo-gpu-backend.md`.
 
 pub mod cpu;
+pub mod gpu;
 pub mod nn_ops;
 pub mod ops;
 

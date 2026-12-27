@@ -72,13 +72,19 @@ pub fn detect_cpu() -> CpuInfo {
     }
 }
 
-/// CUDA device discovery is deliberately explicit: the CPU-only build never
-/// reports a CUDA device and never silently executes a CUDA request on the CPU.
+/// CUDA device discovery is deliberately explicit: this build compiles no
+/// CUDA kernels, so `available` is always `false` and CUDA placement requests
+/// fail rather than silently running on the CPU.  The probe still loads the
+/// vendor driver dynamically to report a truthful hardware inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaProbe {
     pub available: bool,
     pub devices: Vec<CudaDeviceInfo>,
     pub reason: String,
+    /// Whether the CUDA driver library loaded and `cuInit(0)` succeeded.
+    pub driver_loaded: bool,
+    /// Raw `cuDriverGetVersion` value (e.g. 9010 = CUDA 9.1) when available.
+    pub driver_version: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,15 +95,12 @@ pub struct CudaDeviceInfo {
     pub compute_capability: Option<(u32, u32)>,
 }
 
-/// Probe for a CUDA runtime.  This crate links no CUDA driver/runtime, so the
-/// compiled-in backend reports unavailable with an explicit reason.  A future
-/// feature-gated CUDA backend replaces this probe; the API shape is stable.
+/// Probe for CUDA execution.  No CUDA kernel backend is compiled into this
+/// build, so `available` is always `false`; the vendor driver is queried
+/// dynamically (zero link-time dependency) to populate `devices` and `reason`
+/// with real metadata.  Real GPU execution lives in `crate::gpu` (OpenCL).
 pub fn probe_cuda() -> CudaProbe {
-    CudaProbe {
-        available: false,
-        devices: Vec::new(),
-        reason: "CUDA backend is not compiled into this build (no CUDA runtime linked)".to_string(),
-    }
+    crate::gpu::cuda::probe()
 }
 
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);

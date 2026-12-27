@@ -1,7 +1,8 @@
 # AI component status matrix
 
 Status is per component as of this change set on the reference host (Windows
-x86_64, 8 logical CPUs, AVX1, no CUDA toolkit, offline). "Tested" means
+x86_64, 8 logical CPUs, AVX1, no CUDA toolkit, offline; real OpenCL 1.1 GPU
+execution through the NVIDIA driver on a GeForce GT 730). "Tested" means
 automated tests exist and pass; "benchmarked" means measured results are in
 `benchmarks/ai/RESULTS.md`; "externally validated" means checked against an
 independent implementation/tool, which is called out where it did not happen.
@@ -16,9 +17,10 @@ compiled, never silently substituted.
 |---|---|---|---|
 | Tensor storage, dtypes (F16/BF16/F32/F64/I8/I16/I32/I64/U8/U32/Bool) | Implemented | `nyx_tensor/tests/tensor_tests.rs` (15 tests), examples 01/08 | F16/BF16 are storage formats computed in f32; no hardware half kernels |
 | Shapes, strides, views (transpose/permute/slice/select/broadcast), contiguous materialisation | Implemented | tensor tests, benchmark fingerprints | Reshape of non-contiguous copies |
-| Broadcasting binary ops, matmul, batched matmul, reductions, activations, softmax/log-softmax, norms, embedding, conv2d/pool2d | Implemented | tensor tests, benchmarks (8 matched kernel rows PASS) | Native f32 paths for matmul/bmm/binary/scalar/softmax/log-softmax/LayerNorm/RMSNorm/activations/embedding/contiguous; reductions still f64; conv2d/pool2d still f64; wins 4/8 vs OpenBLAS on domain A (loses softmax, embedding, attention, transformer block) |
+| Broadcasting binary ops, matmul, batched matmul, reductions, activations, softmax/log-softmax, norms, embedding, conv2d/pool2d | Implemented | tensor tests, benchmarks (8 matched kernel rows PASS) | Native f32 paths for matmul/bmm/binary/scalar/softmax/log-softmax/LayerNorm/RMSNorm/activations/embedding/contiguous; reductions still f64; conv2d/pool2d still f64; pooled run: wins 4/8 vs OpenBLAS on domain A (bmm, softmax, LayerNorm, attention; loses matmul, embedding, MLP, transformer block) |
 | CPU detection, AVX1 runtime dispatch, scalar fallback, aligned buffers, scratch pooling, persistent spin-then-park thread pool, packed-B tiled 4x16 GEMM microkernel, batch-parallel BMM | Implemented | `cpu.rs` tests, `detect_cpu()`/`configured_threads()` exposed | Only AVX1 path exists (no AVX2/AVX-512/NEON kernels); non-x86 uses scalar |
-| CUDA backend | **Unavailable** | `probe_cuda()` returns unavailable with reason; runtime tests assert error | Not compiled, not tested; ADR-0011 design only |
+| GPU backend (OpenCL 1.1, `nyx_tensor::gpu`) | Implemented | `gpu_tests.rs` (10 tests), `examples/gpu_probe.rs`, 12 GPU benchmark rows verified vs CPU | Dynamically loaded OpenCL runtime (zero deps), runtime-compiled OpenCL C 1.1 kernels; GPU-only discovery (`CL_DEVICE_TYPE_GPU`; Intel CPU OpenCL device excluded); H2D/D2H, buffer pool, streams, events/profiling, typed errors, RAII cleanup, `verify_execution()` self-test; ops: add/sub/mul/scalars/ReLU/sigmoid/tanh/SiLU/GELU, GEMM, GEMV, sum/mean/max, softmax/log-softmax, LayerNorm, fused online-softmax attention (not FlashAttention). f32 contiguous buffers only; separate `GpuTensor` API, not a `Device` variant; not integrated into autograd/`nyx_nn`/`nyx_aig` yet; on GT 730 GEMM/attention are slower than NYXO CPU, softmax/LayerNorm faster at kernel level (ADR-0014) |
+| CUDA backend | **Unavailable** | `probe_cuda()` reports driver 9.1 + 1 device (GT 730, cc 2.1) but `available=false`; runtime tests assert explicit error | No CUDA kernels compiled; ADR-0011 boundary unchanged |
 | Autograd graph, grad accumulation, leaves, `zero_grad`, `no_grad`, `backward`, broadcasting unbroadcast | Implemented | `nyx_autograd/tests/autograd_tests.rs` (13 tests), example 02 | No higher-order gradients; `backward()` on non-scalar seeds ones |
 | Gradients for arithmetic, powers, activations, reductions, softmax, reshape/transpose/views, norms, embedding, conv/pool | Implemented | autograd tests + finite differences (max diff ~8e-9 in example 02) | |
 | Mixed precision (AMP autocast, fp16/bf16 compute, loss scaling) | **Unavailable** | — | Explicit `cast` only; training is f32 |
@@ -70,24 +72,24 @@ compiled, never silently substituted.
 | `nyx_aig` IR, shape/dtype inference, JSON serialisation, executor with stats | Implemented | `nyx_aig/tests/aig_test.rs` (27 tests), example 07 | |
 | Optimiser: constant folding, simplify, CSE, elementwise fusion, dead elimination; static specialisation | Implemented | aig_test.rs, example 07 (17→11 nodes) | Scope: straight-line tensor graphs; no automatic loop/control-flow lowering |
 | Kernel selection/cache, memory plan, `CompiledGraph` | Implemented | aig_test.rs, example 07 | Kernel plan chooses among CPU implementations only |
-| CPU↔GPU dispatch | **Unavailable** | — | CUDA not compiled; no GPU kernels to dispatch to |
+| CPU↔GPU dispatch | **Unavailable** | — | `nyx_aig` executor is CPU-only; `nyx_tensor::gpu` is an explicit separate GPU API not yet dispatched by `nyx_aig` (ADR-0014) |
 | Native SSA scalar CSE (`local_cse_pass`) + SSA→`nyx_aig` float-region planning (`NYXO_AI_PLAN=1`) | Implemented | 3 regression tests in `native_passes.rs` | Planning is diagnostics-only; codegen unchanged; AOT cannot import `nyx_ai` |
 
 ## Benchmarks
 
 | Component | Status | Evidence | Notes |
 |---|---|---|---|
-| Permanent CPU benchmark harness (kernels, transformer block, CausalLM inference, training steps, agents/RAG/vector) | Implemented | `benchmarks/ai/harness`, 32 rows, 3 runs pooled, per-rep raw timings | Release build, offline; `AI_BENCHMARK_MANIFEST.json` + `benchmark_protocol.json` |
+| Permanent CPU benchmark harness (kernels, transformer block, CausalLM inference, training steps, agents/RAG/vector) | Implemented | `benchmarks/ai/harness`, 32 CPU rows + 12 GPU rows, 3 runs pooled, per-rep raw timings | Release build, offline; `AI_BENCHMARK_MANIFEST.json` + `benchmark_protocol.json` |
 | Python/NumPy/OpenBLAS baseline with identical inputs and output verification | Implemented | `benchmarks/ai/python_baseline.py`, 12 matched rows PASS | NumPy 2.5.2 + OpenBLAS 0.3.34; 30+ reps per run; median + order-statistic 95% CI + Mann-Whitney U/Welch |
-| GPU benchmarks | **Unavailable** | `cuda_available=false` in results | Never labelled as GPU |
+| GPU benchmarks (OpenCL) | Implemented (real device execution) | `harness/src/gpu.rs`, 12 rows, 3 runs pooled; every row verified vs native CPU | Cold/warm context + program build, 4 MiB H2D/D2H, add/SiLU 1M, GEMV, GEMM 512x512, sum 1M, softmax, LayerNorm, fused attention; headline = OpenCL event profiling time, host e2e separate; device self-test required before any row; NYXO-only (no GPU reference framework), GPU-vs-CPU information table in `gpu_vs_cpu_nyxo` |
 | PyTorch/transformers model baseline | **Unavailable** | — | Not installed offline |
-| NYXO vs NumPy/OpenBLAS/CPython on the reference host (5 separate domains, no combined score) | 4/12 matched rows won | `results/comparison.md` | Domain A 4/8 wins (geomean S=1.178, R_t=0.849); domain D 0/4 wins (geomean S=0.081); softmax statistically indistinguishable (MW p=0.975); domains B/C/E NYXO-only |
+| NYXO vs NumPy/OpenBLAS/CPython on the reference host (5 separate domains, no combined score) | 4/12 matched rows won | `results/comparison.md` | Domain A 4/8 wins (geomean S=1.108, R_t=0.902; wins bmm, softmax, LayerNorm, attention; loses matmul, embedding, MLP, transformer block); domain D 0/4 wins (geomean S=0.077); domains B/C/E NYXO-only; 12 GPU rows NYXO-only |
 
 ## Test inventory (AI additions)
 
 | Suite | Count |
 |---|---|
-| `nyx_tensor` integration tests | 15 `#[test]` functions |
+| `nyx_tensor` integration tests | 15 CPU + 10 GPU (`gpu_tests.rs`) `#[test]` functions |
 | `nyx_autograd` integration tests | 13 |
 | `nyx_nn` integration tests | 50 |
 | `nyx_agents` integration tests | 47 |
@@ -96,7 +98,7 @@ compiled, never silently substituted.
 | `nyx_runtime` AI runtime unit tests in `src/ai/*` | included in crate test total |
 | Native AI integration tests (`native_passes.rs`) | 3 |
 | Executable `.nyx` examples (`examples/ai/`) | 8 |
-| Benchmark harness rows (NYXO) / matched Python rows | 32 / 12 |
+| Benchmark harness rows (NYXO CPU + GPU) / matched Python rows | 32 + 12 / 12 |
 
 The exact total workspace test count is reported in the final report after
 `cargo test --offline --workspace`; existing non-AI tests remain in place and

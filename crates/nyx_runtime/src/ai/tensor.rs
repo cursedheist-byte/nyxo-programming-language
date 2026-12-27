@@ -1228,6 +1228,9 @@ pub fn api_items() -> Vec<(&'static str, &'static str)> {
         ("device_info", "device_info"),
         ("cuda_available", "cuda_available"),
         ("cuda_info", "cuda_info"),
+        ("gpu_available", "gpu_available"),
+        ("gpu_info", "gpu_info"),
+        ("gpu_self_test", "gpu_self_test"),
         ("cpu_info", "cpu_info"),
         ("memory_stats", "memory_stats"),
         ("reset_memory_stats", "reset_memory_stats"),
@@ -2612,14 +2615,127 @@ fn cuda_info_dict() -> Value {
                     "total_memory_bytes",
                     Value::Int(d.total_memory_bytes as i64),
                 ),
+                (
+                    "compute_capability",
+                    match d.compute_capability {
+                        Some((major, minor)) => Value::str(&format!("{}.{}", major, minor)),
+                        None => Value::None,
+                    },
+                ),
             ])
         })
         .collect();
     dict_of(vec![
         ("available", Value::Bool(p.available)),
         ("reason", Value::str(&p.reason)),
+        ("driver_loaded", Value::Bool(p.driver_loaded)),
+        (
+            "driver_version",
+            match p.driver_version {
+                Some(v) => Value::Int(v as i64),
+                None => Value::None,
+            },
+        ),
         ("devices", Value::list(devices)),
     ])
+}
+
+/// Hardware probe for the OpenCL GPU backend.  `available` only means a
+/// usable GPU device was discovered; actual kernel execution is reported by
+/// `gpu_self_test`.
+fn opencl_info_dict() -> Value {
+    let p = nyx_tensor::gpu::probe_opencl();
+    let platforms: Vec<Value> = p
+        .platforms
+        .iter()
+        .map(|pl| {
+            dict_of(vec![
+                ("index", Value::Int(pl.index as i64)),
+                ("name", Value::str(&pl.name)),
+                ("vendor", Value::str(&pl.vendor)),
+                ("version", Value::str(&pl.version)),
+                ("gpu_devices", Value::Int(pl.devices_gpu as i64)),
+                ("cpu_devices", Value::Int(pl.devices_cpu as i64)),
+            ])
+        })
+        .collect();
+    let devices: Vec<Value> = p
+        .devices
+        .iter()
+        .map(|d| {
+            dict_of(vec![
+                ("index", Value::Int(d.index as i64)),
+                ("name", Value::str(&d.name)),
+                ("platform", Value::str(&d.platform_name)),
+                ("vendor", Value::str(&d.vendor)),
+                ("driver_version", Value::str(&d.driver_version)),
+                ("device_version", Value::str(&d.device_version)),
+                ("opencl_c_version", Value::str(&d.opencl_c_version)),
+                ("compute_units", Value::Int(d.compute_units as i64)),
+                ("max_clock_mhz", Value::Int(d.max_clock_mhz as i64)),
+                (
+                    "global_memory_bytes",
+                    Value::Int(d.global_memory_bytes as i64),
+                ),
+                ("local_memory_bytes", Value::Int(d.local_memory_bytes as i64)),
+                (
+                    "max_work_group_size",
+                    Value::Int(d.max_work_group_size as i64),
+                ),
+            ])
+        })
+        .collect();
+    dict_of(vec![
+        ("available", Value::Bool(p.available)),
+        ("reason", Value::str(&p.reason)),
+        ("platforms", Value::list(platforms)),
+        ("devices", Value::list(devices)),
+        (
+            "excluded_cpu_devices",
+            Value::list(
+                p.excluded_cpu_devices
+                    .iter()
+                    .map(|s| Value::str(s))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// Open a real GPU context, compile the OpenCL program, run the execution
+/// self-test and report exactly where it ran.  Never claims GPU execution when
+/// no device executed a kernel.
+fn gpu_self_test_dict() -> Value {
+    let ctx = match nyx_tensor::gpu::GpuContext::open_default() {
+        Ok(c) => c,
+        Err(e) => {
+            return dict_of(vec![
+                ("executed_on_gpu", Value::Bool(false)),
+                ("passed", Value::Bool(false)),
+                ("fallback", Value::str("cpu")),
+                ("error", Value::str(&e.to_string())),
+            ])
+        }
+    };
+    match ctx.verify_execution() {
+        Ok(st) => dict_of(vec![
+            ("executed_on_gpu", Value::Bool(true)),
+            ("passed", Value::Bool(st.passed)),
+            ("device", Value::str(&st.device_name)),
+            ("backend", Value::str("opencl")),
+            ("n", Value::Int(st.n as i64)),
+            ("max_abs_error", Value::Float(st.max_abs_error as f64)),
+            ("sum_abs_error", Value::Float(st.sum_abs_error as f64)),
+            ("program_build_ms", Value::Float(ctx.program_build_ms())),
+            ("kernel_ms", Value::Float(st.kernel_ms)),
+            ("e2e_ms", Value::Float(st.e2e_ms)),
+        ]),
+        Err(e) => dict_of(vec![
+            ("executed_on_gpu", Value::Bool(true)),
+            ("passed", Value::Bool(false)),
+            ("error", Value::str(&e.to_string())),
+        ]),
+    }
 }
 
 pub fn call_fn(
@@ -3255,6 +3371,9 @@ pub fn call_fn(
         // ---- hardware / diagnostics ----
         "cuda_available" => Ok(Value::Bool(nyx_tensor::cpu::probe_cuda().available)),
         "cuda_info" => Ok(cuda_info_dict()),
+        "gpu_available" => Ok(Value::Bool(nyx_tensor::gpu::probe_opencl().available)),
+        "gpu_info" => Ok(opencl_info_dict()),
+        "gpu_self_test" => Ok(gpu_self_test_dict()),
         "cpu_info" => Ok(cpu_info_dict()),
         "device_info" => {
             let probe = nyx_tensor::cpu::probe_cuda();
@@ -3272,11 +3391,25 @@ pub fn call_fn(
                     ])
                 })
                 .collect();
+            let gpu = nyx_tensor::gpu::probe_opencl();
+            let gpu_names: Vec<Value> = gpu
+                .devices
+                .iter()
+                .map(|d| Value::str(&d.name))
+                .collect();
             Ok(dict_of(vec![
                 ("cpu", cpu_info_dict()),
                 ("cuda_available", Value::Bool(probe.available)),
                 ("cuda_reason", Value::str(&probe.reason)),
                 ("cuda_devices", Value::list(devices)),
+                ("gpu_backend", Value::str("opencl")),
+                ("opencl_gpu_available", Value::Bool(gpu.available)),
+                ("opencl_gpu_reason", Value::str(&gpu.reason)),
+                ("opencl_gpu_devices", Value::list(gpu_names)),
+                (
+                    "tensor_placement",
+                    Value::str("cpu-only; GPU execution uses nyx_tensor::gpu (GpuContext/GpuTensor)"),
+                ),
             ]))
         }
         "memory_stats" => {
