@@ -1,0 +1,419 @@
+mod common;
+
+use common::{assert_all_finite, assert_close};
+// (assert_all_finite is used for tensor outputs below)
+use nyx_autograd::Var;
+use nyx_nn::layers::Parameter;
+use nyx_nn::losses;
+use nyx_nn::optim::{
+    clip_grad_norm, clip_grad_value, trainable, AdamW, LrSchedule, Optimizer, Sgd,
+};
+use nyx_nn::NnError;
+use nyx_tensor::{DType, Tensor};
+
+/// Quadratic `sum((w - target)^2)` as a Var expression with fresh graph.
+fn quadratic_loss(w: &Var, target: &Tensor) -> Var {
+    let t = Var::leaf(target.clone());
+    let d = w.sub(&t).unwrap();
+    d.mul(&d).unwrap().sum().unwrap()
+}
+
+fn param(shape: &[usize], data: &[f64]) -> Parameter {
+    Parameter::new(
+        "w",
+        Var::leaf_requires_grad(Tensor::from_slice_f64(shape, data).unwrap()).unwrap(),
+    )
+}
+
+#[test]
+fn sgd_matches_closed_form_update_and_converges() {
+    let target = Tensor::from_slice_f64(&[3], &[0.5, -1.0, 2.0]).unwrap();
+    let p = param(&[3], &[1.0, 2.0, 3.0]);
+    let mut opt = Sgd::new(vec![p.clone()], 0.1).unwrap();
+    // Exact single step: w <- w - lr * 2 (w - target).
+    let mut expected = vec![1.0, 2.0, 3.0];
+    let t = target.to_vec_f64();
+    for step in 1..=60 {
+        opt.zero_grad();
+        let loss = quadratic_loss(&p.var, &target);
+        loss.backward().unwrap();
+        opt.step();
+        for i in 0..3 {
+            expected[i] -= 0.1 * 2.0 * (expected[i] - t[i]);
+        }
+        if step == 1 || step == 10 || step == 60 {
+            assert_close(&p.data().to_vec_f64(), &expected, 1e-12, "sgd trajectory");
+        }
+    }
+    assert_eq!(opt.step_count(), 60);
+    assert_eq!(opt.learning_rate(), 0.1);
+    assert_eq!(opt.param_count(), 1);
+    let final_loss = quadratic_loss(&p.var, &target).item_f64().unwrap();
+    assert!(
+        final_loss < 1e-4,
+        "SGD did not converge: loss {}",
+        final_loss
+    );
+
+    // Momentum + weight decay still reduces the loss and records state.
+    let p2 = param(&[3], &[1.0, 2.0, 3.0]);
+    let mut sgd_m = Sgd::with_options(vec![p2.clone()], 0.05, 0.9, 0.0, 0.0, true).unwrap();
+    let start = quadratic_loss(&p2.var, &target).item_f64().unwrap();
+    for _ in 0..200 {
+        sgd_m.zero_grad();
+        quadratic_loss(&p2.var, &target).backward().unwrap();
+        sgd_m.step();
+    }
+    let end = quadratic_loss(&p2.var, &target).item_f64().unwrap();
+    assert!(
+        end < start * 1e-3,
+        "momentum SGD did not converge: {} -> {}",
+        start,
+        end
+    );
+    let sd = sgd_m.state_dict();
+    assert!(sd.iter().any(|(k, _)| k == "sgd.step"));
+    assert!(sd.iter().any(|(k, _)| k.starts_with("sgd.momentum.")));
+
+    // Nesterov requires momentum and zero dampening.
+    assert!(Sgd::with_options(vec![p.clone()], 0.1, 0.0, 0.0, 0.0, true).is_err());
+    assert!(Sgd::with_options(vec![p.clone()], -1.0, 0.0, 0.0, 0.0, false).is_err());
+}
+
+#[test]
+fn adamw_and_adam_converge_and_weight_decay_differs() {
+    let target = Tensor::from_slice_f64(&[4], &[1.0, -2.0, 0.5, 3.0]).unwrap();
+    let run = |decoupled: bool, wd: f64| -> (Vec<f64>, f64) {
+        let p = param(&[4], &[0.0, 0.0, 0.0, 0.0]);
+        let mut opt = if decoupled {
+            AdamW::with_options(vec![p.clone()], 0.05, 0.9, 0.999, 1e-8, wd, true, "adamw").unwrap()
+        } else {
+            AdamW::with_options(vec![p.clone()], 0.05, 0.9, 0.999, 1e-8, wd, false, "adam").unwrap()
+        };
+        let start = quadratic_loss(&p.var, &target).item_f64().unwrap();
+        for _ in 0..300 {
+            opt.zero_grad();
+            quadratic_loss(&p.var, &target).backward().unwrap();
+            opt.step();
+        }
+        let end = quadratic_loss(&p.var, &target).item_f64().unwrap();
+        let _ = start;
+        (p.data().to_vec_f64(), end)
+    };
+    let (w_plain, loss_plain) = run(true, 0.0);
+    assert!(
+        loss_plain < 1e-6,
+        "AdamW did not converge: loss {}",
+        loss_plain
+    );
+    assert_close(
+        &w_plain,
+        &[1.0, -2.0, 0.5, 3.0],
+        1e-2,
+        "AdamW converged weights",
+    );
+
+    let (w_wd, _) = run(true, 0.5);
+    let (w_adam, _) = run(false, 0.5);
+    // Decoupled decay shrinks weights toward zero; L2 decay does not shrink the
+    // optimum as strongly.  They must not be identical.
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    assert!(norm(&w_wd) < norm(&w_plain));
+    assert!((norm(&w_wd) - norm(&w_adam)).abs() > 1e-3);
+    assert!(
+        w_wd.iter().all(|v| v.is_finite()),
+        "adamw weights must be finite"
+    );
+
+    // Invalid hyperparameters are rejected.
+    let p = param(&[1], &[0.0]);
+    assert!(
+        AdamW::with_options(vec![p.clone()], 0.1, 1.0, 0.999, 1e-8, 0.0, true, "adamw").is_err()
+    );
+    assert!(
+        AdamW::with_options(vec![p.clone()], 0.1, 0.9, 0.999, 0.0, 0.0, true, "adamw").is_err()
+    );
+    assert!(AdamW::new(vec![p], -0.1).is_err());
+}
+
+#[test]
+fn optimizer_state_resume_matches_uninterrupted_training() {
+    let target = Tensor::from_slice_f64(&[3], &[2.0, -1.0, 0.25]).unwrap();
+    let init = [0.3, 0.7, -0.4];
+    // Reference: 20 uninterrupted steps.
+    let pa = param(&[3], &init);
+    let mut oa = AdamW::new(vec![pa.clone()], 0.05).unwrap();
+    for _ in 0..20 {
+        oa.zero_grad();
+        quadratic_loss(&pa.var, &target).backward().unwrap();
+        oa.step();
+    }
+    // Interrupted: 8 steps, snapshot, fresh optimizer, 12 more steps.
+    let pb = param(&[3], &init);
+    let mut ob = AdamW::new(vec![pb.clone()], 0.05).unwrap();
+    for _ in 0..8 {
+        ob.zero_grad();
+        quadratic_loss(&pb.var, &target).backward().unwrap();
+        ob.step();
+    }
+    let sd = ob.state_dict();
+    assert!(sd.iter().any(|(k, _)| k == "adamw.step"));
+    assert!(sd.iter().any(|(k, _)| k == "adamw.m.0"));
+    let weights_at_8 = pb.data();
+    let mut oc = AdamW::new(vec![pb.clone()], 0.05).unwrap();
+    oc.load_state_dict(&sd).unwrap();
+    assert_eq!(oc.step_count(), 8);
+    for _ in 0..12 {
+        oc.zero_grad();
+        quadratic_loss(&pb.var, &target).backward().unwrap();
+        oc.step();
+    }
+    assert_eq!(oc.step_count(), 20);
+    assert_close(
+        &pa.data().to_vec_f64(),
+        &pb.data().to_vec_f64(),
+        1e-12,
+        "resume equivalence",
+    );
+    assert_ne!(weights_at_8.to_vec_f64(), pa.data().to_vec_f64());
+
+    // Malformed optimizer state is rejected.
+    let mut bad = sd.clone();
+    bad.retain(|(k, _)| k != "adamw.step");
+    assert!(matches!(
+        oc.load_state_dict(&bad),
+        Err(NnError::NotFound(_))
+    ));
+    let mut bad2 = sd.clone();
+    bad2.push(("adamw.m.99".to_string(), Tensor::zeros(&[3], DType::F64)));
+    assert!(matches!(oc.load_state_dict(&bad2), Err(NnError::Format(_))));
+    let mut bad3 = sd.clone();
+    for (k, t) in bad3.iter_mut() {
+        if k == "adamw.m.0" {
+            *t = Tensor::zeros(&[2, 2], DType::F64);
+        }
+    }
+    assert!(matches!(oc.load_state_dict(&bad3), Err(NnError::Shape(_))));
+}
+
+#[test]
+fn gradient_clipping_and_frozen_parameter_filtering() {
+    let p = param(&[2], &[0.0, 0.0]);
+    p.var
+        .set_grad(Some(Tensor::from_slice_f64(&[2], &[3.0, 4.0]).unwrap()))
+        .unwrap();
+    let norm = clip_grad_norm(&[p.clone()], 2.5).unwrap();
+    assert!((norm - 5.0).abs() < 1e-12);
+    // clip_coef = max_norm / (norm + 1e-6) = 2.5 / 5.000001.
+    let coef = 2.5 / (5.0 + 1e-6);
+    assert_close(
+        &p.grad().unwrap().to_vec_f64(),
+        &[3.0 * coef, 4.0 * coef],
+        1e-12,
+        "clipped by norm",
+    );
+    // Clipping when below threshold leaves the gradient unchanged.
+    let p_small = param(&[2], &[0.0, 0.0]);
+    p_small
+        .var
+        .set_grad(Some(Tensor::from_slice_f64(&[2], &[0.2, 0.2]).unwrap()))
+        .unwrap();
+    let n2 = clip_grad_norm(&[p_small.clone()], 2.5).unwrap();
+    assert!((n2 - (0.08f64).sqrt()).abs() < 1e-12);
+    assert_close(
+        &p_small.grad().unwrap().to_vec_f64(),
+        &[0.2, 0.2],
+        1e-15,
+        "unchanged grad",
+    );
+
+    clip_grad_value(&[p.clone()], 1.0).unwrap();
+    assert_close(
+        &p.grad().unwrap().to_vec_f64(),
+        &[1.0, 1.0],
+        1e-12,
+        "clipped by value",
+    );
+
+    // Non-finite gradient is reported, not silently laundered.
+    let p_nan = param(&[2], &[0.0, 0.0]);
+    p_nan
+        .var
+        .set_grad(Some(
+            Tensor::from_slice_f64(&[2], &[f64::INFINITY, 0.0]).unwrap(),
+        ))
+        .unwrap();
+    let n3 = clip_grad_norm(&[p_nan.clone()], 1.0).unwrap();
+    assert!(n3.is_infinite());
+    assert!(p_nan.grad().unwrap().to_vec_f64()[0].is_infinite());
+    assert!(clip_grad_norm(&[p.clone()], 0.0).is_err());
+
+    // trainable() filters frozen parameters.
+    let frozen = param(&[2], &[1.0, 2.0]);
+    frozen.var.set_requires_grad(false).unwrap();
+    let list = vec![p.clone(), frozen.clone()];
+    assert_eq!(trainable(&list).len(), 1);
+    assert_eq!(trainable(&list)[0].name, "w");
+}
+
+#[test]
+fn learning_rate_schedules_follow_their_formulas() {
+    let base = 1.0;
+    assert_eq!(LrSchedule::Constant.lr_at(base, 100), 1.0);
+    let warm = LrSchedule::WarmupConstant { warmup_steps: 4 };
+    assert!((warm.lr_at(base, 0) - 0.25).abs() < 1e-12);
+    assert!((warm.lr_at(base, 3) - 1.0).abs() < 1e-12);
+    assert!((warm.lr_at(base, 4) - 1.0).abs() < 1e-12);
+
+    let cos = LrSchedule::Cosine {
+        warmup_steps: 10,
+        total_steps: 110,
+        min_lr_ratio: 0.1,
+    };
+    assert!((cos.lr_at(base, 0) - 0.1).abs() < 1e-12);
+    assert!((cos.lr_at(base, 9) - 1.0).abs() < 1e-12);
+    assert!((cos.lr_at(base, 60) - 0.55).abs() < 1e-9);
+    assert!((cos.lr_at(base, 110) - 0.1).abs() < 1e-12);
+    assert!((cos.lr_at(base, 500) - 0.1).abs() < 1e-12);
+    let mut prev = f64::INFINITY;
+    for step in 10..=110 {
+        let lr = cos.lr_at(base, step);
+        assert!(lr <= prev + 1e-12, "cosine schedule must be non-increasing");
+        prev = lr;
+    }
+
+    let step_sched = LrSchedule::Step {
+        step_size: 5,
+        gamma: 0.5,
+    };
+    assert!((step_sched.lr_at(base, 0) - 1.0).abs() < 1e-12);
+    assert!((step_sched.lr_at(base, 4) - 1.0).abs() < 1e-12);
+    assert!((step_sched.lr_at(base, 5) - 0.5).abs() < 1e-12);
+    assert!((step_sched.lr_at(base, 10) - 0.25).abs() < 1e-12);
+
+    let lin = LrSchedule::Linear {
+        warmup_steps: 0,
+        total_steps: 100,
+    };
+    assert!((lin.lr_at(base, 0) - 1.0).abs() < 1e-12);
+    assert!((lin.lr_at(base, 50) - 0.5).abs() < 1e-12);
+    assert_eq!(lin.lr_at(base, 100), 0.0);
+    assert_eq!(lin.lr_at(base, 150), 0.0);
+}
+
+#[test]
+fn loss_functions_are_numerically_stable_and_match_references() {
+    // Cross-entropy vs manual log-softmax for logits [3, 4].
+    let logits_data = [
+        1.0, 2.0, 0.5, -1.0, // row 0
+        0.1, 0.1, 0.1, 0.1, // row 1
+        3.0, -2.0, 0.0, 1.0, // row 2
+    ];
+    let targets = Tensor::from_slice_i64(&[3], &[1, 3, 0]).unwrap();
+    let logits =
+        Var::leaf_requires_grad(Tensor::from_slice_f64(&[3, 4], &logits_data).unwrap()).unwrap();
+    let manual: Vec<f64> = logits_data
+        .chunks(4)
+        .zip([1usize, 3, 0])
+        .map(|(row, t)| {
+            let m = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let lse = m + row.iter().map(|v| (v - m).exp()).sum::<f64>().ln();
+            -(row[t] - lse)
+        })
+        .collect();
+    let mean = losses::cross_entropy_loss(&logits, &targets, None, "mean").unwrap();
+    let sum = losses::cross_entropy_loss(&logits, &targets, None, "sum").unwrap();
+    let none = losses::cross_entropy_loss(&logits, &targets, None, "none").unwrap();
+    assert_close(&none.data().to_vec_f64(), &manual, 1e-12, "ce none");
+    assert_close(
+        &[sum.item_f64().unwrap()],
+        &[manual.iter().sum()],
+        1e-12,
+        "ce sum",
+    );
+    assert_close(
+        &[mean.item_f64().unwrap()],
+        &[manual.iter().sum::<f64>() / 3.0],
+        1e-12,
+        "ce mean",
+    );
+    // Gradient of mean CE is (softmax - onehot) / N.
+    mean.backward().unwrap();
+    let g = logits.grad().unwrap().to_vec_f64();
+    let mut expected_g = Vec::new();
+    for (row, &t) in logits_data.chunks(4).zip(&[1usize, 3, 0]) {
+        let m = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let denom: f64 = row.iter().map(|v| (v - m).exp()).sum();
+        for (j, v) in row.iter().enumerate() {
+            let p = (v - m).exp() / denom;
+            expected_g.push((p - if j == t { 1.0 } else { 0.0 }) / 3.0);
+        }
+    }
+    assert_close(&g, &expected_g, 1e-12, "ce gradient");
+
+    // ignore_index excludes samples from both mean and gradient.
+    let ig = Tensor::from_slice_i64(&[3], &[1, -100, 0]).unwrap();
+    let ce_ig = losses::cross_entropy_loss(&logits, &ig, Some(-100), "mean").unwrap();
+    let manual_ig = (manual[0] + manual[2]) / 2.0;
+    assert!((ce_ig.item_f64().unwrap() - manual_ig).abs() < 1e-12);
+    // Out-of-range target is rejected.
+    let bad_targets = Tensor::from_slice_i64(&[3], &[1, 4, 0]).unwrap();
+    assert!(losses::cross_entropy_loss(&logits, &bad_targets, None, "mean").is_err());
+
+    // Large-magnitude logits must not overflow: BCE-with-logits is linear in x.
+    let huge = Var::leaf(Tensor::from_slice_f64(&[4], &[1000.0, -1000.0, 0.0, -50.0]).unwrap());
+    let bce_t = Var::leaf(Tensor::from_slice_f64(&[4], &[1.0, 0.0, 1.0, 1.0]).unwrap());
+    let bce = losses::bce_with_logits_loss(&huge, &bce_t, "none").unwrap();
+    let bce_vals = bce.data().to_vec_f64();
+    // max(x,0) - x*z + ln(1+exp(-|x|)) ~ max(x,0) - x*z for |x| = 1000.
+    let expected_bce: Vec<f64> = [1000.0f64, -1000.0, 0.0, -50.0]
+        .iter()
+        .zip([1.0f64, 0.0, 1.0, 1.0])
+        .map(|(x, z)| x.max(0.0) - x * z + (1.0 + (-x.abs()).exp()).ln())
+        .collect();
+    assert_all_finite(&bce.data(), "bce logits");
+    assert_close(&bce_vals, &expected_bce, 1e-12, "bce with logits stable");
+    let bce_mean = losses::bce_with_logits_loss(&huge, &bce_t, "mean").unwrap();
+    assert!((bce_mean.item_f64().unwrap() - expected_bce.iter().sum::<f64>() / 4.0).abs() < 1e-12);
+
+    // Softmax overflow stability: logits around +1e4 with large offset.
+    let shifted = Var::leaf(Tensor::from_slice_f64(&[1, 3], &[10000.0, 10001.0, 9999.0]).unwrap());
+    let t0 = Tensor::from_slice_i64(&[1], &[1]).unwrap();
+    let ce_shift = losses::cross_entropy_loss(&shifted, &t0, None, "mean").unwrap();
+    let denom = 1.0 + 1.0f64.exp() + (-1.0f64).exp();
+    let expected_shift = denom.ln() - 1.0f64;
+    assert!((ce_shift.item_f64().unwrap() - expected_shift).abs() < 1e-9);
+
+    // MSE / L1 / BCE probabilities / accuracy / perplexity.
+    let pred = Var::leaf(Tensor::from_slice_f64(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap());
+    let targ = Var::leaf(Tensor::from_slice_f64(&[2, 2], &[0.0, 2.0, 5.0, 4.0]).unwrap());
+    let mse = losses::mse_loss(&pred, &targ, "mean").unwrap();
+    assert!((mse.item_f64().unwrap() - (1.0 + 0.0 + 4.0 + 0.0) / 4.0).abs() < 1e-12);
+    let l1 = losses::l1_loss(&pred, &targ, "sum").unwrap();
+    assert!((l1.item_f64().unwrap() - 3.0).abs() < 1e-12);
+    assert!(matches!(
+        losses::mse_loss(&pred, &targ, "bogus"),
+        Err(NnError::Invalid(_))
+    ));
+    assert!(losses::mse_loss(&pred, &Var::leaf(Tensor::zeros(&[3], DType::F64)), "mean").is_err());
+
+    // Probability BCE clamps and validates eps.
+    let probs = Var::leaf(Tensor::from_slice_f64(&[2], &[0.0, 1.0]).unwrap());
+    let pt = Var::leaf(Tensor::from_slice_f64(&[2], &[1.0, 0.0]).unwrap());
+    let pbce = losses::binary_cross_entropy_loss(&probs, &pt, "mean", 1e-5).unwrap();
+    let v = pbce.item_f64().unwrap();
+    assert_all_finite(&pbce.data(), "bce probs");
+    assert!(
+        v > 5.0,
+        "clamped BCE should be large for confident wrong preds, got {}",
+        v
+    );
+    assert!(losses::binary_cross_entropy_loss(&probs, &pt, "mean", 0.7).is_err());
+
+    let class_logits =
+        Tensor::from_slice_f64(&[3, 3], &[0.1, 0.9, 0.0, 0.8, 0.1, 0.1, 0.2, 0.3, 0.9]).unwrap();
+    let class_targets = Tensor::from_slice_i64(&[3], &[1, 0, 0]).unwrap();
+    assert!((losses::accuracy(&class_logits, &class_targets).unwrap() - 2.0 / 3.0).abs() < 1e-12);
+    assert!((losses::perplexity(0.0) - 1.0).abs() < 1e-12);
+    assert!((losses::perplexity(2.0f64.ln()) - 2.0).abs() < 1e-12);
+}

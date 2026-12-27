@@ -6,6 +6,8 @@ members = [
     "crates/nyxo_cli",
     "crates/nyx_tensor",
     "crates/nyx_autograd",
+    "crates/nyx_json",
+    "crates/nyx_nn",
 ]
 
 [workspace.package]

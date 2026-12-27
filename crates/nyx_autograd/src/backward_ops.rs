@@ -11,22 +11,6 @@ fn tensor_from_f64(shape: &[usize], data: &[f64], dtype: DType) -> VResult<Tenso
     Ok(Tensor::from_slice_with_dtype(shape, data, dtype)?)
 }
 
-fn conv_out_dim(
-    size: usize,
-    k: usize,
-    stride: usize,
-    pad: usize,
-    dilation: usize,
-) -> Option<usize> {
-    let eff = dilation * (k.saturating_sub(1)) + 1;
-    let padded = size + 2 * pad;
-    if padded < eff {
-        None
-    } else {
-        Some((padded - eff) / stride + 1)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_backward(
     x: &Tensor,

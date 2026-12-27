@@ -287,6 +287,39 @@ impl Var {
         self.inner.borrow_mut().grad = None;
     }
 
+    /// Replace the stored gradient, validating shape and dtype.  `None` clears
+    /// it.  Used by gradient clipping and manual gradient injection.
+    pub fn set_grad(&self, grad: Option<Tensor>) -> VResult<()> {
+        if let Some(g) = &grad {
+            let (shape, dtype) = {
+                let inner = self.inner.borrow();
+                (inner.data.shape().to_vec(), inner.data.dtype())
+            };
+            if g.shape() != shape.as_slice() {
+                return Err(AutogradError::Shape(format!(
+                    "gradient shape {:?} does not match variable shape {:?}",
+                    g.shape(),
+                    shape
+                )));
+            }
+            if g.dtype() != dtype {
+                return Err(AutogradError::Invalid(format!(
+                    "gradient dtype {} does not match variable dtype {}",
+                    g.dtype().name(),
+                    dtype.name()
+                )));
+            }
+        }
+        self.inner.borrow_mut().grad = grad;
+        Ok(())
+    }
+
+    /// Add `g` to the stored gradient (validating and casting is the caller's
+    /// responsibility; shape and dtype must match the variable).
+    pub fn accumulate_grad(&self, g: &Tensor) -> VResult<()> {
+        accumulate_grad(self, g)
+    }
+
     /// Request retention of the gradient for a non-leaf variable.
     pub fn retain_grad(&self) {
         self.inner.borrow_mut().retain_grad = true;

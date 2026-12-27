@@ -48,6 +48,19 @@ name = "nyx_frontend"
 version = "0.1.0"
 
 [[package]]
+name = "nyx_json"
+version = "0.1.0"
+
+[[package]]
+name = "nyx_nn"
+version = "0.1.0"
+dependencies = [
+ "nyx_autograd",
+ "nyx_json",
+ "nyx_tensor",
+]
+
+[[package]]
 name = "nyx_runtime"
 version = "0.1.0"
 dependencies = [

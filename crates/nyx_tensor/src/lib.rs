@@ -382,6 +382,106 @@ impl Storage {
         }
     }
 
+    /// Build storage from little-endian raw bytes in the given dtype.
+    ///
+    /// Used by model-format readers (Safetensors, GGUF, ONNX).  The byte length
+    /// must equal `len * dtype.itemsize()`; multi-byte values are decoded with
+    /// explicit little-endian conversion rather than transmuting the buffer.
+    pub fn from_raw_bytes(dtype: DType, bytes: &[u8]) -> Result<Storage> {
+        let item = dtype.itemsize();
+        if bytes.len() % item != 0 {
+            return Err(TensorError::ShapeMismatch(format!(
+                "raw byte length {} is not a multiple of {} for {}",
+                bytes.len(),
+                item,
+                dtype.name()
+            )));
+        }
+        let n = bytes.len() / item;
+        fn chunks<const N: usize>(bytes: &[u8]) -> Vec<[u8; N]> {
+            bytes
+                .chunks_exact(N)
+                .map(|c| {
+                    let mut a = [0u8; N];
+                    a.copy_from_slice(c);
+                    a
+                })
+                .collect()
+        }
+        let st = match dtype {
+            DType::F16 => Storage::F16(AlignedVec::from_slice(
+                &chunks::<2>(bytes)
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::BF16 => Storage::BF16(AlignedVec::from_slice(
+                &chunks::<2>(bytes)
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::F32 => Storage::F32(AlignedVec::from_slice(
+                &chunks::<4>(bytes)
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::F64 => Storage::F64(AlignedVec::from_slice(
+                &chunks::<8>(bytes)
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::I8 => Storage::I8(AlignedVec::from_slice(
+                &bytes.iter().map(|&b| b as i8).collect::<Vec<_>>(),
+            )),
+            DType::I16 => Storage::I16(AlignedVec::from_slice(
+                &chunks::<2>(bytes)
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::I32 => Storage::I32(AlignedVec::from_slice(
+                &chunks::<4>(bytes)
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::I64 => Storage::I64(AlignedVec::from_slice(
+                &chunks::<8>(bytes)
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::U8 => Storage::U8(AlignedVec::from_slice(bytes)),
+            DType::U32 => Storage::U32(AlignedVec::from_slice(
+                &chunks::<4>(bytes)
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            )),
+            DType::Bool => {
+                let mut v = Vec::with_capacity(n);
+                for &b in bytes {
+                    match b {
+                        0 => v.push(0u8),
+                        1 => v.push(1u8),
+                        _ => {
+                            return Err(TensorError::InvalidArgument(format!(
+                                "invalid boolean byte {}",
+                                b
+                            )))
+                        }
+                    }
+                }
+                Storage::Bool(AlignedVec::from_slice(&v))
+            }
+        };
+        debug_assert_eq!(st.len(), n);
+        Ok(st)
+    }
+
     pub fn dtype(&self) -> DType {
         match self {
             Storage::F16(_) => DType::F16,
@@ -886,11 +986,6 @@ impl Tensor {
         self.storage.get_f64(flat)
     }
 
-    #[inline]
-    pub(crate) fn set_f64_flat(&mut self, flat: usize, x: f64) {
-        self.storage_mut().set_f64(flat, x);
-    }
-
     /// Read logical multi-index element as f64.
     pub fn get_f64(&self, index: &[usize]) -> Result<f64> {
         Ok(self.storage.get_f64(self.flat_index(index)?))
@@ -978,6 +1073,72 @@ impl Tensor {
     }
 
     /// Scalar extraction: exactly one element.
+    /// Little-endian raw bytes of the logical elements in row-major order.
+    ///
+    /// Exact for every dtype (including F16/BF16 bit patterns and Int64 values
+    /// above 2^53) even for non-contiguous views, because no float conversion
+    /// is involved.  Used by model-format writers.
+    pub fn to_raw_bytes(&self) -> Vec<u8> {
+        let n = self.numel();
+        if n == 0 {
+            return Vec::new();
+        }
+        let offsets: Option<Vec<usize>> =
+            if self.is_contiguous() && self.offset == 0 && self.storage.len() == n {
+                None
+            } else {
+                let mut offs = Vec::with_capacity(n);
+                let ndim = self.ndim();
+                let mut idx = vec![0usize; ndim];
+                for _ in 0..n {
+                    let mut off = self.offset;
+                    for d in 0..ndim {
+                        off += idx[d] * self.strides[d];
+                    }
+                    offs.push(off);
+                    for d in (0..ndim).rev() {
+                        idx[d] += 1;
+                        if idx[d] < self.shape[d] {
+                            break;
+                        }
+                        idx[d] = 0;
+                    }
+                }
+                Some(offs)
+            };
+        macro_rules! gather {
+            ($v:expr, $t:ty) => {{
+                let mut out = Vec::with_capacity(n * std::mem::size_of::<$t>());
+                match &offsets {
+                    None => {
+                        for x in $v.iter().take(n) {
+                            out.extend_from_slice(&(*x as $t).to_le_bytes());
+                        }
+                    }
+                    Some(offs) => {
+                        for &i in offs {
+                            out.extend_from_slice(&($v[i] as $t).to_le_bytes());
+                        }
+                    }
+                }
+                out
+            }};
+        }
+        match &*self.storage {
+            Storage::F16(v) => gather!(v.as_slice(), u16),
+            Storage::BF16(v) => gather!(v.as_slice(), u16),
+            Storage::F32(v) => gather!(v.as_slice(), f32),
+            Storage::F64(v) => gather!(v.as_slice(), f64),
+            Storage::I8(v) => gather!(v.as_slice(), i8),
+            Storage::I16(v) => gather!(v.as_slice(), i16),
+            Storage::I32(v) => gather!(v.as_slice(), i32),
+            Storage::I64(v) => gather!(v.as_slice(), i64),
+            Storage::U8(v) => gather!(v.as_slice(), u8),
+            Storage::U32(v) => gather!(v.as_slice(), u32),
+            Storage::Bool(v) => gather!(v.as_slice(), u8),
+        }
+    }
+
     pub fn item_f64(&self) -> Result<f64> {
         if self.numel() != 1 {
             return Err(TensorError::InvalidArgument(format!(
@@ -1182,7 +1343,7 @@ impl Tensor {
             )));
         }
         let mut shape = self.shape.clone();
-        let mut offset = self.offset + start * self.strides[dim];
+        let offset = self.offset + start * self.strides[dim];
         shape[dim] = len;
         // Offset is already adjusted by start; callers must not also slice.
         Ok(Tensor {
@@ -1331,25 +1492,6 @@ impl Tensor {
     pub fn iter_f64(&self) -> impl Iterator<Item = f64> + '_ {
         let v = self.to_vec_f64();
         v.into_iter()
-    }
-
-    /// Iterate indices in row-major order for `shape`.
-    pub(crate) fn for_each_index(shape: &[usize], mut f: impl FnMut(&[usize])) {
-        let n: usize = shape.iter().product();
-        if n == 0 {
-            return;
-        }
-        let mut idx = vec![0usize; shape.len()];
-        for _ in 0..n {
-            f(&idx);
-            for d in (0..shape.len()).rev() {
-                idx[d] += 1;
-                if idx[d] < shape[d] {
-                    break;
-                }
-                idx[d] = 0;
-            }
-        }
     }
 }
 

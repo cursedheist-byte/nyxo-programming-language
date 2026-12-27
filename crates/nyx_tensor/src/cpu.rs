@@ -131,7 +131,7 @@ fn take_scratch<T: Copy + Default>(
     len: usize,
 ) -> Vec<T> {
     // `try_with` keeps this sound during thread teardown.
-    if let Ok(mut out) = pool.try_with(|p| {
+    if let Ok(out) = pool.try_with(|p| {
         let mut p = p.borrow_mut();
         if let Some(mut v) = p.pop() {
             POOL_HITS.fetch_add(1, Ordering::Relaxed);

@@ -19,20 +19,6 @@ pub enum BinaryOp {
     Min,
 }
 
-impl BinaryOp {
-    fn name(self) -> &'static str {
-        match self {
-            BinaryOp::Add => "add",
-            BinaryOp::Sub => "sub",
-            BinaryOp::Mul => "mul",
-            BinaryOp::Div => "div",
-            BinaryOp::Pow => "pow",
-            BinaryOp::Max => "maximum",
-            BinaryOp::Min => "minimum",
-        }
-    }
-}
-
 /// Map an operand view to the broadcast output shape, returning logical
 /// strides relative to the output shape (0 for broadcast dimensions).
 fn broadcast_strides(t: &Tensor, out_shape: &[usize]) -> Result<(Vec<usize>, usize)> {
@@ -58,30 +44,6 @@ fn broadcast_strides(t: &Tensor, out_shape: &[usize]) -> Result<(Vec<usize>, usi
         }
     }
     Ok((strides, t.offset))
-}
-
-/// Iterate logical indices of `shape` (row-major).  Empty shapes yield one
-/// empty index (a scalar).
-pub(crate) fn for_each_index(shape: &[usize], mut f: impl FnMut(&[usize])) {
-    let n: usize = shape.iter().product();
-    if n == 0 {
-        return;
-    }
-    if shape.is_empty() {
-        f(&[]);
-        return;
-    }
-    let mut idx = vec![0usize; shape.len()];
-    for _ in 0..n {
-        f(&idx);
-        for d in (0..shape.len()).rev() {
-            idx[d] += 1;
-            if idx[d] < shape[d] {
-                break;
-            }
-            idx[d] = 0;
-        }
-    }
 }
 
 #[inline]
@@ -1053,7 +1015,6 @@ pub fn argmax(a: &Tensor, axis: Option<usize>) -> Result<Tensor> {
                 ));
             }
             let out_shape = reduction_shape(&src.shape, axis, false);
-            let out_n: usize = out_shape.iter().product();
             let mut out = Tensor::zeros(&out_shape, DType::I64);
             let outer: usize = src.shape[..axis].iter().product();
             let inner: usize = src.shape[axis + 1..].iter().product();

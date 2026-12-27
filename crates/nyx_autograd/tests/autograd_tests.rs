@@ -28,15 +28,18 @@ fn check_grad(build: impl Fn(&[Var]) -> Var, inputs: Vec<Var>, eps: f64, tol: f6
         for i in 0..base.len() {
             let mut plus = base.clone();
             plus[i] += eps;
-            inp.set_data(Tensor::from_slice_f64(&shape, &plus).unwrap());
+            inp.set_data(Tensor::from_slice_f64(&shape, &plus).unwrap())
+                .unwrap();
             let fp = build(&inputs).item_f64().unwrap();
             let mut minus = base.clone();
             minus[i] -= eps;
-            inp.set_data(Tensor::from_slice_f64(&shape, &minus).unwrap());
+            inp.set_data(Tensor::from_slice_f64(&shape, &minus).unwrap())
+                .unwrap();
             let fm = build(&inputs).item_f64().unwrap();
             numeric[i] = (fp - fm) / (2.0 * eps);
         }
-        inp.set_data(Tensor::from_slice_f64(&shape, &base).unwrap());
+        inp.set_data(Tensor::from_slice_f64(&shape, &base).unwrap())
+            .unwrap();
         let an = analytic[k].contiguous().to_vec_f64();
         let scale = an
             .iter()
@@ -368,12 +371,6 @@ fn view_and_indexing_grads() {
     );
     check_grad(
         |v| {
-            let w = var_f64(
-                &[3, 2, 4],
-                &(0..24).map(|i| i as f64 * 0.25).collect::<Vec<_>>(),
-                false,
-            )
-            .unwrap();
             let p = reshape(&v[0], &[2, 3, 1])
                 .unwrap()
                 .broadcast_to(&[4, 2, 3, 1])
