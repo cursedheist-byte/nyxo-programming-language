@@ -230,3 +230,198 @@ fn bce_setitem_invalidates_tracked_element_summaries_and_stays_exact() {
         assert_eq!(out, "75\n");
     }
 }
+
+#[test]
+fn ai_scalar_cse_merges_duplicate_scalars_but_never_containers() {
+    // Two identical scalar expressions in one block: `a * b` and `a * b + 3`
+    // are each computed once after the AI-aware SSA pass, and the result is
+    // unchanged.
+    let src =
+        "def f(a, b):\n    x = a * b + 3\n    y = a * b + 3\n    return x + y\nprint(f(3, 4))\n";
+    let file = source("ai_cse.nyx", src);
+    let parsed = nyx_frontend::parse(&file);
+    assert!(parsed.diagnostics.is_empty());
+    let mut ir = nyx_runtime::native::lower::lower_module(&file, &parsed.module)
+        .expect("lowering for CSE test");
+    nyx_runtime::native::types::infer_types(&mut ir);
+    nyx_runtime::native::opt::fold_pass(&mut ir);
+    let reused = nyx_runtime::native::ai_opt::local_cse_pass(&mut ir);
+    assert!(
+        reused >= 2,
+        "expected duplicate mul/add pairs to be merged, reused={}",
+        reused
+    );
+    // f(3, 4) = 2 * (3 * 4 + 3) = 30.
+    let expected = "30\n";
+    let dump = optimize_dump(src);
+    let fsec = dump
+        .split("func ")
+        .find(|s| s.starts_with("__fn_f "))
+        .expect("f section in IR dump");
+    let muls = fsec.matches("op: Mul").count();
+    let adds = fsec.matches("op: Add").count();
+    assert!(
+        muls == 1 && adds == 2 && fsec.contains("op: Add, a: 4, b: 4"),
+        "full pipeline should compute `a * b + 3` once and reuse it for `x + y` (mul={}, add={}):\n{}",
+        muls,
+        adds,
+        fsec
+    );
+    if let Some(out) = aot_run("ai_cse", src) {
+        assert_eq!(out, expected, "AI CSE changed program output");
+    }
+
+    // `list + list` allocates a fresh list in Python; two occurrences must
+    // never be merged even though their SSA operands are identical.
+    let alias_src = "a = [1]\nb = [2]\nx = a + b\ny = a + b\nx.append(3)\nprint(x, y)\n";
+    let file = source("ai_cse_alias.nyx", alias_src);
+    let parsed = nyx_frontend::parse(&file);
+    assert!(parsed.diagnostics.is_empty());
+    let mut ir = nyx_runtime::native::lower::lower_module(&file, &parsed.module)
+        .expect("lowering for alias test");
+    nyx_runtime::native::types::infer_types(&mut ir);
+    nyx_runtime::native::opt::fold_pass(&mut ir);
+    let reused = nyx_runtime::native::ai_opt::local_cse_pass(&mut ir);
+    assert_eq!(
+        reused, 0,
+        "container-producing expressions must not be common-subexpression eliminated"
+    );
+    // Native AOT does not lower `list + list` variables today (it is rejected
+    // as an integer operation before optimization), so the AOT aliasing check
+    // uses `.copy()`, which the native subset supports. The interpreter run of
+    // the full `a + b` program above is covered by the AI runtime test cases.
+    let copy_src = "xs = [1]\nx = xs.copy()\ny = xs.copy()\nx.append(3)\nprint(xs, x, y)\n";
+    if let Some(out) = aot_run("ai_cse_copy", copy_src) {
+        assert_eq!(out, "[1] [1, 3] [1]\n", "container aliasing was broken");
+    }
+}
+
+#[test]
+fn ai_float_region_lowers_to_nyx_aig_and_matches_native_values() {
+    use nyx_aig::exec::Executor;
+    use nyx_aig::opt as aig_opt;
+    use nyx_tensor::{DType, Tensor};
+
+    let src = "def poly(x, y):\n    return (x * x + y * y) * 0.5 + x * y - (x + y) / (x - y + 3.0)\nprint(int(poly(1.5, 2.5) * 1000000.0))\n";
+    let file = source("ai_region.nyx", src);
+    let parsed = nyx_frontend::parse(&file);
+    assert!(parsed.diagnostics.is_empty());
+    let ir = nyx_runtime::native::lower_and_optimize(&file, &parsed.module)
+        .expect("lowering for float region test");
+    let f = ir
+        .funcs
+        .iter()
+        .find(|f| f.name.contains("poly"))
+        .unwrap_or_else(|| {
+            panic!(
+                "poly function missing: {:?}",
+                ir.funcs.iter().map(|f| &f.name).collect::<Vec<_>>()
+            )
+        });
+    let root = match &f.blocks[f.entry].term {
+        nyx_runtime::native::ir::Term::Return(Some(rv)) => *rv,
+        other => panic!("unexpected entry terminator {:?}", other),
+    };
+    let region = nyx_runtime::native::ai_opt::extract_float_region(f, root)
+        .expect("float polynomial should lower into nyx_aig");
+    assert_eq!(region.inputs.len(), 2, "two float parameters expected");
+    assert_eq!(region.graph.input_ids().len(), 2);
+
+    // Reference values computed in plain Rust f64.
+    let samples = [(1.5f64, 2.5f64), (-0.3, 4.25), (10.0, 10.0), (2.0, -7.5)];
+    let expected = |x: f64, y: f64| (x * x + y * y) * 0.5 + x * y - (x + y) / (x - y + 3.0);
+    let (xv, yv) = (region.inputs[0].1, region.inputs[1].1);
+    let mut exec = Executor::new();
+    for (x, y) in samples {
+        let x_t = Tensor::scalar(x, DType::F64);
+        let y_t = Tensor::scalar(y, DType::F64);
+        let args = [x_t.clone(), y_t.clone()];
+        let _ = (xv, yv);
+        // Inputs are passed in graph input order: both are the two parameters.
+        let before = exec
+            .run(&region.graph, &args)
+            .expect("reference region executes");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].item_f64().unwrap(), expected(x, y));
+    }
+
+    // The AI graph optimizer folds/fuses the region without changing values.
+    let mut optimized = region.graph.clone();
+    let report = aig_opt::optimize(&mut optimized);
+    assert!(
+        report.nodes_after < report.nodes_before,
+        "expected elementwise fusion/CSE to shrink the region: {} -> {}",
+        report.nodes_before,
+        report.nodes_after
+    );
+    assert!(report.fused_groups >= 1);
+    for (x, y) in samples {
+        let args = [Tensor::scalar(x, DType::F64), Tensor::scalar(y, DType::F64)];
+        let after = exec
+            .run(&optimized, &args)
+            .expect("optimized region executes");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].item_f64().unwrap(), expected(x, y));
+    }
+
+    // The planner aggregates the same region with memory and kernel plans.
+    let (agg, plans) = nyx_runtime::native::ai_opt::plan_module_regions(&ir);
+    assert!(
+        agg.regions >= 1,
+        "expected at least one planned float region"
+    );
+    assert!(agg.nodes_after < agg.nodes_before);
+    let plan = plans
+        .iter()
+        .find(|p| p.func.contains("poly"))
+        .expect("poly region plan present");
+    assert_eq!(plan.inputs, 2);
+    assert!(plan.fused_groups >= 1);
+    assert!(
+        !plan.kernels.is_empty(),
+        "kernel selector returned no kernels"
+    );
+    assert!(plan.peak_bytes > 0 && plan.naive_bytes >= plan.peak_bytes);
+
+    // End-to-end native binary output matches the interpreter arithmetic.
+    let expected_out = format!("{}\n", (expected(1.5, 2.5) * 1_000_000.0) as i64);
+    if let Some(out) = aot_run("ai_region", src) {
+        assert_eq!(out, expected_out);
+    }
+}
+
+#[test]
+fn ai_passes_preserve_ordinary_program_outputs() {
+    // Programs exercising floats, integer division/modulo, BigInt promotion,
+    // strings and aliasing containers. The AI-aware pass runs on all of them.
+    let float_src = "def area(r):\n    return 3.14159 * r * r + r / 2.0 - 1.0\ntotal = 0.0\nfor i in range(1, 6):\n    total = total + area(float(i))\nprint(int(total * 1000000.0))\n";
+    let mut expected_total = 0.0f64;
+    for i in 1..=5 {
+        let r = i as f64;
+        expected_total += 3.14159 * r * r + r / 2.0 - 1.0;
+    }
+    let float_expected = format!("{}\n", (expected_total * 1_000_000.0) as i64);
+    if let Some(out) = aot_run("ai_preserve_float", float_src) {
+        assert_eq!(out, float_expected);
+    }
+
+    let int_src = "def mix(a, b):\n    q = a // b\n    r = a % b\n    p = a ** 2 + b ** 2\n    return q * 1000 + r + (p // 3)\ntotal = 0\nfor i in range(1, 20):\n    total = total + mix(i * 7 + 1, i + 3)\nprint(total)\n";
+    let mut expected_int = 0i64;
+    for i in 1..20i64 {
+        let a = i * 7 + 1;
+        let b = i + 3;
+        let q = a.div_euclid(b);
+        let r = a.rem_euclid(b);
+        let p = a * a + b * b;
+        expected_int += q * 1000 + r + p / 3;
+    }
+    let int_expected = format!("{}\n", expected_int);
+    if let Some(out) = aot_run("ai_preserve_int", int_src) {
+        assert_eq!(out, int_expected);
+    }
+
+    let str_src = "def join(a, b):\n    x = a + b + '!'\n    y = a + b + '!'\n    return x + '|' + y\nprint(join('ny', 'xo'))\n";
+    if let Some(out) = aot_run("ai_preserve_str", str_src) {
+        assert_eq!(out, "nyxo!|nyxo!\n");
+    }
+}

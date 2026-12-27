@@ -5,6 +5,7 @@
 //! C low-level code generation (codegen.rs) -> clang -> standalone native
 //! executable.
 
+pub mod ai_opt;
 pub mod bce;
 pub mod codegen;
 pub mod fp_recip;

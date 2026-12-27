@@ -1473,6 +1473,39 @@ pub fn optimize_and_assign(module: &mut IrModule) {
     devirt_methods(module);
     inline_pass(module);
     fold_pass(module);
+    // AI-aware pass hook: exact scalar CSE (the SSA counterpart of the
+    // nyx_aig elementwise CSE) always runs; float regions can additionally be
+    // lowered into nyx_aig for kernel/memory planning when NYXO_AI_PLAN is set.
+    let ai_cse = super::ai_opt::local_cse_pass(module);
+    if std::env::var("NYXO_AI_PLAN").is_ok() {
+        let (mut report, plans) = super::ai_opt::plan_module_regions(module);
+        report.cse_reused = ai_cse;
+        eprintln!(
+            "== ai plan: cse_reused={} regions={} float nodes {} -> {} fused_groups={}",
+            report.cse_reused,
+            report.regions,
+            report.nodes_before,
+            report.nodes_after,
+            report.fused_groups
+        );
+        for p in &plans {
+            eprintln!(
+                "  region {} v{} inputs={} nodes {} -> {} fused={} fold={} simp={} cse={} peak_bytes={} naive_bytes={} kernels={:?}",
+                p.func,
+                p.root,
+                p.inputs,
+                p.nodes_before,
+                p.nodes_after,
+                p.fused_groups,
+                p.folded,
+                p.simplified,
+                p.cse,
+                p.peak_bytes,
+                p.naive_bytes,
+                p.kernels
+            );
+        }
+    }
     let ranges = super::range::analyze_module(module);
     if std::env::var("NYXO_DEBUG_RANGES").is_ok() {
         for (fi, f) in module.funcs.iter().enumerate() {
