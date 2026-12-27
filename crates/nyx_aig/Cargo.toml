@@ -1,0 +1,11 @@
+[package]
+name = "nyx_aig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "NYXO AI graph IR, optimization passes, memory planning, kernel selection and execution"
+
+[dependencies]
+nyx_tensor = { path = "../nyx_tensor" }
+nyx_json = { path = "../nyx_json" }

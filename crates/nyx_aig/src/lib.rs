@@ -1,0 +1,94 @@
+//! AI graph intermediate representation, optimization passes, memory planning,
+//! kernel selection and execution for NYXO.
+//!
+//! The crate is dependency-free apart from the workspace's own `nyx_tensor`
+//! and `nyx_json` crates.  It provides:
+//!
+//! * a static-shape, static-dtype tensor graph IR ([`Graph`]);
+//! * shape and dtype propagation ([`Graph::validate`]);
+//! * optimization passes: constant folding, algebraic simplification, common
+//!   subexpression elimination, elementwise kernel fusion and dead code
+//!   elimination ([`optimize`]);
+//! * static specialization of inputs ([`specialize`]);
+//! * liveness based memory planning with buffer slot reuse ([`plan_memory`]);
+//! * CPU kernel selection, feature gating and a persistent kernel cache
+//!   ([`KernelCache`], [`CompiledGraph`]);
+//! * an interpreter ([`run_graph`]) whose per-node semantics call the same
+//!   kernels as the unfused tensor engine, so numerical differences are
+//!   limited to floating-point rounding inside fused chains;
+//! * exact JSON serialization of graphs ([`graph_to_json`], [`graph_from_json`]).
+//!
+//! Execution is CPU-only in this build.  Assigning a CUDA device to a graph
+//! makes execution fail with [`AigError::DeviceUnavailable`]; a CPU result is
+//! never reported as a GPU result.
+
+use std::fmt;
+
+pub mod exec;
+pub mod ir;
+pub mod opt;
+pub mod plan;
+pub mod serialize;
+
+pub use exec::{run_graph, run_node, ExecutionStats, Executor};
+pub use ir::{
+    ElemBinary, ElemExpr, ElemUnary, Graph, GraphStats, Node, NodeId, Op, OpCategory, ReduceOp,
+    ScalarOp,
+};
+pub use opt::{
+    cse, eliminate_dead, fold_constants, fuse_elementwise, optimize, simplify, specialize,
+    OptReport, PassReport,
+};
+pub use plan::{
+    plan_memory, select_kernel, BufferSlot, CompiledGraph, InputSpec, KernelCache, KernelClass,
+    KernelKey, KernelPlan, MemoryPlan, SelectedKernel,
+};
+pub use serialize::{graph_from_json, graph_to_json};
+
+/// Error type for graph construction, optimization and execution.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AigError {
+    Shape(String),
+    Type(String),
+    Invalid(String),
+    Tensor(String),
+    Json(String),
+    DeviceUnavailable(String),
+    MissingInput(String),
+    InputMismatch(String),
+}
+
+impl fmt::Display for AigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AigError::Shape(m) => write!(f, "shape error: {}", m),
+            AigError::Type(m) => write!(f, "type error: {}", m),
+            AigError::Invalid(m) => write!(f, "invalid graph: {}", m),
+            AigError::Tensor(m) => write!(f, "tensor error: {}", m),
+            AigError::Json(m) => write!(f, "json error: {}", m),
+            AigError::DeviceUnavailable(m) => write!(f, "device unavailable: {}", m),
+            AigError::MissingInput(m) => write!(f, "missing input: {}", m),
+            AigError::InputMismatch(m) => write!(f, "input mismatch: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for AigError {}
+
+impl From<nyx_tensor::TensorError> for AigError {
+    fn from(e: nyx_tensor::TensorError) -> Self {
+        match e {
+            nyx_tensor::TensorError::ShapeMismatch(m) => AigError::Shape(m),
+            nyx_tensor::TensorError::InvalidArgument(m) => AigError::Invalid(m),
+            other => AigError::Tensor(other.to_string()),
+        }
+    }
+}
+
+impl From<nyx_json::JsonError> for AigError {
+    fn from(e: nyx_json::JsonError) -> Self {
+        AigError::Json(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, AigError>;

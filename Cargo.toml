@@ -9,6 +9,7 @@ members = [
     "crates/nyx_json",
     "crates/nyx_nn",
     "crates/nyx_agents",
+    "crates/nyx_aig",
 ]
 
 [workspace.package]
