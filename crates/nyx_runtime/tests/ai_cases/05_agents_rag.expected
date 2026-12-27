@@ -1,0 +1,95 @@
+schema: ['city', 'days'] ['city'] object
+validate ok: True
+missing required: True
+wrong type: True
+extra key: True
+json_eq: True True False
+pointer: Ada 20 admin
+pointer error: KeyError
+redact: ada True True True keep
+template: Hello Ada, you have 3 messages.
+render_json: {'who': 'Ada', 'n': 3, 'msg': 'hi Ada'}
+lookup: 2 None
+truthy: False True False True False True False
+conditions: True False True
+echo: echo echo echo: ping 1 stop 1
+build_request: echo 3 system Mirror the user.
+conversation: 2 ['user', 'assistant']
+agent state: True 2
+agent state file: True
+reset: 0
+mock: mock mock 0
+mock run: Hello from the mock model! 1 stop [] 0
+mock usage: True True 1
+mock request: mock ['system', 'user'] 0
+clear requests: 0
+provider failure: RuntimeError True 1 1
+max steps: RuntimeError True 1
+compute tools: ['calculate', 'json_query'] True False ToolRegistry(tools=["calculate", "json_query"])
+calc: {'value': 14.0} {'value': 27.0} {'value': 2.5}
+calc div zero: ValueError
+calc parse: ValueError
+calc missing arg: ValueError
+json_query: 3 1
+tool call: The answer is 42. calculate {'value': 42.0} None t1
+audit: True calculate True
+audit cleared: 0
+tool error: Sorry, division failed. True True
+policy disabled: True True
+policy get: 1 True
+policy direct: {'value': 2.0}
+max calls exceeded: RuntimeError
+unknown tool: KeyError
+file tools: ['calculate', 'json_query', 'list_dir', 'read_file', 'write_file']
+sandbox: 12 nyxo sandbox hello.txt file
+sandbox escape: OSError
+stream events: ['run_started', 'step_started', 'text_delta', 'text_delta', 'text_delta', 'text_delta', 'text_delta', 'text_delta', 'completed'] streaming works nicely
+options events: run_started completed 1
+memory: 2 16 1 ['entry', 'score'] 1
+agent memory run: ok 1
+memory entries: ['the user prefers concise answers', 'the project uses safetensors checkpoints', 'User: concise answers please\nAssistant: ok']
+doc: d1 109 {}
+doc json: dj json doc 1
+embedder: 64 64 True True True
+chunks: True d1 0 NYXO is a programming language with native tensors
+bad chunk: True
+retriever: True 128 cosine 7
+search: 2 d3 True True
+context: True True True True
+context text starts: True
+index_chunk: ['2:d9:0', '2:d9:1'] 9
+remove doc: True 0
+metric cosine ['a', 'c'] 1.0 b
+metric dot ['a', 'c'] 1.0 b
+metric euclidean ['a', 'c'] 0.0 b
+vector ops: 2 True True z b
+vector batch: [['a'], ['b']]
+vector remove: 1 False 1
+parse_jsonl: [('a', 'first'), ('doc-1', 'second')]
+jsonl blank: 1
+csv records: 3 ['id', 'text', 'label'] 3
+csv docs: [('1', 'hello world', 'pos'), ('2', 'second row', 'neg')]
+csv with: [('k1', 'alpha'), ('k2', 'beta')]
+csv no id: alpha
+whitespace: a b c hello, world!
+tokenize words: ['hello', 'world', 'hello', 'world', '42'] ['Hello', 'World']
+batches: [3, 1]
+stream: ['l1', 'l2'] ['l3'] None 3
+load jsonl: ['l1', 'l2', 'l3']
+workflow: Workflow(name='invoice_demo', steps=8) invoice_demo 8 8
+workflow json: invoice_demo 8
+workflow from str: tiny 1
+workflow run: True 8 {'value': 144.0} large Invoice for Ada: 144.0 True 1 2
+workflow log: [('seed', True), ('tax', True), ('total', True), ('greeting', True)]
+approval denied: OSError True
+retry/parallel: True {'value': 42.0} 42.0! answer=42.0
+output schema ok: 7
+output schema bad: ValueError
+workflow fail: ValueError True
+checkpoint: resume_demo 1 False 10 1
+resumed: True 2 a=10 b=ok 10 ok
+resumed logs: ['first', 'boom', 'recovered', 'third']
+completed ckpt: True True 2 x=1 2
+resume completed: True 0 x=1
+openai provider: openai-compatible gpt-demo https://api.example.com/v1/chat/completions
+openai from env: openai-compatible True

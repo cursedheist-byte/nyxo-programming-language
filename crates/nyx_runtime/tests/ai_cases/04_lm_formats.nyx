@@ -1,0 +1,268 @@
+# Tokenizers, causal language models, datasets, training, generation and formats.
+from nyx_ai import Tensor, Var, nn, formats, generate, generate_greedy, train_bpe, split_tokens
+
+def r4(v):
+    return round(float(v), 4)
+
+def r4l(xs):
+    return [r4(v) for v in xs]
+
+# --- Tokenizer: byte level -----------------------------------------------------
+tok = nn.Tokenizer.byte_level()
+print("tok:", str(tok), len(tok), tok.vocab_size())
+ids = tok.encode("hello world")
+print("ids:", ids[:12], tok.decode(ids))
+print("pretok:", tok.pretokenize("ab cd, ef!"))
+print("token_id:", tok.token_id("a"), tok.id_to_token(97), tok.token_id("no_such_token"))
+sp = nn.Tokenizer.byte_level_with_special(["<bos>", "<eos>", "<pad>"], "<eos>")
+print("special tok:", sp.vocab_size(), sp.token_id("<eos>"), sp.decode(sp.encode("<eos>hi")))
+withsp = sp.encode_with_special("hi", add_bos=False, add_eos=True)
+print("with special:", withsp, sp.decode(withsp), sp.decode(sp.encode_with_special("hi", add_bos=False, add_eos=False)))
+try:
+    sp.encode_with_special("hi", add_bos=True, add_eos=False)
+except ValueError as e:
+    print("no bos:", "BOS" in str(e))
+added = nn.Tokenizer.byte_level()
+print("add specials:", added.add_special_tokens(["<s>", "</s>"]), added.vocab_size(), added.token_id("</s>"))
+jtok = nn.Tokenizer(sp.to_json())
+print("tok json roundtrip:", jtok.vocab_size(), jtok.decode(jtok.encode("hello")))
+
+# --- Tokenizer: BPE training ---------------------------------------------------
+corpus = [
+    "the quick brown fox jumps over the lazy dog",
+    "the lazy dog sleeps while the quick fox runs",
+    "low lower lowest new newer newest",
+]
+bpe = train_bpe(corpus, 290, ["<eos>"])
+bpe_ids = bpe.encode("the quick lower fox")
+print("bpe:", bpe.vocab_size() > 256, bpe.decode(bpe_ids), bpe.token_id("<eos>") is not None, bpe.decode(bpe_ids) == "the quick lower fox")
+print("bpe tokens:", bpe_ids, len(bpe_ids) < len("the quick lower fox"))
+bpe2 = nn.Tokenizer.train_bpe(corpus, 300)
+print("bpe2:", bpe2.vocab_size() > 256, bpe2.decode(bpe2.encode("newest dog")))
+
+# --- ModelConfig & CausalLM ----------------------------------------------------
+cfg = nn.ModelConfig(
+    vocab_size=264,
+    hidden_size=16,
+    intermediate_size=32,
+    num_layers=1,
+    num_heads=2,
+    num_kv_heads=1,
+    max_seq_len=32,
+    rope_theta=10000.0,
+    rms_norm=True,
+    use_rope=True,
+    tie_embeddings=True,
+    activation="gelu",
+    seed=3,
+)
+print("cfg:", cfg.vocab_size, cfg.hidden_size, cfg.intermediate_size, cfg.num_layers, cfg.num_heads, cfg.num_kv_heads, cfg.max_seq_len, cfg.rms_norm, cfg.use_rope, cfg.tie_embeddings, cfg.activation, cfg.head_dim)
+cj = cfg.to_json()
+cfg2 = nn.ModelConfig.from_json(cj)
+print("cfg roundtrip:", cfg2.vocab_size, cfg2.hidden_size, cfg2.validate() is None)
+try:
+    nn.ModelConfig(vocab_size=0, hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, num_kv_heads=1, max_seq_len=16)
+except ValueError as e:
+    print("cfg invalid:", "vocab_size" in str(e))
+
+model = nn.CausalLM(cfg, seed=7)
+print("model:", str(model))
+print("params:", model.num_parameters(), len(model.parameters()), len(model.state_dict()))
+x = Tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]], dtype="int64")
+logits = model.forward_tokens(x)
+print("logits:", logits.shape, logits.dtype, logits.requires_grad, logits.data.is_contiguous)
+loss = logits.reshape([10, 264]).log_softmax(-1).sum()
+print("lm backward:", loss.requires_grad, loss.op)
+# Causal masking check: logits at position 0 must not depend on later tokens.
+x_a = Tensor([[1, 2, 3]], dtype="int64")
+x_b = Tensor([[1, 99, 98]], dtype="int64")
+la = model.forward_tokens(x_a).tolist()[0][0]
+lb = model.forward_tokens(x_b).tolist()[0][0]
+print("causal mask:", abs(la[0] - lb[0]) < 1e-5, abs(la[5] - lb[5]) < 1e-5)
+l_a_last = model.forward_tokens(x_a).tolist()[0][2]
+l_b_last = model.forward_tokens(x_b).tolist()[0][2]
+print("later position differs:", abs(l_a_last[0] - l_b_last[0]) > 1e-6)
+
+# --- LoRA ----------------------------------------------------------------------
+res_before = model.forward_tokens(x_a).tolist()[0][2]
+print("lora adapt:", model.apply_lora(2, 4.0, seed=11))
+lora_ps = [p for p in model.parameters() if "lora" in p.name]
+print("lora params:", len(lora_ps) > 0, sum(p.numel for p in lora_ps) > 0, sorted(lora_ps[0].name.split(".")[-1:]))
+model.merge_lora()
+res_after = model.forward_tokens(x_a).tolist()[0][2]
+lora_after = [p for p in model.parameters() if "lora" in p.name]
+print("lora merged:", len(lora_after), abs(res_before[0] - res_after[0]) < 1e-4)
+
+# --- Model save / load roundtrip ----------------------------------------------
+mdir = ".tmp/ai_case04_model"
+model.save(mdir)
+loaded = nn.CausalLM.load(mdir)
+res_saved = loaded.forward_tokens(x_a).tolist()[0][2]
+print("model reload:", loaded.num_parameters() == model.num_parameters(), abs(res_saved[0] - res_before[0]) < 1e-4)
+st = model.state_dict()
+model2 = nn.CausalLM(cfg, seed=99)
+diff_before = abs(model2.forward_tokens(x_a).tolist()[0][2][0] - res_before[0])
+nloaded = model2.load_state_dict(st)
+res_loaded = model2.forward_tokens(x_a).tolist()[0][2]
+print("state_dict load:", nloaded, diff_before > 1e-5, abs(res_loaded[0] - res_before[0]) < 1e-4)
+
+# --- Dataset / DataLoader / split_tokens --------------------------------------
+text = "hello nyxo world " * 3
+ds = nn.Dataset.from_text(tok, text, 16)
+print("dataset:", len(ds), ds.seq_len, ds.tokens.dtype, ds.tokens.shape)
+loader = nn.DataLoader(ds, batch_size=4, shuffle=False, seed=1)
+print("loader:", len(loader), loader.num_batches, loader.batch_size, loader.shuffle)
+b0 = loader.batches(0)[0]
+print("batch0:", b0["input_ids"].shape, b0["targets"].shape, b0["input_ids"].tolist()[0][:4], b0["targets"].tolist()[0][:4])
+print("batch0 shift:", b0["input_ids"].tolist()[0][1:5] == b0["targets"].tolist()[0][0:4])
+sh = nn.DataLoader(ds, batch_size=4, shuffle=True, seed=5)
+o0 = sh.order(0)
+o1 = sh.order(0)
+o2 = sh.order(1)
+print("order deterministic:", o0 == o1, o0 != o2, sorted(o0) == list(range(len(ds))))
+print("batch_at matches:", sh.batch_at(0, 0)["input_ids"].tolist() == sh.batches(0)[0]["input_ids"].tolist())
+all_toks = tok.encode(text)
+sp_split = split_tokens(all_toks, 16, 0.25)
+print("split:", len(sp_split["train"]) > 0, sp_split["val"] is not None, len(sp_split["val"]) > 0, sp_split["train"].seq_len)
+sp_plain = split_tokens(all_toks, 16, 0.0)
+print("split plain:", len(sp_plain["train"]) > 0, sp_plain["val"] is None)
+
+# --- Trainer: short train + evaluate + checkpoint/resume -----------------------
+val_ds = nn.Dataset.from_text(tok, "the quick brown fox jumps over the lazy dog", 16)
+train_ds = nn.Dataset.from_text(tok, "the quick brown fox jumps over the lazy dog " * 3, 16)
+train_loader = nn.DataLoader(train_ds, batch_size=4, shuffle=True, seed=2)
+val_loader = nn.DataLoader(val_ds, batch_size=4, shuffle=False, seed=0)
+print("train/val batches:", train_loader.num_batches, val_loader.num_batches)
+tcfg = nn.TrainConfig(
+    base_lr=0.01,
+    weight_decay=0.01,
+    max_grad_norm=1.0,
+    grad_accum_steps=1,
+    total_steps=6,
+    log_every=10,
+    checkpoint_every_steps=2,
+    schedule={"kind": "constant"},
+)
+trainer = nn.Trainer(model2, tcfg)
+first_eval = trainer.evaluate(val_loader)
+print("eval:", first_eval["batches"], first_eval["tokens"] > 0, first_eval["accuracy"] >= 0.0 and first_eval["accuracy"] <= 1.0, first_eval["perplexity"] > 1.0)
+summary = trainer.train(train_loader, val_loader, 1, ".tmp/ai_case04_ckpt", tok)
+h = summary["history"][0]
+print("train summary:", summary["epochs_run"], summary["optimizer_steps"] == train_loader.num_batches, summary["tokens_seen"], summary["samples_seen"], len(summary["history"]))
+print("epoch metrics:", h["epoch"], h["train_loss"] > 0.0, h["val_loss"] > 0.0, h["samples"] > 0, h["tokens"] > 0, h["tokens_per_sec"] > 0.0, h["samples_per_sec"] > 0.0, h["lr"] == 0.01)
+print("best val:", summary["best_val_loss"] > 0.0, h["val_loss"] == summary["best_val_loss"])
+second_eval = trainer.evaluate(val_loader, 1)
+print("eval max_batches:", second_eval["batches"], second_eval["tokens"])
+
+resumed = nn.Trainer.load_checkpoint(".tmp/ai_case04_ckpt")
+state0 = resumed.train_summary()
+print("resume state:", state0["epoch"], state0["tokens_seen"] == summary["tokens_seen"], state0["samples_seen"] == summary["samples_seen"], resumed.step_count)
+summary2 = resumed.train(train_loader, val_loader, 1)
+print("resumed train:", summary2["epochs_run"], len(summary2["history"]) == 2, summary2["history"][1]["epoch"], summary2["optimizer_steps"] > summary["optimizer_steps"])
+resumed_model = resumed.model
+print("trainer model:", resumed_model.num_parameters())
+
+# Save/reload model used after training gives same logits.
+rdir = ".tmp/ai_case04_trained"
+resumed_model.save(rdir)
+rm = nn.load_model(rdir)
+t_a = resumed_model.forward_tokens(x_a).tolist()[0][2]
+t_b = rm.forward_tokens(x_a).tolist()[0][2]
+print("trained reload:", abs(t_a[0] - t_b[0]) < 1e-4)
+
+# --- Generation & KV cache ----------------------------------------------------
+model.eval()
+gcfg = nn.GenerationConfig.greedy(6)
+out = generate(model, tok, "hi", gcfg)
+print("gen greedy:", out["finish_reason"], len(out["tokens"]) <= 6, out["text"] == tok.decode(out["tokens"]), out["prompt_tokens"] == tok.encode("hi"), out["first_token_ms"] >= 0.0, out["kv_cache_bytes"] > 0)
+print("gen rates:", out["decode_tokens_per_sec"] > 0.0, out["end_to_end_tokens_per_sec"] > 0.0)
+out_g = generate_greedy(model, tok, "hi", 6)
+print("gen_greedy equal:", out_g["tokens"] == out["tokens"], out_g["text"] == out["text"])
+out_kw = generate(model, tok, "hi", max_new_tokens=6, temperature=0.0)
+print("gen kwargs:", out_kw["tokens"] == out["tokens"])
+s1 = generate(model, tok, "hi", max_new_tokens=6, temperature=0.8, top_k=5, seed=42)
+s2 = generate(model, tok, "hi", max_new_tokens=6, temperature=0.8, top_k=5, seed=42)
+s3 = generate(model, tok, "hi", max_new_tokens=6, temperature=0.8, top_k=5, seed=43)
+print("gen sampling:", len(s1["tokens"]) <= 6, s1["tokens"] == s2["tokens"], s1["text"] == tok.decode(s1["tokens"]))
+stop_out = generate(model, tok, "hi", max_new_tokens=6, temperature=0.0, stop_sequences=[tok.decode(out["tokens"][:3])] if len(out["tokens"]) >= 3 else [])
+print("gen stop:", stop_out["finish_reason"] in ("stop_sequence", "length", "eos"), len(stop_out["tokens"]) <= 6)
+try:
+    generate(model, tok, "hi", temperature=-1.0)
+except ValueError as e:
+    print("gen invalid temp:", "temperature" in str(e))
+try:
+    generate(model, tok, "hi", top_p=1.5)
+except ValueError as e:
+    print("gen invalid top_p:", "top_p" in str(e))
+cfgv = nn.GenerationConfig(max_new_tokens=4, top_k=2, top_p=0.9, repetition_penalty=1.1, min_new_tokens=1, eos_token_id=0, stop_sequences=["!"])
+print("gen cfg:", cfgv.max_new_tokens, cfgv.top_k, cfgv.top_p, cfgv.repetition_penalty, cfgv.min_new_tokens, cfgv.eos_token_id, cfgv.stop_sequences, cfgv.validate() is None)
+
+cache = nn.KvCache.new(cfg.num_layers)
+c1 = model.forward_cached([1, 2, 3, 4], cache)
+print("cache prefill:", c1.shape, cache.seq_len, cache.memory_bytes > 0)
+c2 = model.forward_cached([5], cache)
+print("cache step:", c2.shape, cache.seq_len, cache.memory_bytes > 0)
+cache.reset()
+print("cache reset:", cache.seq_len, cache.memory_bytes)
+full = model.forward_tokens(Tensor([[1, 2, 3, 4, 5]], dtype="int64")).tolist()[0][4]
+c_fresh = nn.KvCache.new(cfg.num_layers)
+model.forward_cached([1, 2, 3, 4], c_fresh)
+inc = model.forward_cached([5], c_fresh).tolist()[0][0]
+print("cache matches full:", abs(full[0] - inc[0]) < 1e-4, max(abs(full[i] - inc[i]) for i in range(len(full))) < 1e-4)
+cached_step = model.forward_cached([2], nn.KvCache.new(cfg.num_layers))
+single = model.forward_tokens(Tensor([[2]], dtype="int64")).tolist()[0][0]
+print("cache first step:", abs(cached_step.tolist()[0][0][0] - single[0]) < 1e-4)
+try:
+    model.forward_cached(list(range(40)), nn.KvCache.new(cfg.num_layers))
+except ValueError as e:
+    print("cache context full:", "max_seq_len" in str(e) or "context" in str(e).lower())
+
+# --- Interop formats: safetensors, GGUF, Q8_0, ONNX ----------------------------
+t = Tensor([[1.0, 2.0], [3.0, 4.0]])
+b = Tensor([0.5, -0.5])
+raw = formats.safetensors_to_bytes({"w": t, "b": b})
+loaded_st = formats.safetensors_from_bytes(raw)
+print("safetensors:", sorted(loaded_st.keys()), loaded_st["w"].tolist(), loaded_st["b"].dtype)
+formats.safetensors_save(".tmp/ai_case04.st", {"w": t})
+print("safetensors file:", formats.safetensors_load(".tmp/ai_case04.st")["w"].tolist())
+
+gf = formats.GgufFile.new()
+gf.set_meta("general.architecture", "nyxo")
+gf.set_meta("nyxo.context_length", 32)
+gf.set_meta("nyxo.rope.freq_base", 10000.0)
+gf.add_tensor("token_embd.weight", t)
+gb = gf.to_bytes()
+gf2 = formats.GgufFile.from_bytes(gb)
+print("gguf:", gf2.get_meta("general.architecture"), gf2.get_meta("nyxo.context_length"), gf2.get_meta("nyxo.rope.freq_base"), gf2.tensor_names(), gf2.get_tensor("token_embd.weight").tolist())
+gf.save(".tmp/ai_case04.gguf")
+gf3 = formats.gguf_load(".tmp/ai_case04.gguf")
+print("gguf file:", gf3.get_meta("general.architecture"), gf3.tensor_names())
+big = Tensor.ones([4, 32]) * 0.75
+qbytes = formats.gguf_quantize_q8_0(big)
+dq = formats.gguf_dequantize_q8_0(qbytes, [4, 32])
+print("q8_0:", len(qbytes), dq.shape, dq.allclose(big, 0.01, 0.01))
+f32t = formats.gguf_to_f32(gf2.get_tensor("token_embd.weight"))
+print("gguf f32:", f32t.dtype, f32t.tolist())
+
+# ONNX MLP: 2 -> 2 (Relu) -> 1, verified against manual math.
+w1 = Tensor([[1.0, -1.0], [0.5, 0.5]])
+b1 = Tensor([0.0, 1.0])
+w2 = Tensor([[2.0, -1.0]])
+b2 = Tensor([0.25])
+onnx = formats.OnnxModel.mlp("input", 2, [[w1, b1], [w2, b2]], ["Relu", "Relu"])
+onnx.validate()
+ob = onnx.to_bytes()
+onnx2 = formats.OnnxModel.from_bytes(ob)
+xin = Tensor([[2.0, -1.0], [1.0, 3.0]])
+outs = onnx2.execute({"input": xin})
+print("onnx:", str(onnx2), sorted(outs.keys()))
+manual_h = xin.matmul(w1.t()) + b1
+manual_h = manual_h.relu()
+manual_y = (manual_h.matmul(w2.t()) + b2).relu()
+print("onnx manual match:", outs["output"].shape, outs["output"].tolist(), outs["output"].allclose(manual_y, 1e-5, 1e-5))
+onnx.save(".tmp/ai_case04.onnx")
+onnx3 = formats.onnx_load(".tmp/ai_case04.onnx")
+print("onnx file:", onnx3.execute([xin])["output"].allclose(manual_y, 1e-5, 1e-5))
+node = formats.OnnxNode("Relu", "n0", ["x"], ["y"])
+print("onnx node:", node.op_type, node.name, node.inputs, node.outputs)
+print("onnx_mlp fn:", formats.onnx_mlp("x", 2, [[w1, b1], [w2, b2]], ["Relu", "Relu"]).graph_name)

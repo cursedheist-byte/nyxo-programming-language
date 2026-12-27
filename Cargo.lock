@@ -82,7 +82,13 @@ version = "0.1.0"
 dependencies = [
  "num-bigint",
  "num-traits",
+ "nyx_agents",
+ "nyx_aig",
+ "nyx_autograd",
  "nyx_frontend",
+ "nyx_json",
+ "nyx_nn",
+ "nyx_tensor",
 ]
 
 [[package]]

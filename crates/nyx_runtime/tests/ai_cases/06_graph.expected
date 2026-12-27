@@ -1,0 +1,91 @@
+empty: 0 True Graph(nodes=0, outputs=0)
+mlp: Graph(nodes=11, outputs=1) len: 11 outputs: [10] empty: False
+stats: 11 1 4 3 2 1 0
+node_info y: softmax softmax [2, 2] float32 cpu True
+node_info const: const const [4]
+validate: True
+compiled: CompiledGraph(inputs=1, kernels=5, peak_bytes=168)
+mlp run: True True True
+mlp values: [[0.461, 0.539], [0.996, 0.004]]
+run stats: True True True True 1
+validate compiled: True cpu_only: True
+inputs: [{'name': 'x', 'shape': [2, 3], 'dtype': 'float32'}]
+memory: True True True True True
+kernel plan: True True True True True 2
+first kernel keys: ['class', 'dtype', 'implementation', 'label', 'node', 'shape']
+first kernel shape: [2, 4] float32 True
+report keys: ['cse', 'dead', 'folded', 'fused', 'fused_groups', 'iterations', 'nodes_after', 'nodes_before', 'simplified', 'total_changes'] nodes: True True
+compiled graph optimized: True True True
+run_named: True True True
+run positional var: True
+compile entrypoints: True True True
+graph.run: ['outputs', 'stats'] True True
+module run: True
+unary/binary count: 26 26
+elementwise mismatches: []
+sqrt alias: [2.0, 1.0, 3.0] pow half: [2.0, 1.0, 3.0]
+clip: [[1.5, -1.0, 0.5], [0.25, 1.5, -1.0]] [[1.5, 0.0, 0.5], [0.25, 3.0, 0.0]]
+gelu/silu: [1.4, -0.046, 0.346] [1.226, -0.238, 0.311]
+bad binary op: True
+bad unary op: True
+bad scalar op: True
+bad reduce op: True
+layout shapes: [(3, 4), (12,), (4, 3), (4, 3), (4, 3), (4, 2, 3), (2, 3), (6, 4), (3, 8), (4, 6)]
+layout checks: [True, True, True, True, True, True, True, True, True, True]
+bad reshape: True
+bad permute: ValueError
+empty concat: ValueError
+reductions: 11 shapes: [(2, 4), (2, 1, 4), (2, 3), (1, 3, 4), (2, 3)] () checks: [True, True, True, True, True, True, True, True, True, True, True]
+sum/mean/max/min: 66.0 2.75 8.5 -3.0
+norm/embed: [(2, 4), (2, 4), (2, 4), (2, 4), (2, 2, 3)] [True, True, True, True, True]
+ln affine: [[-1.242, -0.994, 0.424, 2.012], [0.269, -2.466, 0.961, -0.761]] ln plain: [[-1.342, -0.447, 0.447, 1.342], [0.169, -1.183, 1.521, -0.507]]
+emb: [[[0.0, 0.10000000149011612, 0.20000000298023224], [3.0, 3.0999999046325684, 3.200000047683716]], [[4.0, 4.099999904632568, 4.199999809265137], [1.0, 1.100000023841858, 1.2000000476837158]]]
+bad norm shape: ValueError
+fold_constants: 7 -> 7 True
+folded stats: 5 1
+folded result: [3.5, 4.5, 5.5] True
+simplify: 8 -> 1 True True
+simplified result: [2.0, -1.0, 5.0] True
+cse: 7 -> 6 True True True
+optimize fuse: 10 -> 4 iterations: True fused: True fused_groups: True changes: True
+fused stats: True 0 equivalent: True
+fused values: [0.2, 0.271, 0.311, 0.666, 13.9, 1.093, 0.666, 0.482]
+compiled fused: True fused_nodes: True fewer ops: True
+fused memory: True True
+dead: 4 -> 2 True 2
+dead result: [2.0, 4.0, 6.0]
+mlp optimize: 16 -> 11 simplified: True dead: True folded: False
+optimized mlp equivalent: True True
+specialize: 5 -> 4 [4] 1
+specialize equivalent: True
+specialize unknown input: KeyError
+specialize bad shape: ValueError
+json keys: ['format', 'nodes', 'outputs', 'version'] nodes: True outputs: 1 format: nyx_aig
+roundtrip runs: [True, True, True, True, True, True]
+roundtrip lens: [11, 11, 11, 11, 11, 11] saved: .tmp/ai_case06_graph.json
+roundtrip preserves fusion: [True, True]
+optimize after load: True True
+from json str: True
+bad graph json: ValueError
+broadcast/validate error: ValueError
+matmul shape: ValueError
+unknown node id: True
+unknown method: AttributeError
+negative dim: ValueError
+bad dtype: ValueError
+graph subscript: AttributeError
+compile empty: ValueError
+compile no outputs: ValueError
+run wrong shape: ValueError
+run wrong dtype: ValueError
+run too many inputs: ValueError
+run_named missing: KeyError
+set_outputs unknown: ValueError
+graph run extra input: ValueError
+default device: cpu
+cpu validate: True True
+cuda explicit error: RuntimeError True
+device still cpu: cpu True
+cuda deserialize: ValueError
+bad device: ValueError
+graph still works after error: [4.0, 6.0] [4.0, 6.0]

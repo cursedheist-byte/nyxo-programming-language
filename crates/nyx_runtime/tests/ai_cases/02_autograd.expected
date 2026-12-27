@@ -1,0 +1,52 @@
+linear loss: 0.185 y: [[0.1], [0.6]]
+dw: [[1.9], [2.6]] db: [0.7] dx: [[0.05, -0.025], [0.3, -0.15]]
+leaves: True False op: add req: True True True
+shapes: (2, 2) (2, 1) (1,) dtype: float32
+bcast loss: 103.5 scale.grad: [5.0, 7.0, 9.0] a.grad[0]: [2.0, 0.5, 10.0]
+accum1: [2.0, 4.0]
+accum2: [4.0, 8.0]
+zeroed: True
+backward_from: [4.0, 8.0]
+enabled: True
+inside enabled: False
+no_grad out: False [2.0, 4.0] Var
+after enabled: True
+with_no_grad fn: False
+detach: False [3.0, 6.0] Tensor
+detach graph: False
+retain: [1.0, 1.0, 1.0] [2.0, 4.0, 6.0]
+c: True True
+c grad: [2.0, 4.0]
+c off: False True
+c data: [5.0, 6.0] True
+reduce grad: [[0.5, 0.5, 0.5], [0.5, 0.5, 0.5]]
+max_axis: [3.0, 6.0] grad: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
+min_axis: [1.0, 2.0, 3.0] grad: [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]]
+shape grads: [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+stack shape: (2, 2) split shapes: [(1, 2), (1, 2)]
+stack grad: [7.0, 7.0]
+concat grad: [4.0, 4.0]
+broadcast_to grad: [3.0, 3.0]
+slice grad: [[0.0, 1.0, 10.0], [0.0, 100.0, 1000.0]]
+select grad: [[10.0, 0.0], [20.0, 0.0]]
+narrow grad: [[0.0, 0.0], [7.0, 8.0]]
+fd_mlp_tanh loss: -0.50733 grad_ok: True maxdiff: 0.0
+fd_activations loss: 27.430942 grad_ok: True maxdiff: 3.88e-07
+fd_softmax loss: -0.459141 grad_ok: True maxdiff: 0.0
+fd_log_softmax loss: -0.706114 grad_ok: True maxdiff: 0.0
+fd_max_axis loss: 0.65 grad_ok: True maxdiff: 0.0
+fd_cross_entropy loss: 0.897771 grad_ok: True maxdiff: 0.0
+fd_cross_entropy_ign loss: 1.964369 grad_ok: True maxdiff: 0.0
+fd_nll loss: 2.127771 grad_ok: True maxdiff: 0.0
+fd_layer_norm loss: 2.492385 grad_ok: True maxdiff: 0.0
+fd_rms_norm loss: 1.559975 grad_ok: True maxdiff: 0.0
+fd_matmul_sq loss: 0.4405 grad_ok: True maxdiff: 0.0
+fd_batch_norm loss: 4.49962 grad_ok: True maxdiff: 1e-09
+embedding out: (3, 3) [[1.0, 2.0, 3.0], [7.0, 8.0, 9.0], [1.0, 2.0, 3.0]]
+embedding grad: [[1.0, 0.0, 3.0], [0.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+conv out: [[[[-4.0, -4.0], [-4.0, -4.0]]]] loss: 64.0
+conv dinput: [[[[-8.0, -8.0, 0.0], [-8.0, 0.0, 8.0], [0.0, 8.0, 8.0]]]]
+conv dfilter: [[[[-96.0, -128.0], [-192.0, -224.0]]]]
+pool max: [[[[3.0]]]] grad: [[[[0.0, 2.0], [0.0, 0.0]]]]
+pool avg: [[[[1.625]]]] grad: [[[[1.0, 1.0], [1.0, 1.0]]]]
+dropout out: [0.0, 4.0, 6.0, 0.0] grad_ok: True

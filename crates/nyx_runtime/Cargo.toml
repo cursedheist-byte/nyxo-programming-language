@@ -7,5 +7,11 @@ license-file.workspace = true
 
 [dependencies]
 nyx_frontend = { path = "../nyx_frontend" }
+nyx_tensor = { path = "../nyx_tensor" }
+nyx_autograd = { path = "../nyx_autograd" }
+nyx_nn = { path = "../nyx_nn" }
+nyx_json = { path = "../nyx_json" }
+nyx_agents = { path = "../nyx_agents" }
+nyx_aig = { path = "../nyx_aig" }
 num-bigint = "0.4"
 num-traits = "0.2"

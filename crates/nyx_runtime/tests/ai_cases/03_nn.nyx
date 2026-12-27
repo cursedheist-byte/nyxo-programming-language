@@ -1,0 +1,249 @@
+# Neural networks: layers, modules, losses, optimizers and training configs.
+from nyx_ai import Tensor, Var, nn, optim, losses, arange
+
+def r4(v):
+    return round(float(v), 4)
+
+def r4l(xs):
+    return [r4(v) for v in xs]
+
+def r4ll(m):
+    return [[r4(v) for v in row] for row in m]
+
+def maxdiff_lists(a, b):
+    m = 0.0
+    for i in range(len(a)):
+        d = abs(a[i] - b[i])
+        if d > m:
+            m = d
+    return m
+
+def maxdiff_ll(a, b):
+    m = 0.0
+    for i in range(len(a)):
+        d = maxdiff_lists(a[i], b[i])
+        if d > m:
+            m = d
+    return m
+
+# --- Linear ------------------------------------------------------------------
+lin = nn.Linear(2, 2, seed=1)
+print("linear:", str(lin), lin.kind, lin.in_features, lin.out_features)
+print("linear init:", r4ll(lin.weight.tolist()), "bias:", r4l(lin.bias.tolist()))
+print("linear weight grad:", lin.weight.requires_grad, "bias?", lin.bias is not None)
+x = Var([[1.0, 2.0], [3.0, 4.0]])
+y = lin(x)
+print("linear out:", r4ll(y.tolist()), "shape:", y.shape, "requires_grad:", y.requires_grad)
+y.sum().backward()
+print("linear dw:", r4ll(lin.weight.grad.tolist()), "db:", r4l(lin.bias.grad.tolist()))
+ps = lin.parameters()
+print("linear params:", len(ps), ps[0].name, ps[0].shape, ps[1].shape, "np:", len(lin.named_parameters()))
+lin.zero_grad()
+print("linear zero_grad:", ps[0].grad is None, ps[1].grad is None)
+
+nobias = nn.Linear(3, 2, bias=False, seed=2)
+print("nobias:", nobias.bias is None, len(nobias.parameters()), nobias(Tensor.zeros([1, 3])).shape)
+
+# --- Sequential / state_dict / training mode ----------------------------------
+model = nn.Sequential([
+    nn.Linear(4, 8, seed=2),
+    nn.ReLU(),
+    nn.Linear(8, 3, seed=3),
+])
+print("seq:", len(model), model[0].kind, model[1].kind, model[2].kind, model.training)
+so = model(Tensor([[1.0, 2.0, 3.0, 4.0]]))
+print("seq out:", so.shape, so.requires_grad)
+state = model.state_dict()
+print("state keys:", sorted(state.keys()))
+clone = nn.Sequential([
+    nn.Linear(4, 8, seed=99),
+    nn.ReLU(),
+    nn.Linear(8, 3, seed=100),
+])
+before = maxdiff_ll(model(Tensor([[0.5, -0.5, 1.0, 2.0]])).tolist(), clone(Tensor([[0.5, -0.5, 1.0, 2.0]])).tolist()) > 0.0
+clone.load_state_dict(state)
+after = maxdiff_ll(model(Tensor([[0.5, -0.5, 1.0, 2.0]])).tolist(), clone(Tensor([[0.5, -0.5, 1.0, 2.0]])).tolist())
+print("state_dict load:", before, after < 1e-6)
+m3 = nn.Sequential([nn.Linear(2, 2, seed=1)])
+m3.push(nn.Tanh())
+print("push/iter:", len(m3), [layer.kind for layer in m3], m3.num_parameters())
+
+dmod = nn.Sequential([nn.Dropout(0.5, seed=5)])
+dtrain = dmod(Tensor.ones([200])).tolist()
+kept = [v for v in dtrain if v != 0.0]
+print("dropout train:", len(kept) > 0, len(kept) < 200, all(v == 2.0 for v in kept), dmod[0].training)
+dmod.eval()
+deval = dmod(Tensor.ones([200])).tolist()
+print("dropout eval:", all(v == 1.0 for v in deval), dmod[0].training)
+dmod.train()
+print("dropout train again:", dmod[0].training)
+
+# --- Embedding / LayerNorm / RmsNorm ------------------------------------------
+emb = nn.Embedding(8, 4, padding_idx=0, seed=4)
+ids = Tensor([[0, 2, 5], [1, 0, 2]], dtype="int64")
+eo = emb(ids)
+print("embedding:", eo.shape, emb.vocab_size, emb.dim, emb.padding_idx)
+eo2 = emb.forward_ids(ids)
+print("forward_ids match:", maxdiff_lists(eo.flatten().tolist(), eo2.flatten().tolist()) < 1e-6)
+(eo * 2.0).sum().backward()
+eg = emb.weight.grad.tolist()
+print("embedding grads:", [r4l(row) for row in eg])
+
+ln = nn.LayerNorm([4], eps=1e-5)
+xv = Var([[1.0, 2.0, 3.0, 4.0], [2.0, 2.0, 2.0, 2.0]])
+yv = ln(xv)
+print("layernorm:", ln.normalized_shape, len(ln.parameters()), ln.weight.shape, ln.bias.shape)
+print("layernorm rows:", r4l(yv.tolist()[0]), r4l(yv.tolist()[1]))
+print("norm method match:", maxdiff_ll(ln.norm(xv).tolist(), yv.tolist()) < 1e-6)
+rn = nn.RmsNorm([4])
+print("rmsnorm:", len(rn.parameters()), rn.weight.shape, r4l(rn(xv).tolist()[0]), r4l(rn(xv).tolist()[1]))
+
+# --- Activations / Softmax / Flatten ------------------------------------------
+av = Tensor([-1.0, 0.0, 2.0])
+print("relu:", nn.ReLU()(av).tolist(), "sigmoid:", r4l(nn.Sigmoid()(av).tolist()))
+print("tanh:", r4l(nn.Tanh()(av).tolist()), "silu:", r4l(nn.SiLU()(av).tolist()))
+print("gelu:", r4l(nn.GELU()(av).tolist()), "gelu tanh:", r4l(nn.GELU(approximate="tanh")(av).tolist()))
+sm = nn.Softmax(dim=-1)(Tensor([[1.0, 2.0, 3.0]]))
+print("softmax:", [r4l(r) for r in sm.tolist()], "gelu prop:", nn.GELU(approximate="tanh").approximate_tanh, nn.Softmax(dim=0).axis)
+print("flatten:", nn.Flatten()(Tensor.zeros([2, 3, 4])).shape)
+
+# --- Conv2d / Pool2d -----------------------------------------------------------
+conv = nn.Conv2d(1, 2, kernel_size=(3, 3), padding=(1, 1), seed=5)
+img = (arange(0, 25, 1, dtype="float32").reshape([1, 1, 5, 5])) / 25.0
+co = conv(img)
+print("conv2d:", co.shape, conv.in_channels, conv.out_channels, conv.kernel, conv.stride, conv.padding, conv.dilation, conv.groups, len(conv.parameters()))
+co.sum().backward()
+cg = conv.weight.grad.flatten().tolist()
+print("conv grad:", len(cg), any(v != 0.0 for v in cg))
+mx = nn.MaxPool2d(kernel_size=(2, 2), stride=(2, 2))
+ap = nn.AvgPool2d(kernel_size=(2, 2), stride=(2, 2))
+print("pool:", mx(co).shape, ap(co).shape, mx.kernel, mx.stride, mx.is_max, ap.is_max, ap.pool(co).shape)
+
+# --- RNN / LSTM ---------------------------------------------------------------
+seq = Tensor.ones([1, 3, 4]) * 0.5
+rnn = nn.RNN(4, 3, seed=6)
+print("rnn:", rnn.input_size, rnn.hidden_size, len(rnn.parameters()), rnn.named_parameters().keys())
+ro = rnn(seq)
+print("rnn out:", ro.shape, ro.requires_grad)
+ro.sum().backward()
+rp = rnn.parameters()
+print("rnn grad:", rp[0].grad is not None, rp[1].grad is not None, rp[2].grad.shape, rp[3].grad.shape)
+lstm = nn.LSTM(4, 3, seed=7)
+lo = lstm(seq)
+print("lstm out:", lo.shape, len(lstm.parameters()))
+lo.sum().backward()
+lp = lstm.parameters()
+print("lstm grad:", [p.grad is not None for p in lp])
+
+# --- Losses -------------------------------------------------------------------
+pred = Var([[1.0, 2.0], [3.0, 4.0]])
+tgt = Var([[1.0, 1.0], [5.0, 3.0]])
+print("mse:", r4(losses.mse_loss(pred, tgt).item()), r4(losses.mse_loss(pred, tgt, reduction="sum").item()), r4(losses.mse_loss(pred, tgt, reduction="mean").item()))
+print("l1:", r4(losses.l1_loss(pred, tgt).item()), r4(losses.l1_loss(pred, tgt, reduction="sum").item()))
+
+logits = Tensor([[2.0, 0.5, -1.0], [0.1, 1.5, 0.2]])
+tg = Tensor([0, 1], dtype="int64")
+ce1 = losses.cross_entropy_loss(Var(logits), tg)
+ce2 = losses.softmax_cross_entropy_loss(Var(logits), tg)
+ce_sum = losses.cross_entropy_loss(Var(logits), tg, ignore_index=1, reduction="sum")
+mlogp = Var([[0.0, -2.0]])
+print("cross_entropy:", r4(ce1.item()), r4(ce1.item()) == r4(ce2.item()), r4(ce_sum.item()))
+print("nll:", r4(losses.nll_loss(mlogp, Tensor([1], dtype="int64")).item()), r4(losses.nll_loss(mlogp, Tensor([1], dtype="int64"), reduction="sum").item()))
+
+bl = Var([[0.0], [2.0]])
+bt = Var([[0.0], [1.0]])
+print("bce_logits:", r4(losses.bce_with_logits_loss(bl, bt).item()))
+bp = Var([[0.25], [0.75]])
+print("bce:", r4(losses.binary_cross_entropy_loss(bp, bt).item()))
+print("accuracy:", losses.accuracy(Tensor([[2.0, 1.0, 0.0], [0.0, 1.0, 2.0]]), Tensor([0, 2], dtype="int64")), r4(losses.perplexity(1.0)), r4(losses.perplexity(0.0)))
+
+# --- Optimizers ----------------------------------------------------------------
+p = nn.Parameter(Var([1.0, -2.0]), "w")
+sgd = optim.SGD([p], lr=0.1, momentum=0.9)
+for i in range(2):
+    w = p.data
+    (w * w).sum().backward()
+    sgd.step()
+    sgd.zero_grad()
+    if i == 0:
+        after1 = p.data.tolist()
+print("sgd momentum:", r4l(after1), r4l(p.data.tolist()), sgd.step_count, sgd.param_count, sgd.learning_rate)
+print("sgd state keys:", sorted(sgd.state_dict().keys()), "param grad after zero:", p.grad is None)
+
+pw = nn.Parameter(Var([1.0, -2.0]), "w")
+sgdw = optim.SGD([pw], lr=0.1, weight_decay=0.1)
+(pw.data * pw.data).sum().backward()
+sgdw.step()
+print("sgd weight_decay:", r4l(pw.data.tolist()))
+
+pw2 = nn.Parameter(Var([1.0]), "w")
+adamw = optim.AdamW([pw2], lr=0.1, weight_decay=0.5)
+(pw2.data * pw2.data).sum().backward()
+adamw.step()
+print("adamw first step:", r4(pw2.data.tolist()[0]))
+
+pa2 = nn.Parameter(Var([1.0]), "w")
+adam = optim.Adam([pa2], lr=0.1, weight_decay=0.5)
+(pa2.data * pa2.data).sum().backward()
+adam.step()
+print("adam first step:", r4(pa2.data.tolist()[0]))
+
+fit = nn.Linear(1, 1, seed=0)
+fx = Tensor([[0.0], [1.0], [2.0], [3.0]])
+ft = Tensor([[1.0], [3.0], [5.0], [7.0]])
+optw = optim.AdamW(fit.parameters(), lr=0.1)
+first_loss = 0.0
+last_loss = 0.0
+for i in range(60):
+    optw.zero_grad()
+    l = losses.mse_loss(fit(fx), Var(ft))
+    l.backward()
+    optw.step()
+    if i == 0:
+        first_loss = l.item()
+    last_loss = l.item()
+print("adamw fit:", r4(first_loss), r4(last_loss), last_loss < first_loss, r4(last_loss) < 0.05, optw.step_count)
+print("adamw state:", sorted(optw.state_dict().keys())[:3], len(optw.state_dict()))
+
+pa = nn.Parameter(Var([1.0]), "w")
+oa = optim.AdamW([pa], lr=0.05)
+for i in range(3):
+    oa.zero_grad()
+    (pa.data * pa.data).sum().backward()
+    oa.step()
+sd = oa.state_dict()
+pb = nn.Parameter(Var([1.0]), "w")
+ob = optim.AdamW([pb], lr=0.01)
+ob.load_state_dict(sd)
+print("optim load_state:", sorted(sd.keys()), ob.step_count, r4(ob.learning_rate), ob.param_count)
+
+cl = nn.Linear(2, 1, bias=False, seed=1)
+l = (cl(Tensor([[3.0, 4.0]])) * Tensor([[2.0]])).sum()
+l.backward()
+gn = optim.clip_grad_norm(cl.parameters(), 1.0)
+g = cl.parameters()[0].grad.tolist()
+print("clip_grad_norm:", r4(gn), r4l([g[0][0], g[0][1]]))
+cl.zero_grad()
+l = (cl(Tensor([[3.0, 4.0]])) * Tensor([[2.0]])).sum()
+l.backward()
+optim.clip_grad_value(cl.parameters(), 0.5)
+g = cl.parameters()[0].grad.tolist()
+print("clip_grad_value:", r4l([g[0][0], g[0][1]]))
+
+# --- Training configuration -----------------------------------------------------
+tc = nn.TrainConfig(
+    base_lr=0.001,
+    weight_decay=0.1,
+    max_grad_norm=1.0,
+    grad_accum_steps=2,
+    total_steps=100,
+    log_every=5,
+    checkpoint_every_steps=10,
+    schedule={"kind": "cosine", "warmup_steps": 5, "total_steps": 100, "min_lr_ratio": 0.1},
+)
+j = tc.to_json()
+print("train config:", tc.base_lr, tc.weight_decay, tc.max_grad_norm, tc.grad_accum_steps, tc.total_steps, j["schedule"]["kind"], j["schedule"]["warmup_steps"])
+tc2 = nn.TrainConfig.from_json(j)
+print("train config roundtrip:", tc2.base_lr, tc2.max_grad_norm, tc2.schedule["kind"], tc2.schedule["min_lr_ratio"])
+gc = nn.GenerationConfig.greedy(16)
+print("gen config:", gc.max_new_tokens, gc.temperature, gc.top_k, gc.validate())

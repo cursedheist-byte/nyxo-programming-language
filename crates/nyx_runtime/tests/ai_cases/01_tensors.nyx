@@ -1,0 +1,108 @@
+# Tensors: creation, layout, broadcasting, arithmetic, reductions and kernels.
+from nyx_ai import Tensor, Var, tensor, zeros, ones, full, arange, eye, randn, rand
+from nyx_ai import layer_norm, rms_norm, batch_norm, embedding, conv2d, pool2d, dropout, cuda_available, to_device
+
+def r4(v):
+    return round(float(v), 4)
+
+def r4l(xs):
+    return [r4(v) for v in xs]
+
+a = tensor([[1, 2], [3, 4]])
+print("a:", a.shape, a.dtype, a.tolist())
+b = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+print("b:", b.shape, b.dtype, b.strides, b.is_contiguous, b.ndim, b.numel)
+print("t:", b.t().shape, b.t().tolist())
+print("transpose:", b.transpose(0, 1).tolist())
+print("reshape:", b.reshape([3, 2]).tolist())
+print("flatten:", b.flatten().tolist())
+print("slice:", b.slice([[0, 1], [1, 3]]).tolist())
+print("narrow:", b.narrow(1, 1, 2).tolist())
+print("select:", b.select(0, 1).tolist())
+print("unsqueeze:", b.unsqueeze(0).shape, "squeeze:", b.unsqueeze(0).squeeze().shape)
+print("permute:", zeros([2, 3, 4]).permute([2, 0, 1]).shape)
+print("row:", b[0].tolist(), "cell:", b[0, 1].item())
+
+x = Tensor([[1.0], [2.0]])
+y = Tensor([10.0, 20.0, 30.0])
+print("broadcast:", (x + y).shape, (x + y).tolist())
+print("broadcast_to:", Tensor([1.0, 2.0]).broadcast_to([3, 2]).tolist())
+print("add scalar:", (b + 1.0).tolist())
+print("sub:", (b - 1.0).tolist(), "mul:", (b * 2.0).tolist(), "div:", (b / 2.0).tolist())
+print("pow:", (Tensor([1.0, 2.0, 3.0]) ** 2).tolist(), "rpow:", (2.0 ** Tensor([1.0, 2.0, 3.0])).tolist())
+print("neg:", (-Tensor([1.0, -2.0])).tolist(), "abs:", abs(Tensor([-1.5, 2.0])).tolist())
+print("maximum:", Tensor([1.0, 5.0]).maximum(Tensor([3.0, 2.0])).tolist())
+print("minimum:", Tensor([1.0, 5.0]).minimum(Tensor([3.0, 2.0])).tolist())
+print("compare:", Tensor([1.0, 5.0]).gt(Tensor([3.0, 2.0])).tolist(), Tensor([1.0, 2.0]).equal(Tensor([1.0, 3.0])).tolist())
+print("allclose:", Tensor([1.0, 2.0]).allclose(Tensor([1.0, 2.00001]), 1e-4, 1e-5), "maxdiff:", r4(Tensor([1.0, 2.0]).max_abs_diff(Tensor([1.0, 2.5]))))
+
+m1 = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+m2 = Tensor([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])
+print("matmul:", m1 @ m2)
+print("dot:", Tensor([1.0, 2.0, 3.0]).dot(Tensor([4.0, 5.0, 6.0])).item())
+ba = arange(0, 24, 1, dtype="float32").reshape([2, 3, 4])
+bb = ones([2, 4, 2], dtype="float32")
+print("bmm:", (ba @ bb).shape, (ba @ bb)[0, 0].tolist())
+
+t = Tensor([[1.0, -2.0, 3.0], [4.0, 5.0, -6.0]])
+print("sum:", t.sum().item(), "mean:", r4(t.mean().item()), "max:", t.max().item(), "min:", t.min().item())
+print("sum_axis:", t.sum(axis=1).tolist(), "mean_axis:", t.mean(axis=1, keepdim=True).tolist())
+print("max_axis:", t.max(axis=1).tolist(), "argmax:", t.argmax(axis=1).tolist(), t.argmax().item())
+print("clamp:", t.clamp(-1.0, 2.0).tolist(), "leaky:", Tensor([-2.0, 3.0]).leaky_relu(0.1).tolist())
+v = Tensor([-1.0, 0.0, 1.0, 2.0])
+print("relu:", v.relu().tolist(), "sigmoid:", r4l(v.sigmoid().tolist()))
+print("tanh:", r4l(v.tanh().tolist()), "silu:", r4l(v.silu().tolist()))
+print("gelu:", r4l(v.gelu().tolist()), "gelu_tanh:", r4l(v.gelu_tanh().tolist()))
+print("exp:", r4l(Tensor([0.0, 1.0]).exp().tolist()), "log:", r4l(Tensor([1.0, 2.718281828]).log().tolist()))
+print("sqrt:", Tensor([4.0, 9.0]).sqrt().tolist())
+
+s = Tensor([[1.0, 2.0, 3.0], [1.0, 1.0, 1.0]])
+print("softmax:", [[r4(z) for z in row] for row in s.softmax(axis=-1).tolist()])
+print("log_softmax:", [[r4(z) for z in row] for row in s.log_softmax(axis=-1).tolist()])
+ln = Tensor([[1.0, 2.0, 3.0, 4.0]])
+print("layer_norm:", r4l(layer_norm(ln, [4]).tolist()[0]))
+print("rms_norm:", r4l(rms_norm(ln, [4]).tolist()[0]))
+print("batch_norm:", r4l(batch_norm(ln, training=True).tolist()[0]))
+one = Tensor([1.0, 1.0, 1.0, 1.0])
+half = Tensor([0.5, 0.5, 0.5, 0.5])
+print("ln affine:", r4l(layer_norm(ln, [4], one, half).tolist()[0]))
+print("embedding:", embedding(Tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]), Tensor([2, 0])).tolist())
+
+w = Tensor([
+    [[[1.0, 0.0], [0.0, -1.0]], [[0.0, 0.0], [0.0, 0.0]]],
+    [[[0.5, 0.5], [0.5, 0.5]], [[0.0, 0.0], [0.0, 0.0]]],
+])
+inp = Tensor([[
+    [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+    [[9.0, 8.0, 7.0], [6.0, 5.0, 4.0], [3.0, 2.0, 1.0]],
+]])
+conv = conv2d(inp, w)
+print("conv2d:", conv.shape, conv.tolist())
+print("pool max:", pool2d(inp, [2, 2], stride=[2, 2], mode="max").tolist())
+print("pool avg:", [[r4(z) for z in row] for row in pool2d(inp, [2, 2], stride=[2, 2], mode="avg").tolist()[0][0]])
+
+print("split:", [p.shape for p in Tensor.arange(0, 6, 1, dtype="float32").reshape([2, 3]).split([1, 2], 1)])
+from nyx_ai import stack, concat
+print("concat fn:", concat([Tensor([1.0, 2.0]), Tensor([3.0, 4.0])], 0).tolist())
+print("stack:", stack([Tensor([1.0, 2.0]), Tensor([3.0, 4.0])], 0).tolist())
+
+print("zeros:", zeros([2, 2]).tolist(), "ones:", ones([2, 2]).tolist(), "full:", full([2], 3.5).tolist())
+print("eye:", eye(3).tolist())
+print("arange:", arange(1, 7, 2, dtype="int64").tolist())
+print("randn seed:", r4l(randn([2], dtype="float32", seed=42).tolist()), r4l(randn([2], dtype="float32", seed=42).tolist()))
+print("rand seed:", r4l(rand([2], dtype="float32", seed=7).tolist()))
+print("dropout eval:", dropout(Tensor([1.0, 2.0, 3.0]), p=0.5, training=False).tolist())
+dm = dropout(Tensor.ones([400]), p=0.5, training=True, seed=3)
+kept = [z for z in dm.tolist() if z != 0.0]
+print("dropout train:", len(kept) > 0, all(z == 2.0 for z in kept))
+
+print("casts:", a.cast("float64").dtype, a.cast("float16").dtype, a.cast("bfloat16").dtype, a.cast("bool").tolist())
+print("int ops:", (Tensor([1, 2, 3]) / 2).dtype, (Tensor([2, 3]) ** 2).dtype, Tensor([1, 2, 3]).mean().dtype)
+print("float16:", Tensor([0.5, 1.5], "float16").cast("float32").tolist())
+
+print("device cpu:", b.cpu().device, to_device(b, "cpu").device)
+try:
+    to_device(b, "cuda")
+except Exception as e:
+    print("cuda error:", type(e).__name__)
+print("cuda available:", cuda_available())

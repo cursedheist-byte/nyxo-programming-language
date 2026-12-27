@@ -1,0 +1,70 @@
+tok: Tokenizer(vocab_size=256, merges=0, specials=0) 256 256
+ids: [104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100] hello world
+pretok: ['ab', ' cd', ',', ' ef', '!']
+token_id: 97 a None
+special tok: 259 257 <eos>hi
+with special: [104, 105, 257] hi<eos> hi
+no bos: True
+add specials: 258 258 257
+tok json roundtrip: 256 hello
+bpe: True the quick lower fox True True
+bpe tokens: [260, 282, 278, 262, 281] True
+bpe2: True newest dog
+cfg: 264 16 32 1 2 1 32 True True True gelu 8
+cfg roundtrip: 264 16 True
+cfg invalid: True
+model: CausalLM(params=6064, vocab_size=264, hidden_size=16, layers=1, heads=2)
+params: 6064 10 10
+logits: (2, 5, 264) float32 True True
+lm backward: True sum
+causal mask: True True
+later position differs: True
+lora adapt: 6
+lora params: True True ['lora_a']
+lora merged: 0 True
+model reload: True True
+state_dict load: 10 True True
+dataset: 35 16 int64 (51,)
+loader: 9 9 4 False
+batch0: (4, 16) (4, 16) [104, 101, 108, 108] [101, 108, 108, 111]
+batch0 shift: True
+order deterministic: True True True
+batch_at matches: True
+split: True True True 16
+split plain: True True
+train/val batches: 29 7
+eval: 7 True True True
+train summary: 1 True 1856 116 1
+epoch metrics: 0 True True True True True True True
+best val: True True
+eval max_batches: 1 64
+resume state: 1 True True 29
+resumed train: 1 True 1 True
+trainer model: 6064
+trained reload: True
+gen greedy: length True True True True True
+gen rates: True True
+gen_greedy equal: True True
+gen kwargs: True
+gen sampling: True True True
+gen stop: True True
+gen invalid temp: True
+gen invalid top_p: True
+gen cfg: 4 2 0.9 1.1 1 0 ['!'] True
+cache prefill: (1, 1, 264) 4 True
+cache step: (1, 1, 264) 5 True
+cache reset: 0 0
+cache matches full: True True
+cache first step: True
+cache context full: True
+safetensors: ['b', 'w'] [[1.0, 2.0], [3.0, 4.0]] float32
+safetensors file: [[1.0, 2.0], [3.0, 4.0]]
+gguf: nyxo 32 10000.0 ['token_embd.weight'] [[1.0, 2.0], [3.0, 4.0]]
+gguf file: nyxo ['token_embd.weight']
+q8_0: 136 (4, 32) True
+gguf f32: float32 [[1.0, 2.0], [3.0, 4.0]]
+onnx: OnnxModel(graph='nyxo_mlp', opset=17, nodes=4, initializers=4) ['output']
+onnx manual match: (2, 1) [[4.75], [0.0]] True
+onnx file: True
+onnx node: Relu n0 ['x'] ['y']
+onnx_mlp fn: nyxo_mlp

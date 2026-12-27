@@ -2959,6 +2959,12 @@ impl Interp {
                 builtins::call_method(recv, name, args, kw, self)
             }
             Value::Class(class) => {
+                // Native AI classes (tensors, layers, models, agents, ...) are
+                // constructed by the Rust runtime rather than by running a
+                // NYXO `__init__`.
+                if let Some(key) = crate::ai::class_ctor_key(class) {
+                    return crate::ai::construct(&key, args, kw, self);
+                }
                 // A metaclass `__call__` intercepts instantiation entirely, so
                 // it sees the class and the arguments and decides what to
                 // return.
@@ -4028,6 +4034,7 @@ impl Interp {
                 (
                     Rc::clone(&b.class),
                     b.builtin.is_none()
+                        && b.native.is_none()
                         && !b.inherits_exception()
                         && !b.is_exception_group()
                         && b.class.name != "StdStream",
@@ -5030,6 +5037,12 @@ impl Interp {
         {
             return Ok(Value::None);
         }
+        // Native AI classes (Tensor, nn.Linear, ...) expose their static
+        // constructors through bound method values dispatched by the AI
+        // runtime. Ordinary classes never reach this hook.
+        if let Some(v) = crate::ai::class_member(value, name) {
+            return Ok(v);
+        }
         // The `object` reduce protocol, reachable from every plain value: a
         // list, dict or int reduces through the type it reports. A user
         // instance answers in its own arm and a class through its metaclass,
@@ -5169,6 +5182,13 @@ impl Interp {
                 )))
             }
             Value::Instance(inst) => {
+                // Objects backed by the native AI runtime answer their
+                // attributes and methods from Rust rather than from a class
+                // body.  Instance attributes set by the program are still
+                // visible as a fallback.
+                if inst.borrow().native.is_some() {
+                    return crate::ai::get_attr(value, name);
+                }
                 // A user `__getattribute__` wraps the whole lookup, including
                 // `__class__`. While it runs, the flag sends the recursive
                 // lookups it performs through the plain path below.
@@ -6374,6 +6394,12 @@ impl Interp {
     fn supports_context_protocol(&mut self, value: &Value, name: &str) -> bool {
         match value {
             Value::Instance(inst) => {
+                // Native runtime payloads (for example the `no_grad` guard)
+                // answer protocol methods through the AI attribute hook rather
+                // than through class members of a NYXO class body.
+                if inst.borrow().native.is_some() {
+                    return crate::ai::get_attr(value, name).is_ok();
+                }
                 let class = Rc::clone(&inst.borrow().class);
                 self.class_lookup(&class, name).is_some() || inst.borrow().attrs.borrow().contains_name(name)
             }
@@ -9728,6 +9754,7 @@ impl Interp {
             attrs: Rc::new(RefCell::new(attrs)),
             attr_order,
             builtin: None,
+            native: None,
         })))
     }
 }
@@ -11024,6 +11051,7 @@ pub fn make_exception_group(message: &str, members: Vec<Value>, as_list: bool) -
         attrs: Rc::new(RefCell::new(attrs)),
         attr_order,
         builtin: None,
+        native: None,
     })))
 }
 

@@ -5,6 +5,7 @@
 //! open decisions D1-D6. It is not the reference value representation: values
 //! here are Rust enums, not 16-byte tagged words.
 
+pub mod ai;
 pub mod aot;
 pub mod astbridge;
 pub mod binary;

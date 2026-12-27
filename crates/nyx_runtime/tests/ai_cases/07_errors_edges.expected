@@ -1,0 +1,154 @@
+broadcast mismatch: ValueError
+matmul mismatch: ValueError
+reshape mismatch: ValueError
+bad axis sum: ValueError
+bad axis softmax: ValueError
+index out of range: IndexError
+narrow out of range: IndexError
+select out of range: ValueError
+unsqueeze out of range: ValueError
+bad broadcast_to: ValueError
+item on non-scalar: ValueError
+bad cast dtype: ValueError
+bad dtype zeros: ValueError
+negative dim zeros: ValueError
+arange zero step: ValueError
+ragged tensor: ValueError
+bad tensor literal: TypeError
+concat empty: ValueError
+stack len mismatch: ValueError
+layer_norm bad shape: ValueError
+rms_norm bad shape: ValueError
+embedding bad index: IndexError
+embedding rank: ValueError
+bad device: ValueError
+cuda unavailable: RuntimeError
+cuda_available: False
+usable after errors: [[2.0, 4.0], [6.0, 8.0]] [1.0, 2.0, 3.0, 4.0] 3.0
+scalar tensor: () 0 3.5 [4.5, 5.5]
+empty-ish ops: 0 (2, 0)
+int promotion: float64 int64 float32
+bool tensor: int64 [1, 0]
+backward non-scalar seeds ones: [1.0, 1.0, 1.0]
+backward no grad: RuntimeError
+non-leaf toggled off: False True
+autograd shape mismatch: ValueError
+autograd matmul mismatch: ValueError
+autograd reshape mismatch: ValueError
+grad still empty: True True True
+grad after scalar backward: [2.0, 4.0] True 5.0
+zero_grad: True
+detach: False True True
+linear wrong input dim: ValueError
+linear scalar input: ValueError
+embedding index out of range: ValueError
+linear negative dims: ValueError
+dropout p > 1: ValueError
+dropout p < 0: ValueError
+adamw negative lr: ValueError
+sgd negative lr: ValueError
+clip_grad_norm negative: ValueError
+load_state_dict wrong shape: ValueError
+load_state_dict unknown key: KeyError
+load_state_dict missing: KeyError
+state_dict keys: ['bias', 'weight']
+cross_entropy bad target: RuntimeError
+mse shape mismatch: ValueError
+loss ok: 0.5059 1.0
+modelconfig heads not dividing: ValueError
+modelconfig kv > heads: ValueError
+modelconfig kv not dividing: ValueError
+modelconfig bad activation: ValueError
+modelconfig zero vocab: ValueError
+modelconfig zero layers: ValueError
+modelconfig bad rope theta: ValueError
+modelconfig bad eps: ValueError
+modelconfig bad dtype: ValueError
+modelconfig from_json empty: ValueError
+generation config zero tokens: ValueError
+generation config bad top_p: ValueError
+generation config bad top_k: ValueError
+generation config bad penalty: ValueError
+causal lm missing dir: OSError
+tiny valid model: True 8 relu False False float64
+forward: (1, 3, 260)
+tokenizer bad json: ValueError
+tokenizer missing file: OSError
+tokenizer unknown id decode: ValueError
+tokenizer edge: []  2 True
+safetensors corrupt: ValueError
+gguf corrupt: ValueError
+gguf missing tensor is None: True
+gguf load missing: OSError
+onnx load missing: OSError
+onnx bad bytes: ValueError
+q8 bad element count: ValueError
+dequant bad length: ValueError
+onnx missing input: ValueError
+onnx wrong input shape: ValueError
+onnx validate corrupt: ValueError
+onnx usable: [[1.0, 0.0]] [[1.0, 2.0], [3.0, 4.0]]
+documents_from_json bad: ValueError
+document from_json missing text: ValueError
+parse_jsonl invalid: ValueError
+parse_jsonl non-object: ValueError
+parse_csv missing text column: ValueError
+parse_csv empty: ValueError
+hasher dim zero: ValueError
+vector dim zero: ValueError
+vector bad metric: ValueError
+vector add wrong dim: ValueError
+zero vector cosine: [('a', 1.0), ('zero', 0.0)]
+vector search wrong dim: ValueError
+search k zero: []
+vector search negative k: ValueError
+filter bad top op: ValueError
+filter bad json str: ValueError
+filter mixed ops: ValueError
+filter bad op: ValueError
+filter empty and: ValueError
+chunk bad strategy: ValueError
+chunk paragraphs zero: ValueError
+retriever bad metric: ValueError
+memory zero capacity: ValueError
+memory zero dim: ValueError
+schema bad type: ValueError
+schema type mismatch: ValueError
+schema null: ValueError
+condition bad op: ValueError
+condition unknown key: ValueError
+condition two keys: ValueError
+template missing var: ValueError
+template unclosed: ValueError
+lookup empty path: ValueError
+json pointer missing: KeyError
+workflow unknown step type: ValueError
+workflow missing steps: ValueError
+workflow bad json str: ValueError
+workflow step missing tool: ValueError
+workflow bad retry: ValueError
+checkpoint missing file: OSError
+checkpoint bad json: ValueError
+tool wrong arg type: ValueError
+tool extra arg: ValueError
+tool json_query bad pointer: ValueError
+tool registry bad policy: ValueError
+file tool missing dir: ValueError
+unknown tool handled: That tool does not exist. True 2
+workflow runtime template: ValueError
+workflow tool failure: ValueError
+workflow disabled tool: OSError
+workflow expired deadline: RuntimeError
+workflow approval denied: OSError
+workflow approval granted: True
+workflow validate_output step: ValueError
+workflow retry exhausted: ValueError
+agent max_steps zero: ValueError
+agent usable: ok now
+empty search: []
+valid filter: ['x', 'z'] []
+over-large k: 3
+filter dict: ['x', 'z']
+filter ops: ['z', 'y'] ['x', 'y', 'z'] ['y']
+filter json str: ['y']
+unicode: True True u1 True

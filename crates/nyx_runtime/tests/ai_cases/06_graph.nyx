@@ -1,0 +1,530 @@
+# AI graph IR: construction, optimization, planning, compilation, execution, serialization.
+from nyx_ai import Tensor, Var, arange, zeros, ones, layer_norm, rms_norm, embedding, graph as G
+
+def r3(v):
+    return round(float(v), 3)
+
+def r3l(xs):
+    return [r3(v) for v in xs]
+
+def r3m(xs):
+    return [[r3(v) for v in row] for row in xs]
+
+def ok(name, got, want):
+    print(name + ":", got.allclose(want, 1e-4, 1e-5), got.shape == want.shape, got.dtype == want.dtype)
+
+# --- A. MLP graph: build, inspect, compile, run -------------------------------
+g = G.Graph()
+print("empty:", len(g), g.is_empty(), str(g))
+x = g.input("x", [2, 3], "float32")
+w1 = g.constant(Tensor([[0.1, 0.2, -0.3, 0.4], [0.5, -0.6, 0.7, 0.8], [-0.9, 1.0, 0.2, -0.1]]))
+b1 = g.constant(Tensor([0.05, -0.05, 0.1, 0.0]))
+w2 = g.constant(Tensor([[0.3, -0.4], [0.5, 0.6], [-0.2, 0.1], [0.7, -0.8]]))
+b2 = g.constant(Tensor([0.01, -0.02]))
+h_pre = g.add(g.matmul(x, w1), b1)
+g.set_name(h_pre, "h_pre")
+h = g.relu(h_pre)
+z = g.add(g.matmul(h, w2), b2)
+y = g.softmax(z, -1)
+g.set_outputs([y])
+print("mlp:", str(g), "len:", len(g), "outputs:", g.outputs(), "empty:", g.is_empty())
+print("stats:", g.stats()["nodes"], g.stats()["inputs"], g.stats()["constants"], g.stats()["elementwise"], g.stats()["matmuls"], g.stats()["softmax"], g.stats()["fused"])
+ni = g.node_info(y)
+print("node_info y:", ni["op"], ni["category"], ni["shape"], ni["dtype"], ni["device"], ni["inputs"] == [z])
+print("node_info const:", g.node_info(b1)["op"], g.node_info(b1)["category"], g.node_info(b1)["shape"])
+print("validate:", g.validate() is None)
+
+xin = Tensor([[1.0, -2.0, 0.5], [0.25, 3.0, -1.5]])
+w1_t = Tensor([[0.1, 0.2, -0.3, 0.4], [0.5, -0.6, 0.7, 0.8], [-0.9, 1.0, 0.2, -0.1]])
+b1_t = Tensor([0.05, -0.05, 0.1, 0.0])
+w2_t = Tensor([[0.3, -0.4], [0.5, 0.6], [-0.2, 0.1], [0.7, -0.8]])
+b2_t = Tensor([0.01, -0.02])
+ref_mlp = ((xin @ w1_t + b1_t).relu() @ w2_t + b2_t).softmax(axis=-1)
+
+compiled = g.compile()
+print("compiled:", str(compiled))
+outs = compiled.run([xin])
+ok("mlp run", outs[0], ref_mlp)
+print("mlp values:", r3m(outs[0].tolist()))
+st = compiled.last_stats()
+print("run stats:", st["nodes_executed"] > 0, st["values_released"] >= 0, st["intermediate_bytes"] > 0, st["peak_live_bytes"] > 0, st["fused_nodes"])
+print("validate compiled:", compiled.validate() is None, "cpu_only:", compiled.is_cpu_only())
+print("inputs:", compiled.inputs())
+mp = compiled.memory()
+print("memory:", mp["peak_bytes"] > 0, mp["peak_bytes"] <= mp["naive_bytes"], mp["slot_count"] > 0, mp["saved_bytes"] >= 0, mp["intermediate_bytes"] > 0)
+kp = compiled.kernel_plan()
+knames = [c["class"] for c in kp["class_counts"]]
+print("kernel plan:", kp["len"] > 0, len(kp["selected"]) == kp["len"], any("matmul" in n for n in knames), any("elementwise" in n for n in knames), any("softmax" in n for n in knames), sum([c["count"] for c in kp["class_counts"] if "matmul" in c["class"]]))
+print("first kernel keys:", sorted(kp["selected"][0].keys()))
+print("first kernel shape:", kp["selected"][0]["shape"], kp["selected"][0]["dtype"], kp["selected"][0]["implementation"] != "")
+rp = compiled.report()
+print("report keys:", sorted(rp.keys()), "nodes:", rp["nodes_before"] == len(g), rp["nodes_after"] < rp["nodes_before"])
+print("compiled graph optimized:", compiled.stats()["fused"] >= 1, len(compiled.graph()["nodes"]) == compiled.stats()["nodes"], len(compiled.graph()["nodes"]) < len(g))
+
+named = compiled.run_named({"x": xin})
+ok("run_named", named[0], ref_mlp)
+print("run positional var:", compiled.run(xin)[0].allclose(ref_mlp, 1e-4, 1e-5))
+cg2 = G.CompiledGraph.compile(g)
+poly = G.CompiledGraph(g)
+direct = G.compile(g)
+print("compile entrypoints:", cg2.run([xin])[0].allclose(ref_mlp, 1e-4, 1e-5), poly.run([xin])[0].allclose(ref_mlp, 1e-4, 1e-5), direct.run([xin])[0].allclose(ref_mlp, 1e-4, 1e-5))
+r = g.run([xin])
+print("graph.run:", sorted(r.keys()), r["outputs"][0].allclose(ref_mlp, 1e-4, 1e-5), r["stats"]["nodes_executed"] > 0)
+print("module run:", G.run_graph(g, [xin])[0].allclose(ref_mlp, 1e-4, 1e-5))
+
+# --- B. Elementwise, unary, scalar and clamp ops --------------------------------
+g2 = G.Graph()
+x2 = g2.input("x", [2, 3], "float32")
+y2 = g2.input("y", [3], "float32")
+p2 = g2.input("p", [3], "float32")
+addn = g2.add(x2, y2)
+subn = g2.sub(x2, y2)
+muln = g2.mul(x2, y2)
+divn = g2.div(x2, y2)
+pown = g2.pow(p2, y2)
+maxn = g2.maximum(x2, y2)
+minn = g2.minimum(x2, y2)
+negn = g2.neg(x2)
+absn = g2.abs(x2)
+sqrtn = g2.sqrt(p2)
+expn = g2.exp(p2)
+logn = g2.log(p2)
+tanhn = g2.tanh(x2)
+sign = g2.sigmoid(x2)
+relun = g2.relu(x2)
+gelun = g2.gelu(x2)
+silun = g2.silu(x2)
+scale = g2.scale(x2, 2.5)
+adds = g2.add_scalar(x2, -1.25)
+muls = g2.mul_scalar(x2, 0.5)
+scsub = g2.scalar("sub", x2, 1.5)
+scdiv = g2.scalar("div", x2, 4.0)
+scpow = g2.scalar("pow", p2, 0.5)
+clipn = g2.clip(x2, -1.0, 1.5)
+clipmin = g2.clip(x2, min=0.0)
+clipmax = g2.clip(x2, max=1.0)
+g2.set_outputs([addn, subn, muln, divn, pown, maxn, minn, negn, absn, sqrtn, expn, logn, tanhn, sign, relun, gelun, silun, scale, adds, muls, scsub, scdiv, scpow, clipn, clipmin, clipmax])
+xc = Tensor([[1.5, -2.0, 0.5], [0.25, 3.0, -1.5]])
+yc = Tensor([0.5, 2.0, 4.0])
+pc = Tensor([4.0, 1.0, 9.0])
+o2 = G.run_graph(g2, [xc, yc, pc])
+checks = [
+    addn, subn, muln, divn, pown, maxn, minn, negn, absn, sqrtn, expn, logn, tanhn, sign, relun, gelun, silun,
+    scale, adds, muls, scsub, scdiv, scpow, clipn, clipmin, clipmax,
+]
+refs = [
+    xc + yc, xc - yc, xc * yc, xc / yc, pc ** yc, xc.maximum(yc), xc.minimum(yc), -xc, xc.abs(), pc.sqrt(), pc.exp(), pc.log(),
+    xc.tanh(), xc.sigmoid(), xc.relu(), xc.gelu(), xc.silu(),
+    xc * 2.5, xc + (-1.25), xc * 0.5, xc - 1.5, xc / 4.0, pc ** 0.5, xc.clamp(-1.0, 1.5), xc.clamp(0.0, 1e9), xc.clamp(-1e9, 1.0),
+]
+print("unary/binary count:", len(o2), len(checks))
+bad = [i for i in range(len(o2)) if not o2[i].allclose(refs[i], 1e-4, 1e-5)]
+print("elementwise mismatches:", bad)
+print("sqrt alias:", o2[checks.index(sqrtn)].tolist(), "pow half:", o2[checks.index(scpow)].tolist())
+print("clip:", r3m(o2[checks.index(clipn)].tolist()), r3m(o2[checks.index(clipmin)].tolist()))
+print("gelu/silu:", r3l(o2[checks.index(gelun)].tolist()[0]), r3l(o2[checks.index(silun)].tolist()[0]))
+try:
+    g2.binary("bogus", x2, y2)
+except ValueError as e:
+    print("bad binary op:", "unknown binary op" in str(e))
+try:
+    g2.unary("bogus", x2)
+except ValueError as e:
+    print("bad unary op:", "unknown unary op" in str(e))
+try:
+    g2.scalar("bogus", x2, 1.0)
+except ValueError as e:
+    print("bad scalar op:", "unknown scalar op" in str(e))
+try:
+    g2.reduce("bogus", x2, 1)
+except ValueError as e:
+    print("bad reduce op:", "unknown reduce op" in str(e))
+
+# --- C. Shape & layout ops ------------------------------------------------------
+g3 = G.Graph()
+s3 = g3.input("s", [2, 6], "float32")
+v3 = g3.input("v", [3], "float32")
+d3 = g3.input("d", [2, 3, 4], "float32")
+rs = g3.reshape(s3, [3, 4])
+fl = g3.flatten(rs)
+tr = g3.transpose(rs, 0, 1)
+tt = g3.t(rs, -1, -2)
+tt2 = g3.t(rs, 0, 1)
+pm = g3.permute(d3, [2, 0, 1])
+bc = g3.broadcast_to(v3, [2, 3])
+cat0 = g3.concat([rs, rs], 0)
+cat1 = g3.concat([rs, rs], axis=1)
+rs2 = g3.reshape(rs, [4, 3])
+cat2 = g3.concat([rs2, rs2], -1)
+g3.set_outputs([rs, fl, tr, tt, tt2, pm, bc, cat0, cat1, cat2])
+sc = arange(0, 12, 1, dtype="float32").reshape([2, 6])
+vc = Tensor([1.0, 2.0, 3.0])
+dc = arange(0, 24, 1, dtype="float32").reshape([2, 3, 4])
+o3 = G.run_graph(g3, [sc, vc, dc])
+print("layout shapes:", [t.shape for t in o3])
+rsc = sc.reshape([3, 4])
+rsc2 = rsc.reshape([4, 3])
+rsc_l = rsc.tolist()
+rsc2_l = rsc2.tolist()
+layout_ok = [
+    o3[0].allclose(rsc, 1e-5, 1e-5),
+    o3[1].allclose(sc.flatten(), 1e-5, 1e-5),
+    o3[2].allclose(rsc.transpose(0, 1), 1e-5, 1e-5),
+    o3[3].allclose(rsc.t(), 1e-5, 1e-5),
+    o3[4].allclose(rsc.transpose(0, 1), 1e-5, 1e-5),
+    o3[5].allclose(dc.permute([2, 0, 1]), 1e-5, 1e-5),
+    o3[6].allclose(vc.broadcast_to([2, 3]), 1e-5, 1e-5),
+    o3[7].tolist() == rsc_l + rsc_l,
+    o3[8].tolist() == [row + row for row in rsc_l],
+    o3[9].tolist() == [row + row for row in rsc2_l],
+]
+print("layout checks:", layout_ok)
+try:
+    g3.reshape(rs, [5, 5])
+except ValueError as e:
+    print("bad reshape:", "shape" in str(e).lower() or "elements" in str(e).lower() or "reshape" in str(e).lower())
+try:
+    g3.permute(d3, [0, 0, 1])
+except ValueError as e:
+    print("bad permute:", type(e).__name__)
+try:
+    g3.broadcast_to(v3, [4, 3])
+except ValueError as e:
+    print("bad broadcast:", "broadcast" in str(e).lower())
+try:
+    g3.concat([], 0)
+except Exception as e:
+    print("empty concat:", type(e).__name__)
+
+# --- D. Reductions, softmax, normalization, embedding ---------------------------
+g4 = G.Graph()
+r4i = g4.input("r", [2, 3, 4], "float32")
+s_ax1 = g4.reduce("sum", r4i, 1, False)
+s_ax1k = g4.reduce("sum", r4i, 1, True)
+m_axn = g4.mean(r4i, -1)
+mx_ax0 = g4.max(r4i, 0, True)
+mn_ax2 = g4.min(r4i, 2)
+sum_all = g4.sum(r4i)
+mean_all = g4.reduce_all("mean", r4i)
+max_all = g4.reduce_all("max", r4i)
+min_all = g4.min(r4i)
+sm = g4.softmax(r4i, -1)
+lsm = g4.log_softmax(r4i, 1)
+g4.set_outputs([s_ax1, s_ax1k, m_axn, mx_ax0, mn_ax2, sum_all, mean_all, max_all, min_all, sm, lsm])
+rc = arange(0, 24, 1, dtype="float32").reshape([2, 3, 4]) * 0.5 - 3.0
+o4 = G.run_graph(g4, [rc])
+red_checks = [
+    o4[0].allclose(rc.sum(axis=1), 1e-4, 1e-5),
+    o4[1].allclose(rc.sum(axis=1, keepdim=True), 1e-4, 1e-5),
+    o4[2].allclose(rc.mean(axis=-1), 1e-4, 1e-5),
+    o4[3].allclose(rc.max(axis=0, keepdim=True), 1e-4, 1e-5),
+    o4[4].allclose(rc.min(axis=2), 1e-4, 1e-5),
+    abs(o4[5].item() - rc.sum().item()) < 1e-3,
+    abs(o4[6].item() - rc.mean().item()) < 1e-4,
+    abs(o4[7].item() - rc.max().item()) < 1e-5,
+    abs(o4[8].item() - rc.min().item()) < 1e-5,
+    o4[9].allclose(rc.softmax(axis=-1), 1e-4, 1e-5),
+    o4[10].allclose(rc.log_softmax(axis=1), 1e-4, 1e-5),
+]
+print("reductions:", len(o4), "shapes:", [t.shape for t in o4[:5]], o4[5].shape, "checks:", red_checks)
+print("sum/mean/max/min:", r3(o4[5].item()), r3(o4[6].item()), r3(o4[7].item()), r3(o4[8].item()))
+
+g5 = G.Graph()
+xn = g5.input("x", [2, 4], "float32")
+lw = g5.constant(Tensor([1.0, 2.0, 0.5, 1.5]))
+lb = g5.constant(Tensor([0.1, -0.1, 0.2, 0.0]))
+rw = g5.constant(Tensor([1.0, 0.5, 1.5, 2.0]))
+ln1 = g5.layer_norm(xn, lw, lb, [4], 1e-5)
+ln2 = g5.layer_norm(xn, normalized_shape=[4], eps=1e-5)
+rn1 = g5.rms_norm(xn, rw, [4], 1e-5)
+rn2 = g5.rms_norm(xn, normalized_shape=[4], eps=1e-6)
+ew = g5.constant(Tensor([[0.0, 0.1, 0.2], [1.0, 1.1, 1.2], [2.0, 2.1, 2.2], [3.0, 3.1, 3.2], [4.0, 4.1, 4.2]]))
+idx = g5.input("idx", [2, 2], "int64")
+emb = g5.embedding(ew, idx)
+g5.set_outputs([ln1, ln2, rn1, rn2, emb])
+xnc = Tensor([[1.0, 2.0, 3.0, 4.0], [0.5, -1.5, 2.5, -0.5]])
+idxc = Tensor([[0, 3], [4, 1]], "int64")
+o5 = G.run_graph(g5, [xnc, idxc])
+ew_t = Tensor([[0.0, 0.1, 0.2], [1.0, 1.1, 1.2], [2.0, 2.1, 2.2], [3.0, 3.1, 3.2], [4.0, 4.1, 4.2]])
+norm_checks = [
+    o5[0].allclose(layer_norm(xnc, [4], Tensor([1.0, 2.0, 0.5, 1.5]), Tensor([0.1, -0.1, 0.2, 0.0]), 1e-5), 1e-4, 1e-5),
+    o5[1].allclose(layer_norm(xnc, [4], None, None, 1e-5), 1e-4, 1e-5),
+    o5[2].allclose(rms_norm(xnc, [4], Tensor([1.0, 0.5, 1.5, 2.0]), 1e-5), 1e-4, 1e-5),
+    o5[3].allclose(rms_norm(xnc, [4], None, 1e-6), 1e-4, 1e-5),
+    o5[4].allclose(embedding(ew_t, idxc), 1e-5, 1e-5),
+]
+print("norm/embed:", [t.shape for t in o5], norm_checks)
+print("ln affine:", r3m(o5[0].tolist()), "ln plain:", r3m(o5[1].tolist()))
+print("emb:", o5[4].tolist())
+try:
+    g5.layer_norm(xn, None, None, [3], 1e-5)
+except ValueError as e:
+    print("bad norm shape:", type(e).__name__)
+
+# --- E. Optimization passes: constant folding, simplify, CSE, fusion, dead code --
+# Constant folding
+gc = G.Graph()
+c1 = gc.constant(Tensor([1.0, 2.0, 3.0]))
+c2 = gc.constant(Tensor([4.0, 5.0, 6.0]))
+c3 = gc.constant(Tensor([0.5, 0.5, 0.5]))
+folded_node = gc.mul(gc.add(c1, c2), c3)
+x_c = gc.input("x", [3], "float32")
+outc = gc.add(folded_node, x_c)
+gc.set_outputs([outc])
+before_fold = gc.len()
+nfold = G.fold_constants(gc)
+print("fold_constants:", before_fold, "->", gc.len(), nfold >= 1)
+print("folded stats:", gc.stats()["constants"], gc.stats()["elementwise"])
+oc = G.run_graph(gc, [Tensor([1.0, 1.0, 1.0])])[0]
+print("folded result:", oc.tolist(), oc.allclose(Tensor([3.5, 4.5, 5.5]), 1e-5, 1e-5))
+
+# Simplify: x + 0, x * 1, x ** 1, x - 0
+gs = G.Graph()
+xs = gs.input("x", [3], "float32")
+zero = gs.constant(zeros([], dtype="float32"))
+one = gs.constant(ones([], dtype="float32"))
+a1 = gs.add(xs, zero)
+a2 = gs.mul(a1, one)
+a3 = gs.pow(a2, one)
+a4 = gs.sub(a3, zero)
+a5 = gs.div(a4, one)
+gs.set_outputs([a5])
+before_s = gs.len()
+nsimp = G.simplify(gs)
+nd_after_simp = G.eliminate_dead(gs)
+print("simplify:", before_s, "->", len(gs), nsimp >= 1, nd_after_simp >= 1)
+osimp = G.run_graph(gs, [Tensor([2.0, -1.0, 5.0])])[0]
+print("simplified result:", osimp.tolist(), osimp.allclose(Tensor([2.0, -1.0, 5.0]), 1e-6, 1e-6))
+
+# Common subexpression elimination
+gce = G.Graph()
+xa = gce.input("a", [3], "float32")
+xb = gce.input("b", [3], "float32")
+q1 = gce.add(xa, xb)
+s1 = gce.mul(q1, q1)
+q2 = gce.add(xa, xb)
+s2 = gce.mul(q2, gce.exp(q2))
+gce.set_outputs([s1, s2])
+c_in = [Tensor([1.0, 2.0, 3.0]), Tensor([0.5, -0.5, 1.0])]
+c_before = G.run_graph(gce, c_in)
+before_c = gce.len()
+ncse = G.cse(gce)
+c_after = G.run_graph(gce, c_in)
+print("cse:", before_c, "->", len(gce), ncse >= 1, c_before[0].allclose(c_after[0], 1e-5, 1e-5), c_before[1].allclose(c_after[1], 1e-5, 1e-5))
+
+# Fuse elementwise chains and verify equivalence
+gf = G.Graph()
+xf = gf.input("x", [8], "float32")
+t1 = gf.add(xf, xf)
+t2 = gf.mul(t1, gf.constant(Tensor([0.5, 0.25, 0.125, 1.0, 2.0, 0.5, 0.25, 0.125])))
+t3 = gf.exp(t2)
+t4 = gf.add(t3, gf.constant(Tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])))
+t5 = gf.relu(t4)
+t6 = gf.scale(t5, 0.25)
+t7 = gf.silu(t6)
+gf.set_outputs([t7])
+xfv = Tensor([-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5])
+expect_f = ((xfv * 2.0) * Tensor([0.5, 0.25, 0.125, 1.0, 2.0, 0.5, 0.25, 0.125])).exp()
+expect_f = ((expect_f + 1.0).relu() * 0.25).silu()
+before_f = gf.len()
+rep_f = G.optimize(gf)
+outf = G.run_graph(gf, [xfv])[0]
+print("optimize fuse:", before_f, "->", rep_f["nodes_after"], "iterations:", rep_f["iterations"] >= 1, "fused:", rep_f["fused"] >= 1, "fused_groups:", rep_f["fused_groups"] >= 1, "changes:", rep_f["total_changes"] >= 1)
+print("fused stats:", gf.stats()["fused"] >= 1, gf.stats()["elementwise"], "equivalent:", outf.allclose(expect_f, 1e-4, 1e-5))
+print("fused values:", r3l(outf.tolist()))
+cf = G.compile(gf)
+fo = cf.run([xfv])[0]
+print("compiled fused:", fo.allclose(expect_f, 1e-4, 1e-5), "fused_nodes:", cf.last_stats()["fused_nodes"] >= 1, "fewer ops:", cf.stats()["nodes"] < before_f)
+cp = cf.memory()
+print("fused memory:", cp["peak_bytes"] > 0, cp["peak_bytes"] <= cp["naive_bytes"])
+
+# Dead code elimination
+gd = G.Graph()
+xd = gd.input("x", [3], "float32")
+live = gd.add(xd, xd)
+dead1 = gd.exp(live)
+dead2 = gd.tanh(dead1)
+gd.set_outputs([live])
+before_d = gd.len()
+ndead = G.eliminate_dead(gd)
+print("dead:", before_d, "->", len(gd), ndead >= 2, gd.stats()["nodes"])
+print("dead result:", G.run_graph(gd, [Tensor([1.0, 2.0, 3.0])])[0].tolist())
+
+# Whole-pipeline optimize on the MLP graph
+gopt = G.Graph()
+xo = gopt.input("x", [2, 3], "float32")
+wo = gopt.constant(Tensor([[0.1, 0.2, -0.3, 0.4], [0.5, -0.6, 0.7, 0.8], [-0.9, 1.0, 0.2, -0.1]]))
+bo = gopt.constant(Tensor([0.05, -0.05, 0.1, 0.0]))
+wo2 = gopt.constant(Tensor([[0.3, -0.4], [0.5, 0.6], [-0.2, 0.1], [0.7, -0.8]]))
+bo2 = gopt.constant(Tensor([0.01, -0.02]))
+pre = gopt.add(gopt.matmul(xo, wo), bo)
+pre2 = gopt.add(pre, gopt.constant(Tensor([0.0, 0.0, 0.0, 0.0])))  # simplifiable
+act = gopt.relu(pre2)
+scaled = gopt.mul_scalar(act, 1.0)  # simplifiable
+zo = gopt.add(gopt.matmul(scaled, wo2), bo2)
+yo = gopt.softmax(zo, -1)
+unused = gopt.exp(gopt.neg(zo))  # dead
+gopt.set_outputs([yo])
+rep_mlp = gopt.optimize()
+print("mlp optimize:", rep_mlp["nodes_before"], "->", rep_mlp["nodes_after"], "simplified:", rep_mlp["simplified"] >= 1, "dead:", rep_mlp["dead"] >= 1, "folded:", rep_mlp["folded"] >= 1)
+gopt.validate()
+print("optimized mlp equivalent:", G.run_graph(gopt, [xin])[0].allclose(ref_mlp, 1e-4, 1e-5), gopt.stats()["fused"] >= 1)
+
+# --- F. Specialization, serialization, save/load --------------------------------
+gsp_src = G.Graph()
+xsp = gsp_src.input("x", [3], "float32")
+ysp = gsp_src.input("y", [3], "float32")
+bsp = gsp_src.constant(Tensor([2.0, 2.0, 2.0]))
+osp = gsp_src.mul(gsp_src.add(xsp, ysp), bsp)
+gsp_src.set_outputs([osp])
+spec = G.specialize(gsp_src, {"y": Tensor([1.0, 2.0, 3.0])})
+print("specialize:", len(gsp_src), "->", len(spec), spec.outputs(), spec.stats()["inputs"])
+print("specialize equivalent:", G.run_graph(spec, [Tensor([5.0, 5.0, 5.0])])[0].allclose(Tensor([12.0, 14.0, 16.0]), 1e-5, 1e-5))
+try:
+    G.specialize(gsp_src, {"nope": Tensor([1.0, 2.0, 3.0])})
+except Exception as e:
+    print("specialize unknown input:", type(e).__name__)
+try:
+    G.specialize(gsp_src, {"y": Tensor([1.0, 2.0])})
+except Exception as e:
+    print("specialize bad shape:", type(e).__name__)
+
+j = G.graph_to_json(gopt)
+print("json keys:", sorted(j.keys()), "nodes:", len(j["nodes"]) == len(gopt), "outputs:", len(j["outputs"]), "format:", j["format"])
+rt1 = G.graph_from_json(j)
+rt2 = G.Graph.from_dict(j)
+rt3 = G.Graph(j)
+rt4 = G.Graph(json=j)
+saved = gopt.save(".tmp/ai_case06_graph.json")
+rt5 = G.Graph.from_json(saved)
+rt6 = G.Graph.load(saved)
+rt_in = Tensor([[1.0, -2.0, 0.5], [0.25, 3.0, -1.5]])
+print("roundtrip runs:", [G.run_graph(rg, [rt_in])[0].allclose(ref_mlp, 1e-4, 1e-5) for rg in [rt1, rt2, rt3, rt4, rt5, rt6]])
+print("roundtrip lens:", [len(rg) for rg in [rt1, rt2, rt3, rt4, rt5, rt6]], "saved:", saved)
+print("roundtrip preserves fusion:", [rg.stats()["fused"] == gopt.stats()["fused"] for rg in [rt1, rt3]])
+# Optimize a deserialized pre-optimization graph and compare output.
+rt_pre = G.graph_from_json(G.graph_to_json(g))
+rep_rt = G.optimize(rt_pre)
+print("optimize after load:", rep_rt["nodes_after"] <= rep_rt["nodes_before"], G.run_graph(rt_pre, [xin])[0].allclose(ref_mlp, 1e-4, 1e-5))
+
+# Graph from JSON string and invalid JSON errors
+from json import dumps
+js = dumps(g.to_dict())
+gs_from_str = G.Graph.from_json(js)
+print("from json str:", len(gs_from_str) == len(G.graph_from_json(g.to_dict())))
+try:
+    G.graph_from_json({"nodes": [], "inputs": [0], "outputs": [0]})
+except Exception as e:
+    print("bad graph json:", type(e).__name__)
+
+# --- G. Errors & explicit device handling ---------------------------------------
+ge = G.Graph()
+a_e = ge.input("a", [2, 3], "float32")
+b_e = ge.input("b", [4], "float32")
+try:
+    ge.add(a_e, b_e)
+except ValueError as e:
+    print("broadcast/validate error:", type(e).__name__)
+try:
+    ge.matmul(a_e, ge.input("c", [4, 2], "float32"))
+except Exception as e:
+    print("matmul shape:", type(e).__name__)
+ge_d = ge.input("d", [2, 3], "float64")
+try:
+    ge.add(a_e, ge_d)
+except Exception as e:
+    print("dtype mismatch:", type(e).__name__)
+try:
+    ge.node_info(9999)
+except ValueError as e:
+    print("unknown node id:", "unknown node" in str(e))
+try:
+    ge.unknown_method()
+except AttributeError as e:
+    print("unknown method:", type(e).__name__)
+try:
+    ge.input("x", [-1], "float32")
+except Exception as e:
+    print("negative dim:", type(e).__name__)
+try:
+    ge.input("y", [2], "float128")
+except Exception as e:
+    print("bad dtype:", type(e).__name__)
+try:
+    G.Graph()["bogus"]
+except Exception as e:
+    print("graph subscript:", type(e).__name__)
+
+empty = G.Graph()
+try:
+    empty.compile()
+except Exception as e:
+    print("compile empty:", type(e).__name__)
+
+unset = G.Graph()
+u_x = unset.input("x", [2], "float32")
+unset.add(u_x, u_x)
+try:
+    unset.compile()
+except Exception as e:
+    print("compile no outputs:", type(e).__name__)
+
+shot = G.Graph()
+s_x = shot.input("x", [2], "float32")
+s_y = shot.add(s_x, s_x)
+shot.set_outputs([s_y])
+sc2 = shot.compile()
+try:
+    sc2.run([Tensor([1.0, 2.0, 3.0])])
+except Exception as e:
+    print("run wrong shape:", type(e).__name__)
+try:
+    sc2.run([zeros([2], dtype="float64")])
+except Exception as e:
+    print("run wrong dtype:", type(e).__name__)
+try:
+    sc2.run([Tensor([1.0, 2.0]), Tensor([3.0, 4.0])])
+except Exception as e:
+    print("run too many inputs:", type(e).__name__)
+try:
+    sc2.run_named({"wrong": Tensor([1.0, 2.0])})
+except Exception as e:
+    print("run_named missing:", type(e).__name__)
+try:
+    shot.set_outputs([999])
+except Exception as e:
+    print("set_outputs unknown:", type(e).__name__)
+try:
+    shot.run([Tensor([1.0, 2.0]), Tensor([3.0, 4.0])])
+except Exception as e:
+    print("graph run extra input:", type(e).__name__)
+
+gdv = G.Graph()
+d_x = gdv.input("x", [2], "float32")
+gdv.set_outputs([d_x])
+print("default device:", gdv.node_info(d_x)["device"])
+gdv.set_device("cpu")
+print("cpu validate:", gdv.validate_device() is None, gdv.compile().is_cpu_only())
+try:
+    gdv.set_device("cuda")
+    gdv.validate_device()
+    gdv.compile()
+    print("cuda: available and compiled")
+except RuntimeError as e:
+    print("cuda explicit error:", type(e).__name__, "cuda" in str(e).lower())
+print("device still cpu:", gdv.node_info(d_x)["device"], gdv.compile().is_cpu_only())
+try:
+    G.Graph.from_json({"nodes": [{"op": "Input", "inputs": [], "shape": [2], "dtype": "float32", "device": "cuda", "name": "x"}], "inputs": [0], "outputs": [0]})
+except Exception as e:
+    print("cuda deserialize:", type(e).__name__)
+try:
+    gdv.set_device("quantum")
+except Exception as e:
+    print("bad device:", type(e).__name__)
+
+# Try/except on graph execution errors leaves the graph usable.
+try:
+    sc2.run([zeros([2], dtype="int64")])
+except Exception as e:
+    pass
+print("graph still works after error:", sc2.run([Tensor([2.0, 3.0])])[0].tolist(), shot.run([Tensor([2.0, 3.0])])["outputs"][0].tolist())

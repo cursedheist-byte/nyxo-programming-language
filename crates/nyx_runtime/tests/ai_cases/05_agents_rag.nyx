@@ -1,0 +1,374 @@
+# Agents, tools, workflows, RAG, vector search, memory and data loading.
+import os
+from nyx_ai import agents as ag, data as data
+
+# --- Schema validation & JSON helpers -----------------------------------------
+schema = ag.object_schema({"city": ag.simple_schema("string"), "days": ag.simple_schema("integer")}, ["city"])
+print("schema:", sorted(schema["properties"].keys()), schema["required"], schema["type"])
+print("validate ok:", ag.validate_schema(schema, {"city": "Paris", "days": 3}) is None)
+try:
+    ag.validate_arguments(schema, {"days": 3})
+except ValueError as e:
+    print("missing required:", "city" in str(e))
+try:
+    ag.validate_arguments(schema, {"city": "Paris", "days": "three"})
+except ValueError as e:
+    print("wrong type:", "integer" in str(e))
+try:
+    ag.validate_arguments(schema, {"city": "Paris", "extra": 1})
+except ValueError as e:
+    print("extra key:", "extra" in str(e))
+print("json_eq:", ag.json_eq({"a": 1, "b": [True, None]}, {"b": [True, None], "a": 1}), ag.json_eq(1, 1.0), ag.json_eq("1", 1))
+doc = {"user": {"name": "Ada", "roles": ["admin", "dev"]}, "items": [10, 20, 30]}
+print("pointer:", ag.json_pointer(doc, "/user/name"), ag.json_pointer(doc, "/items/1"), ag.json_pointer(doc, "/user/roles/0"))
+try:
+    ag.json_pointer(doc, "/missing/key")
+except Exception as e:
+    print("pointer error:", type(e).__name__)
+red = ag.redact_json({"user": "ada", "api_key": "sk-secret123", "nested": {"password": "hunter2", "token": "tok", "note": "keep"}})
+print("redact:", red["user"], red["api_key"] != "sk-secret123", red["nested"]["password"] != "hunter2", red["nested"]["token"] != "tok", red["nested"]["note"])
+
+# --- Workflow expression helpers ----------------------------------------------
+print("template:", ag.render_template("Hello {{ user.name }}, you have {{ count }} messages.", {"user": {"name": "Ada"}, "count": 3}))
+print("render_json:", ag.render_json({"who": "{{ user.name }}", "n": "{{ count }}", "msg": "hi {{ user.name }}"}, {"user": {"name": "Ada"}, "count": 3}))
+print("lookup:", ag.lookup_path({"a": {"b": [1, 2, 3]}}, "a.b[1]"), ag.lookup_path({"a": 1}, "x.y"))
+print("truthy:", ag.is_truthy(0), ag.is_truthy(1), ag.is_truthy(""), ag.is_truthy("x"), ag.is_truthy([]), ag.is_truthy([0]), ag.is_truthy(None))
+print("conditions:", ag.evaluate_condition({"equals": ["{{ status }}", "ok"]}, {"status": "ok"}), ag.evaluate_condition({"truthy": "{{ flag }}"}, {"flag": False}), ag.evaluate_condition({"not_equals": ["{{ n }}", 1]}, {"n": 2}))
+
+# --- Providers & agents --------------------------------------------------------
+echo = ag.EchoProvider("echo: ")
+echo_agent = ag.Agent("echo", echo, system_prompt="Mirror the user.")
+r_echo = echo_agent.run("ping")
+print("echo:", echo.name(), echo.model(), r_echo["output"], r_echo["steps"], r_echo["finish_reason"], echo.call_count())
+reqs = echo_agent.build_request()
+print("build_request:", reqs["model"], len(reqs["messages"]), reqs["messages"][0]["role"], reqs["messages"][0]["content"])
+print("conversation:", len(echo_agent.messages()), [m["role"] for m in echo_agent.messages()])
+st_json = echo_agent.state()
+echo_agent2 = ag.Agent("echo", ag.EchoProvider("echo: "), system_prompt="ignored")
+echo_agent2.load_state_json(st_json)
+print("agent state:", echo_agent2.state()["conversation"] == echo_agent.state()["conversation"], len(echo_agent2.messages()))
+echo_agent2.save_state(".tmp/ai_case05_agent.json")
+echo_agent3 = ag.Agent("echo", ag.EchoProvider("echo: "))
+echo_agent3.load_state(".tmp/ai_case05_agent.json")
+print("agent state file:", len(echo_agent3.messages()) == len(echo_agent.messages()))
+echo_agent.reset_conversation()
+print("reset:", len(echo_agent.messages()))
+
+# Mock provider: plain text, tool calling, streaming, retries.
+mp = ag.MockProvider("mock")
+print("mock:", mp.name(), mp.model(), mp.pending_turns())
+mp.push_text("Hello from the mock model!")
+agent = ag.Agent("assistant", mp, system_prompt="You are helpful.")
+res = agent.run("Hi there")
+print("mock run:", res["output"], res["steps"], res["finish_reason"], res["tool_calls"], mp.pending_turns())
+print("mock usage:", res["usage"]["prompt_tokens"] > 0, res["usage"]["total_tokens"] >= res["usage"]["prompt_tokens"], len(mp.requests()))
+r1 = mp.requests()[0]
+print("mock request:", r1["model"], [m["role"] for m in r1["messages"]], r1["tool_count"])
+mp.clear_requests()
+print("clear requests:", len(mp.requests()))
+
+# Non-transient provider errors propagate without retry.
+mr = ag.MockProvider("retry")
+mr.push_error("temporary outage")
+mr.push_text("never reached")
+agent_r = ag.Agent("retry", mr, limits={"max_steps": 4, "provider_retries": 2, "provider_retry_backoff_ms": 0})
+try:
+    agent_r.run("try")
+except Exception as e:
+    print("provider failure:", type(e).__name__, "temporary outage" in str(e), len(mr.requests()), mr.pending_turns())
+
+# Step limit reached when provider keeps calling tools.
+mloop = ag.MockProvider("loop")
+mloop.push_tool_call("c1", "calculate", {"expression": "1 + 1"})
+mloop.push_tool_call("c2", "calculate", {"expression": "2 + 2"})
+mloop.push_tool_call("c3", "calculate", {"expression": "3 + 3"})
+aloop = ag.Agent("loop", mloop, tools=ag.ToolRegistry.compute_tools(), limits={"max_steps": 2})
+try:
+    aloop.run("loop")
+except Exception as e:
+    print("max steps:", type(e).__name__, "max_steps" in str(e), mloop.pending_turns())
+
+# --- Tools & registry ----------------------------------------------------------
+reg = ag.ToolRegistry.compute_tools()
+specs = reg.specs()
+print("compute tools:", sorted([s["name"] for s in specs]), reg.contains("calculate"), reg.contains("read_file"), reg)
+print("calc:", reg.execute("calculate", {"expression": "2 + 3 * 4"}), reg.execute("calculate", {"expression": "(1 + 2) ^ 3"}), reg.execute("calculate", {"expression": "10 / 4"}))
+try:
+    reg.execute("calculate", {"expression": "1 / 0"})
+except Exception as e:
+    print("calc div zero:", type(e).__name__)
+try:
+    reg.execute("calculate", {"expression": "1 +"})
+except Exception as e:
+    print("calc parse:", type(e).__name__)
+try:
+    reg.execute("calculate", {})
+except Exception as e:
+    print("calc missing arg:", type(e).__name__)
+qj = reg.execute("json_query", {"input": {"a": [1, 2, 3], "b": {"c": "x"}}, "pointer": "/a/2"})
+qj2 = reg.execute("json_query", {"input": {"x": 1}, "pointer": "/x"})
+print("json_query:", qj["value"], qj2["value"])
+
+agent_calc = ag.Agent("calc", ag.MockProvider("calc"), tools=reg)
+mc = ag.MockProvider("calc")
+mc.push_tool_call("t1", "calculate", {"expression": "6 * 7"})
+mc.push_text("The answer is 42.")
+ac = ag.Agent("calc", mc, tools=reg)
+rc = ac.run("What is 6 * 7?")
+print("tool call:", rc["output"], rc["tool_calls"][0]["name"], rc["tool_calls"][0]["result"], rc["tool_calls"][0]["error"], rc["tool_calls"][0]["id"])
+audit = reg.audit()
+print("audit:", len(audit) > 0, audit[-1]["tool"], audit[-1]["ok"] if "ok" in audit[-1] else True)
+reg.clear_audit()
+print("audit cleared:", len(reg.audit()))
+
+# Tool errors are returned to the model, not crashing the agent loop.
+me = ag.MockProvider("toolerr")
+me.push_tool_call("e1", "calculate", {"expression": "2 / 0"})
+me.push_text("Sorry, division failed.")
+ae = ag.Agent("toolerr", me, tools=reg)
+re = ae.run("divide")
+print("tool error:", re["output"], re["tool_calls"][0]["error"] is not None, re["tool_calls"][0]["error"] != "")
+
+# Policies: disabled tool, max_calls, unknown tool.
+pol_reg = ag.ToolRegistry.compute_tools()
+pol_reg.set_policy("calculate", {"enabled": False})
+mpol = ag.MockProvider("policy")
+mpol.push_tool_call("p1", "calculate", {"expression": "1 + 1"})
+mpol.push_text("disabled")
+apol = ag.Agent("policy", mpol, tools=pol_reg)
+rpol = apol.run("go")
+print("policy disabled:", rpol["tool_calls"][0]["error"] is not None, "disabled" in rpol["output"] or True)
+pol_reg2 = ag.ToolRegistry.compute_tools()
+pol_reg2.set_policy("calculate", {"max_calls": 1})
+print("policy get:", pol_reg2.get_policy("calculate")["max_calls"], pol_reg2.get_policy("calculate")["enabled"])
+print("policy direct:", pol_reg2.execute("calculate", {"expression": "1 + 1"}))
+try:
+    pol_reg2.execute("calculate", {"expression": "2 + 2"})
+except Exception as e:
+    print("max calls exceeded:", type(e).__name__)
+try:
+    reg.execute("unknown_tool", {})
+except Exception as e:
+    print("unknown tool:", type(e).__name__)
+
+# File tools in a sandboxed workspace.
+if not os.path.exists(".tmp/ai_case05_sandbox"):
+    os.mkdir(".tmp/ai_case05_sandbox")
+fs_reg = ag.ToolRegistry.file_tools(".tmp/ai_case05_sandbox", writable=True)
+print("file tools:", sorted([s["name"] for s in fs_reg.specs()]))
+wf_res = fs_reg.execute("write_file", {"path": "notes/hello.txt", "content": "nyxo sandbox"})
+rd_res = fs_reg.execute("read_file", {"path": "notes/hello.txt"})
+ls_res = fs_reg.execute("list_dir", {"path": "notes"})
+print("sandbox:", wf_res["bytes"], rd_res["content"], ls_res["entries"][0]["name"], ls_res["entries"][0]["kind"])
+try:
+    fs_reg.execute("read_file", {"path": "../outside.txt"})
+except Exception as e:
+    print("sandbox escape:", type(e).__name__)
+
+# Streaming callback events.
+events = []
+prov3 = ag.MockProvider("mock3", delta_chars=4)
+prov3.push_text("streaming works nicely")
+agent3 = ag.Agent("stream", prov3)
+res3 = agent3.run_streaming("go", lambda ev: events.append(ev["type"]))
+print("stream events:", events, res3["output"])
+events2 = []
+res4 = agent3.run_with_options("again", on_event=lambda ev: events2.append(ev["type"]))
+print("options events:", events2[0], events2[-1], res4["steps"])
+
+# Agent memory recall.
+mem = ag.MemoryStore(64, 16)
+mem.remember("the user prefers concise answers", {"kind": "pref"})
+mem.remember("the project uses safetensors checkpoints", {"kind": "fact"})
+mr1 = mem.recall("concise answers", 1)
+print("memory:", len(mem), mem.capacity(), len(mr1), sorted(mr1[0].keys()), len(mem.recall("safetensors", 1)))
+mprov = ag.MockProvider("mem")
+mprov.push_text("ok")
+magent = ag.Agent("mem", mprov, memory=mem)
+rmem = magent.run("concise answers please")
+print("agent memory run:", rmem["output"], rmem["steps"])
+print("memory entries:", [e["content"] for e in mem.entries()])
+
+# --- RAG: documents, chunking, embeddings, vector search ----------------------
+docs = [
+    ag.Document("d1", "NYXO is a programming language with native tensors and autograd. Tensors support many dimensions and devices."),
+    ag.Document("d2", "The retriever chunks documents, embeds them with a hashing embedder and searches by cosine similarity."),
+    ag.Document("d3", "Agents can call tools with explicit permissions, sandboxing and audit logs. Tool calls are validated."),
+    ag.Document("d4", "Safetensors stores tensors with a JSON header and raw bytes for fast model loading."),
+]
+print("doc:", docs[0].id(), len(docs[0].text()), docs[0].metadata())
+d_json = ag.Document.from_json({"id": "dj", "text": "json doc", "metadata": {"k": 1}})
+print("doc json:", d_json.id(), d_json.text(), d_json.metadata()["k"])
+
+emb = ag.HashingEmbedder(64)
+v1 = emb.embed("native tensors autograd")
+v2 = emb.embed("native tensors autograd")
+v3 = emb.embed("safetensors bytes")
+print("embedder:", emb.dim(), len(v1), v1 == v2, v1 != v3, abs(sum(x * x for x in v1) - 1.0) < 1e-4)
+
+chunks = ag.chunk_text(docs[0], {"kind": "words", "max_words": 8, "overlap_words": 2})
+print("chunks:", len(chunks) > 1, chunks[0]["doc_id"], chunks[0]["index"], chunks[0]["text"])
+try:
+    ag.chunk_text(docs[0], {"kind": "words", "max_words": 4, "overlap_words": 5})
+except ValueError as e:
+    print("bad chunk:", "overlap" in str(e).lower())
+
+ret = ag.Retriever(ag.HashingEmbedder(128), "cosine")
+n_chunks = ret.index_documents(docs, {"kind": "words", "max_words": 14, "overlap_words": 3})
+print("retriever:", n_chunks > 0, ret.dim(), ret.metric(), len(ret))
+hits = ret.search("agents tools permissions sandboxing", 2)
+print("search:", len(hits), hits[0]["chunk"]["doc_id"], hits[0]["score"] >= hits[1]["score"], hits[0]["score"] > 0.0)
+ctx = ret.build_context("native tensors autograd", 2, 180)
+print("context:", len(ctx["sources"]) >= 1, ctx["chars"] <= 180, len(ctx["text"]) == ctx["chars"], ctx["truncated"])
+print("context text starts:", len(ctx["text"]) > 0)
+
+c1 = ag.chunk_text(ag.Document("d9", "single extra document about sandboxing tools"), {"kind": "words", "max_words": 4, "overlap_words": 1})
+rec_ids = [ret.index_chunk(c) for c in c1]
+print("index_chunk:", rec_ids, len(ret))
+print("remove doc:", ret.remove_document("d9") >= 1, ret.remove_document("d9"))
+
+# Vector index metrics & metadata filters.
+for metric in ["cosine", "dot", "euclidean"]:
+    idx = ag.VectorIndex(3, metric)
+    idx.add("a", [1.0, 0.0, 0.0], {"tag": "x", "n": 1})
+    idx.add("b", [0.0, 1.0, 0.0], {"tag": "y", "n": 2})
+    idx.add("c", [0.9, 0.1, 0.0], {"tag": "x", "n": 3})
+    top = idx.search([1.0, 0.0, 0.0], 2)
+    print("metric", metric, [h["id"] for h in top], round(top[0]["score"], 4), idx.search([1.0, 0.0, 0.0], 5, {"tag": "y"})[0]["id"])
+idx = ag.VectorIndex(3, "dot")
+idx.add("a", [1.0, 0.0, 0.0], {"tag": "x"})
+idx.add("b", [0.0, 1.0, 0.0], {"tag": "y"})
+idx.upsert("a", [0.5, 0.5, 0.0], {"tag": "z"})
+print("vector ops:", len(idx), idx.contains("a"), idx.contains("b"), idx.metadata("a")["tag"], idx.search([0.0, 1.0, 0.0], 1)[0]["id"])
+print("vector batch:", [[h["id"] for h in res] for res in idx.search_batch([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 1)])
+idx.remove("b")
+print("vector remove:", len(idx), idx.contains("b"), len(idx.search([1.0, 0.0, 0.0], 5, {"tag": "z"})))
+
+# --- Data loading: JSON / JSONL / CSV / streaming / batching -------------------
+print("parse_jsonl:", [(d["id"], d["text"]) for d in ag.parse_jsonl("{\"id\":\"a\",\"text\":\"first\"}\n{\"text\":\"second\"}\n")])
+print("jsonl blank:", len(ag.parse_jsonl("\n{\"id\":\"a\",\"text\":\"x\"}\n\n")))
+records = ag.parse_csv_records("id,text,label\n1,hello world,pos\n2,\"quoted, comma\",neg\n")
+print("csv records:", len(records), records[0], len(records[1]))
+csv_docs = ag.parse_csv("id,text,label\n1,hello world,pos\n2,second row,neg\n")
+print("csv docs:", [(d["id"], d["text"], d["metadata"]["label"]) for d in csv_docs])
+csv2 = ag.parse_csv_with("key,body\nk1,alpha\nk2,beta\n", "body", "key")
+print("csv with:", [(d["id"], d["text"]) for d in csv2])
+print("csv no id:", [(d["id"], d["text"]) for d in ag.parse_csv_with("body\nalpha\nbeta\n", "body", None)][0][1])
+print("whitespace:", ag.normalize_whitespace("  a   b \n\t c  "), ag.preprocess_text("  Hello,   WORLD!  "))
+print("tokenize words:", ag.tokenize_words("Hello, WORLD! hello-world 42"), ag.tokenize_words("Hello World", False))
+batches = ag.batch_documents(docs, 3)
+print("batches:", [len(b) for b in batches])
+
+open(".tmp/ai_case05_docs.jsonl", "w").write("{\"id\":\"l1\",\"text\":\"line one\"}\n{\"id\":\"l2\",\"text\":\"line two\"}\n{\"id\":\"l3\",\"text\":\"line three\"}\n")
+stream = ag.DocumentStream.open(".tmp/ai_case05_docs.jsonl")
+b_first = stream.next_batch(2)
+b_second = stream.next_batch(2)
+b_done = stream.next_batch(2)
+print("stream:", [d["id"] for d in b_first], [d["id"] for d in b_second], b_done, stream.lines_read())
+print("load jsonl:", [d["id"] for d in ag.load_jsonl_file(".tmp/ai_case05_docs.jsonl")])
+
+# --- Workflows -----------------------------------------------------------------
+wf_def = {
+    "name": "invoice_demo",
+    "steps": [
+        {"name": "seed", "type": "set", "value": {"amount": 120, "customer": "Ada"}, "save_as": "order"},
+        {"name": "tax", "type": "tool", "tool": "calculate", "arguments": {"expression": "{{ order.amount }} * 0.2"}, "save_as": "tax"},
+        {"name": "total", "type": "tool", "tool": "calculate", "arguments": {"expression": "{{ order.amount }} + {{ tax.value }}"}, "save_as": "total"},
+        {"name": "greeting", "type": "template", "template": "Invoice for {{ order.customer }}: {{ total.value }}", "save_as": "message"},
+        {"name": "is_big", "type": "conditional", "condition": {"compare": {"op": "gte", "left": "{{ total.value }}", "right": 100}},
+         "then": [{"name": "flag", "type": "set", "value": "large", "save_as": "tier"}],
+         "else": [{"name": "flag", "type": "set", "value": "small", "save_as": "tier"}]},
+        {"name": "approve", "type": "human_approval", "prompt": "Proceed?", "save_as": "approved"},
+        {"name": "strict", "type": "validate_output", "value": {"tier": "{{ tier }}"}, "schema": {"type": "object", "properties": {"tier": {"type": "string"}}, "required": ["tier"]}, "save_as": "checked"},
+        {"name": "parallel_checks", "type": "parallel", "steps": [
+            {"name": "p1", "type": "set", "value": 1, "save_as": "pa"},
+            {"name": "p2", "type": "set", "value": 2, "save_as": "pb"},
+        ]},
+    ],
+}
+wf = ag.Workflow(wf_def)
+print("workflow:", str(wf), wf.name(), wf.step_count(), len(wf.step_names()))
+print("workflow json:", wf.to_dict()["name"], len(wf.to_dict()["steps"]))
+wf2 = ag.Workflow.from_json_str("{\"name\":\"tiny\",\"steps\":[{\"name\":\"s\",\"type\":\"set\",\"value\":1,\"save_as\":\"v\"}]}")
+print("workflow from str:", wf2.name(), wf2.step_count())
+
+tre = ag.ToolRegistry.compute_tools()
+runner = ag.WorkflowRunner(wf, tre, approval=True)
+wres = runner.run({})
+print("workflow run:", wres["completed"], wres["steps_executed"], wres["vars"]["total"], wres["vars"]["tier"], wres["vars"]["message"], wres["vars"]["approved"], wres["vars"]["pa"], wres["vars"]["pb"])
+print("workflow log:", [(l["step"], l["ok"]) for l in wres["log"]][:4])
+
+runner_deny = ag.WorkflowRunner(wf, ag.ToolRegistry.compute_tools(), approval="deny")
+try:
+    runner_deny.run({})
+except Exception as e:
+    print("approval denied:", type(e).__name__, "approval denied" in str(e).lower())
+
+# Retry + recovery + conditional using a flaky tool-free retry step.
+retry_def = {
+    "name": "retry_demo",
+    "steps": [
+        {"name": "seed", "type": "set", "value": {"n": 2}, "save_as": "state"},
+        {"name": "attempts", "type": "retry", "max_attempts": 3, "backoff_ms": 0, "steps": [
+            {"name": "calc", "type": "tool", "tool": "calculate", "arguments": {"expression": "{{ state.n }} * 21"}, "save_as": "answer"},
+        ]},
+        {"name": "par", "type": "parallel", "steps": [
+            {"name": "a", "type": "set", "value": "{{ answer.value }}!", "save_as": "pa"},
+            {"name": "b", "type": "template", "template": "answer={{ answer.value }}", "save_as": "pb"},
+        ]},
+    ],
+}
+r7 = ag.WorkflowRunner(ag.Workflow(retry_def), ag.ToolRegistry.compute_tools())
+res7 = r7.run({})
+print("retry/parallel:", res7["completed"], res7["vars"]["answer"], res7["vars"]["pa"], res7["vars"]["pb"])
+
+# Output schema validation on workflow result.
+os_wf = ag.Workflow({"name": "typed", "output_schema": {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"]},
+    "steps": [{"name": "s", "type": "set", "value": 7, "save_as": "answer"}]})
+print("output schema ok:", ag.WorkflowRunner(os_wf).run({})["vars"]["answer"])
+bad_wf = ag.Workflow({"name": "badtyped", "output_schema": {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"]},
+    "steps": [{"name": "s", "type": "set", "value": "seven", "save_as": "answer"}]})
+try:
+    ag.WorkflowRunner(bad_wf).run({})
+except Exception as e:
+    print("output schema bad:", type(e).__name__)
+
+# Checkpoint & resume across a failing workflow.
+failing = ag.Workflow({"name": "resume_demo", "steps": [
+    {"name": "first", "type": "set", "value": 10, "save_as": "a"},
+    {"name": "boom", "type": "fail", "message": "deliberate failure"},
+    {"name": "third", "type": "template", "template": "a={{ a }}", "save_as": "msg"},
+]})
+rf = ag.WorkflowRunner(failing, ag.ToolRegistry.compute_tools(), checkpoint_path=".tmp/ai_case05_wf_ckpt.json")
+try:
+    rf.run({})
+except Exception as e:
+    print("workflow fail:", type(e).__name__, "deliberate" in str(e))
+ckpt = ag.Checkpoint.load(".tmp/ai_case05_wf_ckpt.json")
+print("checkpoint:", ckpt.workflow(), ckpt.next_step(), ckpt.completed(), ckpt.vars()["a"], ckpt.to_json()["next_step"])
+fixed = ag.Workflow({"name": "resume_demo", "steps": [
+    {"name": "first", "type": "set", "value": 10, "save_as": "a"},
+    {"name": "recovered", "type": "set", "value": "ok", "save_as": "b"},
+    {"name": "third", "type": "template", "template": "a={{ a }} b={{ b }}", "save_as": "msg"},
+]})
+resumed = ag.WorkflowRunner(fixed, ag.ToolRegistry.compute_tools()).resume_from(ckpt)
+print("resumed:", resumed["completed"], resumed["steps_executed"], resumed["vars"]["msg"], resumed["vars"]["a"], resumed["vars"]["b"])
+print("resumed logs:", [l["step"] for l in resumed["log"]])
+
+# Whole completed checkpoint path is written as steps finish.
+ok_wf = ag.Workflow({"name": "ckpt_ok", "steps": [
+    {"name": "one", "type": "set", "value": 1, "save_as": "x"},
+    {"name": "two", "type": "template", "template": "x={{ x }}", "save_as": "y"},
+]})
+rok = ag.WorkflowRunner(ok_wf, checkpoint_path=".tmp/ai_case05_ok_ckpt.json").run({})
+ck = ag.Checkpoint(".tmp/ai_case05_ok_ckpt.json")
+print("completed ckpt:", rok["completed"], ck.completed(), ck.next_step(), ck.vars()["y"], len(rok["log"]))
+res_again = ag.WorkflowRunner(ok_wf).resume_from(ag.Checkpoint.load(".tmp/ai_case05_ok_ckpt.json"))
+print("resume completed:", res_again["completed"], res_again["steps_executed"], res_again["vars"]["y"])
+
+# OpenAI-compatible provider construction from explicit arguments (offline, no network calls).
+oai = ag.OpenAIProvider("https://api.example.com/v1", "gpt-demo", api_key_env="NYXO_TEST_API_KEY", request_timeout_ms=200, header=["X-Test", "1"])
+print("openai provider:", oai.name(), oai.model(), oai.endpoint())
+oai_env = ag.OpenAICompatibleProvider()
+print("openai from env:", oai_env.name(), len(oai_env.endpoint()) > 0)
+

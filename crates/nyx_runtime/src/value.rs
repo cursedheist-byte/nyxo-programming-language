@@ -1436,6 +1436,11 @@ pub struct Instance {
     /// comparison, the base's methods) is forwarded to it. `None` for an
     /// ordinary object.
     pub builtin: Option<Value>,
+    /// Runtime-native payload for objects implemented in Rust (tensors, model
+    /// layers, agents).  `None` for every ordinary Python instance; a value
+    /// carrying one has its attributes and methods answered by the AI runtime
+    /// (`crate::ai`) instead of by a class body.
+    pub native: Option<Rc<dyn std::any::Any>>,
 }
 
 impl Instance {
@@ -1445,6 +1450,7 @@ impl Instance {
             attrs: Rc::new(RefCell::new(Dict::new())),
             attr_order: Vec::new(),
             builtin: None,
+            native: None,
         }
     }
 

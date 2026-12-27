@@ -624,6 +624,14 @@ pub fn call_builtin(
     kwargs: Vec<(String, Value)>,
     interp: &mut Interp,
 ) -> Result<Value, NyxError> {
+    // The AI runtime's module functions and native object methods are named
+    // `__ai_fn_*` and `__ai_m_*`; they dispatch before the Python built-ins.
+    if let Some(rest) = name.strip_prefix("__ai_fn_") {
+        return crate::ai::call_fn(rest, &args, &kwargs, interp);
+    }
+    if let Some(rest) = name.strip_prefix("__ai_m_") {
+        return crate::ai::call_method(rest, &args, &kwargs, interp);
+    }
     // The dataclass helpers are keyed by name and reach the interpreter, so
     // they sit ahead of the ordinary built-in table.
     match name {
@@ -2674,6 +2682,7 @@ pub fn call_builtin(
                     attrs: Rc::new(RefCell::new(table)),
                     attr_order: order,
                     builtin: None,
+                    native: None,
                 }));
                 return Ok(Value::Instance(inst));
             }
@@ -7189,7 +7198,8 @@ fn register_in_sys_modules(name: &str, module: &Value, interp: &mut Interp) {
 /// It is the single answer to "is this name importable?", used by the dotted
 /// import path and by `importlib.util.find_spec`, so the two cannot disagree.
 pub fn is_native_module(name: &str) -> bool {
-    crate::unicode::is_module(name)
+    crate::ai::is_module(name)
+        || crate::unicode::is_module(name)
         || matches!(
             name,
             "ast"
@@ -7240,6 +7250,9 @@ fn import_fresh(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
 fn build_module(name: &str, interp: &mut Interp) -> Result<Value, NyxError> {
     let mut d = Dict::new();
     d.insert(Value::str("__nyx_module__"), Value::Bool(true));
+    if crate::ai::is_module(name) {
+        return Ok(crate::ai::module_for(name));
+    }
     match name {
         _ if crate::crypto::import(name).is_some() => {
             return Ok(crate::crypto::import(name).expect("checked by is_some"));
