@@ -1,0 +1,561 @@
+warning: unused import: `StrMap`
+  --> crates\nyx_runtime\src\directives.rs:30:83
+   |
+30 | use crate::value::{rcstr, Builtin, Class, Dict, Instance, NyxError, RcStr, Value, StrMap};
+   |                                                                                   ^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `StrMap`
+  --> crates\nyx_runtime\src\files.rs:22:69
+   |
+22 | use crate::value::{Builtin, Class, Dict, Instance, NyxError, Value, StrMap};
+   |                                                                     ^^^^^^
+
+warning: unused import: `Signed`
+ --> crates\nyx_runtime\src\native\opt.rs:6:18
+  |
+6 | use num_traits::{Signed, ToPrimitive, Zero};
+  |                  ^^^^^^
+
+warning: unreachable statement
+    --> crates\nyx_runtime\src\re.rs:1025:17
+     |
+1024 |                 return Err(bad(format!("bad escape \\{}", other)));
+     |                 -------------------------------------------------- any code following this expression is unreachable
+1025 |                 literal.push('\\');
+     |                 ^^^^^^^^^^^^^^^^^^^ unreachable statement
+     |
+     = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> crates\nyx_runtime\src\builtins.rs:2749:21
+     |
+2749 |             let mut inst = inst.borrow_mut();
+     |                 ----^^^^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\crypto.rs:816:13
+    |
+816 |     let mut inst = Instance::new(class);
+    |         ----^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\crypto.rs:877:25
+    |
+877 |                 let mut inst = inst.borrow_mut();
+    |                     ----^^^^
+    |                     |
+    |                     help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\crypto.rs:958:13
+    |
+958 |     let mut inst = Instance::new(class);
+    |         ----^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\crypto.rs:985:25
+    |
+985 |                 let mut inst = inst.borrow_mut();
+    |                     ----^^^^
+    |                     |
+    |                     help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates\nyx_runtime\src\crypto.rs:1054:13
+     |
+1054 |     let mut inst = Instance::new(class);
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> crates\nyx_runtime\src\dataclasses.rs:63:17
+   |
+63 |         let mut b = inst.borrow_mut();
+   |             ----^
+   |             |
+   |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\dataclasses.rs:306:21
+    |
+306 |             let mut b = obj.borrow_mut();
+    |                 ----^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: unused variable: `out`
+    --> crates\nyx_runtime\src\interp.rs:3095:13
+     |
+3095 |         let out = self.mro_c3_named(class, &mut cache);
+     |             ^^^ help: if this is intentional, prefix it with an underscore: `_out`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> crates\nyx_runtime\src\interp.rs:9630:17
+     |
+9630 |         let mut inst = inst.borrow_mut();
+     |             ----^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\native\bce.rs:372:13
+    |
+372 |     let mut add_store = |c: &Loc, val: ValueId, stores: &mut HashMap<Loc, HashSet<Loc>>| {
+    |         ----^^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: unused variable: `s_operand`
+   --> crates\nyx_runtime\src\native\fp_recip.rs:209:17
+    |
+209 |         let (q, s_operand) = if sx == sp {
+    |                 ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_s_operand`
+
+warning: unused variable: `x_phi`
+   --> crates\nyx_runtime\src\native\fp_recip.rs:273:25
+    |
+273 |     let (s_phi, s_init, x_phi, x_init, num_v, xstep_v, step_f) = cand?;
+    |                         ^^^^^ help: if this is intentional, prefix it with an underscore: `_x_phi`
+
+warning: unused variable: `span`
+   --> crates\nyx_runtime\src\native\lower.rs:475:39
+    |
+475 |     fn get_def(&mut self, name: &str, span: Span) -> Option<ValueId> {
+    |                                       ^^^^ help: if this is intentional, prefix it with an underscore: `_span`
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\native\lower.rs:500:19
+    |
+500 |     fn finish(mut self) -> Result<Func, String> {
+    |               ----^^^^
+    |               |
+    |               help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates\nyx_runtime\src\native\lower.rs:1049:26
+     |
+1049 |             let (hp, mut init) = self.init_loop_vars(header, &assigned, sp());
+     |                      ----^^^^
+     |                      |
+     |                      help: remove this `mut`
+
+warning: unused variable: `f`
+   --> crates\nyx_runtime\src\native\range.rs:523:19
+    |
+523 | fn update_summary(f: &Func, env: &mut Env, key: Key, val: Option<Rng>, summary_top: &HashSet<Key>) {
+    |                   ^ help: if this is intentional, prefix it with an underscore: `_f`
+
+warning: value assigned to `ret` is never read
+    --> crates\nyx_runtime\src\native\range.rs:1161:19
+     |
+1161 |     let mut ret = SumRange::Bottom;
+     |                   ^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+1171 |         ret = SumRange::Bottom;
+     |         ---------------------- `ret` is overwritten here before the previous value is read
+     |
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `converged` is never read
+    --> crates\nyx_runtime\src\native\range.rs:1163:25
+     |
+1163 |     let mut converged = false;
+     |                         ^^^^^ this value is reassigned later and never used
+...
+1173 |         converged = false;
+     |         ----------------- `converged` is overwritten here before the previous value is read
+
+warning: variable does not need to be mutable
+   --> crates\nyx_runtime\src\re.rs:889:13
+    |
+889 |     let mut flush = |pieces: &mut Vec<Piece>, literal: &mut String| {
+    |         ----^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: unreachable pattern
+   --> crates\nyx_runtime\src\value.rs:470:9
+    |
+415 | /         Value::Function(_)
+416 | |         | Value::Builtin(_)
+417 | |         | Value::BoundMethod(_, _)
+418 | |         | Value::BoundMethodOf(_, _, _)
+...   |
+421 | |         | Value::Super(_)
+422 | |         | Value::Property(_) => {
+    | |____________________________- matches all the relevant values
+...
+470 |           Value::Builtin(b) => fnv1a(b.name.bytes()),
+    |           ^^^^^^^^^^^^^^^^^ no value can reach this
+    |
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> crates\nyx_runtime\src\vm.rs:1514:17
+     |
+1514 |         let mut push_edge = |target: usize, s: u32, i: u32, work: &mut Vec<(usize, u32, u32)>| {
+     |             ----^^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: type `interp::Send` is more private than the item `Interp::resume_generator`
+     --> crates\nyx_runtime\src\interp.rs:11734:5
+      |
+11734 | /     pub fn resume_generator(
+11735 | |         &mut self,
+11736 | |         g: &Rc<RefCell<Generator>>,
+11737 | |         send: Send,
+11738 | |     ) -> Result<Option<Value>, NyxError> {
+      | |________________________________________^ method `Interp::resume_generator` is reachable at visibility `pub`
+      |
+note: but type `interp::Send` is only usable at visibility `pub(crate)`
+     --> crates\nyx_runtime\src\interp.rs:12047:1
+      |
+12047 | pub(crate) enum Send {
+      | ^^^^^^^^^^^^^^^^^^^^
+      = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `LoopPos` is more private than the item `value::GenFrame::loops`
+    --> crates\nyx_runtime\src\value.rs:1391:5
+     |
+1391 |     pub loops: Vec<crate::interp::LoopPos>,
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `value::GenFrame::loops` is reachable at visibility `pub`
+     |
+note: but type `LoopPos` is only usable at visibility `pub(crate)`
+    --> crates\nyx_runtime\src\interp.rs:773:1
+     |
+ 773 | pub(crate) enum LoopPos {
+     | ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: type `StarRun` is more private than the item `value::GenFrame::star`
+    --> crates\nyx_runtime\src\value.rs:1416:5
+     |
+1416 |     pub star: Vec<crate::interp::StarRun>,
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `value::GenFrame::star` is reachable at visibility `pub`
+     |
+note: but type `StarRun` is only usable at visibility `pub(crate)`
+    --> crates\nyx_runtime\src\interp.rs:747:1
+     |
+ 747 | pub(crate) struct StarRun {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `sort_values` is never used
+    --> crates\nyx_runtime\src\builtins.rs:5286:4
+     |
+5286 | fn sort_values(
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `capture_stderr` is never read
+   --> crates\nyx_runtime\src\directives.rs:118:5
+    |
+114 | struct Sink {
+    |        ---- field in this struct
+...
+118 |     capture_stderr: bool,
+    |     ^^^^^^^^^^^^^^
+    |
+    = note: `Sink` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: fields `running_finally` and `resuming_yield_from` are never read
+   --> crates\nyx_runtime\src\interp.rs:728:9
+    |
+703 | pub(crate) struct GenRun {
+    |                   ------ fields in this struct
+...
+728 |     pub running_finally: bool,
+    |         ^^^^^^^^^^^^^^^
+...
+738 |     pub resuming_yield_from: bool,
+    |         ^^^^^^^^^^^^^^^^^^^
+
+warning: method `mro_c3` is never used
+    --> crates\nyx_runtime\src\interp.rs:3896:8
+     |
+2736 | impl Interp {
+     | ----------- method in this implementation
+...
+3896 |     fn mro_c3(
+     |        ^^^^^^
+
+warning: method `iterator_next` is never used
+     --> crates\nyx_runtime\src\interp.rs:11650:8
+      |
+11528 | impl Interp {
+      | ----------- method in this implementation
+...
+11650 |     fn iterator_next(&mut self, it: &Value) -> Result<Option<Value>, NyxError> {
+      |        ^^^^^^^^^^^^^
+
+warning: field `0` is never read
+   --> crates\nyx_runtime\src\native\bce.rs:135:14
+    |
+135 |     MakeList(Vec<ValueId>),
+    |     -------- ^^^^^^^^^^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `SiteInfo` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+135 -     MakeList(Vec<ValueId>),
+135 +     MakeList(()),
+    |
+
+warning: fields `stores` and `shares` are never read
+   --> crates\nyx_runtime\src\native\bce.rs:263:5
+    |
+256 | struct Bce<'a> {
+    |        --- fields in this struct
+...
+263 |     stores: HashMap<Loc, HashSet<Loc>>,
+    |     ^^^^^^
+264 |     shares: HashMap<Loc, HashSet<Loc>>,
+    |     ^^^^^^
+
+warning: field `body` is never read
+  --> crates\nyx_runtime\src\native\fp_recip.rs:30:5
+   |
+27 | struct Matched {
+   |        ------- field in this struct
+...
+30 |     body: BlockId,
+   |     ^^^^
+
+warning: fields `cond_block`, `kind`, and `meta_idx` are never read
+  --> crates\nyx_runtime\src\native\lower.rs:21:5
+   |
+18 | struct LoopCtx {
+   |        ------- fields in this struct
+...
+21 |     cond_block: BlockId,
+   |     ^^^^^^^^^^
+22 |     kind: LoopKind,
+   |     ^^^^
+...
+32 |     meta_idx: usize,
+   |     ^^^^^^^^
+   |
+   = note: `LoopCtx` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: method `emit_named` is never used
+   --> crates\nyx_runtime\src\native\lower.rs:438:8
+    |
+407 | impl<'a> Lowerer<'a> {
+    | -------------------- method in this implementation
+...
+438 |     fn emit_named(&mut self, kind: InstKind, name: &str) -> ValueId {
+    |        ^^^^^^^^^^
+
+warning: function `func_stmt_info` is never used
+    --> crates\nyx_runtime\src\native\lower.rs:2121:8
+     |
+2121 |     fn func_stmt_info(s: &Stmt) -> Option<(&str, &[Param], &[Stmt])> {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `is_int_value` is never used
+  --> crates\nyx_runtime\src\native\opt.rs:32:4
+   |
+32 | fn is_int_value(f: &Func, v: ValueId) -> bool {
+   |    ^^^^^^^^^^^^
+
+warning: function `replace_uses` is never used
+   --> crates\nyx_runtime\src\native\opt.rs:158:4
+    |
+158 | fn replace_uses(inst: &mut InstKind, old: ValueId, new: ValueId) {
+    |    ^^^^^^^^^^^^
+
+warning: function `update_summary` is never used
+   --> crates\nyx_runtime\src\native\range.rs:523:4
+    |
+523 | fn update_summary(f: &Func, env: &mut Env, key: Key, val: Option<Rng>, summary_top: &HashSet<Key>) {
+    |    ^^^^^^^^^^^^^^
+
+warning: function `mark_unknown_store` is never used
+   --> crates\nyx_runtime\src\native\range.rs:552:4
+    |
+552 | fn mark_unknown_store(f: &Func, env: &mut Env, key: Key) -> bool {
+    |    ^^^^^^^^^^^^^^^^^^
+
+warning: field `loops` is never read
+    --> crates\nyx_runtime\src\native\range.rs:1128:5
+     |
+1119 | struct FuncAnalysis {
+     |        ------------ field in this struct
+...
+1128 |     loops: Vec<Option<i64>>,
+     |     ^^^^^
+
+warning: method `current_to_stored` is never used
+   --> crates\nyx_runtime\src\value.rs:613:8
+    |
+599 | impl Dict {
+    | --------- method in this implementation
+...
+613 |     fn current_to_stored(&self, current: usize) -> usize {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: type `interp::Send` is more private than the item `interp::Interp::resume_generator`
+     --> crates\nyx_runtime\src\interp.rs:11734:5
+      |
+11734 | /     pub fn resume_generator(
+11735 | |         &mut self,
+11736 | |         g: &Rc<RefCell<Generator>>,
+11737 | |         send: Send,
+11738 | |     ) -> Result<Option<Value>, NyxError> {
+      | |________________________________________^ method `interp::Interp::resume_generator` is reachable at visibility `pub`
+      |
+note: but type `interp::Send` is only usable at visibility `pub(crate)`
+     --> crates\nyx_runtime\src\interp.rs:12047:1
+      |
+12047 | pub(crate) enum Send {
+      | ^^^^^^^^^^^^^^^^^^^^
+      = note: `#[warn(private_interfaces)]` on by default
+
+warning: `nyx_runtime` (lib) generated 46 warnings (run `cargo fix --lib -p nyx_runtime` to apply 22 suggestions)
+warning: `nyx_runtime` (lib test) generated 46 warnings (45 duplicates)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src\lib.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyx_frontend/7f0bf5145fcc853d\out\nyx_frontend-7f0bf5145fcc853d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyx_runtime/c05260030285d3c8\out\nyx_runtime-c05260030285d3c8.exe)
+
+running 61 tests
+test aot::tests::transpiles_time_and_int_conversion ... ok
+test aot::tests::transpiles_recursion_and_loops ... ok
+test aot::tests::rejects_constructs_outside_the_subset ... ok
+test jit::tests::division_by_zero_bails_out_to_the_vm_error ... ok
+test jit::tests::deep_recursion_still_raises_recursion_error ... ok
+test aot::tests::compiled_binary_matches_the_interpreter ... ok
+test jit::tests::break_continue_and_nested_loops_are_compiled ... ok
+test jit::tests::comparison_results_are_not_returned_as_integers ... ok
+test jit::tests::code_cache_budget_evicts_and_lazily_recompiles ... ok
+test jit::tests::concurrent_threads_promote_and_execute_independently ... ok
+test jit::tests::cooldown_reprofiles_a_bailing_function_instead_of_killing_it ... ok
+test jit::tests::floor_division_and_modulo_match_python_signs ... ok
+test jit::tests::functions_outside_the_subset_are_marked_unsupported ... ok
+test jit::tests::ifexp_and_augassign_are_compiled ... ok
+test jit::tests::loop_overflow_bails_out_and_keeps_bigint_results_exact ... ok
+test jit::tests::non_integer_arguments_skip_native_code ... ok
+test jit::tests::overflow_bails_out_to_bigint_and_keeps_the_result_exact ... ok
+test project::tests::execute_source_runs_a_print ... ok
+test project::tests::format_source_preserves_valid_source ... ok
+test jit::tests::zero_range_step_bails_out_to_the_vm_value_error ... ok
+test jit::tests::rebinding_a_recursive_name_disables_the_direct_call_assumption ... ok
+test project::tests::format_source_rejects_parse_errors ... ok
+test tests::missing_name_is_a_runtime_error ... ok
+test tests::parses_and_runs_a_function ... ok
+test vm::tests::chained_comparisons_and_slices ... ok
+test vm::tests::closures_fall_back_to_env_mode ... ok
+test vm::tests::collection_literals_deduplicate_like_the_interpreter ... ok
+test vm::tests::fallback_statements_inside_loops_propagate_break_and_continue ... ok
+test jit::tests::rebinding_range_is_guarded_and_falls_back_to_the_vm ... ok
+test vm::tests::for_else_runs_when_the_iterator_is_exhausted ... ok
+test vm::tests::functions_with_try_use_env_mode_and_keep_semantics ... ok
+test vm::tests::global_declarations_write_the_module_scope ... ok
+test vm::tests::generators_stay_on_the_tree_walker ... ok
+test vm::tests::loops_break_continue_and_else ... ok
+test vm::tests::short_circuit_boolean_operators ... ok
+test vm::tests::slot_mode_arity_errors_match_the_interpreter ... ok
+test vm::tests::simple_functions_compile_to_slot_mode ... ok
+test jit::tests::recursive_fibonacci_is_compiled_and_correct ... ok
+test vm::tests::slot_mode_binds_defaults_and_keywords ... ok
+test vm::tests::tier2_deoptimizes_on_non_integer_operands ... ok
+test vm::tests::tier2_floor_division_and_modulo_follow_python_signs ... ok
+test vm::tests::tier2_deoptimizes_on_overflow_and_keeps_bigint_semantics ... ok
+test vm::tests::top_level_loops_outside_the_pure_subset_are_not_promoted ... ok
+test vm::tests::verifier_accepts_a_consistent_merge ... ok
+test vm::tests::top_level_pure_loops_are_promoted_to_slots ... ok
+test vm::tests::tier2_patches_hot_integer_sites ... ok
+test vm::tests::verifier_rejects_empty_chunk ... ok
+test vm::tests::verifier_rejects_fallback_in_slot_mode ... ok
+test vm::tests::verifier_rejects_falling_off_the_end ... ok
+test vm::tests::tier2_specializes_comparisons_and_deoptimizes ... ok
+test vm::tests::verifier_rejects_for_next_without_iterator ... ok
+test vm::tests::verifier_rejects_inconsistent_stack_at_merge ... ok
+test vm::tests::unbound_local_reads_outer_scope_like_the_tree_walker ... ok
+test vm::tests::verifier_rejects_out_of_range_jump ... ok
+test vm::tests::verifier_rejects_out_of_range_operands ... ok
+test vm::tests::verifier_rejects_slot_ops_in_env_mode ... ok
+test vm::tests::verifier_rejects_stack_underflow ... ok
+test vm::tests::vm_errors_carry_traceback_frames ... ok
+test jit::tests::straight_line_integer_function_is_compiled ... ok
+test jit::tests::while_and_range_loops_are_compiled_and_correct ... ok
+test jit::tests::sustained_loop_load_stays_exact_and_counted ... ok
+
+test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\corpus.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyx_runtime/238b23d323aa8aee\out\corpus-238b23d323aa8aee.exe)
+
+running 5 tests
+test traceback_keeps_the_callee_frame_for_operator_errors ... ok
+test traceback_records_a_builtin_failure_inside_a_method ... ok
+test traceback_records_every_frame_of_a_call_chain ... ok
+test error_cases_fail_with_the_documented_message ... ok
+test output_cases_match_expected_text ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.81s
+
+     Running tests\native_passes.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyx_runtime/3416c9c0dba69e13\out\native_passes-3416c9c0dba69e13.exe)
+
+running 6 tests
+test bce_setitem_invalidates_tracked_element_summaries_and_stays_exact ... ok
+test set_semantics_and_mixed_numeric_keys_are_preserved ... ok
+test i8_list_storage_is_selected_only_for_proven_small_int_lists ... ok
+test range_loop_carried_kinds_and_dict_views_stay_consistent ... ok
+test reciprocal_ap_loop_is_guarded_and_falls_back_for_non_matching_shapes ... ok
+test counted_unroll_matches_for_zero_nonmultiple_and_negative_trips ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.38s
+
+     Running tests\tiers.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyx_runtime/ece57a17d486c1c1\out\tiers-ece57a17d486c1c1.exe)
+
+running 1 test
+test all_tiers_agree_on_output_and_errors ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+
+     Running unittests src\main.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyxo_cli/0089c167e4589c2a\out\nyxo-0089c167e4589c2a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\profile.rs (E:/nyxo-target\x86_64-pc-windows-gnu\debug\build\nyxo_cli/da920b382233129d\out\profile-da920b382233129d.exe)
+
+running 3 tests
+test profile_rejects_unknown_options ... ok
+test profile_tier_two_reports_jit_disabled ... ok
+test profile_command_reports_hot_function_and_json ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests nyx_frontend
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nyx_runtime
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,6 +1,6 @@
 # 08 — CLI, tooling, packages, and editor integration
 
-> **Status:** Phase 0 design, with 0.1.0 implementation notes. The 0.1.0 CLI implements `run` (with tier flags), `check`, `build` (directory/file check plus the scalar-subset `--aot` route), `fmt`, `test`, `repl`, `version` and `help`; the other commands and flags below remain the Phase 9 design unless marked implemented. See sections 3.1 and 4.1 for the exact 0.1.0 surface.
+> **Status:** Phase 0 design, with 0.1.0 implementation notes. The 0.1.0 CLI implements `run` (with tier flags), `profile` (tier/JIT statistics), `check`, `build` (directory/file check plus the typed-SSA native `--aot` route, which compiles all 18 canonical benchmark suites within its static subset), `fmt`, `test`, `repl`, `version` and `help`; the other commands and flags below remain the Phase 9 design unless marked implemented. See sections 3.1, 3.2 and 4.1 for the exact 0.1.0 surface.
 > **Goal:** the familiar `python file.py` gesture, with first-class build/test/package/debug workflows and no hidden magic.
 
 ## 1. Invocation model
@@ -55,6 +55,7 @@ NYXO reads `NYXO_*` variables for its own configuration. From the Python environ
 | Command | Purpose | Phase |
 |---|---|---|
 | `nyxo run FILE` | Execute a program | 1 |
+| `nyxo profile FILE` | Run a program and print tier/JIT profile statistics on stderr (0.1.0) | 1/9 |
 | `nyxo build FILE` | AOT compile a native executable | 3 |
 | `nyxo dev FILE` | Watch/rebuild/restart; web development | 7 |
 | `nyxo train FILE` | AI-oriented run with run management | 8 |
@@ -99,21 +100,56 @@ nyxo run [--tier N | --tier=N] [--no-jit] FILE
 | `--tier 0` / `--tier=0` | Tier 0 only: the original tree-walking interpreter (semantic reference and fallback). |
 | `--tier 1` | Tier 1: bytecode compiler, verifier and stack VM with slot frames and guarded top-level loop promotion; no integer feedback specialization or JIT. |
 | `--tier 2` | Tier 1 plus Tier 2 integer feedback specialization (`BinaryInt`/`CompareInt`); JIT disabled. |
-| `--tier 3` | Default: Tier 1 + Tier 2 + Tier 3 native x86-64 JIT for hot pure-integer functions. |
+| `--tier 3` | Default: Tier 1 + Tier 2 + Tier 3 native x86-64 JIT for hot pure-integer functions/regions (`while`, `for i in range(...)`, `break`/`continue`, nested loops, `if`/`ifexp`, integer arithmetic/comparisons, assignments/augassign, `return`, direct self-recursion), with per-call integer/range guards, bailout to the VM, cooldown/re-profile, W^X executable memory and a bounded code cache (default 8 MiB). |
 | `--no-jit` | Same effect as `--tier 2` (disables Tier 3). |
 
 - `--tier` is applied to the whole process before the file runs; the CLI accepts
   only `0`, `1`, `2` or `3` and exits with usage error 2 otherwise.
-- `--help` currently documents `run`, `check`, `build`, `fmt`, `test`, `repl`
-  and `version`; `--version` prints
+- `--help` currently documents `run`, `profile`, `check`, `build`, `fmt`,
+  `test`, `repl` and `version`; `--version` prints
   `nyxo 0.1.0 (tiered: interpreter, bytecode VM, specialization, native JIT)`.
 - Not yet implemented from the Phase 0 design: `-m`, `-c`, stdin `-`, Python
-  runtime flags (`-O`, `-B`, `-u`, `-I`, ...), `--opt`, `--jit`, profiling,
-  sandbox/capability flags, `--color`, `--json-errors`. Unknown options are
-  rejected with `error[NYX0001]`, not silently ignored.
+  runtime flags (`-O`, `-B`, `-u`, `-I`, ...), `--opt`, `--jit`, sampling CPU
+  profiling/`--pgo`, sandbox/capability flags, `--color`, `--json-errors`.
+  Unknown options are rejected with `error[NYX0001]`, not silently ignored.
+- `nyxo profile` (Section 3.2) reports tier/JIT statistics; it is not a
+  sampling CPU profiler.
 - See `docs/performance/ARCHITECTURE_AUDIT.md` and
   `docs/adr/0009-tiered-execution-implementation.md` for what each tier does
-  and its limits.
+  and its limits. Tier 3 is an incomplete general JIT: no floats, strings,
+  BigInt, containers, classes, exceptions, cross-function calls, OSR or PGO;
+  Windows x86-64 ABI only.
+
+### 3.2 `nyxo profile` implemented in 0.1.0
+
+```text
+nyxo profile [--tier N | --tier=N] [--no-jit] [--json] [--cache-limit N] FILE
+```
+
+- Runs the file at the selected tier (default 3), resets JIT statistics before
+  the run, leaves the program's stdout unchanged, and writes the profile to
+  **stderr**.
+- `--json` prints one JSON object instead of text:
+  `{"tier":3,"jit":{"enabled":true,"compiled":…,"compile_failures":…,
+  "executions":…,"bailouts":…,"cooldowns":…,"recursion_errors":…,
+  "evictions":…,"cache_bytes":…,"cache_entries":…,"cache_limit":…,
+  "functions":[{"name":…,"code_bytes":…,"executions":…,"bailouts":…,
+  "cooldowns":…}]}}`.
+- Text mode prints a summary line
+  `profile: tier=<0-3> jit=<on|off> compiled=… compile_failures=… executions=…
+  bailouts=… cooldowns=… recursion_errors=… evictions=… cache_entries=…
+  cache_bytes=… cache_limit=…` followed by one
+  `profile: fn <name> code_bytes=… executions=… bailouts=… cooldowns=…` line
+  per tracked JIT function. For example:
+  `profile: tier=3 jit=on compiled=1 compile_failures=0 executions=38
+  bailouts=0 cooldowns=0 recursion_errors=0 evictions=0 cache_entries=1
+  cache_bytes=4096 cache_limit=8388608`.
+- `--tier` accepts only `0`, `1`, `2` or `3`; `--cache-limit N` sets the
+  per-process JIT code-cache byte budget and requires `N >= 4096`; bad values,
+  unknown options, missing files and extra arguments exit with usage code 2 and
+  an `error[NYX0001]` message.
+- The profile reports per-function JIT counters, not per-line CPU samples, and
+  functions outside the pure-integer JIT subset never appear as compiled.
 
 ## 4. `nyxo build`
 
@@ -146,35 +182,58 @@ Supported build hosts/targets initially: Windows 10+ x86_64, Linux glibc 2.35+ x
 
 ```text
 nyxo build PATH                      # check every .nyx/.py file under PATH (or one file)
-nyxo build --aot FILE [-o OUT]       # compile the documented scalar subset to a native executable
+nyxo build --aot FILE [-o OUT]       # compile the supported static subset to a standalone native executable
 nyxo build --aot FILE --output OUT
 ```
 
 - Without `--aot`, `nyxo build PATH` is the original project check pass: it
   parses every `.nyx`/`.py` file under the path (or the single file) and reports
   diagnostics; it does not produce a binary.
-- With `--aot`, the source is transpiled to standalone C with a compact embedded
-  runtime and compiled by the host C compiler selected by `NYXO_CC` (or
-  `clang`/`gcc`/`cc` on `PATH`). The compiler flags are
-  `-O3 -march=native -std=gnu11 -static`. The default output is derived from
-  the input file name in the current directory; `-o/--output` selects the path.
-  Compilation time is separate from program run time (the benchmark runner
-  records it in `environment.json` / `aot_info.json`, roughly 0.8–1.0 s per
-  supported suite on the reference machine).
-- **Supported subset:** `import time` (for `time.perf_counter`), integer/float/
-  bool/string/`None` literals and variables, module-level functions (including
-  recursion) and calls, arithmetic `+ - * / // %` and bitwise `& | ^ ~`, unary
-  ops, comparisons, `and`/`or`, conditional expressions, `if`/`elif`/`else`,
-  `while`, `for i in range(...)`, `break`, `continue`, `return`, `pass`,
-  assignment and augmented assignment, `print(...)`. Integer arithmetic is
-  overflow-checked and stops with a runtime error on overflow (BigInt
-  promotion is outside the AOT subset).
-- **Rejected constructs:** lists/dicts/sets/tuples, classes/methods, string
-  methods, imports other than `time`, exceptions, generators, closures,
-  comprehensions and anything else outside the subset fail at compile time with
-  a line-numbered `error[NYX0001]` diagnostic such as
-  `error[NYX0001]: line 3: this expression is outside the AOT numeric subset`.
-  It is not a whole-language AOT compiler and does not embed the interpreter.
+- With `--aot`, the source goes through the typed-SSA native compiler in
+  `crates/nyx_runtime/src/native/`: AST → typed SSA IR with line-numbered
+  errors → constraint type inference → optimisation/range/representation passes
+  → C code generation with an embedded runtime → host C compiler selected by
+  `NYXO_CC` (or `x86_64-w64-mingw32-clang`/`clang`/`gcc`/`cc` on `PATH`). C
+  compiler flags are `-O3 -DNDEBUG -march=native -flto -static -std=gnu11 -w
+  ... -lm`. The output is a standalone static native executable with no
+  interpreter or VM linked. The default output is derived from the input file
+  name; `-o/--output` selects the path. Compilation time is separate from
+  program run time (the benchmark runner records it in `environment.json` /
+  `aot_info.json`: 1.034–1.936 s per canonical suite on the reference machine,
+  sum 23.008 s for all 18).
+- **Supported subset:** module-level functions (including recursion), classes
+  with fields/methods (no inheritance/decorators), lists/dicts/sets/tuples
+  (tuples lowered as generic lists), strings and common string methods,
+  integer (arbitrary precision via `NxInt`/BigInt promotion) / float / bool /
+  `None` arithmetic and control flow, bitwise operators, comparisons
+  `and`/`or`, conditional expressions, `if`/`elif`/`else`, `while`, `for`
+  over ranges/lists/strings/dicts/sets with `break`/`continue`, assignment and
+  augmented assignment, `return`, `pass`, `print(...)`, explicit `raise`
+  lowered to a runtime panic where supported, file `open/write/read/close/
+  flush/readline` plus `os.remove`, and `time.perf_counter/monotonic/time`.
+  All 18 canonical benchmark suites compile and pass checksums; see
+  `benchmarks/results/build/aot_info.json`.
+- **Rejected constructs:** `while/else`, `for/else`, comprehensions, generator
+  expressions/generators, lambdas, closures/nested definitions, first-class
+  function/class values, slices, starred expressions/keyword arguments,
+  dict/set unpacking, default parameters, `*args`/`**kwargs`,
+  `try/except/finally`, `async`/`await`/`yield`, `with`, `del` other than
+  `del container[key]`, imports other than the supported `time`/`os.remove`
+  forms, `bytes`, complex numbers, `Ellipsis`, matrix multiplication `@`,
+  inheritance/decorators and other unsupported constructs fail at compile time
+  with a line-numbered `error[NYX0001]` diagnostic such as
+  `error[NYX0001]: line 3: nested function definitions are not supported by
+  native AOT`. It is not a whole-language AOT compiler and does not embed the
+  interpreter; there is no per-function compiled-vs-helper summary report.
+- **Known AOT semantic limits:** bump-arena allocation never frees (no
+  refcount/GC); dict iteration follows open-address table order rather than
+  Python insertion order; runtime errors abort via `nx_panic` instead of
+  exception unwinding; `float <-> huge int` conversions follow C double
+  semantics where Python raises `OverflowError`; only the reciprocal-AP loop
+  helper uses AVX1 (guarded by `#if defined(__AVX__)`, scalar fallback) with
+  no fast-math. Full details are in
+  `docs/adr/0010-native-compiler-backend.md` and
+  `benchmarks/NYXO_PERFORMANCE_REPORT.md` §4.5.
 - Other Phase 0 build options (`--release`, `--opt`, `--debug`, `--target`,
   `--onefile`, `--aot=auto|strict`, `--locked`, `--offline`, `--reproducible`,
   `--strip`, `--jobs`, `--emit`) are not implemented in 0.1.0 and are rejected

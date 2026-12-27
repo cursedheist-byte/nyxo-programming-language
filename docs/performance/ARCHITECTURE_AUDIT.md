@@ -9,6 +9,15 @@ bottleneck. Numbers labelled *baseline* come from
 warmups, original binary SHA-256 `d7e98ac5…`); numbers labelled *final* come
 from `benchmarks/results/raw/optimized-0.1.0/`.
 
+> **Checkpoint note.** Sections 1–6 describe the runtime at commit `9f1c204`
+> and the `optimized-0.1.0` result set. The final 0.1.0 work adds the typed-SSA
+> native AOT compiler (`crates/nyx_runtime/src/native/`, ADR-0010) and extends
+> the Tier 3 JIT with loops, W^X code-cache management, cooldown re-profiling,
+> statistics and `nyxo profile` (ADR-0009). Section 8 records that final
+> architecture and the authoritative `optimized-0.1.0-native` /
+> `confirm-0.1.0-native` results; the historical measurements in Sections 1–6
+> are kept for provenance and are not the final headline numbers.
+
 ## 1. Method and evidence
 
 The audit used three sources of evidence:
@@ -281,25 +290,162 @@ Tier 0; complex constructs inside compiled functions are delegated through
   CPython 3.14 bytecode specialisation remain ahead.
 - **Loop-heavy code** after slot promotion is close to or faster than CPython
   on the pure scalar top-level loops measured here, but is still 50x–200x
-  slower than C++/Rust, and the JIT does not compile loops (only pure-integer
-  recursive/straight-line functions).
-- **AOT coverage** is deliberately limited to the scalar subset; it is a real
-  standalone native compiler for that subset, not a whole-language AOT
-  compiler.
+  slower than C++/Rust. (Tier 3 now compiles `while`/`range` loops inside hot
+  functions too, but top-level benchmark loops such as `loops_nested` and
+  `branch_heavy` run in module code, not a compiled function, so this remained
+  true for the default runtime; Section 8.)
+- **AOT coverage** was limited to the scalar subset at `9f1c204`; the typed-SSA
+  native compiler in Section 8 extends it to all 18 canonical suites within a
+  documented static subset. It is still not a whole-language AOT compiler.
 - **Startup** is dominated by OS process creation and cannot go far below
   C++/Rust process-launch cost without OS-level packaging changes.
 
-## 7. Post-optimisation status
+## 7. Post-optimisation status at `9f1c204` (historical checkpoint)
 
-The authoritative before/after and cross-language tables are in
-`benchmarks/NYXO_PERFORMANCE_REPORT.md` (generated from
-`benchmarks/results/raw/optimized-0.1.0/`). Summary of the verified build:
+The before/after and cross-language tables for the `optimized-0.1.0` set
+(binary `89bdc3cc…`) are kept in `benchmarks/results/raw/optimized-0.1.0/`;
+they are superseded for headline claims by Section 8. Summary of the
+`9f1c204` build:
 
 | Area | Result |
 |---|---|
 | Correctness | `cargo test --offline` (52 unit + 5 corpus + 1 cross-tier suite over 22 programs), `nyxo test` 180/180, differential suites 0 differences except two fixtures where CPython 3.14 output differs from recorded `.expected` while NYXO matches `.expected`. |
 | Bytecode VM + verifier | Implemented and used by default; interpreter remains `--tier 0` fallback. |
 | Tier 2 specialisation | Implemented (`BinaryInt`/`CompareInt` patched at 8 consecutive int observations, deopt on guard failure). |
-| Tier 3 JIT | Implemented for pure-integer functions; threshold 64 calls, 16-bailout cap, overflow/zero-divisor guards, VM fallback, recursion-limit propagation. |
-| AOT | Implemented for the documented numeric subset; 6/18 suites compile and run standalone. |
+| Tier 3 JIT | At `9f1c204`: pure-integer straight-line functions only, no loops; threshold 64 calls, 16-bailout permanent disable, overflow/zero-divisor guards, VM fallback, recursion-limit propagation. Superseded in Section 8. |
+| AOT | At `9f1c204`: original scalar subset, 6/18 suites. Superseded in Section 8. |
 | Top-level loop promotion | Implemented (`9f1c204`); guarded slot frames with env-mode fallback. |
+
+## 8. Final 0.1.0 state: typed-SSA native AOT and extended Tier 3 JIT
+
+This section records the final architecture (commits `0d7a23d`, `1b96261`,
+`4e107c2`, `7c3069d`, release binary SHA-256 `ac77afc6…`). Full pass-by-pass
+details and limitations are in
+[ADR-0010](../adr/0010-native-compiler-backend.md); measured results and the 12
+answers are in
+[`benchmarks/NYXO_PERFORMANCE_REPORT.md`](../../benchmarks/NYXO_PERFORMANCE_REPORT.md).
+
+### 8.1 Native AOT compiler (`nyx_runtime::native`)
+
+`nyxo build --aot` now calls `native::compile_file`:
+
+```text
+AST -> lower.rs (typed SSA IR, CFG + phis, line-numbered NYX0001 errors)
+    -> types.rs (constraint-based monomorphic inference)
+    -> opt.rs::optimize_and_assign with range.rs / bce.rs / fp_recip.rs / unroll.rs
+         devirt_methods -> inline_pass (single-block callees) -> fold_pass
+         -> range analysis -> assign_reps -> lower_mods -> fold_range_conds
+         -> bce::eliminate_bounds_checks -> fuse_bigint -> fuse_split_len
+         -> fuse_char_cmp -> dce_pass -> promote_u256 -> fix_iter_builtins
+         -> fp_recip::optimize_recip_loops -> unroll::unroll_loops -> mark_memo
+    -> codegen.rs (single C translation unit: embedded runtime.c + typed C functions)
+    -> clang 23.1.7: -O3 -DNDEBUG -march=native -flto -static -std=gnu11 -w ... -lm
+    -> standalone static executable (no interpreter/VM linked)
+```
+
+- **Representations (`Rep`):** `I8` list elements for range-proven
+  `[-128,127]` values; raw `I64` only when range-proven to fit; `Big` hybrid
+  `NxInt { int64_t v; NxBig* big; }` with base-2^32 sign-magnitude limbs and
+  overflow promotion; `U256` value-type 4-limb bounded path; `Float` strict
+  IEEE-754 double; UTF-8 `NxStr { char* data; int64_t len; }` with zero-copy
+  split views; `NxList { int32_t kind; len; cap; void* data; }` with
+  `LX_I8`/`LX_I64`/`LX_BIG`/`LX_F64`/`LX_BOOL`/`LX_PTR`/`LX_V`; typed generated
+  structs per class; open-addressed dict/set tables; `FILE*` wrappers.
+- **Memory:** bump-pointer `NxArena` (1 MiB chunks), never freed. There is no
+  reference counting and no GC in AOT output.
+- **Known semantic divergences/limits:** dict iteration follows table order,
+  not insertion order; errors abort via `nx_panic` (no exception unwinding);
+  closures, generators, comprehensions, slices, `try/except/finally`,
+  inheritance/decorators, default/keyword/starred args, first-class
+  functions/classes, and imports beyond supported `time`/`os.remove` forms are
+  rejected with `error[NYX0001]` (line-numbered). No per-helper reporting
+  diagnostic exists. Earlier draft claims (closed-form loop barrier, escape
+  analysis/scalar replacement, LICM, refcounted/i32 strings, insertion-ordered
+  dicts) were never implemented and are retracted in ADR-0010.
+- **SIMD:** only `fp_recip`'s reciprocal-AP helper uses AVX1 (guarded by
+  `#if defined(__AVX__)`, scalar fallback), with exact IEEE-corrected
+  reciprocals and unchanged ordered additions; the host i7-3770 has no
+  AVX2/FMA/BMI2. No fast-math.
+- **Memoisation:** `mark_memo`/codegen wraps pure single-argument
+  self-recursive integer functions in a 1024-entry result cache; this is why
+  `fibonacci_recursive` AOT is 57.34x faster than the plain-recursion C++
+  baseline and must be reported as memoisation-assisted.
+
+### 8.2 Measured architecture effects (31 runs, `optimized-0.1.0-native`)
+
+- **Native AOT:** all 18 canonical suites compile (1.034–1.936 s each, sum
+  23.008 s) and pass checksums. AOT vs audited per-suite optimized C++ (16
+  `clang_lto`, 2 `clang_no_lto`; hashes verified against
+  `cpp-baseline-audit.json`): **18/18 wins**, 1.03x–57.34x, geometric mean
+  **2.023x**; 101-run confirmation **18/18**, geometric mean **2.028x**, all CI
+  lower bounds > 1.0, p = 0.0001. Thin margins: `branch_heavy` 1.03x,
+  `bigint_arithmetic` 1.06–1.07x, `matrix_multiply` 1.07–1.08x, `file_io`
+  1.08–1.13x. AOT vs CPython 18/18 (121.012x), vs Rust 15/18 (2.217x; losses
+  `branch_heavy` 0.95x, `object_alloc` 0.43x, `string_ops` 0.84x; arena never
+  frees).
+- **Default Tier 3 runtime:** 10.009x geometric mean vs committed baseline
+  (17/18 faster; `file_io` 0.889x, 12.5% slower, but 1.022x the same-session
+  original; 9.709x vs same-session original, 18/18 faster). vs CPython: 4
+  wins (`fibonacci_recursive` 19.14x, `loops_nested` 1.53x,
+  `integer_arithmetic` 1.41x, `branch_heavy` 1.24x), 1 tie (`set_ops`), 13
+  losses, geometric mean 0.664x. vs C++/Rust: 0/18 wins, geometric means
+  0.011x/0.012x. Startup 6.127/7.245 ms (`empty`/`imports`), 5.12x/7.15x
+  faster than CPython, 1.01x/1.18x slower than C++, 1.16x/1.39x slower than
+  Rust.
+- **Tier sweep (same binary, 15 runs, 6 suites):** Tier 3 compiles `fib`
+  (`fibonacci_recursive` 57.161 ms at Tier 2 -> 1.019 ms, 56.1x) and `add3`
+  (`function_calls` 95.933 -> 80.308 ms, 1.19x). Top-level loop suites are not
+  inside compiled functions so the function JIT does not apply; the `dict_ops`
+  Tier 3 reading (10.324 ms vs 6.5–6.7 ms on other tiers, identical checksum,
+  no differing code path) is documented as shared-host scheduling noise, not a
+  tier effect.
+
+### 8.3 Tier 3 JIT (`jit.rs`) and `nyxo profile`
+
+The emitter now supports integer `while`, `for i in range(...)` (1–3 args,
+negative steps, guarded hidden start/stop/step slots, zero-step and
+overflow-increment bailouts, `break`/`continue`, nested loops), `if`/`ifexp`,
+`+ - * // %`, unary ops, comparisons, assignments/augassign, `return` and
+direct self-recursion. Entry requires `JIT_THRESHOLD = 64` calls and per-call
+integer/range guards. On any guard failure the native frame returns a bailout
+status and the call is replayed on the Tier 1 VM (the compiled subset owns no
+heap state, so replay is exact). After `MAX_BAILOUTS = 16` the function cools
+down for `COOLDOWN_CALLS = 4096` calls, then resets bailouts and re-profiles.
+
+Executable memory is allocated `PAGE_READWRITE`, written, flushed with
+`FlushInstructionCache`, switched to `PAGE_EXECUTE_READ` (W^X, never RWX), and
+freed with `VirtualFree` on drop. A global mutex-protected cache enforces a
+byte budget (`DEFAULT_CODE_CACHE_LIMIT = 8 MiB`, `set_code_cache_limit`,
+`nyxo profile --cache-limit N`, min 4096): a larger-than-budget compile fails;
+adding an entry beyond budget evicts all entries and bumps an epoch so stale
+functions clear their code and recompile lazily. `Arc<FuncCounters>` atomics
+back `JitStats`/`stats()`/`reset_stats()`, and `nyxo profile
+<file> [--tier 0-3] [--no-jit] [--json] [--cache-limit N]` resets stats, runs
+the program with stdout unchanged, and writes the profile summary and
+per-function lines (or one JSON object) to stderr.
+
+**Limits:** no floats, strings, BigInt, containers, classes, exceptions,
+generators, closures, cross-function calls, OSR or PGO; no inline caches; no
+concurrent compilation; Windows x86-64 Microsoft ABI only; no Cranelift/LLVM
+backend. No GC stack maps are needed only because the compiled subset never
+allocates. It is an incomplete general JIT, and the default runtime remains
+slower than C++/Rust on all 18 suites and CPython on 13 (1 tie).
+
+### 8.4 Verification and remaining bottlenecks
+
+- **Verification (final tree):** `cargo test --offline` 76 passed / 0 failed
+  (61 lib incl. 20 JIT tests, 5 corpus, 6 `native_passes`, 1 `tiers` over 22
+  programs, 3 `profile` CLI tests); `nyxo test` 180/180; `diff_corpus.py`
+  161/163 agree with CPython 3.14.7 (2 known CPython-3.14 fixture-drift cases,
+  plus one earlier CPython-side `filecmp_module` shallow-mtime flake);
+  `tools/gen/*diff.py` 20 scripts, 0 differences; AOT checksums 18/18. Logs:
+  `docs/performance/verification/*_native_final.txt`.
+- **Still slow in the default runtime:** BigInt, containers, objects, strings
+  and top-level loops remain behind CPython or C++/Rust because Tier 3 does
+  not cover heap values or module-level loops; default Tier 3 wins only 4/18
+  vs CPython and 0/18 vs C++/Rust.
+- **Still limited in AOT:** static subset only, non-freeing arena, table-order
+  dicts, panic-only errors, no closures/exceptions/comprehensions/imports; three
+  Rust losses; thin C++ margins on `branch_heavy`, `bigint_arithmetic`,
+  `matrix_multiply` and `file_io`; `fibonacci_recursive` relies on
+  memoisation. These caveats are repeated in the report and ADR-0010.

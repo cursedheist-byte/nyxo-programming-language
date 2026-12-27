@@ -1,9 +1,13 @@
 # Benchmark audit and methodology
 
 This document records what was wrong with the legacy 0.1.0 benchmark data, what
-replaced it, and how the current numbers were produced. The authoritative raw
-data is under `benchmarks/results/raw/`; `benchmarks/results/legacy-0.1.0/`
-keeps the old files only for provenance.
+replaced it, and how the current numbers were produced. The final authoritative
+raw data is `benchmarks/results/raw/optimized-0.1.0-native/` (31 interleaved
+runs, six language configurations, all 18 suites + startup), with the 101-run
+AOT-vs-C++ confirmation in `confirm-0.1.0-native/` and the same-binary tier
+sweep in `tier{0,1,2,3}-native-0.1.0/`. Historical result sets remain under
+`benchmarks/results/raw/`; `benchmarks/results/legacy-0.1.0/` keeps the old
+untrusted files only for provenance.
 
 ## 1. Legacy 0.1.0 artifacts (untrusted)
 
@@ -34,14 +38,16 @@ directory's current `benchmarks/README.md`.
 benchmarks/
   suites/<name>/bench.{nyx,py,cpp,rs}   # 18 equivalent workloads
   startup/{empty,imports}.{nyx,py,cpp,rs}
-  runner/bench_runner.py                # interleaved four/five-language runner
+  runner/bench_runner.py                # interleaved multi-language runner (up to six configurations)
   runner/build_benchmarks.py            # builds C++ and Rust binaries, records flags
   runner/build_aot.py                   # builds `nyxo build --aot` binaries, records compile time
   runner/compare_results.py             # regression / checksum gate between two result sets
   baselines/nyxo-0.1.0-original.exe     # frozen 0.1.0 Tier 0 interpreter (SHA-256 d7e98ac5…)
   results/legacy-0.1.0/                 # archived untrusted files
-  results/raw/<label>/                  # raw per-run JSON, summaries in JSON + CSV, environment.json
+  results/raw/<label>/                  # raw per-run JSON, summaries in JSON + CSV, environment.json, analysis
   results/build/{build_info,aot_info}.json  # tracked compiler flags / AOT build records
+  results/cpp-baseline-audit.json       # per-suite C++ build selection audit (16 LTO, 2 non-LTO)
+  build/cpp_active_mapping.json         # audit -> active per-suite C++ build mapping (git-ignored aid)
   build/                                # compiled comparators (git-ignored)
 ```
 
@@ -76,14 +82,14 @@ bound method); there is no separate attribute-only suite.
 All in-process programs print `CHECKSUM <value>` before `ELAPSED_NS <int>`;
 the runner executes the workload **before** printing the checksum, so the
 computed value is observed. The runner refuses to compare languages whose
-checksums differ (the final 25-run set has one checksum per suite shared by
-every language, including AOT where built).
+checksums differ (the final 31-run set has one checksum per suite shared by
+all six configurations, including AOT on all 18 suites).
 
 ### 2.3 Language implementation rules
 
 - **NYXO (optimized):** release build of this repository's `nyxo.exe`, default
   tier 3 (`--tier 3`), SHA-256 recorded per result set in `environment.json`.
-  The same binary is copied into `release/nyxo.exe`.
+  The final binary (`ac77afc6…`) is copied into `release/nyxo.exe`.
 - **Original NYXO 0.1.0 (`nyxo-base`):** frozen
   `benchmarks/baselines/nyxo-0.1.0-original.exe` (identical to the original
   `release/nyxo.exe`, SHA-256 `d7e98ac5…`). The committed `baseline-0.1.0` set
@@ -94,14 +100,33 @@ every language, including AOT where built).
   installed reference on this machine. Differential fixtures are recorded from
   the project's interpreter, and `tools/diff_corpus.py` reports CPython's
   version.)
-- **C++:** clang 23.1.7 (`x86_64-w64-mingw32-clang++`, llvm-mingw UCRT),
-  flags `-O3 -march=native -std=c++20 -static -fno-exceptions -fno-rtti`.
+- **C++:** clang 23.1.7 (`x86_64-w64-mingw32-clang++`, llvm-mingw UCRT). The
+  C++ comparator is the **per-suite audited best legitimate ordinary release
+  build**, selected by 31 interleaved runs with 3 warmups and ties within 2%
+  preferring LTO: `clang_lto` = `-O3 -DNDEBUG -march=native -flto -std=c++20
+  -static -fno-exceptions -fno-rtti`, `clang_no_lto` = `-O3 -march=native
+  -std=c++20 -static -fno-exceptions -fno-rtti`. The final mapping is **16
+  suites `clang_lto`** and **2 suites `clang_no_lto`** (`loops_nested`,
+  `set_ops`); see `benchmarks/results/cpp-baseline-audit.json` and
+  `benchmarks/build/cpp_active_mapping.json`. All 18 binaries under
+  `benchmarks/build/cpp/` were SHA-256 verified against each suite's
+  `chosen_sha256` before the final runs. **Provenance note:** `environment.json`
+  stores the runner's plain non-LTO `cxx_flags` reference list and a four-flag
+  `aot.aot_flags` reference list; the binaries actually executed are the
+  audited per-suite C++ builds described here and the AOT binaries compiled
+  with the full flags below (`build_info.json`, `aot_info.json`,
+  `cpp-baseline-audit.json` are the provenance records).
 - **Rust:** rustc 1.101.0 (`stable-x86_64-pc-windows-gnu`), flags
   `-C opt-level=3 -C target-cpu=native -C lto=thin -C codegen-units=1`.
-- **AOT (`nyxo-aot`):** `nyxo build --aot` output for the six suites inside the
-  documented numeric subset, compiled by clang with
-  `-O3 -march=native -std=gnu11 -static`. Compile time is recorded per suite in
-  `environment.json` (≈0.8–1.0 s each) and is never included in run time.
+- **AOT (`nyxo-aot`):** `nyxo build --aot` output for **all 18 canonical
+  suites** through the typed-SSA native compiler (`crates/nyx_runtime/src/native/`)
+  compiled by clang 23.1.7 with `-O3 -DNDEBUG -march=native -flto -static
+  -std=gnu11 -w ... -lm`. Compile time (1.034–1.936 s per suite, sum 23.008 s)
+  is recorded per suite in `environment.json` / `aot_info.json` and is never
+  included in run time. The subset still excludes many language features
+  (closures, generators, comprehensions, `try/except`, slices, inheritance,
+  arbitrary imports), which are rejected with `error[NYX0001]`; see
+  `docs/adr/0010-native-compiler-backend.md`.
 
 ### 2.4 Timing protocol
 
@@ -111,8 +136,10 @@ every language, including AOT where built).
   checksum printing and process startup are outside the timed region.
 - `bench_runner.py` compiles/loads each program once per suite and spawns a
   fresh process per repetition, parsing `CHECKSUM` and `ELAPSED_NS`.
-- **Warmups:** 3 untimed runs, then **25 measured runs** per language and
-  suite. The final 25-run set includes only runs whose stdout parsed and whose
+- **Warmups:** 3 untimed runs, then **31 measured runs** per language and
+  suite in the final authoritative set (`optimized-0.1.0-native`, six
+  configurations: `nyxo,nyxo-base,python,cpp,rust,nyxo-aot`); earlier sets used
+  25 runs. The final set includes only runs whose stdout parsed and whose
   checksum matched the suite checksum; every per-run sample is retained in
   `inprocess_raw.json`.
 - **Interleaving:** for each repetition the language order is rotated so
@@ -121,13 +148,27 @@ every language, including AOT where built).
   `baseline-0.1.0` set was collected before interleaving existed; it is paired
   with the same-session `nyxo-base` rows in the final set for drift-free
   before/after ratios.
+- **101-run AOT-vs-C++ confirmation (`confirm-0.1.0-native`):** 5 warmups +
+  101 measured interleaved runs of `nyxo-aot` vs `cpp`, all 18 suites, startup
+  skipped. `analysis.json` reports median ratio `C++ / AOT`, an independent
+  4,000-resample paired-bootstrap 95% CI, AUC = P(random C++ sample > random
+  AOT sample, ties 0.5), a 10,000-resample permutation p-value for the median
+  difference, paired-repetition wins and the 2% classification rule (`NYXO
+  WIN` if median AOT < 0.98 x median C++, `STATISTICAL TIE` within 2%, else
+  `NYXO LOSS`). The 31-run `analysis.json` uses a 2,000-resample paired-index
+  bootstrap CI of the median ratio and the same classification rule.
+- **Tier sweep (`tier{0,1,2,3}-native-0.1.0`):** 15 runs + 3 warmups, same
+  release binary, `--langs nyxo --skip-startup`, six suites, `--tier 0/1/2/3`.
+  Tier 0 in the release binary includes shared interpreter fast paths and is
+  not the frozen original binary.
 - **Startup:** separate process-wall measurements of
-  `benchmarks/startup/{empty,imports}` (25 runs). Startup is never mixed into
-  the sustained-execution numbers.
+  `benchmarks/startup/{empty,imports}` (31 runs in the final set). Startup is
+  never mixed into the sustained-execution numbers.
 - **Statistics:** for every suite/language row, CSV and JSON store `n`,
   `median`, `mean`, `min`, `max`, `stdev`, `p95`. Medians are used for the
   headline tables because the machine is shared and occasionally noisy;
-  full distributions (including max) remain in raw data.
+  full distributions (including max) remain in raw data and Appendix A of the
+  report.
 
 ### 2.5 Environment and known limitations
 
@@ -139,46 +180,62 @@ every language, including AOT where built).
 - **C++ black-box safeguard:** C++ sources print the final checksum, which
   keeps the value observable, but they do not call an explicit
   `black_box`-style barrier (C++20 has no standard one). Their measured times
-  are consistent with executed work (for example C++ `fib(24)` takes ~0.15 ms
-  for 150,049 calls while the `black_box`-protected Rust version takes
+  are consistent with executed work (for example C++ `fib(24)` takes ~0.15–0.16
+  ms for 150,049 calls while the `black_box`-protected Rust version takes
   ~0.17 ms), so the reported C++ numbers are not degenerate constant folds. An
-  explicit compiler barrier is a reasonable future hardening; it would not
-  change the conclusion that every suite is currently slower than C++.
+  explicit compiler barrier is a reasonable future hardening; it does not
+  change the default Tier 3 conclusion (0/18 vs C++). It is stated for
+  transparency in interpreting the small AOT-vs-C++ margins.
 - Rust's `report` function passes the checksum through `std::hint::black_box`.
-- **AOT subset coverage:** only 6 of 18 suites are in the numeric AOT subset
-  (`integer_arithmetic`, `loops_nested`, `branch_heavy`, `float_ops`,
-  `function_calls`, `fibonacci_recursive`). Unsupported suites record a
-  diagnostic and compile time only; they are not silently omitted from
-  `aot_info.json`.
+- **AOT subset coverage:** all 18 canonical suites are compiled by the
+  typed-SSA AOT compiler and pass checksums; the compiler still supports only a
+  static subset of the language (no closures, generators, comprehensions,
+  `try/except`, slices, inheritance, arbitrary imports, etc., rejected with
+  `error[NYX0001]`). AOT runtime divergences from Tier 0/CPython (arena never
+  frees, dict iteration in open-address table order, `nx_panic` errors) are
+  documented in the report and ADR-0010.
 - **No OS sampling profiler trace:** Windows Performance Recorder / Visual
   Studio Profiler traces were not captured in this environment. Bottleneck
   ranking in `ARCHITECTURE_AUDIT.md` is based on per-suite timings, the
   cross-language gaps, and the measured effect of each optimisation.
-- **Startup noise:** startup is dominated by OS process creation (~6–10 ms on
-  this machine) and is noisy when background tasks run; a dedicated quieter
-  `optimized-0.1.0-startup` set is preserved alongside the final set.
+  `nyxo profile` reports tier/JIT statistics, not CPU samples.
+- **Startup noise:** startup is dominated by OS process creation (~6 ms on
+  this machine) and is noisy when background tasks run; final values are
+  6.127 ms (`empty`) and 7.245 ms (`imports`), with a historical quieter
+  `optimized-0.1.0-startup` set preserved alongside the final set.
+- **Session drift / thin margins:** the shared host varied between sessions.
+  Default Tier 3 `file_io` is 0.889x the archived `baseline-0.1.0` median but
+  1.022x the same-session frozen original; it is reported as a regression
+  against the committed baseline. The 15-run tier sweep's `dict_ops` Tier 3
+  median (10.324 ms vs 6.5–6.7 ms on other tiers, identical checksum and no
+  differing code path) is treated as scheduling noise, not a tier effect. In
+  the AOT-vs-C++ comparison, thin margins (`branch_heavy` 1.03x,
+  `bigint_arithmetic` 1.06–1.07x, `matrix_multiply` 1.07–1.08x, `file_io`
+  1.08–1.13x) triggered the 101-run confirmation; `fibonacci_recursive`
+  (57.34x) is memoisation-assisted.
 
 ## 3. Result-set provenance
 
 | Directory under `benchmarks/results/raw/` | Runs | What it is |
 |---|---|---|
-| `baseline-0.1.0` | 25 + warmups | Trusted baseline of original 0.1.0 vs CPython/C++/Rust (no interleaving yet; snapshot for the unmodified interpreter). |
-| `optimized-0.1.0` | 25 + warmups | **Final authoritative set**: optimized build (`9f1c204` runtime; see `environment.json` SHA-256), all languages, `nyxo-base` in the same session, AOT where supported. |
-| `optimized-0.1.0-startup` | 25 | Dedicated quieter startup-only run on the pre-promotion final build (`4b36d300…`), kept for startup context. |
-| `optimized-0.1.0-pre-promotion` | 25 + warmups | Previous final candidate (`c56b350` runtime) before guarded top-level loop promotion; kept for before/after comparison and because the dedicated startup run used it. |
+| `baseline-0.1.0` | 25 + warmups | Trusted baseline of original 0.1.0 vs CPython/C++/Rust (no interleaving yet; snapshot for the unmodified interpreter). Its `cpp` rows used the pre-audit non-LTO reference build, so they are **not** used for final audited C++ ratios. |
+| `optimized-0.1.0-native` | 31 + 3 warmups | **Final authoritative set**: release binary `ac77afc6…` (default Tier 3) plus `nyxo-aot` (all 18 suites), `nyxo-base`, CPython, audited C++ and Rust in the same interleaved session; all 18 suites + startup. Includes `analysis.json` and `compare-*.{json,md}` (the baseline comparison notes the one `file_io` regression and exits 1 by design). |
+| `confirm-0.1.0-native` | 101 + 5 warmups | **Final AOT-vs-C++ confirmation**: `nyxo-aot` vs `cpp`, all 18 suites, startup skipped; independent bootstrap CI, AUC, permutation p, paired wins, classification in `analysis.json`. |
+| `tier0-native-0.1.0` … `tier3-native-0.1.0` | 15 + 3 warmups | Same release binary `ac77afc6…`, `--langs nyxo --skip-startup`, six suites (`branch_heavy`, `dict_ops`, `fibonacci_recursive`, `function_calls`, `integer_arithmetic`, `loops_nested`). |
+| `optimized-0.1.0` | 25 + warmups | Previous authoritative set (binary `89bdc3cc…`, runtime through `9f1c204`, original scalar AOT on 6 suites). Superseded for final claims; kept for before/after comparison and provenance. |
+| `optimized-0.1.0-startup` | 25 | Dedicated quieter startup-only run on the pre-promotion build (`4b36d300…`), kept for startup context. |
+| `optimized-0.1.0-pre-promotion` | 25 + warmups | Previous candidate (`c56b350` runtime) before guarded top-level loop promotion; kept for provenance. |
 | `optimized-0.1.0-noisy` | 25 + warmups | Aborted earlier run taken while the machine was heavily loaded; preserved, not used for claims. |
-| `tier0-0.1.0` … `tier3-0.1.0` | 7 + 1 | Same final binary run with `--tier 0/1/2/3`, `--langs nyxo`, 10 selected suites, no startup. Directional tier comparison; all checksums match `optimized-0.1.0`. |
+| `tier0-0.1.0` … `tier3-0.1.0` | 7 + 1 | Earlier tier sweep on binary `89bdc3cc…`, 10 suites, startup skipped. Historical; superseded by `tier*-native-0.1.0`. |
 | `wip-*` | 5–7 | Intermediate checkpoints from development (some partial suite sets; different binaries). Useful only for direction/regression checks; not authoritative. |
 
 `benchmarks/runner/compare_results.py BASE NEW` compares any two sets,
 reports per-suite ratios and status, and exits non-zero on a checksum mismatch
-or a regression worse than `--threshold` (default 5%). The regression check was
-run for the promotion step (`optimized-0.1.0-pre-promotion` as base vs
-`wip-promote` as new, saved as
-`wip-promote/compare-wip-promote-vs-pre-promotion.{json,md}`: 0 regressions, 0
-checksum mismatches on the four shared suites; the 7-run `wip-promote` medians
-are 1.60x faster geometrically than the pre-promotion 25-run set, and the
-final 25-run comparison in `optimized-0.1.0/compare-baseline-vs-optimized.*`
-shows 18/18 NYXO improvements, 0 regressions, 0 checksum mismatches against the
-trusted baseline). Build records are tracked under `benchmarks/results/build/`
-(`build_info.json`, `aot_info.json`).
+or a regression worse than `--threshold` (default 5%). For the final set,
+`optimized-0.1.0-native/compare-baseline-vs-optimized.*` compares
+`baseline-0.1.0` vs the default Tier 3 `nyxo` rows and reports 17 improvements
+and the one `file_io` regression (0.889x; 1.022x against same-session
+`nyxo-base`), with all checksums matching. Build/provenance records are tracked
+under `benchmarks/results/build/` (`build_info.json`, `aot_info.json`),
+`benchmarks/results/cpp-baseline-audit.json`, and (for the active per-suite
+mapping) `benchmarks/build/cpp_active_mapping.json`.

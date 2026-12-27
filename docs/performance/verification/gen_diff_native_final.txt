@@ -1,0 +1,66 @@
+=== base64diff.py
+base64: cases: 470 differences: 0
+EXIT=0
+=== bigintdiff.py
+bigint: cases: 71 differences: 0
+EXIT=0
+=== binasciidiff.py
+binascii: cases: 86 differences: 0
+EXIT=0
+=== bisectdiff.py
+bisect: cases: 58 differences: 0
+EXIT=0
+=== bytearraydiff.py
+bytearray: cases: 195 differences: 0
+EXIT=0
+=== caldiff.py
+cases: 86  failures: 0  seed: 20240601
+EXIT=0
+=== copydiff.py
+copy: cases: 95 differences: 0
+EXIT=0
+=== decdiff.py
+lines 3486 3486 rc 0 0
+differences: 0
+EXIT=0
+=== difflibdiff.py
+cases: 333 lines: 1567 differences: 0
+EXIT=0
+=== heapqdiff.py
+heapq: cases: 70 differences: 0
+EXIT=0
+=== htmldiff.py
+cases: 3380 differences: 0
+EXIT=0
+=== justdiff.py
+lines: 393 differences: 0
+EXIT=0
+=== lookupdiff.py
+names checked: 149791 differences: 0
+EXIT=0
+=== mrodiff.py
+cases: 57 lines: 115 differences: 0
+EXIT=0
+=== normdiff.py
+lines 23428 23428 rc 0 0
+differences: 0
+EXIT=0
+=== rediff.py
+cases: 45942 differences: 0
+EXIT=0
+=== reprdiff.py
+lines 6462 6462 rc 0 0
+differences: 0
+EXIT=0
+=== structdiff.py
+struct: cases: 153 differences: 0
+EXIT=0
+=== textwrapdiff.py
+cases: 45 differences: 0
+EXIT=0
+=== ucdiff.py
+lines 112 112 rc 0 0
+differences: 0
+EXIT=0
+
+scripts: 20  failures: 0

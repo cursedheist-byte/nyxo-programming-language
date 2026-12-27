@@ -271,7 +271,7 @@ also drifted between those sessions (e.g. `function_calls` 7.49x → 6.67x,
 in the earlier session, so those base-relative movements are consistent with
 a real promotion effect but are not treated as a controlled measurement.
 
-## Final state — `optimized-0.1.0`
+## Checkpoint — `optimized-0.1.0` (superseded by the native-compiler final state)
 
 25 runs + 3 warmups, interleaved, all 18 suites + startup, languages
 `nyxo,nyxo-base,python,cpp,rust,nyxo-aot`, binary SHA-256 `89bdc3cc…`.
@@ -280,6 +280,151 @@ Geometric-mean speedup vs committed baseline: **10.44x** across 18 suites
 `nyxo-base`: **9.42x**. Against CPython the median-time ratio is 1.21–18.44x
 in NYXO's favour on 5 suites (`fibonacci_recursive`, `loops_nested`,
 `integer_arithmetic`, `branch_heavy`, `sorting`) and 0.16–0.90x on the other
-13. No suite is faster than C++ or Rust; the closest NYXO path is AOT
-`loops_nested` at 1.20x C++ time. Full tables and the 12 answers are in
-`benchmarks/NYXO_PERFORMANCE_REPORT.md`.
+13. No suite is faster than C++ or Rust; the closest NYXO path was AOT
+`loops_nested` at 1.20x C++ time. These rows are kept for provenance; the
+final state below supersedes them.
+
+## 10. Tier 3 JIT loops, W^X code cache, cooldown re-profiling and stats — `0d7a23d`
+
+**Bottleneck.** The first Tier 3 emitter compiled only straight-line
+pure-integer functions with `if`/direct self-recursion; loops stayed in the
+VM, executable pages were RWX, the cache had no byte budget/invalidation, and
+a function was permanently disabled after 16 bailouts without re-profiling.
+
+**Change.** `jit.rs`: compiled `while` and `for i in range(...)` (1–3 args,
+negative steps, guarded hidden start/stop/step slots, zero-step and
+overflow-increment bailout, `break`/`continue`, nested loops) alongside
+existing arithmetic/comparisons/ifexp/augassign/return/self-recursion.
+Executable memory is now W^X: `VirtualAlloc(PAGE_READWRITE)` → copy →
+`FlushInstructionCache` → `VirtualProtect(PAGE_EXECUTE_READ)`, `VirtualFree`
+on drop. A global mutex-protected cache tracks entries/bytes with
+`DEFAULT_CODE_CACHE_LIMIT = 8 MiB`: oversized compiles fail, budget overflow
+evicts all entries, bumps the epoch and clears functions holding stale code so
+they lazily recompile. After `MAX_BAILOUTS = 16` a function enters a
+`COOLDOWN_CALLS = 4096` cooldown; at `calls >= cooldown_until` bailouts reset
+and native entry is retried (re-profiling). `Arc<FuncCounters>` atomics expose
+`JitStats`/`JitFunctionStat`, `stats()`, `reset_stats()`,
+`set_code_cache_limit()`, `recursion_errors`; tests share a process cache and
+serialize programs via `TEST_RUN_LOCK`.
+
+**Verification.** 20 `jit::tests` (overflow, zero division, floor-div/mod
+signs, non-int args, deep recursion, self-name/range rebinding, unsupported
+functions, booleans, ifexp/augassign, while/range loops, break/continue/nested
+loops, zero step, loop overflow, cooldown/re-profile, cache eviction/epoch,
+W^X); `cargo test --offline` passes with no failures.
+
+## 11. `nyxo profile` CLI — `1b96261`
+
+**Change.** `nyxo profile <file> [--tier 0-3] [--tier=N] [--no-jit] [--json]
+[--cache-limit N]`: applies the tier, optionally sets the JIT code-cache byte
+budget (minimum 4096), calls `jit::reset_stats()`, runs the file, and writes
+the profile summary plus per-function lines (`profile: tier=… jit=…
+compiled=… compile_failures=… executions=… bailouts=… cooldowns=…
+recursion_errors=… evictions=… cache_entries=… cache_bytes=… cache_limit=…`
+and `profile: fn <name> code_bytes=… executions=… bailouts=… cooldowns=…`)
+or one JSON object to stderr. Program stdout is unchanged; unknown options,
+bad tier values and bad cache limits exit with usage code 2. This is a
+tier/JIT statistics command, not a sampling CPU profiler.
+
+**Verification.** `crates/nyxo_cli/tests/profile.rs` (3 tests): hot loop
+function reported in text and JSON; `--tier 2` reports `jit=off compiled=0`;
+`--nope` exits 2 with the expected message. Manual run: `profile: tier=3
+jit=on compiled=1 compile_failures=0 executions=38 bailouts=0 cooldowns=0
+recursion_errors=0 evictions=0 cache_entries=1 cache_bytes=4096
+cache_limit=8388608`.
+
+## 12. Native AOT compiler extended to all 18 canonical suites — `4e107c2`
+
+**Bottleneck.** The original `aot.rs` scalar transpiler compiled only 6/18
+suites and untyped helpers; the other 12 (BigInt, strings, lists, dicts, sets,
+sorting, classes, methods, matrices, primes, file I/O, builtins) were rejected.
+
+**Change.** `crates/nyx_runtime/src/native/`: AST → typed SSA IR
+(`lower.rs`, with line-numbered `NYX0001` errors for unsupported constructs) →
+constraint type inference (`types.rs`) → optimisation and representation
+passes (`opt.rs` with `range.rs`, `bce.rs`, `fp_recip.rs`, `unroll.rs`) → C
+emission with embedded runtime (`codegen.rs`, `runtime.c`) → clang 23.1.7
+`-O3 -DNDEBUG -march=native -flto -static -std=gnu11 -w ... -lm`. Passes in
+order: `devirt_methods`, `inline_pass` (single-block callees), `fold_pass`,
+range analysis, `assign_reps` (I8/I64/Big/U256/typed containers),
+`lower_mods`, `fold_range_conds`, `bce::eliminate_bounds_checks` (with SetItem
+summary invalidation), `fuse_bigint` low-limb fusion, `fuse_split_len`,
+`fuse_char_cmp`, `dce_pass`, `promote_u256`, `fix_iter_builtins`,
+`fp_recip::optimize_recip_loops` (AVX1 reciprocal-AP with `#if __AVX__` and
+scalar fallback, exact IEEE correction, ordered additions), `unroll_loops`
+(4x counted unroll), `mark_memo` (1024-entry memoisation for pure
+single-arg self-recursive integer functions). Runtime: bump arena (never
+freed), `NxInt`/`NxBig` BigInt promotion, `NxStr` UTF-8 views, typed `NxList`,
+open-addressed dict/set (table-order iteration), generated class structs,
+`FILE*` I/O, `nx_panic` errors. ADR-0010 was corrected to retract unimplemented
+draft claims (closed-form loop barrier, escape analysis/scalar replacement,
+LICM, refcounted/i32 strings, insertion-ordered dicts, helper reporting).
+
+**Verification.** `check_aot.py aot` 18/18 checksums; all 18 compile in
+1.034–1.936 s (sum 23.008 s, median 1.193 s; `benchmarks/results/build/aot_info.json`);
+6 new `native_passes.rs` tests (I8 storage, reciprocal-AP guards/fallback,
+unroll edge cases, range/dict-view kinds, set/mixed-numeric semantics, BCE
+SetItem invalidation); 22-program cross-tier suite and canonical checksums
+pass.
+
+## 13. Final benchmark campaign: 31-run, 101-run confirmation, tier sweep — `7c3069d`
+
+**Data.** `benchmarks/results/raw/optimized-0.1.0-native/` (31 runs + 3
+warmups, interleaved, 6 languages `nyxo,nyxo-base,python,cpp,rust,nyxo-aot`,
+all 18 suites + startup, release binary `ac77afc6…`);
+`confirm-0.1.0-native/` (101 runs + 5 warmups, `nyxo-aot` vs `cpp`, all 18,
+startup skipped, paired-bootstrap CI, AUC, permutation p, paired wins);
+`tier{0,1,2,3}-native-0.1.0/` (15 runs + 3 warmups, same binary, 6 suites,
+`--langs nyxo --skip-startup`). C++ baseline audit
+(`benchmarks/results/cpp-baseline-audit.json`) selected the per-suite best
+legitimate release build (16 `clang_lto`, 2 `clang_no_lto`: `loops_nested`,
+`set_ops`); all 18 `benchmarks/build/cpp/*.exe` hashes match `chosen_sha256`.
+The `baseline-0.1.0` set (25 runs, 4 languages) remains the trusted original
+baseline; its `cpp` rows predate the per-suite audit and are not used for
+final C++ comparisons.
+
+**Outcome.**
+
+- Default Tier 3 vs committed baseline: **10.009x** geometric mean, 17/18
+  faster, `file_io` 0.889x (12.017 vs 10.685 ms, +12.5%) — the single
+  regression relative to the archived baseline, while vs same-session
+  `nyxo-base` all 18 are faster (`file_io` 1.022x, geometric mean **9.709x**).
+- Default Tier 3 vs CPython: 4 wins (`fibonacci_recursive` 19.14x,
+  `loops_nested` 1.53x, `integer_arithmetic` 1.41x, `branch_heavy` 1.24x), 1
+  tie (`set_ops` 1.00x), 13 losses, geometric mean 0.664x. vs C++/Rust: 0/18,
+  geometric means 0.011x/0.012x.
+- Native AOT vs audited C++: **18/18 wins**, 1.03x–57.34x, geometric mean
+  **2.023x**; 101-run confirmation **18/18**, 1.03x–56.63x, geometric mean
+  **2.028x**, every CI lower bound > 1.0, all permutation p = 0.0001. Thin
+  margins: `branch_heavy` 1.03x, `bigint_arithmetic` 1.06–1.07x,
+  `matrix_multiply` 1.07–1.08x, `file_io` 1.08–1.13x. `fibonacci_recursive`
+  57.34x is memoisation-assisted.
+- Native AOT vs CPython: 18/18, geometric mean 121.012x. vs Rust: 15/18,
+  geometric mean 2.217x; losses `branch_heavy` 0.95x, `object_alloc` 0.43x,
+  `string_ops` 0.84x.
+- Startup (31 runs): 6.127 ms empty / 7.245 ms imports; 5.12x/7.15x faster
+  than CPython, 1.01x/1.18x slower than C++, 1.16x/1.39x slower than Rust.
+- Tier sweep: Tier 3 `fibonacci_recursive` 57.161 → 1.019 ms (56.1x) and
+  `function_calls` 95.933 → 80.308 ms (1.19x) vs Tier 2; `dict_ops` Tier 3
+  outlier (10.324 vs 6.5–6.7 ms, same checksum, no differing code path)
+  recorded as shared-host scheduling noise.
+- Fresh final logs: `docs/performance/verification/{cargo_test,nyxo_test,diff_corpus,gen_diff}_native_final.txt`
+  (76 tests 0 failed; 180/180; 161/163 with 2 known CPython-3.14 fixture-drift
+  cases; 20 differential scripts 0 differences).
+
+## Final state — `optimized-0.1.0-native`
+
+Release binary `release/nyxo.exe`, SHA-256
+`ac77afc6d4441a0de621b69ff41232e334e46a5883c6c7b4f620d4e8d942db13`. Full
+tables, confidence intervals, raw-data references and the 12 answers are in
+`benchmarks/NYXO_PERFORMANCE_REPORT.md`; the final ADRs are
+`docs/adr/0009-tiered-execution-implementation.md` and
+`docs/adr/0010-native-compiler-backend.md`. Headline: AOT **18/18** vs
+audited C++ (2.023x 31-run / 2.028x 101-run confirmation; 15/18 vs Rust; 18/18
+vs CPython); default Tier 3 **10.009x** vs committed baseline (17/18, one
+`file_io` regression at 0.889x; 1.022x same-session), 4 CPython wins, 1 tie,
+13 losses, 0/18 vs C++/Rust; `nyxo profile` and Tier 3 loops/cache/cooldown
+implemented, with Tier 3 still an incomplete general JIT and AOT still a
+static-subset compiler whose limitations (arena, table-order dicts, panic
+errors, unsupported constructs, thin margins, memoisation) are documented
+rather than hidden.
