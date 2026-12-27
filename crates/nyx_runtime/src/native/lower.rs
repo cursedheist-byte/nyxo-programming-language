@@ -761,7 +761,10 @@ impl<'a> Lowerer<'a> {
         // Reuse bool operands directly; otherwise emit Truthy.
         if matches!(self.func.ty(v), Ty::Bool) {
             v
-        } else if matches!(self.func.inst(v), InstKind::Cmp { .. } | InstKind::Truthy { .. } | InstKind::ConstBool(_)) {
+        } else if matches!(
+            self.func.inst_opt(v),
+            Some(InstKind::Cmp { .. } | InstKind::Truthy { .. } | InstKind::ConstBool(_))
+        ) {
             v
         } else {
             self.emit(InstKind::Truthy { val: v })

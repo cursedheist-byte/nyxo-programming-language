@@ -301,6 +301,32 @@ fn refine_cond(f: &Func, env: &mut Env, cond: ValueId, want_true: bool) {
         None => return,
     };
     let InstKind::Cmp { op, a, b } = kind else {
+        // Refine the induction variable on the taken/not-taken edge of a
+        // counted range-loop condition `(step > 0) ? iv < end : iv > end`.
+        if let InstKind::Builtin { kind: Builtin::RangeCond, args } = &kind {
+            if args.len() == 3 {
+                let (iv, end, step) = (args[0], args[1], args[2]);
+                if let (Some(sr), Some(er)) = (eval_val(f, env, step), eval_val(f, env, end)) {
+                    if er.lo == er.hi && (sr.lo > 0 || sr.hi < 0) {
+                        let rel = if sr.lo > 0 {
+                            if want_true { CmpOp::Lt } else { CmpOp::GtE }
+                        } else if want_true { CmpOp::Gt } else { CmpOp::LtE };
+                        if let Some(cur) = eval_val(f, env, iv) {
+                            let nr = match rel {
+                                CmpOp::Lt => Rng::new(cur.lo, cur.hi.min(er.hi - 1)),
+                                CmpOp::LtE => Rng::new(cur.lo, cur.hi.min(er.hi)),
+                                CmpOp::Gt => Rng::new(cur.lo.max(er.lo + 1), cur.hi),
+                                CmpOp::GtE => Rng::new(cur.lo.max(er.lo), cur.hi),
+                                _ => None,
+                            };
+                            if let Some(nr) = nr {
+                                env.insert(Key::Val(iv), nr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Truthy refinement for `if x:` when x is a direct value.
         if let InstKind::Truthy { val } = kind {
             if want_true {
@@ -553,7 +579,8 @@ fn uses_phi(f: &Func, x: ValueId, phi: ValueId, visiting: &mut HashSet<ValueId>,
             uses_phi(f, *obj, phi, visiting, depth + 1)
                 || args.iter().any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
         }
-        Some(InstKind::GetItem { obj, key: k }) => {
+        Some(InstKind::GetItem { obj, key: k })
+        | Some(InstKind::GetItemUnchecked { obj, key: k }) => {
             uses_phi(f, *obj, phi, visiting, depth + 1)
                 || uses_phi(f, *k, phi, visiting, depth + 1)
         }
@@ -814,7 +841,7 @@ fn inst_range(ctx: &Ctx, f: &Func, v: ValueId, env: &Env) -> Option<Rng> {
         }
         InstKind::Cmp { .. } | InstKind::Truthy { .. } => None,
         InstKind::Builtin { kind, args } => match kind {
-            Builtin::Len | Builtin::StrBytesLen | Builtin::StrNext => {
+            Builtin::Len | Builtin::StrBytesLen | Builtin::StrNext | Builtin::StrSplitCount => {
                 Rng::new(0, i64::MAX as i128)
             }
             Builtin::Ord => Rng::new(0, 0x10FFFF),
@@ -849,7 +876,7 @@ fn inst_range(ctx: &Ctx, f: &Func, v: ValueId, env: &Env) -> Option<Rng> {
                 }
             }
             Builtin::Sum => None,
-            Builtin::ModPos => {
+            Builtin::ModPos | Builtin::ModPosSmall | Builtin::ModPosU32 => {
                 let m = args.get(1).and_then(|x| ev(*x));
                 m.and_then(r_mod_bound)
             }
@@ -886,6 +913,32 @@ fn inst_range(ctx: &Ctx, f: &Func, v: ValueId, env: &Env) -> Option<Rng> {
         }
         _ => None,
     }
+}
+
+/// Whether a store/append through a value of type `t` could write an integer
+/// into a statically typed `list[int]` object (dynamic or element-erased list).
+fn list_ty_may_alias_int_list(t: &Ty) -> bool {
+    match t {
+        Ty::Any | Ty::Unknown | Ty::Undef => true,
+        Ty::List(e) => !is_list_int_ty(t) && !is_concrete_non_int_ty(e),
+        _ => false,
+    }
+}
+
+fn is_concrete_non_int_ty(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Float
+            | Ty::Bool
+            | Ty::Str
+            | Ty::List(_)
+            | Ty::Dict(..)
+            | Ty::Set(_)
+            | Ty::Object(_)
+            | Ty::File
+            | Ty::None
+            | Ty::Tuple(_)
+    )
 }
 
 fn store_updates(
@@ -953,18 +1006,46 @@ fn store_updates(
                 let vr = eval_val(f, env, *val);
                 upd(env, Key::DictKey, kr, unknown);
                 upd(env, Key::DictVal, vr, unknown);
+            } else if list_ty_may_alias_int_list(ot) {
+                // A dynamically-typed or element-erased list store could alias
+                // any `list[int]` value and introduce an untracked element.
+                env.remove(&Key::ListInt);
+                unknown.insert(Key::ListInt);
             }
         }
         InstKind::Builtin { kind: Builtin::ListAppend, args } if args.len() == 2 => {
             if is_list_int_ty(&f.values[args[0]].ty) {
                 let r = eval_val(f, env, args[1]);
                 upd(env, Key::ListInt, r, unknown);
+            } else if list_ty_may_alias_int_list(&f.values[args[0]].ty) {
+                env.remove(&Key::ListInt);
+                unknown.insert(Key::ListInt);
             }
         }
         InstKind::Builtin { kind: Builtin::ListRepeat, args } if args.len() >= 1 => {
             // Result list repeats the source list; its elements are covered by
             // the source's summary (nothing new to add).
             let _ = args;
+        }
+        InstKind::Builtin { kind: Builtin::Range, .. } => {
+            // `range()` materialises integer lists from bounds that are not
+            // part of the `ListInt` store summary; a later `extend` could
+            // otherwise smuggle untracked values into a tracked list.
+            env.remove(&Key::ListInt);
+            unknown.insert(Key::ListInt);
+        }
+        InstKind::Builtin { kind: Builtin::Sorted, args } => {
+            // `sorted(list[int])` only permutes tracked elements.  Sorting any
+            // other source (set, dynamic list, ...) may introduce integer
+            // values absent from the `ListInt` store summary.
+            let src_is_i64_list = args
+                .first()
+                .map(|a| is_list_int_ty(&f.values[*a].ty))
+                .unwrap_or(false);
+            if !src_is_i64_list {
+                env.remove(&Key::ListInt);
+                unknown.insert(Key::ListInt);
+            }
         }
         InstKind::MethodCall { obj, method, args } => {
             let ot = &f.values[*obj].ty;
@@ -994,6 +1075,33 @@ fn store_updates(
             } else if is_set_int_ty(ot) && method == "add" {
                 let r = args.first().and_then(|a| eval_val(f, env, *a));
                 upd(env, Key::SetInt, r, unknown);
+            } else if list_ty_may_alias_int_list(ot)
+                && matches!(
+                    method.as_str(),
+                    "append"
+                        | "insert"
+                        | "extend"
+                        | "sort"
+                        | "reverse"
+                        | "clear"
+                        | "pop"
+                        | "remove"
+                        | "update"
+                )
+            {
+                // Dynamic / erased list mutation: cannot attribute the new
+                // element range to the global `ListInt` summary.
+                env.remove(&Key::ListInt);
+                unknown.insert(Key::ListInt);
+            }
+            // A method that returns a freshly materialised list of ints from
+            // some other container (e.g. `dict.values()`, `dict.keys()`) is an
+            // untracked source for `ListInt`.
+            if is_list_int_ty(&f.values[v].ty)
+                && !(is_list_int_ty(ot) && matches!(method.as_str(), "copy" | "sorted"))
+            {
+                env.remove(&Key::ListInt);
+                unknown.insert(Key::ListInt);
             }
         }
         InstKind::SetAttr { obj, name, val } => {
@@ -1010,6 +1118,10 @@ fn store_updates(
 
 struct FuncAnalysis {
     val_ranges: Vec<Option<Rng>>,
+    /// Refined value ranges at the entry of each block (from the final
+    /// converged environment).  Used by later passes (bounds-check
+    /// elimination) that need path-refined ranges at instruction sites.
+    block_vals: Vec<HashMap<ValueId, Rng>>,
     ret: SumRange,
     out_sums: HashMap<Key, SumRange>,
     failed: bool,
@@ -1439,8 +1551,19 @@ fn analyze_func(ctx: &Ctx, fi: usize, param_ranges: &[Option<Rng>]) -> FuncAnaly
             }
         }
     }
+    let mut block_vals: Vec<HashMap<ValueId, Rng>> = vec![HashMap::new(); nblocks];
+    if !failed {
+        for (b, env) in block_in.iter().enumerate() {
+            for (k, r) in env {
+                if let Key::Val(v) = k {
+                    block_vals[b].insert(*v, *r);
+                }
+            }
+        }
+    }
     FuncAnalysis {
         val_ranges,
+        block_vals,
         ret,
         out_sums,
         failed,
@@ -1451,6 +1574,9 @@ fn analyze_func(ctx: &Ctx, fi: usize, param_ranges: &[Option<Rng>]) -> FuncAnaly
 /// Complete range analysis result for a module.
 pub struct ModuleRanges {
     pub per_func: Vec<Vec<Option<Rng>>>,
+    /// Per function, per block: refined value ranges from the block-entry
+    /// environment of the converged range analysis.
+    pub block_vals: Vec<Vec<HashMap<ValueId, Rng>>>,
     pub list_int: SumRange,
     pub dict_key: SumRange,
     pub dict_val: SumRange,
@@ -1501,6 +1627,7 @@ pub fn analyze_module(module: &mut IrModule) -> ModuleRanges {
         module_sums.insert(*k, SumRange::Bottom);
     }
     let mut last_vals: Vec<Vec<Option<Rng>>> = vec![Vec::new(); nfuncs];
+    let mut last_block_vals: Vec<Vec<HashMap<ValueId, Rng>>> = vec![Vec::new(); nfuncs];
     let mut failed_any = false;
     for _round in 0..14 {
         // Build summary seed/top from module_sums.
@@ -1621,6 +1748,7 @@ pub fn analyze_module(module: &mut IrModule) -> ModuleRanges {
         }
         for fi in 0..nfuncs {
             last_vals[fi] = results[fi].val_ranges.clone();
+            last_block_vals[fi] = results[fi].block_vals.clone();
         }
         let changed = new_sums != module_sums || new_ret != ret_ranges || new_params != param_ranges;
         module_sums = new_sums;
@@ -1662,6 +1790,7 @@ pub fn analyze_module(module: &mut IrModule) -> ModuleRanges {
         .collect();
     ModuleRanges {
         per_func: last_vals,
+        block_vals: last_block_vals,
         list_int: module_sums.get(&Key::ListInt).copied().unwrap_or(SumRange::Bottom),
         dict_key: module_sums.get(&Key::DictKey).copied().unwrap_or(SumRange::Bottom),
         dict_val: module_sums.get(&Key::DictVal).copied().unwrap_or(SumRange::Bottom),

@@ -10,100 +10,112 @@
   ],
   "suites": {
     "bigint_arithmetic": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this operator is outside the AOT subset",
-      "compile_seconds": 0.007214600000224891
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\bigint_arithmetic.exe",
+      "sha256": "970f7c8af4f02d150e88b46f9e4232ce38dc560111ac52d8776189ea608ca4f7",
+      "compile_seconds": 1.123135599999955
     },
     "branch_heavy": {
       "supported": true,
       "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\branch_heavy.exe",
-      "sha256": "760c19b5fc884568c523257f49ada1c2eee01532a0c65a9f9d14e32195acf322",
-      "compile_seconds": 0.9680955999992875
+      "sha256": "904a261f03ba7d999617f105ef10bb32bcf5f14a62c73aa185c3b87fa8340b06",
+      "compile_seconds": 1.0344961000000694
     },
     "builtin_bulk": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.006857000000309199
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\builtin_bulk.exe",
+      "sha256": "4599ce774a200ae4cfe95b3f3541a7a5bcdd3f887f37ae92e8f1839fdc0a64dc",
+      "compile_seconds": 1.4441329999999653
     },
     "dict_ops": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.006733700000040699
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\dict_ops.exe",
+      "sha256": "d58b42d3e6f0ae0a66153861cd05f01035b82a5c6e242f7678723c935eb78e5a",
+      "compile_seconds": 1.30495140000005
     },
     "fibonacci_recursive": {
       "supported": true,
       "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\fibonacci_recursive.exe",
-      "sha256": "6591ca2e90bad1e5da2ca23e92a4cf7e20a968f6153c443ff4654e270f6e8bdf",
-      "compile_seconds": 0.8566023000003042
+      "sha256": "c8aa9f9497bebadee205496adf306792a8cd3fe7386096ec1502f46f89d35138",
+      "compile_seconds": 1.134401099999991
     },
     "file_io": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 1: only `import time` is supported by the AOT subset",
-      "compile_seconds": 0.006749199999831035
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\file_io.exe",
+      "sha256": "e9aa899161e71026b6053649f0a89cac3b26cb6cd79b1da9a27105d86c565b4d",
+      "compile_seconds": 1.3925474000000122
     },
     "float_ops": {
       "supported": true,
       "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\float_ops.exe",
-      "sha256": "86ea13e00e8ece49905d4e5205ce11b63560113d4dfaddbc1a1dcae563fa342d",
-      "compile_seconds": 0.82670490000055
+      "sha256": "f8420faa46aba7e860b03afa87101ba8413562662c761c77fa2ae96358a5eb32",
+      "compile_seconds": 1.062406200000055
     },
     "function_calls": {
       "supported": true,
       "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\function_calls.exe",
-      "sha256": "d6f1fd1a412913de40e626bb5b356e1911e316ea748371068ffee9745205b42f",
-      "compile_seconds": 0.818087600000581
+      "sha256": "27faaad0605700f5fdfa6476c8182250a193bec6370543cb0db8d94317fb81c8",
+      "compile_seconds": 1.0757006999999703
     },
     "integer_arithmetic": {
       "supported": true,
       "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\integer_arithmetic.exe",
-      "sha256": "e8ec8a2e80c81c801c39248f436f5ff3debab55008676bff44898033edac83d0",
-      "compile_seconds": 0.9018794000003254
+      "sha256": "a645e8f0eba2fd2662f03d1d4c8159483f8e13019cd8c061c77aa091b6e921bf",
+      "compile_seconds": 1.0687987999999677
     },
     "list_ops": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.00681579999945825
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\list_ops.exe",
+      "sha256": "65473cc45447b962568dcf51f32e43756056aa3ac674bc4c943c20c177343649",
+      "compile_seconds": 1.128178700000035
     },
     "loops_nested": {
       "supported": true,
       "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\loops_nested.exe",
-      "sha256": "843c326731a5c4b1ed504ceb026de9118ff60da66f847486431ef72a4cd3673d",
-      "compile_seconds": 0.8818473999999696
+      "sha256": "f997c85feecfa273565a1b5afcf5444ba7a80f7fb8bc48874351aea0f8a16f92",
+      "compile_seconds": 1.1327274000000216
     },
     "matrix_multiply": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.011296800001218799
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\matrix_multiply.exe",
+      "sha256": "621bfdcd4bd2b59fcbe27b2a0e038f708c633de4692ca593a6464583cce36997",
+      "compile_seconds": 1.307078899999965
     },
     "method_calls": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 2: this statement is outside the AOT numeric subset",
-      "compile_seconds": 0.006352500000502914
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\method_calls.exe",
+      "sha256": "442b1ec8cddce1bec9205cdef08ddf82791d1e6ff845ae046f11c99d13635860",
+      "compile_seconds": 1.2965825999999652
     },
     "object_alloc": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 2: this statement is outside the AOT numeric subset",
-      "compile_seconds": 0.006209399998624576
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\object_alloc.exe",
+      "sha256": "d4cf19a24fd0284ff46bcb7654c0f97c789a88ae57af16e78ff5ce85698a2d03",
+      "compile_seconds": 1.2167888000000175
     },
     "primes_sieve": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.0070666999999957625
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\primes_sieve.exe",
+      "sha256": "1bb6f71085042bfd8419fa79002ec00c878bd90a062ef6b988b2ebd46de5ef96",
+      "compile_seconds": 1.1688239000000067
     },
     "set_ops": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: call to 'set' is outside the AOT subset",
-      "compile_seconds": 0.006292500000199652
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\set_ops.exe",
+      "sha256": "957ff4a04c776b1f3efda92a6b2a39598d7e98a7900919a6e575d14b25c8fcaa",
+      "compile_seconds": 1.2471566000000394
     },
     "sorting": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.006445299999541021
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\sorting.exe",
+      "sha256": "a322dca1fa1158c7a653740ee4d9caf1157000871ba839aa2983118ef8f72601",
+      "compile_seconds": 1.9359579000000622
     },
     "string_ops": {
-      "supported": false,
-      "reason": "error[NYX0001]: line 3: this expression is outside the AOT numeric subset",
-      "compile_seconds": 0.0061397999998007435
+      "supported": true,
+      "binary": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\build\\aot\\string_ops.exe",
+      "sha256": "9d23921c764a54dff77deeada23d9703d9df18627ac36580869fe95b14d02529",
+      "compile_seconds": 1.9341039999999339
     }
   }
 }

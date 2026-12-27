@@ -83,10 +83,14 @@ pub enum Rep {
     Any,
     None,
     Bool,
+    I8,
     I32,
     I64,
     I128,
     Big,
+    /// Fixed-width unsigned 256-bit register value (4 x u64 limbs).  Used for
+    /// integers proven to stay inside [0, 2^256) across masked arithmetic.
+    U256,
     Float,
     Str,
     List(Box<Rep>),
@@ -98,11 +102,11 @@ pub enum Rep {
 
 impl Rep {
     pub fn is_int(&self) -> bool {
-        matches!(self, Rep::I32 | Rep::I64 | Rep::I128 | Rep::Big)
+        matches!(self, Rep::I8 | Rep::I32 | Rep::I64 | Rep::I128 | Rep::Big)
     }
     pub fn int_rank(&self) -> Option<u8> {
         match self {
-            Rep::I32 => Some(0),
+            Rep::I8 | Rep::I32 => Some(0),
             Rep::I64 => Some(1),
             Rep::I128 => Some(2),
             Rep::Big => Some(3),
@@ -162,11 +166,15 @@ pub enum InstKind {
     SetAttr { obj: ValueId, name: String, val: ValueId },
     GetItem { obj: ValueId, key: ValueId },
     SetItem { obj: ValueId, key: ValueId, val: ValueId },
+    /// List indexing proven in bounds by range + list-length analysis.
+    GetItemUnchecked { obj: ValueId, key: ValueId },
+    SetItemUnchecked { obj: ValueId, key: ValueId, val: ValueId },
     DelItem { obj: ValueId, key: ValueId },
     /// Low-bit-width arithmetic under a mask `(1 << bits) - 1` for BigInts.
     BigMulLow { a: ValueId, b: ValueId, bits: u32, square: bool },
     BigAddLow { a: ValueId, b: ValueId, bits: u32 },
-    BigMulSmallAddLow { a: ValueId, small: i64, add: ValueId, bits: u32 },
+    BigMulSmallAddLow { a: ValueId, small: i64, add: ValueId, bits: u32, add_small: bool },
+    BigMulAddLow { a: ValueId, b: ValueId, add: ValueId, bits: u32, square: bool, add_small: bool },
     /// Identity/reference copy inserted by optimisation passes.
     Copy(ValueId),
 }
@@ -251,19 +259,35 @@ pub enum Builtin {
     StrCharAt,
     /// Byte offset of the next codepoint.
     StrNext,
+    /// Compare the one-codepoint view at a byte offset with a single ASCII
+    /// byte literal: args = [str, byte_offset, literal].  The boolean flag is
+    /// true for `!=`.  Bounds errors from the character access are preserved.
+    StrCharCmpAscii(bool),
     /// `list.append`-like direct builtin (used by desugared comprehensions).
     ListAppend,
     /// Join a list of strings with a separator: args = [sep, list].
     StrJoin,
+    /// Number of parts `s.split(sep)` would produce: args = [s, sep].
+    StrSplitCount,
     /// Abort with an error message (assertion failures).
     Raise,
     /// Numeric absolute value (typed integers/floats).
     AbsNum,
     /// Floor-modulo helper `(x % m)` with a known positive modulus.
     ModPos,
+    /// Floor-modulo with proven `0 <= x < 2 * m`: one conditional subtract.
+    ModPosSmall,
+    /// Floor-modulo with `x` and `m` proven to fit in unsigned 32 bits.
+    ModPosU32,
+    /// Runtime precheck for the ordered reciprocal-sum loop specialisation.
+    /// args = [x0, step, i0, end]; true when the vector fast path is exact.
+    RecipApOk,
+    /// Ordered reciprocal sum over the guarded arithmetic progression.
+    /// args = [s0, x0, step, i0, end].
+    RecipApSum,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Term {
     Goto(BlockId),
     Branch {
@@ -434,6 +458,10 @@ impl Func {
 
     pub fn inst(&self, v: ValueId) -> &InstKind {
         self.insts.get(&v).expect("value has no instruction")
+    }
+
+    pub fn inst_opt(&self, v: ValueId) -> Option<&InstKind> {
+        self.insts.get(&v)
     }
 
     pub fn inst_mut(&mut self, v: ValueId) -> Option<&mut InstKind> {

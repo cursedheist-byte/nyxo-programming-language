@@ -26,15 +26,33 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define NX_NORETURN __attribute__((noreturn))
 #define NX_UNUSED __attribute__((unused))
-#define NX_INLINE inline __attribute__((always_inline))
+#define NX_INLINE inline
+#define NX_NOINLINE __attribute__((noinline))
+#define NX_LIKELY(x) __builtin_expect(!!(x), 1)
+#define NX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define NX_POPCNT64(x) ((int)__builtin_popcountll((unsigned long long)(x)))
+#define NX_CLZ64(x) __builtin_clzll((unsigned long long)(x))
+#define NX_CTZ64(x) __builtin_ctzll((unsigned long long)(x))
 #else
 #define NX_NORETURN
 #define NX_UNUSED
 #define NX_INLINE inline
+#define NX_NOINLINE
+#define NX_LIKELY(x) (x)
+#define NX_UNLIKELY(x) (x)
+#define NX_POPCNT64(x) nx_popcnt64_fallback((unsigned long long)(x))
+#define NX_CLZ64(x) nx_clz64_fallback((unsigned long long)(x))
+static int nx_popcnt64_fallback(unsigned long long x) { int n = 0; while (x) { x &= x - 1; n++; } return n; }
+static int nx_clz64_fallback(unsigned long long x) { int n = 0; while (!(x & (1ULL << 63))) { x <<= 1; n++; } return n; }
+static int nx_ctz64_fallback(unsigned long long x) { int n = 0; while (!(x & 1ULL)) { x >>= 1; n++; } return n; }
+#define NX_CTZ64(x) nx_ctz64_fallback((unsigned long long)(x))
 #endif
 
 #if defined(__SIZEOF_INT128__)
@@ -120,7 +138,7 @@ typedef struct NxV {
   } u;
 } NxV;
 
-enum { LX_I64 = 1, LX_BIG = 2, LX_F64 = 3, LX_BOOL = 4, LX_PTR = 5, LX_V = 6 };
+enum { LX_I64 = 1, LX_BIG = 2, LX_F64 = 3, LX_BOOL = 4, LX_PTR = 5, LX_V = 6, LX_I8 = 7 };
 
 struct NxList {
   int32_t kind;
@@ -143,7 +161,8 @@ struct NxDict {
   int64_t used;
 };
 
-struct NxSet { NxDict* d; };
+typedef struct NxSetEntry { uint64_t hash; NxV key; } NxSetEntry;
+struct NxSet { NxSetEntry* e; int64_t cap; int64_t len; int64_t used; };
 
 struct NxFile { FILE* fp; };
 
@@ -546,42 +565,68 @@ static NxInt nx_int_from_i128(nx_i128 x) {
 #endif
 }
 
-static NxInt nx_int_add(NxInt a, NxInt b) {
-  if (a.big == NULL && b.big == NULL) {
-    int64_t r;
-    if (!__builtin_add_overflow(a.v, b.v, &r)) return nx_int_from_i64(r);
-  }
+static NxInt nx_int_add_slow(NxInt a, NxInt b) {
   NxBig* r = big_add_signed(nx_int_as_big(a), nx_int_as_big(b));
   return nx_int_from_big(r);
 }
 
-static NxInt nx_int_sub(NxInt a, NxInt b) {
-  if (a.big == NULL && b.big == NULL) {
-    int64_t r;
-    if (!__builtin_sub_overflow(a.v, b.v, &r)) return nx_int_from_i64(r);
-  }
+static NxInt nx_int_sub_slow(NxInt a, NxInt b) {
   NxBig* bb = nx_int_as_big(b);
   NxBig* r = big_add_signed(nx_int_as_big(a), big_neg_b(bb));
   return nx_int_from_big(r);
 }
 
-static NxInt nx_int_mul(NxInt a, NxInt b) {
-  if (a.big == NULL && b.big == NULL) {
-    int64_t r;
-    if (!__builtin_mul_overflow(a.v, b.v, &r)) return nx_int_from_i64(r);
-  }
+static NxInt nx_int_mul_slow(NxInt a, NxInt b) {
   NxBig* r = big_mul_signed(nx_int_as_big(a), nx_int_as_big(b));
   return nx_int_from_big(r);
 }
 
-static int nx_int_cmp(NxInt a, NxInt b) {
-  if (a.big == NULL && b.big == NULL) return a.v < b.v ? -1 : (a.v > b.v ? 1 : 0);
+static int nx_int_cmp_slow(NxInt a, NxInt b) {
   NxBig* ba = nx_int_as_big(a);
   NxBig* bb = nx_int_as_big(b);
   if (ba->sign != bb->sign) return ba->sign < bb->sign ? -1 : 1;
   if (ba->sign == 0) return 0;
   int c = big_cmp_mag(ba->d, ba->len, bb->d, bb->len);
   return ba->sign > 0 ? c : -c;
+}
+
+/* Keep the overwhelmingly common i64 fast path at the call site.  The
+ * BigInt implementations stay out of line, so generated code only grows by a
+ * few instructions per arithmetic op instead of duplicating limb loops. */
+#if defined(__clang__) || defined(__GNUC__)
+#define NX_FORCEINLINE __attribute__((always_inline)) inline
+#else
+#define NX_FORCEINLINE inline
+#endif
+
+static NX_FORCEINLINE NxInt nx_int_add(NxInt a, NxInt b) {
+  if (NX_LIKELY(a.big == NULL && b.big == NULL)) {
+    int64_t r;
+    if (NX_LIKELY(!__builtin_add_overflow(a.v, b.v, &r))) return nx_int_from_i64(r);
+  }
+  return nx_int_add_slow(a, b);
+}
+
+static NX_FORCEINLINE NxInt nx_int_sub(NxInt a, NxInt b) {
+  if (NX_LIKELY(a.big == NULL && b.big == NULL)) {
+    int64_t r;
+    if (NX_LIKELY(!__builtin_sub_overflow(a.v, b.v, &r))) return nx_int_from_i64(r);
+  }
+  return nx_int_sub_slow(a, b);
+}
+
+static NX_FORCEINLINE NxInt nx_int_mul(NxInt a, NxInt b) {
+  if (NX_LIKELY(a.big == NULL && b.big == NULL)) {
+    int64_t r;
+    if (NX_LIKELY(!__builtin_mul_overflow(a.v, b.v, &r))) return nx_int_from_i64(r);
+  }
+  return nx_int_mul_slow(a, b);
+}
+
+static NX_FORCEINLINE int nx_int_cmp(NxInt a, NxInt b) {
+  if (NX_LIKELY(a.big == NULL && b.big == NULL))
+    return a.v < b.v ? -1 : (a.v > b.v ? 1 : 0);
+  return nx_int_cmp_slow(a, b);
 }
 
 static int nx_int_truthy(NxInt a) {
@@ -798,16 +843,423 @@ static NxInt nx_big_mask(uint32_t bits) {
   return nx_int_from_big(b);
 }
 
-static NxInt nx_big_mullo(NxInt a, NxInt b, uint32_t bits) {
+/* Low-bit fixed-limb helpers for modular arithmetic modulo 2^bits.  Operands
+ * are converted to two's-complement 64-bit limbs, truncated to the needed
+ * limb count, and the result is masked and converted back into NxBig. */
+#if NX_HAVE_I128
+static NX_INLINE void nx_low_u64(NxInt a, uint64_t* w, uint32_t n) {
+  uint32_t i;
+  if (a.big == NULL) {
+    uint64_t m = a.v < 0 ? (uint64_t)(-(a.v + 1)) + 1u : (uint64_t)a.v;
+    w[0] = a.v < 0 ? (0ULL - m) : m;
+    uint64_t pad = a.v < 0 ? ~0ULL : 0ULL;
+    for (i = 1; i < n; i++) w[i] = pad;
+    return;
+  }
+  NxBig* b = a.big;
+  uint32_t bl = b->len;
+  for (i = 0; i < n; i++) {
+    uint32_t lo = (2u * i < bl) ? b->d[2u * i] : 0u;
+    uint32_t hi = (2u * i + 1u < bl) ? b->d[2u * i + 1u] : 0u;
+    w[i] = (uint64_t)lo | ((uint64_t)hi << 32);
+  }
+  if (b->sign < 0) {
+    uint64_t carry = 1;
+    for (i = 0; i < n; i++) {
+      uint64_t t = ~w[i] + carry;
+      w[i] = t;
+      carry = (t < carry) ? 1u : 0u;
+    }
+  }
+}
+
+static NxBig* nx_big_from_low64(const uint64_t* w, uint32_t n, uint32_t bits) {
+  uint32_t topbits = bits - (n - 1u) * 64u;
+  uint64_t topmask = (topbits >= 64u) ? ~0ULL : ((1ULL << topbits) - 1ULL);
+  uint64_t lastw = w[n - 1u] & topmask;
+  uint32_t words = n;
+  while (words > 1u && lastw == 0) {
+    words--;
+    lastw = w[words - 1u];
+  }
+  if (words == 1u && lastw == 0) return big_alloc(0);
+  uint32_t hi_top = (uint32_t)(lastw >> 32);
+  uint32_t nl = words * 2u - (hi_top == 0 ? 1u : 0u);
+  NxBig* r = big_alloc(nl);
+  for (uint32_t i = 0; i + 1u < words; i++) {
+    r->d[2u * i] = (uint32_t)w[i];
+    r->d[2u * i + 1u] = (uint32_t)(w[i] >> 32);
+  }
+  r->d[2u * (words - 1u)] = (uint32_t)lastw;
+  if (hi_top != 0) r->d[2u * (words - 1u) + 1u] = hi_top;
+  r->len = nl;
+  r->sign = 1;
+  return r;
+}
+
+static NX_INLINE void nx_mul_low64(const uint64_t* x, const uint64_t* y, uint32_t n, uint64_t* z) {
+  for (uint32_t i = 0; i < n; i++) z[i] = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    nx_u128 carry = 0;
+    uint64_t xi = x[i];
+    for (uint32_t j = 0; i + j < n; j++) {
+      nx_u128 cur = (nx_u128)xi * y[j] + z[i + j] + carry;
+      z[i + j] = (uint64_t)cur;
+      carry = cur >> 64;
+    }
+  }
+}
+
+static NX_INLINE void nx_add_low64(const uint64_t* x, const uint64_t* y, uint32_t n, uint64_t* z) {
+  uint64_t carry = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    nx_u128 cur = (nx_u128)x[i] + y[i] + carry;
+    z[i] = (uint64_t)cur;
+    carry = (uint64_t)(cur >> 64);
+  }
+}
+#endif
+
+static NX_INLINE NxInt nx_big_mullo(NxInt a, NxInt b, uint32_t bits) {
+#if NX_HAVE_I128
+  if (bits <= 256u) {
+    uint32_t n = (bits + 63u) / 64u;
+    uint64_t x[4], y[4], z[4];
+    nx_low_u64(a, x, n);
+    nx_low_u64(b, y, n);
+    nx_mul_low64(x, y, n, z);
+    return nx_int_from_big(nx_big_from_low64(z, n, bits));
+  }
+#endif
   return nx_int_and(nx_int_mul(a, b), nx_big_mask(bits));
 }
 
-static NxInt nx_big_addl(NxInt a, NxInt b, uint32_t bits) {
+static NX_INLINE NxInt nx_big_addl(NxInt a, NxInt b, uint32_t bits) {
+#if NX_HAVE_I128
+  if (bits <= 256u) {
+    uint32_t n = (bits + 63u) / 64u;
+    uint64_t x[4], y[4], z[4];
+    nx_low_u64(a, x, n);
+    nx_low_u64(b, y, n);
+    nx_add_low64(x, y, n, z);
+    return nx_int_from_big(nx_big_from_low64(z, n, bits));
+  }
+#endif
   return nx_int_and(nx_int_add(a, b), nx_big_mask(bits));
 }
 
-static NxInt nx_big_mul_small_add_low(NxInt a, int64_t small, NxInt add, uint32_t bits) {
+static NX_INLINE NxInt nx_big_mul_small_add_low(NxInt a, int64_t small, NxInt add, uint32_t bits) {
+#if NX_HAVE_I128
+  if (bits <= 256u) {
+    uint32_t n = (bits + 63u) / 64u;
+    uint64_t x[4], y[4], s[4], z[4];
+    nx_low_u64(a, x, n);
+    nx_low_u64(add, y, n);
+    s[0] = (uint64_t)small;
+    uint64_t pad = small < 0 ? ~0ULL : 0ULL;
+    for (uint32_t i = 1; i < n; i++) s[i] = pad;
+    nx_mul_low64(x, s, n, z);
+    nx_add_low64(z, y, n, z);
+    return nx_int_from_big(nx_big_from_low64(z, n, bits));
+  }
+#endif
   return nx_int_and(nx_int_add(nx_int_mul(a, nx_int_from_i64(small)), add), nx_big_mask(bits));
+}
+
+static NX_INLINE NxInt nx_big_mul_add_low(NxInt a, NxInt b, NxInt add, uint32_t bits) {
+#if NX_HAVE_I128
+  if (bits <= 256u) {
+    uint32_t n = (bits + 63u) / 64u;
+    uint64_t x[4], y[4], w[4], z[4];
+    nx_low_u64(a, x, n);
+    nx_low_u64(b, y, n);
+    nx_low_u64(add, w, n);
+    nx_mul_low64(x, y, n, z);
+    nx_add_low64(z, w, n, z);
+    return nx_int_from_big(nx_big_from_low64(z, n, bits));
+  }
+#endif
+  return nx_int_and(nx_int_add(nx_int_mul(a, b), add), nx_big_mask(bits));
+}
+
+/* ------------------------------------------------------------------ */
+/* Fixed-width 256-bit values for masked BigInt arithmetic             */
+/* ------------------------------------------------------------------ */
+
+typedef struct NxU256 { uint64_t w[4]; } NxU256;
+
+static NX_INLINE NxU256 nx_u256_zero(void) {
+  NxU256 r;
+  r.w[0] = 0; r.w[1] = 0; r.w[2] = 0; r.w[3] = 0;
+  return r;
+}
+
+static NX_INLINE NxU256 nx_u256_from_i64(int64_t x) {
+  NxU256 r;
+  uint64_t pad = x < 0 ? ~0ULL : 0ULL;
+  r.w[0] = (uint64_t)x;
+  r.w[1] = pad; r.w[2] = pad; r.w[3] = pad;
+  return r;
+}
+
+static NxU256 nx_u256_from_int(NxInt x) {
+  if (NX_LIKELY(x.big == NULL)) return nx_u256_from_i64(x.v);
+  NxBig* b = x.big;
+  NxU256 r = nx_u256_zero();
+  uint32_t len = b->len;
+  for (uint32_t i = 0; i < 4u; i++) {
+    uint32_t lo = (2u * i < len) ? b->d[2u * i] : 0u;
+    uint32_t hi = (2u * i + 1u < len) ? b->d[2u * i + 1u] : 0u;
+    r.w[i] = (uint64_t)lo | ((uint64_t)hi << 32);
+  }
+  if (NX_UNLIKELY(b->sign < 0)) {
+    uint64_t carry = 1;
+    for (int i = 0; i < 4; i++) {
+      uint64_t t = ~r.w[i] + carry;
+      r.w[i] = t;
+      carry = (uint64_t)(t < carry);
+    }
+  }
+  return r;
+}
+
+static NxInt nx_u256_to_int(NxU256 a) {
+  uint32_t n = 4u;
+  while (n > 1u && a.w[n - 1u] == 0) n--;
+  if (n == 1u && a.w[0] <= (uint64_t)INT64_MAX) return nx_int_from_i64((int64_t)a.w[0]);
+  uint32_t limbs = n * 2u;
+  if ((a.w[n - 1u] >> 32) == 0) limbs--;
+  NxBig* b = (NxBig*)nx_alloc(sizeof(NxBig) + (size_t)limbs * sizeof(uint32_t));
+  b->sign = 1;
+  b->len = limbs;
+  b->d = (uint32_t*)(b + 1);
+  for (uint32_t i = 0; i < n; i++) {
+    b->d[2u * i] = (uint32_t)a.w[i];
+    if (2u * i + 1u < limbs) b->d[2u * i + 1u] = (uint32_t)(a.w[i] >> 32);
+  }
+  NxInt r; r.v = 0; r.big = b;
+  return r;
+}
+
+static NX_INLINE NxU256 nx_u256_mask(NxU256 a, uint32_t bits) {
+  if (bits >= 256u) return a;
+  uint32_t topw = (bits - 1u) >> 6;
+  uint32_t topb = bits & 63u;
+  uint64_t tm = topb ? ((1ULL << topb) - 1ULL) : ~0ULL;
+  if (topw == 0u) {
+    a.w[0] &= tm;
+    a.w[1] = 0; a.w[2] = 0; a.w[3] = 0;
+  } else if (topw == 1u) {
+    a.w[1] &= tm;
+    a.w[2] = 0; a.w[3] = 0;
+  } else if (topw == 2u) {
+    a.w[2] &= tm;
+    a.w[3] = 0;
+  } else {
+    a.w[3] &= tm;
+  }
+  return a;
+}
+
+static NX_INLINE void nx_u256_mul_full(const uint64_t* x, const uint64_t* y, uint64_t* z) {
+  z[0] = 0; z[1] = 0; z[2] = 0; z[3] = 0;
+  for (int i = 0; i < 4; i++) {
+    uint64_t carry = 0;
+    uint64_t xi = x[i];
+    for (int j = 0; i + j < 4; j++) {
+      nx_u128 cur = (nx_u128)xi * y[j] + z[i + j] + carry;
+      z[i + j] = (uint64_t)cur;
+      carry = (uint64_t)(cur >> 64);
+    }
+  }
+}
+
+static NX_INLINE NxU256 nx_u256_mul_low(NxU256 a, NxU256 b, uint32_t bits) {
+  uint64_t z[4];
+  nx_u256_mul_full(a.w, b.w, z);
+  NxU256 r;
+  r.w[0] = z[0]; r.w[1] = z[1]; r.w[2] = z[2]; r.w[3] = z[3];
+  return nx_u256_mask(r, bits);
+}
+
+static NX_INLINE NxU256 nx_u256_add_low(NxU256 a, NxU256 b, uint32_t bits) {
+  NxU256 r;
+  nx_u128 t = (nx_u128)a.w[0] + b.w[0];
+  r.w[0] = (uint64_t)t;
+  uint64_t c = (uint64_t)(t >> 64);
+  t = (nx_u128)a.w[1] + b.w[1] + c;
+  r.w[1] = (uint64_t)t;
+  c = (uint64_t)(t >> 64);
+  t = (nx_u128)a.w[2] + b.w[2] + c;
+  r.w[2] = (uint64_t)t;
+  c = (uint64_t)(t >> 64);
+  t = (nx_u128)a.w[3] + b.w[3] + c;
+  r.w[3] = (uint64_t)t;
+  return nx_u256_mask(r, bits);
+}
+
+static NX_INLINE NxU256 nx_u256_mul_add_low(NxU256 a, NxU256 b, NxU256 add, uint32_t bits) {
+  uint64_t z[4];
+  nx_u256_mul_full(a.w, b.w, z);
+  nx_u128 t = (nx_u128)z[0] + add.w[0];
+  uint64_t r0 = (uint64_t)t;
+  uint64_t c = (uint64_t)(t >> 64);
+  t = (nx_u128)z[1] + add.w[1] + c;
+  uint64_t r1 = (uint64_t)t;
+  c = (uint64_t)(t >> 64);
+  t = (nx_u128)z[2] + add.w[2] + c;
+  uint64_t r2 = (uint64_t)t;
+  c = (uint64_t)(t >> 64);
+  t = (nx_u128)z[3] + add.w[3] + c;
+  NxU256 r;
+  r.w[0] = r0; r.w[1] = r1; r.w[2] = r2; r.w[3] = (uint64_t)t;
+  return nx_u256_mask(r, bits);
+}
+
+static NX_INLINE NxU256 nx_u256_square_add_low(NxU256 a, NxU256 add, uint32_t bits) {
+  uint64_t a0 = a.w[0], a1 = a.w[1], a2 = a.w[2], a3 = a.w[3];
+  nx_u128 p = (nx_u128)a0 * a0 + add.w[0];
+  uint64_t r0 = (uint64_t)p;
+  nx_u128 carry = p >> 64;
+  nx_u128 p01 = (nx_u128)a0 * a1;
+  nx_u128 t = ((nx_u128)(uint64_t)p01 << 1) + add.w[1] + carry;
+  uint64_t r1 = (uint64_t)t;
+  carry = ((nx_u128)(uint64_t)(p01 >> 64) << 1) + (t >> 64);
+  nx_u128 p02 = (nx_u128)a0 * a2;
+  nx_u128 p11 = (nx_u128)a1 * a1;
+  t = ((nx_u128)(uint64_t)p02 << 1) + (nx_u128)(uint64_t)p11 + add.w[2] + carry;
+  uint64_t r2 = (uint64_t)t;
+  carry = ((nx_u128)(uint64_t)(p02 >> 64) << 1) + (uint64_t)(p11 >> 64) + (t >> 64);
+  nx_u128 p03 = (nx_u128)a0 * a3;
+  nx_u128 p12 = (nx_u128)a1 * a2;
+  t = ((nx_u128)(uint64_t)p03 << 1) + ((nx_u128)(uint64_t)p12 << 1) + add.w[3] + carry;
+  NxU256 r;
+  r.w[0] = r0; r.w[1] = r1; r.w[2] = r2; r.w[3] = (uint64_t)t;
+  return nx_u256_mask(r, bits);
+}
+
+static NX_INLINE NxU256 nx_u256_square_add_low64(NxU256 a, uint64_t add, uint32_t bits) {
+  uint64_t a0 = a.w[0], a1 = a.w[1], a2 = a.w[2], a3 = a.w[3];
+  nx_u128 p = (nx_u128)a0 * a0 + add;
+  uint64_t r0 = (uint64_t)p;
+  nx_u128 carry = p >> 64;
+  nx_u128 p01 = (nx_u128)a0 * a1;
+  uint64_t lo = (uint64_t)p01, hi = (uint64_t)(p01 >> 64);
+  nx_u128 t = ((nx_u128)lo << 1) + carry;
+  uint64_t r1 = (uint64_t)t;
+  carry = ((nx_u128)hi << 1) + (t >> 64);
+  nx_u128 p02 = (nx_u128)a0 * a2;
+  nx_u128 p11 = (nx_u128)a1 * a1;
+  t = (((nx_u128)(uint64_t)p02) << 1) + (uint64_t)p11 + carry;
+  uint64_t r2 = (uint64_t)t;
+  carry = (((nx_u128)(uint64_t)(p02 >> 64)) << 1) + (uint64_t)(p11 >> 64) + (t >> 64);
+  uint64_t r3;
+  if (bits <= 192u) {
+    r3 = 0;
+  } else if (bits <= 224u) {
+    uint32_t k = bits - 192u;
+    uint32_t tm = k >= 32u ? ~0u : ((1u << k) - 1u);
+    uint32_t l0 = (uint32_t)a0 & tm, l1 = (uint32_t)a1 & tm;
+    uint32_t l2 = (uint32_t)a2 & tm, l3 = (uint32_t)a3 & tm;
+    r3 = (uint64_t)(((uint32_t)(2u * (uint32_t)((uint64_t)l0 * l3 + (uint64_t)l1 * l2)) + (uint32_t)carry) & tm);
+  } else {
+    nx_u128 p03 = (nx_u128)a0 * a3;
+    nx_u128 p12 = (nx_u128)a1 * a2;
+    t = ((nx_u128)(uint64_t)p03 << 1) + ((nx_u128)(uint64_t)p12 << 1) + carry;
+    r3 = (uint64_t)t;
+  }
+  NxU256 r;
+  r.w[0] = r0; r.w[1] = r1; r.w[2] = r2; r.w[3] = r3;
+  return nx_u256_mask(r, bits);
+}
+
+static NX_INLINE NxU256 nx_u256_mul_small_add_low64(NxU256 a, int64_t small, uint64_t add, uint32_t bits) {
+  if (small == 3) {
+#if defined(__clang__)
+    uint64_t a0 = a.w[0], a1 = a.w[1], a2 = a.w[2], a3 = a.w[3];
+    unsigned long long c;
+    uint64_t r0 = __builtin_addcll(a0, a0 << 1, add, &c);
+    uint64_t r1 = __builtin_addcll(a1, (a1 << 1) | (a0 >> 63), c, &c);
+    uint64_t r2 = __builtin_addcll(a2, (a2 << 1) | (a1 >> 63), c, &c);
+    uint64_t r3 = __builtin_addcll(a3, (a3 << 1) | (a2 >> 63), c, &c);
+    NxU256 r;
+    r.w[0] = r0; r.w[1] = r1; r.w[2] = r2; r.w[3] = r3;
+    return nx_u256_mask(r, bits);
+#else
+    NxU256 r;
+    nx_u128 t = (nx_u128)a.w[0] * 3u + add;
+    r.w[0] = (uint64_t)t;
+    nx_u128 c = t >> 64;
+    t = (nx_u128)a.w[1] * 3u + c;
+    r.w[1] = (uint64_t)t;
+    t = (nx_u128)a.w[2] * 3u + (t >> 64);
+    r.w[2] = (uint64_t)t;
+    t = (nx_u128)a.w[3] * 3u + (t >> 64);
+    r.w[3] = (uint64_t)t;
+    return nx_u256_mask(r, bits);
+#endif
+  }
+  if (small >= 0) {
+    uint64_t s = (uint64_t)small;
+    NxU256 r;
+    nx_u128 p = (nx_u128)a.w[0] * s + add;
+    r.w[0] = (uint64_t)p;
+    p = (nx_u128)a.w[1] * s + (p >> 64);
+    r.w[1] = (uint64_t)p;
+    p = (nx_u128)a.w[2] * s + (p >> 64);
+    r.w[2] = (uint64_t)p;
+    p = (nx_u128)a.w[3] * s + (p >> 64);
+    r.w[3] = (uint64_t)p;
+    return nx_u256_mask(r, bits);
+  }
+  uint64_t sw[4];
+  sw[0] = (uint64_t)small;
+  sw[1] = ~0ULL; sw[2] = ~0ULL; sw[3] = ~0ULL;
+  uint64_t z[4];
+  nx_u256_mul_full(a.w, sw, z);
+  nx_u128 t = (nx_u128)z[0] + add;
+  NxU256 r;
+  r.w[0] = (uint64_t)t;
+  r.w[1] = (uint64_t)((nx_u128)z[1] + (t >> 64));
+  r.w[2] = z[2];
+  r.w[3] = z[3];
+  return nx_u256_mask(r, bits);
+}
+
+static NX_INLINE NxU256 nx_u256_mul_small_add_low(NxU256 a, int64_t small, NxU256 add, uint32_t bits) {
+  NxU256 r;
+  if (small >= 0) {
+    uint64_t s = (uint64_t)small;
+    nx_u128 p = (nx_u128)a.w[0] * s + add.w[0];
+    r.w[0] = (uint64_t)p;
+    nx_u128 carry = p >> 64;
+    p = (nx_u128)a.w[1] * s + add.w[1] + carry;
+    r.w[1] = (uint64_t)p;
+    carry = p >> 64;
+    p = (nx_u128)a.w[2] * s + add.w[2] + carry;
+    r.w[2] = (uint64_t)p;
+    carry = p >> 64;
+    p = (nx_u128)a.w[3] * s + add.w[3] + carry;
+    r.w[3] = (uint64_t)p;
+  } else {
+    uint64_t sw[4];
+    sw[0] = (uint64_t)small;
+    sw[1] = ~0ULL; sw[2] = ~0ULL; sw[3] = ~0ULL;
+    uint64_t z[4];
+    nx_u256_mul_full(a.w, sw, z);
+    nx_u128 t = (nx_u128)z[0] + add.w[0];
+    r.w[0] = (uint64_t)t;
+    uint64_t c = (uint64_t)(t >> 64);
+    t = (nx_u128)z[1] + add.w[1] + c;
+    r.w[1] = (uint64_t)t;
+    c = (uint64_t)(t >> 64);
+    t = (nx_u128)z[2] + add.w[2] + c;
+    r.w[2] = (uint64_t)t;
+    c = (uint64_t)(t >> 64);
+    t = (nx_u128)z[3] + add.w[3] + c;
+    r.w[3] = (uint64_t)t;
+  }
+  return nx_u256_mask(r, bits);
 }
 
 /* Checked-width helpers for values range-proven to fit in int64_t. */
@@ -902,22 +1354,72 @@ static NX_INLINE int64_t nx_utf8_seq_len(const char* p, int64_t rem) {
 
 static int64_t nx_str_len_bytes(NxStr* s) { return s->len; }
 
-static int64_t nx_str_len_cp(NxStr* s) {
-  int64_t n = 0;
-  for (int64_t i = 0; i < s->len; i++) {
-    if ((((unsigned char)s->data[i]) & 0xC0u) != 0x80u) n++;
-  }
-  return n;
+/* Exact byte-wise zero detection for the SWAR helpers below: a byte of `v`
+ * is zero iff the corresponding high bit of `z` is set.  Values are masked
+ * per byte so no carry ever crosses a byte boundary. */
+static NX_INLINE uint64_t nx_swar_zero(uint64_t v) {
+  uint64_t t = (v & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL;
+  return ~(t | v) & 0x8080808080808080ULL;
 }
 
-static NxStr* nx_str_char_at(NxStr* s, int64_t off) {
-  if (off < 0 || off >= s->len) nx_panic("string index out of range");
+/* Count UTF-8 code points: every byte that is not a continuation byte
+ * (10xxxxxx) starts a code point. */
+static int64_t nx_str_len_cp(NxStr* s) {
+  const unsigned char* p = (const unsigned char*)s->data;
+  int64_t len = s->len;
+  int64_t i = 0;
+  int64_t cont = 0;
+  while (i + 8 <= len) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    uint64_t y = (w & 0xC0C0C0C0C0C0C0C0ULL) ^ 0x8080808080808080ULL;
+    cont += NX_POPCNT64(nx_swar_zero(y));
+    i += 8;
+  }
+  for (; i < len; i++) if ((p[i] & 0xC0u) == 0x80u) cont++;
+  return len - cont;
+}
+
+/* Interned one-byte ASCII strings: character-at-a-time iteration reuses a
+ * static single-byte string instead of allocating a fresh view per byte. */
+static char nx_ascii_bytes[128][2];
+static NxStr nx_ascii_strs[128];
+static unsigned char nx_ascii_ready[128];
+
+static NX_INLINE NxStr* nx_ascii_char_str(unsigned char c) {
+  if (NX_UNLIKELY(!nx_ascii_ready[c])) {
+    nx_ascii_bytes[c][0] = (char)c;
+    nx_ascii_bytes[c][1] = 0;
+    nx_ascii_strs[c].data = nx_ascii_bytes[c];
+    nx_ascii_strs[c].len = 1;
+    nx_ascii_ready[c] = 1;
+  }
+  return &nx_ascii_strs[c];
+}
+
+static NX_NORETURN void nx_str_index_err(void) { nx_panic("string index out of range"); }
+
+static NX_INLINE NxStr* nx_str_char_at(NxStr* s, int64_t off) {
+  if (NX_UNLIKELY((uint64_t)off >= (uint64_t)s->len)) nx_str_index_err();
+  unsigned char c = (unsigned char)s->data[off];
+  if (NX_LIKELY(c < 0x80u)) return nx_ascii_char_str(c);
   int64_t n = nx_utf8_seq_len(s->data + off, s->len - off);
   return nx_str_view(s->data + off, n);
 }
 
-static int64_t nx_str_next(NxStr* s, int64_t off) {
-  if (off < 0 || off >= s->len) return off + 1;
+/* Exact comparison of the codepoint starting at byte offset `off` with a
+ * single-byte ASCII literal.  A multi-byte UTF-8 sequence begins with a byte
+ * >= 0x80, so it can never equal an ASCII byte; checking the leading byte is
+ * therefore exactly equivalent to constructing the character view. */
+static NX_INLINE int nx_str_char_eq_ascii(NxStr* s, int64_t off, unsigned char c) {
+  if (NX_UNLIKELY((uint64_t)off >= (uint64_t)s->len)) nx_str_index_err();
+  return (unsigned char)s->data[off] == c;
+}
+
+static NX_INLINE int64_t nx_str_next(NxStr* s, int64_t off) {
+  if (NX_UNLIKELY((uint64_t)off >= (uint64_t)s->len)) return off + 1;
+  unsigned char c = (unsigned char)s->data[off];
+  if (NX_LIKELY(c < 0x80u)) return off + 1;
   return off + nx_utf8_seq_len(s->data + off, s->len - off);
 }
 
@@ -940,11 +1442,13 @@ static NxStr* nx_str_repeat(NxStr* s, int64_t n) {
   return nx_str_view(p, total);
 }
 
-static int nx_str_eq(NxStr* a, NxStr* b) {
+static NX_INLINE int nx_str_eq(NxStr* a, NxStr* b) {
   if (a == b) return 1;
-  if (a->len != b->len) return 0;
-  if (a->len == 0) return 1;
-  return memcmp(a->data, b->data, (size_t)a->len) == 0;
+  int64_t n = a->len;
+  if (n != b->len) return 0;
+  if (n == 1) return a->data[0] == b->data[0];
+  if (n == 0) return 1;
+  return memcmp(a->data, b->data, (size_t)n) == 0;
 }
 
 static int nx_str_cmp(NxStr* a, NxStr* b) {
@@ -1156,7 +1660,7 @@ static NX_INLINE int64_t nxv_truthy(NxV v) {
     case VK_STR: return v.u.s->len != 0;
     case VK_LIST: return v.u.l->len != 0;
     case VK_DICT: return v.u.d->len != 0;
-    case VK_SET: return v.u.st->d->len != 0;
+    case VK_SET: return v.u.st->len != 0;
     default: return 1;
   }
 }
@@ -1224,22 +1728,27 @@ static NX_INLINE uint64_t nx_mix64(uint64_t x) {
 
 static int nxv_is_num(NxV v) { return v.kind == VK_INT || v.kind == VK_BOOL || v.kind == VK_FLOAT; }
 
+static NX_INLINE uint64_t nx_int_hash(int64_t xx) {
+  uint64_t h = (uint64_t)xx * 0x9e3779b97f4a7c15ULL;
+  return h ^ (h >> 32);
+}
+
 static uint64_t nxv_hash(NxV v) {
   switch (v.kind) {
     case VK_NONE: return 0x42ULL;
-    case VK_BOOL: return nx_mix64((uint64_t)v.u.b);
+    case VK_BOOL: return nx_int_hash((int64_t)v.u.b);
     case VK_FLOAT: {
       double f = v.u.f;
       if (f == 0.0) f = 0.0;
       if (f == trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0) {
-        return nx_mix64((uint64_t)(int64_t)f);
+        return nx_int_hash((int64_t)f);
       }
       uint64_t bits;
       memcpy(&bits, &f, sizeof(bits));
       return nx_mix64(bits ^ 0x5bd1e995ULL);
     }
     case VK_INT: {
-      if (v.u.i.big == NULL) return nx_mix64((uint64_t)v.u.i.v);
+      if (v.u.i.big == NULL) return nx_int_hash(v.u.i.v);
       NxBig* b = v.u.i.big;
       uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(uint32_t)b->sign;
       for (uint32_t i = 0; i < b->len; i++) h = nx_mix64(h ^ (uint64_t)b->d[i]) + 0x9e3779b97f4a7c15ULL;
@@ -1304,7 +1813,7 @@ static int64_t nxv_len(NxV v) {
     case VK_STR: return nx_str_len_cp(v.u.s);
     case VK_LIST: return v.u.l->len;
     case VK_DICT: return v.u.d->len;
-    case VK_SET: return v.u.st->d->len;
+    case VK_SET: return v.u.st->len;
     default: nx_panic("object has no len()");
   }
   return 0;
@@ -1316,6 +1825,7 @@ static int64_t nxv_len(NxV v) {
 
 static NX_INLINE size_t nx_elem_size(int32_t kind) {
   switch (kind) {
+    case LX_I8: return 1;
     case LX_I64: case LX_BOOL: case LX_F64: return 8;
     case LX_BIG: return sizeof(NxInt);
     case LX_PTR: return sizeof(void*);
@@ -1351,6 +1861,11 @@ static NX_INLINE void nx_list_append_i64(NxList* l, int64_t x) {
   ((int64_t*)l->data)[l->len++] = x;
 }
 
+static NX_INLINE void nx_list_append_i8(NxList* l, int8_t x) {
+  if (l->len == l->cap) nx_list_reserve(l, l->len + 1);
+  ((int8_t*)l->data)[l->len++] = x;
+}
+
 static NX_INLINE void nx_list_append_bool(NxList* l, int64_t x) { nx_list_append_i64(l, x ? 1 : 0); }
 
 static NX_INLINE void nx_list_append_f64(NxList* l, double x) {
@@ -1370,6 +1885,7 @@ static NX_INLINE void nx_list_append_ptr(NxList* l, void* p) {
 
 static NX_INLINE void nx_list_append_v(NxList* l, NxV v) {
   switch (l->kind) {
+    case LX_I8: nx_list_append_i8(l, (int8_t)nxv_to_i64(v)); break;
     case LX_I64: nx_list_append_i64(l, nxv_to_i64(v)); break;
     case LX_BIG: nx_list_append_big(l, nxv_to_int(v)); break;
     case LX_F64: nx_list_append_f64(l, nxv_to_f64(v)); break;
@@ -1382,12 +1898,19 @@ static NX_INLINE void nx_list_append_v(NxList* l, NxV v) {
   }
 }
 
+static NX_NOINLINE int64_t nx_list_norm_slow(NxList* l, int64_t i) {
+  if (i < 0) i += l->len;
+  if (i < 0 || i >= l->len) nx_panic("list index out of range");
+  return i;
+}
+
 static NX_INLINE int64_t nx_list_norm(NxList* l, int64_t i) {
   if (i < 0) i += l->len;
   if (i < 0 || i >= l->len) nx_panic("list index out of range");
   return i;
 }
 
+static NX_INLINE int8_t nx_list_get_i8(NxList* l, int64_t i) { return ((int8_t*)l->data)[nx_list_norm(l, i)]; }
 static NX_INLINE int64_t nx_list_get_i64(NxList* l, int64_t i) { return ((int64_t*)l->data)[nx_list_norm(l, i)]; }
 static NX_INLINE int64_t nx_list_get_bool(NxList* l, int64_t i) { return ((int64_t*)l->data)[nx_list_norm(l, i)]; }
 static NX_INLINE double nx_list_get_f64(NxList* l, int64_t i) { return ((double*)l->data)[nx_list_norm(l, i)]; }
@@ -1395,6 +1918,7 @@ static NX_INLINE NxInt nx_list_get_big(NxList* l, int64_t i) { return ((NxInt*)l
 static NX_INLINE void* nx_list_get_ptr(NxList* l, int64_t i) { return ((void**)l->data)[nx_list_norm(l, i)]; }
 static NX_INLINE NxV nx_list_get_v(NxList* l, int64_t i) { return ((NxV*)l->data)[nx_list_norm(l, i)]; }
 
+static NX_INLINE void nx_list_set_i8(NxList* l, int64_t i, int8_t x) { ((int8_t*)l->data)[nx_list_norm(l, i)] = x; }
 static NX_INLINE void nx_list_set_i64(NxList* l, int64_t i, int64_t x) { ((int64_t*)l->data)[nx_list_norm(l, i)] = x; }
 static NX_INLINE void nx_list_set_bool(NxList* l, int64_t i, int64_t x) { ((int64_t*)l->data)[nx_list_norm(l, i)] = x ? 1 : 0; }
 static NX_INLINE void nx_list_set_f64(NxList* l, int64_t i, double x) { ((double*)l->data)[nx_list_norm(l, i)] = x; }
@@ -1402,9 +1926,26 @@ static NX_INLINE void nx_list_set_big(NxList* l, int64_t i, NxInt x) { ((NxInt*)
 static NX_INLINE void nx_list_set_ptr(NxList* l, int64_t i, void* p) { ((void**)l->data)[nx_list_norm(l, i)] = p; }
 static NX_INLINE void nx_list_set_v(NxList* l, int64_t i, NxV v) { ((NxV*)l->data)[nx_list_norm(l, i)] = v; }
 
+/* Unchecked accessors used only after static bounds proofs (BCE). */
+static NX_INLINE int8_t nx_list_get_i8_u(NxList* l, int64_t i) { return ((int8_t*)l->data)[i]; }
+static NX_INLINE int64_t nx_list_get_i64_u(NxList* l, int64_t i) { return ((int64_t*)l->data)[i]; }
+static NX_INLINE int64_t nx_list_get_bool_u(NxList* l, int64_t i) { return ((int64_t*)l->data)[i]; }
+static NX_INLINE double nx_list_get_f64_u(NxList* l, int64_t i) { return ((double*)l->data)[i]; }
+static NX_INLINE NxInt nx_list_get_big_u(NxList* l, int64_t i) { return ((NxInt*)l->data)[i]; }
+static NX_INLINE void* nx_list_get_ptr_u(NxList* l, int64_t i) { return ((void**)l->data)[i]; }
+static NX_INLINE NxV nx_list_get_v_u(NxList* l, int64_t i) { return ((NxV*)l->data)[i]; }
+static NX_INLINE void nx_list_set_i8_u(NxList* l, int64_t i, int8_t x) { ((int8_t*)l->data)[i] = x; }
+static NX_INLINE void nx_list_set_i64_u(NxList* l, int64_t i, int64_t x) { ((int64_t*)l->data)[i] = x; }
+static NX_INLINE void nx_list_set_bool_u(NxList* l, int64_t i, int64_t x) { ((int64_t*)l->data)[i] = x ? 1 : 0; }
+static NX_INLINE void nx_list_set_f64_u(NxList* l, int64_t i, double x) { ((double*)l->data)[i] = x; }
+static NX_INLINE void nx_list_set_big_u(NxList* l, int64_t i, NxInt x) { ((NxInt*)l->data)[i] = x; }
+static NX_INLINE void nx_list_set_ptr_u(NxList* l, int64_t i, void* p) { ((void**)l->data)[i] = p; }
+static NX_INLINE void nx_list_set_v_u(NxList* l, int64_t i, NxV v) { ((NxV*)l->data)[i] = v; }
+
 static NxV nx_list_elem_v(NxList* l, int64_t i) {
   i = nx_list_norm(l, i);
   switch (l->kind) {
+    case LX_I8: return nxv_from_i64((int64_t)((int8_t*)l->data)[i]);
     case LX_I64: return nxv_from_i64(((int64_t*)l->data)[i]);
     case LX_BIG: return nxv_from_int(((NxInt*)l->data)[i]);
     case LX_F64: return nxv_from_f64(((double*)l->data)[i]);
@@ -1420,6 +1961,7 @@ static NxV nx_list_elem_v(NxList* l, int64_t i) {
 static void nx_list_set_elem_v(NxList* l, int64_t i, NxV val) {
   i = nx_list_norm(l, i);
   switch (l->kind) {
+    case LX_I8: ((int8_t*)l->data)[i] = (int8_t)nxv_to_i64(val); break;
     case LX_I64: ((int64_t*)l->data)[i] = nxv_to_i64(val); break;
     case LX_BIG: ((NxInt*)l->data)[i] = nxv_to_int(val); break;
     case LX_F64: ((double*)l->data)[i] = nxv_to_f64(val); break;
@@ -1464,23 +2006,39 @@ static void nx_sort_i64_array(int64_t* a, int64_t n) {
     }
     return;
   }
+  /* Number of 11-bit LSD passes needed is the width of the range of
+   * sign-flipped keys: keys inside the same 2^k window share their
+   * high-order bits, so those passes cannot reorder anything. */
+  uint64_t orv = 0, andv = ~0ULL;
+  for (int64_t i = 0; i < n; i++) {
+    uint64_t k = (uint64_t)a[i] ^ (1ULL << 63);
+    orv |= k;
+    andv &= k;
+  }
+  uint64_t diff = orv ^ andv;
+  if (diff == 0) return;
+  int bits = 64 - NX_CLZ64(diff);
+  int passes = (bits + 10) / 11;
   int64_t* tmp = (int64_t*)nx_alloc((size_t)n * sizeof(int64_t));
-  for (int pass = 0; pass < 6; pass++) {
+  int64_t* src = a;
+  int64_t* dst = tmp;
+  for (int pass = 0; pass < passes; pass++) {
     uint32_t shift = (uint32_t)(pass * 11);
     uint64_t count[2048];
     memset(count, 0, sizeof(count));
     for (int64_t i = 0; i < n; i++) {
-      uint64_t k = (uint64_t)a[i] ^ (1ULL << 63);
+      uint64_t k = (uint64_t)src[i] ^ (1ULL << 63);
       count[(k >> shift) & 2047ULL]++;
     }
     uint64_t sum = 0;
     for (int j = 0; j < 2048; j++) { uint64_t c = count[j]; count[j] = sum; sum += c; }
     for (int64_t i = 0; i < n; i++) {
-      uint64_t k = (uint64_t)a[i] ^ (1ULL << 63);
-      tmp[count[(k >> shift) & 2047ULL]++] = a[i];
+      uint64_t k = (uint64_t)src[i] ^ (1ULL << 63);
+      dst[count[(k >> shift) & 2047ULL]++] = src[i];
     }
-    memcpy(a, tmp, (size_t)n * sizeof(int64_t));
+    int64_t* t = src; src = dst; dst = t;
   }
+  if (src != a) memcpy(a, src, (size_t)n * sizeof(int64_t));
 }
 
 static int nx_qcmp_big(const void* a, const void* b) {
@@ -1494,9 +2052,21 @@ static int nx_qcmp_v(const void* a, const void* b) {
   return nxv_cmp(*(const NxV*)a, *(const NxV*)b);
 }
 
+static void nx_sort_i8_array(int8_t* a, int64_t n) {
+  if (n < 2) return;
+  int64_t cnt[256] = {0};
+  for (int64_t i = 0; i < n; i++) cnt[(int)a[i] + 128]++;
+  int64_t k = 0;
+  for (int v = 0; v < 256; v++) {
+    int8_t x = (int8_t)(v - 128);
+    for (int64_t c = cnt[v]; c > 0; c--) a[k++] = x;
+  }
+}
+
 static void nx_list_sort(NxList* l) {
   if (l->len < 2) return;
   switch (l->kind) {
+    case LX_I8: nx_sort_i8_array((int8_t*)l->data, l->len); break;
     case LX_I64: nx_sort_i64_array((int64_t*)l->data, l->len); break;
     case LX_BIG: qsort(l->data, (size_t)l->len, sizeof(NxInt), nx_qcmp_big); break;
     case LX_F64: qsort(l->data, (size_t)l->len, sizeof(double), nx_qcmp_f64); break;
@@ -1513,8 +2083,20 @@ static NxList* nx_list_sorted(NxList* l) {
 }
 
 static NxInt nx_list_sum_i64(NxList* l) {
-  int64_t* d = (int64_t*)l->data;
   int64_t n = l->len;
+  if (l->kind == LX_I8) {
+    int8_t* d = (int8_t*)l->data;
+#if NX_HAVE_I128
+    nx_i128 acc = 0;
+    for (int64_t i = 0; i < n; i++) acc += (nx_i128)d[i];
+    return nx_int_from_i128(acc);
+#else
+    NxInt acc = nx_int_from_i64(0);
+    for (int64_t i = 0; i < n; i++) acc = nx_int_add(acc, nx_int_from_i64((int64_t)d[i]));
+    return acc;
+#endif
+  }
+  int64_t* d = (int64_t*)l->data;
 #if NX_HAVE_I128
   nx_i128 acc = 0;
   for (int64_t i = 0; i < n; i++) acc += (nx_i128)d[i];
@@ -1546,17 +2128,31 @@ static double nx_list_sum_f64(NxList* l) {
 
 static NxInt nx_list_min_i64(NxList* l) {
   if (l->len == 0) nx_panic("min() arg is an empty sequence");
-  int64_t* d = (int64_t*)l->data;
-  int64_t m = d[0];
-  for (int64_t i = 1; i < l->len; i++) if (d[i] < m) m = d[i];
+  int64_t m;
+  if (l->kind == LX_I8) {
+    int8_t* d = (int8_t*)l->data;
+    m = d[0];
+    for (int64_t i = 1; i < l->len; i++) if ((int64_t)d[i] < m) m = d[i];
+  } else {
+    int64_t* d = (int64_t*)l->data;
+    m = d[0];
+    for (int64_t i = 1; i < l->len; i++) if (d[i] < m) m = d[i];
+  }
   return nx_int_from_i64(m);
 }
 
 static NxInt nx_list_max_i64(NxList* l) {
   if (l->len == 0) nx_panic("max() arg is an empty sequence");
-  int64_t* d = (int64_t*)l->data;
-  int64_t m = d[0];
-  for (int64_t i = 1; i < l->len; i++) if (d[i] > m) m = d[i];
+  int64_t m;
+  if (l->kind == LX_I8) {
+    int8_t* d = (int8_t*)l->data;
+    m = d[0];
+    for (int64_t i = 1; i < l->len; i++) if ((int64_t)d[i] > m) m = d[i];
+  } else {
+    int64_t* d = (int64_t*)l->data;
+    m = d[0];
+    for (int64_t i = 1; i < l->len; i++) if (d[i] > m) m = d[i];
+  }
   return nx_int_from_i64(m);
 }
 
@@ -1644,29 +2240,94 @@ static void nx_list_extend_v(NxList* l, NxV other) {
 }
 
 /* String split/join (placed after list helpers because they build lists). */
-static NxList* nx_str_split(NxStr* s, NxStr* sep) {
-  if (sep->len == 0) nx_panic("empty separator");
-  NxList* out = nx_list_new_cap(LX_PTR, 8);
-  int64_t start = 0;
+static NX_INLINE int64_t nx_count_byte(const char* data, int64_t len, unsigned char c) {
+  int64_t n = 0, i = 0;
+  uint64_t pat = (uint64_t)c * 0x0101010101010101ULL;
+  while (i + 8 <= len) {
+    uint64_t w;
+    memcpy(&w, data + i, 8);
+    n += NX_POPCNT64(nx_swar_zero(w ^ pat));
+    i += 8;
+  }
+  for (; i < len; i++) if ((unsigned char)data[i] == c) n++;
+  return n;
+}
+
+/* Index of the first byte equal to `c` in data[0..len), or -1. */
+static NX_INLINE int64_t nx_find_byte(const char* data, int64_t len, unsigned char c) {
+  int64_t i = 0;
+  uint64_t pat = (uint64_t)c * 0x0101010101010101ULL;
+  while (i + 8 <= len) {
+    uint64_t w;
+    memcpy(&w, data + i, 8);
+    uint64_t m = nx_swar_zero(w ^ pat);
+    if (m) return i + (int64_t)(NX_CTZ64(m) >> 3);
+    i += 8;
+  }
+  for (; i < len; i++) if ((unsigned char)data[i] == c) return i;
+  return -1;
+}
+
+static NX_NORETURN void nx_str_split_err(void) { nx_panic("empty separator"); }
+
+static int64_t nx_str_split_count(NxStr* s, NxStr* sep) {
+  if (NX_UNLIKELY(sep->len == 0)) nx_str_split_err();
   if (sep->len == 1) {
-    char c = sep->data[0];
-    for (int64_t i = 0; i <= s->len; i++) {
-      if (i == s->len || s->data[i] == c) {
-        nx_list_append_ptr(out, nx_str_view(s->data + start, i - start));
-        start = i + 1;
+    return nx_count_byte(s->data, s->len, (unsigned char)sep->data[0]) + 1;
+  }
+  int64_t parts = 1;
+  int64_t start = 0;
+  while (1) {
+    int64_t f = nx_str_find(s, sep, start);
+    if (f < 0) break;
+    parts++;
+    start = f + sep->len;
+  }
+  return parts;
+}
+
+static NxList* nx_str_split(NxStr* s, NxStr* sep) {
+  if (NX_UNLIKELY(sep->len == 0)) nx_str_split_err();
+  int64_t parts;
+  if (sep->len == 1) {
+    parts = nx_count_byte(s->data, s->len, (unsigned char)sep->data[0]) + 1;
+  } else {
+    parts = 1;
+    int64_t start = 0;
+    while (1) {
+      int64_t f = nx_str_find(s, sep, start);
+      if (f < 0) break;
+      parts++;
+      start = f + sep->len;
+    }
+  }
+  NxList* out = nx_list_new_cap(LX_PTR, parts);
+  NxStr** dst = (NxStr**)out->data;
+  int64_t start = 0;
+  int64_t k = 0;
+  if (sep->len == 1) {
+    unsigned char c = (unsigned char)sep->data[0];
+    while (start <= s->len) {
+      int64_t f = nx_find_byte(s->data + start, s->len - start, c);
+      if (f < 0) {
+        dst[k++] = nx_str_view(s->data + start, s->len - start);
+        break;
       }
+      dst[k++] = nx_str_view(s->data + start, f);
+      start += f + 1;
     }
   } else {
     while (1) {
       int64_t f = nx_str_find(s, sep, start);
       if (f < 0) {
-        nx_list_append_ptr(out, nx_str_view(s->data + start, s->len - start));
+        dst[k++] = nx_str_view(s->data + start, s->len - start);
         break;
       }
-      nx_list_append_ptr(out, nx_str_view(s->data + start, f - start));
+      dst[k++] = nx_str_view(s->data + start, f - start);
       start = f + sep->len;
     }
   }
+  out->len = k;
   return out;
 }
 
@@ -1732,6 +2393,28 @@ static NxDictEntry* nx_dict_find(NxDict* d, NxV key, uint64_t h) {
   }
 }
 
+/* Small-integer key fast path: the stored key is accepted without calling the
+ * generic value-equality routine when it is the canonical VK_INT form;
+ * bool/float/big stored keys with the same hash fall back to nxv_eq. */
+static NX_INLINE int nx_key_eq_i64(NxDictEntry* e, int64_t key, uint64_t h) {
+  if (NX_LIKELY(e->key.kind == VK_INT && e->key.u.i.big == NULL && e->key.u.i.v == key)) return 1;
+  NxInt ik; ik.v = key; ik.big = NULL;
+  NxV kv; kv.kind = VK_INT; kv.u.i = ik;
+  return nxv_eq(e->key, kv);
+}
+
+static NX_INLINE NxDictEntry* nx_dict_find_i64(NxDict* d, int64_t key, uint64_t h) {
+  int64_t mask = d->cap - 1;
+  int64_t i = (int64_t)(h & (uint64_t)mask);
+  while (1) {
+    NxDictEntry* e = &d->e[i];
+    uint8_t st = e->state;
+    if (st == 0) return NULL;
+    if (st == 1 && e->hash == h && nx_key_eq_i64(e, key, h)) return e;
+    i = (i + 1) & mask;
+  }
+}
+
 static void nx_dict_grow(NxDict* d) {
   int64_t oc = d->cap;
   NxDictEntry* oe = d->e;
@@ -1749,51 +2432,134 @@ static void nx_dict_grow(NxDict* d) {
   }
 }
 
-static void nx_dict_set(NxDict* d, NxV key, NxV val) {
-  uint64_t h = nxv_hash(key);
-  NxDictEntry* e = nx_dict_find(d, key, h);
-  if (e) { e->val = val; return; }
-  if ((d->used + 1) * 10 >= d->cap * 7) nx_dict_grow(d);
+static NX_NOINLINE void nx_dict_insert_i64_fresh(NxDict* d, int64_t key, NxV val, uint64_t h) {
+  int64_t mask = d->cap - 1;
+  int64_t i = (int64_t)(h & (uint64_t)mask);
+  while (d->e[i].state != 0) i = (i + 1) & mask;
+  NxDictEntry* s = &d->e[i];
+  s->state = 1;
+  s->hash = h;
+  s->key = nxv_from_i64(key);
+  s->val = val;
+  d->used++;
+  d->len++;
+}
+
+static NX_NOINLINE void nx_dict_grow_and_insert_i64(NxDict* d, int64_t key, NxV val, uint64_t h) {
+  nx_dict_grow(d);
+  nx_dict_insert_i64_fresh(d, key, val, h);
+}
+
+static NX_INLINE void nx_dict_set_i64(NxDict* d, int64_t key, NxV val) {
+  uint64_t h = nx_mix64((uint64_t)key);
   int64_t mask = d->cap - 1;
   int64_t i = (int64_t)(h & (uint64_t)mask);
   int64_t first_tomb = -1;
   while (1) {
     NxDictEntry* s = &d->e[i];
-    if (s->state == 0) {
+    uint8_t st = s->state;
+    if (st == 0) {
+      if (NX_UNLIKELY((d->used + 1) * 2 >= d->cap)) {
+        nx_dict_grow_and_insert_i64(d, key, val, h);
+        return;
+      }
       int64_t at = first_tomb >= 0 ? first_tomb : i;
       if (first_tomb < 0) d->used++;
-      d->e[at].state = 1;
-      d->e[at].hash = h;
-      d->e[at].key = key;
-      d->e[at].val = val;
+      NxDictEntry* dst = &d->e[at];
+      dst->state = 1;
+      dst->hash = h;
+      dst->key = nxv_from_i64(key);
+      dst->val = val;
       d->len++;
       return;
     }
-    if (s->state == 2 && first_tomb < 0) first_tomb = i;
+    if (st == 1) {
+      if (s->hash == h && nx_key_eq_i64(s, key, h)) { s->val = val; return; }
+    } else if (first_tomb < 0) {
+      first_tomb = i;
+    }
     i = (i + 1) & mask;
   }
 }
 
+static void nx_dict_set(NxDict* d, NxV key, NxV val) {
+  if (NX_LIKELY(key.kind == VK_INT && key.u.i.big == NULL)) {
+    nx_dict_set_i64(d, key.u.i.v, val);
+    return;
+  }
+  uint64_t h = nxv_hash(key);
+  int64_t mask = d->cap - 1;
+  int64_t i = (int64_t)(h & (uint64_t)mask);
+  int64_t first_tomb = -1;
+  while (1) {
+    NxDictEntry* s = &d->e[i];
+    uint8_t st = s->state;
+    if (st == 0) {
+      if (NX_UNLIKELY((d->used + 1) * 2 >= d->cap)) {
+        nx_dict_grow(d);
+        nx_dict_set(d, key, val);
+        return;
+      }
+      int64_t at = first_tomb >= 0 ? first_tomb : i;
+      if (first_tomb < 0) d->used++;
+      NxDictEntry* dst = &d->e[at];
+      dst->state = 1;
+      dst->hash = h;
+      dst->key = key;
+      dst->val = val;
+      d->len++;
+      return;
+    }
+    if (st == 1) {
+      if (s->hash == h && nxv_eq(s->key, key)) { s->val = val; return; }
+    } else if (first_tomb < 0) {
+      first_tomb = i;
+    }
+    i = (i + 1) & mask;
+  }
+}
+
+static NX_INLINE int nx_dict_try_get_i64(NxDict* d, int64_t key, NxV* out) {
+  NxDictEntry* e = nx_dict_find_i64(d, key, nx_mix64((uint64_t)key));
+  if (!e) return 0;
+  *out = e->val;
+  return 1;
+}
+
 static int nx_dict_try_get(NxDict* d, NxV key, NxV* out) {
+  if (NX_LIKELY(key.kind == VK_INT && key.u.i.big == NULL))
+    return nx_dict_try_get_i64(d, key.u.i.v, out);
   NxDictEntry* e = nx_dict_find(d, key, nxv_hash(key));
   if (!e) return 0;
   *out = e->val;
   return 1;
 }
 
-static NxV nx_dict_get(NxDict* d, NxV key) {
+static NX_NOINLINE void nx_key_error(void) { nx_panic("KeyError"); }
+
+static NX_INLINE NxV nx_dict_get(NxDict* d, NxV key) {
   NxV out;
-  if (!nx_dict_try_get(d, key, &out)) nx_panic("KeyError");
+  if (NX_UNLIKELY(!nx_dict_try_get(d, key, &out))) nx_key_error();
   return out;
 }
 
-static int nx_dict_contains(NxDict* d, NxV key) {
+static NX_INLINE int nx_dict_contains(NxDict* d, NxV key) {
+  if (NX_LIKELY(key.kind == VK_INT && key.u.i.big == NULL))
+    return nx_dict_find_i64(d, key.u.i.v, nx_mix64((uint64_t)key.u.i.v)) != NULL;
   return nx_dict_find(d, key, nxv_hash(key)) != NULL;
 }
 
-static void nx_dict_del(NxDict* d, NxV key) {
-  NxDictEntry* e = nx_dict_find(d, key, nxv_hash(key));
-  if (!e) nx_panic("KeyError");
+static NX_NOINLINE NxDictEntry* nx_dict_find_key(NxDict* d, NxV key, uint64_t h) {
+  return nx_dict_find(d, key, h);
+}
+
+static NX_INLINE void nx_dict_del(NxDict* d, NxV key) {
+  NxDictEntry* e;
+  if (NX_LIKELY(key.kind == VK_INT && key.u.i.big == NULL))
+    e = nx_dict_find_i64(d, key.u.i.v, nx_mix64((uint64_t)key.u.i.v));
+  else
+    e = nx_dict_find_key(d, key, nxv_hash(key));
+  if (NX_UNLIKELY(!e)) nx_key_error();
   e->state = 2;
   d->len--;
 }
@@ -1816,34 +2582,151 @@ static NxList* nx_dict_values_list(NxDict* d) {
   return out;
 }
 
+/* Typed list extraction: the caller passes the statically-known element kind
+ * so the produced list matches later typed accessors. */
+static NxList* nx_dict_keys_list_kind(NxDict* d, int32_t kind) {
+  NxList* out = nx_list_new_cap(kind, d->len);
+  for (int64_t i = 0; i < d->cap; i++) {
+    if (d->e[i].state == 1) nx_list_append_v(out, d->e[i].key);
+  }
+  return out;
+}
+
+static NxList* nx_dict_values_list_kind(NxDict* d, int32_t kind) {
+  NxList* out = nx_list_new_cap(kind, d->len);
+  for (int64_t i = 0; i < d->cap; i++) {
+    if (d->e[i].state == 1) nx_list_append_v(out, d->e[i].val);
+  }
+  return out;
+}
+
 static NxSet* nx_set_new(void) {
   NxSet* s = (NxSet*)nx_alloc(sizeof(NxSet));
-  s->d = nx_dict_new();
+  s->cap = 8; s->len = 0; s->used = 0;
+  s->e = (NxSetEntry*)nx_alloc0(sizeof(NxSetEntry) * (size_t)s->cap);
   return s;
 }
-
-static void nx_set_add(NxSet* s, NxV key) { nx_dict_set(s->d, key, nxv_none()); }
-static int nx_set_contains(NxSet* s, NxV key) { return nx_dict_contains(s->d, key); }
-
-static int nx_set_discard(NxSet* s, NxV key) {
-  NxDictEntry* e = nx_dict_find(s->d, key, nxv_hash(key));
-  if (!e) return 0;
-  e->state = 2;
-  s->d->len--;
-  return 1;
+static NX_INLINE uint64_t nx_set_h_int(int64_t key) {
+  uint64_t h = nx_int_hash(key);
+  if (NX_UNLIKELY(h <= 1)) h += 2;
+  return h;
 }
-
+static NX_INLINE uint64_t nx_set_h_v(NxV key) {
+  uint64_t h = nxv_hash(key);
+  if (NX_UNLIKELY(h <= 1)) h += 2;
+  return h;
+}
+static void nx_set_grow(NxSet* s) {
+  int64_t oc = s->cap; NxSetEntry* oe = s->e;
+  int64_t nc = oc * 2;
+  NxSetEntry* ne = (NxSetEntry*)nx_alloc0(sizeof(NxSetEntry) * (size_t)nc);
+  int64_t mask = nc - 1;
+  uint64_t nm = (uint64_t)mask;
+  int64_t used = 0;
+  for (int64_t k = 0; k < oc; k++) {
+    uint64_t h = oe[k].hash;
+    if (h > 1) {
+      int64_t i = (int64_t)((h >> 32) & nm);
+      while (ne[i].hash > 1) i = (i + 1) & mask;
+      ne[i] = oe[k]; used++;
+    }
+  }
+  s->e = ne; s->cap = nc; s->used = used;
+}
+static NX_NOINLINE void nx_set_clear_slow(NxSet* s) {
+  memset(s->e, 0, sizeof(NxSetEntry) * (size_t)s->cap);
+  s->len = 0; s->used = 0;
+}
+static NX_INLINE void nx_set_clear(NxSet* s) { nx_set_clear_slow(s); }
+static NX_NOINLINE void nx_set_add_slow(NxSet* s, NxV key, uint64_t h) {
+  int64_t mask = s->cap - 1;
+  int64_t i = (int64_t)((h >> 32) & (uint64_t)mask);
+  int64_t first_tomb = -1;
+  while (1) {
+    NxSetEntry* e = &s->e[i];
+    uint64_t eh = e->hash;
+    if (eh == 0) {
+      if (NX_UNLIKELY((s->used + 1) * 2 >= s->cap)) { nx_set_grow(s); nx_set_add_slow(s, key, h); return; }
+      if (first_tomb >= 0) { e = &s->e[first_tomb]; } else s->used++;
+      e->hash = h; e->key = key; s->len++; return;
+    }
+    if (eh > 1) { if (eh == h && nxv_eq(e->key, key)) return; }
+    else if (first_tomb < 0) first_tomb = i;
+    i = (i + 1) & mask;
+  }
+}
+static NX_INLINE void nx_set_add(NxSet* s, NxV key) {
+  if (NX_LIKELY(key.kind == VK_INT && key.u.i.big == NULL)) {
+    int64_t k = key.u.i.v; uint64_t h = nx_set_h_int(k);
+    int64_t mask = s->cap - 1;
+    int64_t i = (int64_t)((h >> 32) & (uint64_t)mask);
+    int64_t first_tomb = -1;
+    while (1) {
+      NxSetEntry* e = &s->e[i];
+      uint64_t eh = e->hash;
+      if (eh == 0) {
+        if (NX_UNLIKELY((s->used + 1) * 2 >= s->cap)) { nx_set_add_slow(s, key, h); return; }
+        if (first_tomb >= 0) { e = &s->e[first_tomb]; s->used--; }
+        e->hash = h; e->key = key; s->len++;
+        s->used++;
+        return;
+      }
+      if (eh > 1) {
+        if (eh == h && ((e->key.kind == VK_INT && e->key.u.i.big == NULL && e->key.u.i.v == k) || nxv_eq(e->key, key))) return;
+      } else if (first_tomb < 0) first_tomb = i;
+      i = (i + 1) & mask;
+    }
+  }
+  nx_set_add_slow(s, key, nx_set_h_v(key));
+}
+static NX_INLINE int nx_set_contains(NxSet* s, NxV key) {
+  if (NX_LIKELY(key.kind == VK_INT && key.u.i.big == NULL)) {
+    int64_t k = key.u.i.v; uint64_t h = nx_set_h_int(k);
+    int64_t mask = s->cap - 1;
+    int64_t i = (int64_t)((h >> 32) & (uint64_t)mask);
+    while (1) {
+      NxSetEntry* e = &s->e[i];
+      uint64_t eh = e->hash;
+      if (eh == 0) return 0;
+      if (eh > 1 && eh == h) {
+        if (e->key.kind == VK_INT && e->key.u.i.big == NULL && e->key.u.i.v == k) return 1;
+        if (nxv_eq(e->key, key)) return 1;
+      }
+      i = (i + 1) & mask;
+    }
+  }
+  uint64_t h = nx_set_h_v(key);
+  int64_t mask = s->cap - 1;
+  int64_t i = (int64_t)((h >> 32) & (uint64_t)mask);
+  while (1) {
+    NxSetEntry* e = &s->e[i];
+    uint64_t eh = e->hash;
+    if (eh == 0) return 0;
+    if (eh > 1 && eh == h && nxv_eq(e->key, key)) return 1;
+    i = (i + 1) & mask;
+  }
+}
+static int nx_set_discard(NxSet* s, NxV key) {
+  uint64_t h = (key.kind == VK_INT && key.u.i.big == NULL) ? nx_set_h_int(key.u.i.v) : nx_set_h_v(key);
+  int64_t mask = s->cap - 1;
+  int64_t i = (int64_t)((h >> 32) & (uint64_t)mask);
+  while (1) {
+    NxSetEntry* e = &s->e[i];
+    uint64_t eh = e->hash;
+    if (eh == 0) return 0;
+    if (eh > 1 && eh == h && ((key.kind == VK_INT && key.u.i.big == NULL && e->key.kind == VK_INT && e->key.u.i.big == NULL && e->key.u.i.v == key.u.i.v) || nxv_eq(e->key, key))) {
+      e->hash = 1; e->key = nxv_none(); s->len--; return 1;
+    }
+    i = (i + 1) & mask;
+  }
+}
 static void nx_set_del(NxSet* s, NxV key) {
   if (!nx_set_discard(s, key)) nx_panic("KeyError");
 }
-
-static int64_t nx_set_len(NxSet* s) { return s->d->len; }
-
+static int64_t nx_set_len(NxSet* s) { return s->len; }
 static NxList* nx_set_list(NxSet* s) {
-  NxList* out = nx_list_new_cap(LX_V, s->d->len);
-  for (int64_t i = 0; i < s->d->cap; i++) {
-    if (s->d->e[i].state == 1) nx_list_append_v(out, s->d->e[i].key);
-  }
+  NxList* out = nx_list_new_cap(LX_V, s->len);
+  for (int64_t i = 0; i < s->cap; i++) if (s->e[i].hash > 1) nx_list_append_v(out, s->e[i].key);
   return out;
 }
 
@@ -1873,6 +2756,18 @@ static NxFile* nx_file_open(NxStr* path, NxStr* mode) {
 static NxStr* nx_file_read(NxFile* f, int64_t n) {
   if (!f->fp) nx_panic("I/O operation on closed file");
   if (n < 0) {
+#ifdef _WIN32
+    if (_fseeki64(f->fp, 0, SEEK_END) == 0) {
+      long long size = _ftelli64(f->fp);
+      if (size >= 0 && _fseeki64(f->fp, 0, SEEK_SET) == 0) {
+        char* buf = (char*)nx_alloc((size_t)size + 1);
+        size_t got = fread(buf, 1, (size_t)size, f->fp);
+        buf[got] = 0;
+        return nx_str_view(buf, (int64_t)got);
+      }
+    }
+    if (_fseeki64(f->fp, 0, SEEK_SET) != 0) { /* non-seekable: fall through */ }
+#endif
     NxBuf b;
     nx_buf_init(&b);
     char tmp[65536];
@@ -2064,15 +2959,15 @@ static void nx_repr_to_buf(NxBuf* b, NxV v, int depth) {
       break;
     }
     case VK_SET: {
-      NxDict* d = v.u.st->d;
-      if (d->len == 0) { nx_buf_append_cstr(b, "set()"); break; }
+      NxSet* st = v.u.st;
+      if (st->len == 0) { nx_buf_append_cstr(b, "set()"); break; }
       nx_buf_append_char(b, '{');
       int first = 1;
-      for (int64_t i = 0; i < d->cap; i++) {
-        if (d->e[i].state == 1) {
+      for (int64_t i = 0; i < st->cap; i++) {
+        if (st->e[i].hash > 1) {
           if (!first) nx_buf_append_cstr(b, ", ");
           first = 0;
-          nx_repr_to_buf(b, d->e[i].key, depth + 1);
+          nx_repr_to_buf(b, st->e[i].key, depth + 1);
         }
       }
       nx_buf_append_char(b, '}');
@@ -2309,18 +3204,18 @@ static NxV nx_method_v(NxV obj, const char* name, int nargs, NxV a0, NxV a1, NxV
     if (strcmp(name, "add") == 0) { nx_set_add(s, a0); return nxv_none(); }
     if (strcmp(name, "discard") == 0) { nx_set_discard(s, a0); return nxv_none(); }
     if (strcmp(name, "remove") == 0) { nx_set_del(s, a0); return nxv_none(); }
-    if (strcmp(name, "clear") == 0) { nx_dict_clear(s->d); return nxv_none(); }
+    if (strcmp(name, "clear") == 0) { nx_set_clear(s); return nxv_none(); }
     if (strcmp(name, "copy") == 0) {
       NxSet* r = nx_set_new();
-      for (int64_t i = 0; i < s->d->cap; i++) if (s->d->e[i].state == 1) nx_set_add(r, s->d->e[i].key);
+      for (int64_t i = 0; i < s->cap; i++) if (s->e[i].hash > 1) nx_set_add(r, s->e[i].key);
       return nxv_from_set(r);
     }
     if (strcmp(name, "update") == 0) {
       if (a0.kind == VK_LIST) {
         for (int64_t i = 0; i < a0.u.l->len; i++) nx_set_add(s, nx_list_elem_v(a0.u.l, i));
       } else if (a0.kind == VK_SET) {
-        NxDict* od = a0.u.st->d;
-        for (int64_t i = 0; i < od->cap; i++) if (od->e[i].state == 1) nx_set_add(s, od->e[i].key);
+        NxSet* os = a0.u.st;
+        for (int64_t i = 0; i < os->cap; i++) if (os->e[i].hash > 1) nx_set_add(s, os->e[i].key);
       } else if (a0.kind == VK_DICT) {
         NxDict* od = a0.u.d;
         for (int64_t i = 0; i < od->cap; i++) if (od->e[i].state == 1) nx_set_add(s, od->e[i].key);
@@ -2394,13 +3289,31 @@ static NxStr* nx_str_index(NxStr* s, int64_t want) {
   return s;
 }
 
-static NxList* nx_range_list(int64_t start, int64_t stop, int64_t step) {
-  NxList* out = nx_list_new(LX_I64);
+static NxList* nx_range_list(int64_t start, int64_t stop, int64_t step, int32_t kind) {
   if (step == 0) nx_panic("range() arg 3 must not be zero");
+  NxList* out = nx_list_new(kind);
   if (step > 0) {
-    for (int64_t i = start; i < stop; i += step) nx_list_append_i64(out, i);
+    for (int64_t i = start; i < stop; i += step) {
+      if (kind == LX_I8) {
+        if (i < -128 || i > 127) nx_panic("range value does not fit in list element storage");
+        nx_list_append_i8(out, (int8_t)i);
+      } else if (kind == LX_BIG) {
+        nx_list_append_big(out, nx_int_from_i64(i));
+      } else {
+        nx_list_append_i64(out, i);
+      }
+    }
   } else {
-    for (int64_t i = start; i > stop; i += step) nx_list_append_i64(out, i);
+    for (int64_t i = start; i > stop; i += step) {
+      if (kind == LX_I8) {
+        if (i < -128 || i > 127) nx_panic("range value does not fit in list element storage");
+        nx_list_append_i8(out, (int8_t)i);
+      } else if (kind == LX_BIG) {
+        nx_list_append_big(out, nx_int_from_i64(i));
+      } else {
+        nx_list_append_i64(out, i);
+      }
+    }
   }
   return out;
 }
@@ -2410,6 +3323,11 @@ static NxFile* nx_file_open_default(NxStr* path) {
 }
 
 static int nx_list_contains_i64(NxList* l, int64_t needle) {
+  if (l->kind == LX_I8) {
+    int8_t* d = (int8_t*)l->data;
+    for (int64_t i = 0; i < l->len; i++) if ((int64_t)d[i] == needle) return 1;
+    return 0;
+  }
   int64_t* d = (int64_t*)l->data;
   for (int64_t i = 0; i < l->len; i++) if (d[i] == needle) return 1;
   return 0;
@@ -2422,7 +3340,8 @@ static int nx_list_contains_cstr(NxList* l, NxStr* needle) {
 }
 
 static NxV nx_list_sum_v(NxList* l) {
-  if (l->kind == LX_I64) return nxv_from_int(nx_list_sum_i64(l));
+  if (l->kind == LX_I8) return nxv_from_int(nx_list_sum_i64(l));
+  if (l->kind == LX_I64 || l->kind == LX_BOOL) return nxv_from_int(nx_list_sum_i64(l));
   if (l->kind == LX_BIG) return nxv_from_int(nx_list_sum_big(l));
   if (l->kind == LX_F64) return nxv_from_f64(nx_list_sum_f64(l));
   NxV acc = nxv_from_i64(0);
@@ -2463,6 +3382,117 @@ static NxV nx_sorted_v(NxV cont) {
   if (cont.kind == VK_SET) return nxv_from_list(nx_list_sorted(nx_set_list(cont.u.st)));
   nx_panic("sorted() argument is not a container");
   return nxv_none();
+}
+
+/* ------------------------------------------------------------------------
+ * Ordered floating-point reciprocal sum over an exact arithmetic
+ * progression of half-integer denominators.
+ *
+ * Recognised loop shape (see native/fp_recip.rs):
+ *     s = s0; x = x0;
+ *     for i in (i0 .. end, step 1):
+ *         s = s + 1.0 / (x + i)
+ *         x = x + step
+ *
+ * The fast path is only taken when a single runtime precheck proves that
+ * every floating-point operation in the scalar loop is exact and that each
+ * denominator d is a half-integer with 0 < |d| < 2^24.  Under that proof
+ * 1/d is computed with a correctly-rounded reciprocal sequence that avoids
+ * the high-latency hardware divide; every lane's quotient is bit-identical
+ * to IEEE-754 `1.0 / d` and the accumulation order is unchanged.  When the
+ * precheck fails, the caller's original loop executes instead; the helper
+ * itself also replays that scalar loop defensively.
+ * ---------------------------------------------------------------------- */
+static int nx_half_int_ok(double v) {
+  double v2 = v + v;
+  if (!(v2 >= -0x1p52 && v2 <= 0x1p52)) return 0;
+  int64_t k = (int64_t)v2;
+  return (double)k == v2;
+}
+
+static int nx_recip_ap_ok(double x0, double step, int64_t i0, int64_t end) {
+  if (i0 < 0 || i0 > ((int64_t)1 << 50)) return 0;
+  if (end <= i0 || end > ((int64_t)1 << 50)) return 0;
+  int64_t n = end - i0;
+  if (n < 4) return 0;
+  if (!nx_half_int_ok(x0)) return 0;
+  if (!nx_half_int_ok(step)) return 0;
+  double dn = (double)n;
+  double amax = fabs(x0) + dn * fabs(step);
+  if (!(amax < 0x1p50)) return 0;
+  double d0 = x0 + (double)i0;
+  double dd = step + 1.0;
+  if (!nx_half_int_ok(d0)) return 0;
+  if (!nx_half_int_ok(dd)) return 0;
+  if (!((dd >= 0.0 && d0 > 0.0) || (dd <= 0.0 && d0 < 0.0))) return 0;
+  double bound = fabs(d0) + dn * fabs(dd);
+  if (!(bound < 0x1p24)) return 0;
+  return 1;
+}
+
+#if defined(__AVX__)
+static inline __m256d nx_recip_half4(__m256d d) {
+  const __m256d two = _mm256_set1_pd(2.0);
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d splitmask =
+      _mm256_castsi256_pd(_mm256_set1_epi64x(0xFFFFFFFFF8000000LL));
+  __m128 f = _mm256_cvtpd_ps(d);
+  __m128 rf = _mm_div_ps(_mm_set1_ps(1.0f), f);
+  __m256d y = _mm256_cvtps_pd(rf);
+  y = _mm256_mul_pd(y, _mm256_sub_pd(two, _mm256_mul_pd(d, y)));
+  __m256d yh = _mm256_and_pd(y, splitmask);
+  __m256d yl = _mm256_sub_pd(y, yh);
+  __m256d ph = _mm256_mul_pd(d, yh);
+  __m256d pl = _mm256_mul_pd(d, yl);
+  __m256d r = _mm256_sub_pd(_mm256_sub_pd(one, ph), pl);
+  __m256d ylo = _mm256_mul_pd(r, y);
+  return _mm256_add_pd(y, ylo);
+}
+
+static inline void nx_add4_ordered(double *s, __m256d q) {
+  __m128 lo = _mm256_castpd256_pd128(q);
+  __m128 hi = _mm256_extractf128_pd(q, 1);
+  *s = *s + _mm_cvtsd_f64(lo);
+  *s = *s + _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo));
+  *s = *s + _mm_cvtsd_f64(hi);
+  *s = *s + _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi));
+}
+#endif
+
+static NX_NOINLINE double nx_fp_recip_ap_sum(
+    double s, double x0, double step, int64_t i0, int64_t end) {
+  if (!nx_recip_ap_ok(x0, step, i0, end)) {
+    double x = x0;
+    for (int64_t i = i0; i < end; i++) {
+      s = s + 1.0 / (x + (double)i);
+      x = x + step;
+    }
+    return s;
+  }
+  int64_t n = end - i0;
+  double d0 = x0 + (double)i0;
+  double dd = step + 1.0;
+#if defined(__AVX__)
+  __m256d d = _mm256_set_pd(d0 + dd + dd + dd, d0 + dd + dd, d0 + dd, d0);
+  const __m256d fourdd = _mm256_set1_pd(dd + dd + dd + dd);
+  int64_t k = 0;
+  for (; k + 4 <= n; k += 4) {
+    __m256d q = nx_recip_half4(d);
+    nx_add4_ordered(&s, q);
+    d = _mm256_add_pd(d, fourdd);
+  }
+  for (; k < n; ++k) {
+    double dk = d0 + (double)k * dd;
+    s = s + 1.0 / dk;
+  }
+#else
+  double dk = d0;
+  for (int64_t k = 0; k < n; ++k) {
+    s = s + 1.0 / dk;
+    dk = dk + dd;
+  }
+#endif
+  return s;
 }
 
 /* RUNTIME_END */

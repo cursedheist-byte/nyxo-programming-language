@@ -42,9 +42,11 @@ pub fn c_ident(name: &str) -> String {
 fn c_type(rep: &Rep) -> String {
     match rep {
         Rep::Undef | Rep::None | Rep::Bool | Rep::I64 => "int64_t".to_string(),
+        Rep::I8 => "int8_t".to_string(),
         Rep::I32 => "int32_t".to_string(),
         Rep::I128 => "__int128".to_string(),
         Rep::Big => "NxInt".to_string(),
+        Rep::U256 => "NxU256".to_string(),
         Rep::Float => "double".to_string(),
         Rep::Str => "NxStr*".to_string(),
         Rep::List(_) => "NxList*".to_string(),
@@ -59,6 +61,7 @@ fn c_type(rep: &Rep) -> String {
 fn zero_expr(rep: &Rep) -> String {
     match rep {
         Rep::Big => "nx_int_from_i64(0)".to_string(),
+        Rep::U256 => "nx_u256_zero()".to_string(),
         Rep::Any => "nxv_none()".to_string(),
         Rep::Float => "0.0".to_string(),
         Rep::Str | Rep::List(_) | Rep::Dict(..) | Rep::Set(_) | Rep::Object(_)
@@ -110,6 +113,7 @@ fn c_lit(bytes: &[u8]) -> String {
 
 fn list_kind(er: &Rep) -> &'static str {
     match er {
+        Rep::I8 => "LX_I8",
         Rep::I64 | Rep::I32 => "LX_I64",
         Rep::Big => "LX_BIG",
         Rep::Float => "LX_F64",
@@ -121,6 +125,7 @@ fn list_kind(er: &Rep) -> &'static str {
 
 fn append_call(er: &Rep, list: &str, val: &str) -> String {
     match er {
+        Rep::I8 => format!("nx_list_append_i8({}, (int8_t)({}))", list, val),
         Rep::I64 | Rep::I32 => format!("nx_list_append_i64({}, (int64_t)({}))", list, val),
         Rep::Big => format!("nx_list_append_big({}, {})", list, val),
         Rep::Float => format!("nx_list_append_f64({}, {})", list, val),
@@ -132,6 +137,7 @@ fn append_call(er: &Rep, list: &str, val: &str) -> String {
 
 fn get_call(er: &Rep, list: &str, key: &str) -> String {
     match er {
+        Rep::I8 => format!("nx_list_get_i8({}, {})", list, key),
         Rep::I64 | Rep::I32 => format!("nx_list_get_i64({}, {})", list, key),
         Rep::Big => format!("nx_list_get_big({}, {})", list, key),
         Rep::Float => format!("nx_list_get_f64({}, {})", list, key),
@@ -143,6 +149,7 @@ fn get_call(er: &Rep, list: &str, key: &str) -> String {
 
 fn set_call(er: &Rep, list: &str, key: &str, val: &str) -> String {
     match er {
+        Rep::I8 => format!("nx_list_set_i8({}, {}, (int8_t)({}))", list, key, val),
         Rep::I64 | Rep::I32 => format!("nx_list_set_i64({}, {}, (int64_t)({}))", list, key, val),
         Rep::Big => format!("nx_list_set_big({}, {}, {})", list, key, val),
         Rep::Float => format!("nx_list_set_f64({}, {}, {})", list, key, val),
@@ -152,12 +159,37 @@ fn set_call(er: &Rep, list: &str, key: &str, val: &str) -> String {
     }
 }
 
+fn get_call_u(er: &Rep, list: &str, key: &str) -> String {
+    match er {
+        Rep::I8 => format!("nx_list_get_i8_u({}, {})", list, key),
+        Rep::I64 | Rep::I32 => format!("nx_list_get_i64_u({}, {})", list, key),
+        Rep::Big => format!("nx_list_get_big_u({}, {})", list, key),
+        Rep::Float => format!("nx_list_get_f64_u({}, {})", list, key),
+        Rep::Bool => format!("nx_list_get_bool_u({}, {})", list, key),
+        Rep::Any => format!("nx_list_get_v_u({}, {})", list, key),
+        _ => format!("(({})nx_list_get_ptr_u({}, {}))", c_type(er), list, key),
+    }
+}
+
+fn set_call_u(er: &Rep, list: &str, key: &str, val: &str) -> String {
+    match er {
+        Rep::I8 => format!("nx_list_set_i8_u({}, {}, (int8_t)({}))", list, key, val),
+        Rep::I64 | Rep::I32 => format!("nx_list_set_i64_u({}, {}, (int64_t)({}))", list, key, val),
+        Rep::Big => format!("nx_list_set_big_u({}, {}, {})", list, key, val),
+        Rep::Float => format!("nx_list_set_f64_u({}, {}, {})", list, key, val),
+        Rep::Bool => format!("nx_list_set_bool_u({}, {}, {})", list, key, val),
+        Rep::Any => format!("nx_list_set_v_u({}, {}, {})", list, key, val),
+        _ => format!("nx_list_set_ptr_u({}, {}, (void*)({}))", list, key, val),
+    }
+}
+
 fn any_from(expr: &str, from: &Rep) -> Result<String, String> {
     Ok(match from {
         Rep::Any => expr.to_string(),
-        Rep::I64 | Rep::I32 => format!("nxv_from_i64((int64_t)({}))", expr),
+        Rep::I8 | Rep::I64 | Rep::I32 => format!("nxv_from_i64((int64_t)({}))", expr),
         Rep::I128 => format!("nxv_from_int(nx_int_from_i128({}))", expr),
         Rep::Big => format!("nxv_from_int({})", expr),
+        Rep::U256 => format!("nxv_from_int(nx_u256_to_int({}))", expr),
         Rep::Float => format!("nxv_from_f64({})", expr),
         Rep::Bool => format!("nxv_from_bool({})", expr),
         Rep::Str => format!("nxv_from_str({})", expr),
@@ -173,9 +205,11 @@ fn any_from(expr: &str, from: &Rep) -> Result<String, String> {
 fn any_to(expr: &str, to: &Rep) -> Result<String, String> {
     Ok(match to {
         Rep::I64 => format!("nxv_to_i64({})", expr),
+        Rep::I8 => format!("((int8_t)nxv_to_i64({}))", expr),
         Rep::I32 => format!("((int32_t)nxv_to_i64({}))", expr),
         Rep::I128 => format!("((__int128)nxv_to_i64({}))", expr),
         Rep::Big => format!("nxv_to_int({})", expr),
+        Rep::U256 => format!("nx_u256_from_int(nxv_to_int({}))", expr),
         Rep::Float => format!("nxv_to_f64({})", expr),
         Rep::Bool => format!("nxv_truthy({})", expr),
         Rep::Str => format!("nxv_to_str({})", expr),
@@ -199,6 +233,22 @@ fn convert_expr(expr: &str, from: &Rep, to: &Rep) -> Result<String, String> {
     if matches!(from, Rep::Undef) {
         return Ok(zero_expr(to));
     }
+    if matches!(to, Rep::U256) {
+        return Ok(match from {
+            Rep::U256 => expr.to_string(),
+            Rep::Big => format!("nx_u256_from_int({})", expr),
+            Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
+                format!("nx_u256_from_i64((int64_t)({}))", expr)
+            }
+            Rep::None => "nx_u256_zero()".to_string(),
+            Rep::Any => format!("nx_u256_from_int(nxv_to_int({}))", expr),
+            _ => return Err(format!("cannot convert {:?} to u256", from)),
+        });
+    }
+    if matches!(from, Rep::U256) {
+        let big = format!("nx_u256_to_int({})", expr);
+        return convert_expr(&big, &Rep::Big, to);
+    }
     if matches!(to, Rep::Any) {
         return any_from(expr, from);
     }
@@ -211,7 +261,7 @@ fn convert_expr(expr: &str, from: &Rep, to: &Rep) -> Result<String, String> {
     if matches!(to, Rep::Bool) {
         return Ok(match from {
             Rep::Big => format!("nx_int_truthy({})", expr),
-            Rep::I64 | Rep::I32 | Rep::I128 | Rep::Bool => format!("(({}) != 0)", expr),
+            Rep::I8 | Rep::I64 | Rep::I32 | Rep::I128 | Rep::Bool => format!("(({}) != 0)", expr),
             Rep::Float => format!("(({}) != 0.0)", expr),
             Rep::Str => format!("(({})->len != 0)", expr),
             Rep::List(_) => format!("(({})->len != 0)", expr),
@@ -224,27 +274,37 @@ fn convert_expr(expr: &str, from: &Rep, to: &Rep) -> Result<String, String> {
     }
     if to.int_rank().is_some() {
         return Ok(match (from, to) {
+            (Rep::I8, Rep::I32) => format!("((int32_t)({}))", expr),
+            (Rep::I8, Rep::I64) | (Rep::I8, Rep::I128) => format!("((int64_t)({}))", expr),
+            (Rep::I8, Rep::Big) => format!("nx_int_from_i64((int64_t)({}))", expr),
             (Rep::I32, Rep::I64) | (Rep::I32, Rep::I128) => format!("((int64_t)({}))", expr),
+            (Rep::I32, Rep::I8) => format!("((int8_t)({}))", expr),
+            (Rep::I64, Rep::I8) => format!("((int8_t)({}))", expr),
             (Rep::I64, Rep::I32) => format!("((int32_t)({}))", expr),
             (Rep::I64, Rep::Big) => format!("nx_int_from_i64({})", expr),
             (Rep::I32, Rep::Big) => format!("nx_int_from_i64((int64_t)({}))", expr),
-            (Rep::I128, Rep::I64) | (Rep::I128, Rep::I32) => format!("((int64_t)({}))", expr),
+            (Rep::I128, Rep::I64) | (Rep::I128, Rep::I32) | (Rep::I128, Rep::I8) => {
+                format!("((int64_t)({}))", expr)
+            }
             (Rep::I128, Rep::Big) => format!("nx_int_from_i128({})", expr),
             (Rep::Big, Rep::I64) => format!("nx_int_to_i64({})", expr),
+            (Rep::Big, Rep::I8) => format!("((int8_t)nx_int_to_i64({}))", expr),
             (Rep::Big, Rep::I32) => format!("((int32_t)nx_int_to_i64({}))", expr),
             (Rep::Big, Rep::I128) => format!("((__int128)nx_int_to_i64({}))", expr),
             (Rep::Bool, Rep::Big) => format!("nx_int_from_i64((int64_t)({}))", expr),
+            (Rep::Bool, Rep::I8) => format!("((int8_t)({}))", expr),
             (Rep::Bool, _) => format!("((int64_t)({}))", expr),
             (Rep::None, Rep::Big) => "nx_int_from_i64(0)".to_string(),
             (Rep::None, _) => "0".to_string(),
             (Rep::Float, Rep::Big) => format!("nx_int_from_f64({})", expr),
+            (Rep::Float, Rep::I8) => format!("((int8_t)({}))", expr),
             (Rep::Float, _) => format!("((int64_t)({}))", expr),
             _ => return Err(format!("cannot convert {:?} to {:?}", from, to)),
         });
     }
     if matches!(to, Rep::Float) {
         return Ok(match from {
-            Rep::I32 | Rep::I64 | Rep::I128 | Rep::Bool => format!("((double)({}))", expr),
+            Rep::I8 | Rep::I32 | Rep::I64 | Rep::I128 | Rep::Bool => format!("((double)({}))", expr),
             Rep::Big => format!("nx_int_to_f64({})", expr),
             Rep::None => "0.0".to_string(),
             _ => return Err(format!("cannot convert {:?} to float", from)),
@@ -301,13 +361,24 @@ impl<'a> Cg<'a> {
         }
     }
 
+    fn memo_ok(&self, f: &Func) -> bool {
+        f.memo
+            && f.param_values.len() == 1
+            && matches!(f.ret_rep, Rep::I64 | Rep::Big)
+            && matches!(f.values[f.param_values[0]].rep, Rep::I64 | Rep::Big)
+    }
+
     fn fn_sig(&self, f: &Func) -> String {
+        let cname = c_ident(&f.cname);
+        self.fn_sig_named(f, &cname)
+    }
+
+    fn fn_sig_named(&self, f: &Func, cname: &str) -> String {
         let ret = if matches!(f.ret_rep, Rep::None) {
             "void".to_string()
         } else {
             c_type(&f.ret_rep)
         };
-        let cname = c_ident(&f.cname);
         let mut params = String::new();
         for (i, pv) in f.param_values.iter().enumerate() {
             if i > 0 {
@@ -318,7 +389,12 @@ impl<'a> Cg<'a> {
         if params.is_empty() {
             params.push_str("void");
         }
-        format!("static {} {}({})", ret, cname, params)
+        let attr = if f.is_main {
+            "__attribute__((noinline)) "
+        } else {
+            ""
+        };
+        format!("static {}{} {}({})", attr, ret, cname, params)
     }
 
     fn field_rep(&self, class: &str, field: &str) -> Result<Rep, String> {
@@ -429,6 +505,10 @@ impl<'a> Cg<'a> {
         // Forward declarations.
         for f in &self.m.funcs {
             let _ = writeln!(self.out, "{};", self.fn_sig(f));
+            if self.memo_ok(f) {
+                let impl_name = format!("{}__impl", c_ident(&f.cname));
+                let _ = writeln!(self.out, "{};", self.fn_sig_named(f, &impl_name));
+            }
         }
         self.out.push('\n');
 
@@ -464,6 +544,48 @@ impl<'a> Cg<'a> {
     }
 
     fn emit_func(&mut self, f: &Func) -> Result<(), String> {
+        if self.memo_ok(f) {
+            let mut impl_f = f.clone();
+            impl_f.cname = format!("{}__impl", f.cname);
+            self.emit_func_body(&impl_f)?;
+            self.emit_memo_wrapper(f)?;
+            return Ok(());
+        }
+        self.emit_func_body(f)
+    }
+
+    fn emit_memo_wrapper(&mut self, f: &Func) -> Result<(), String> {
+        let pv = f.param_values[0];
+        let prep = f.values[pv].rep.clone();
+        let rrep = f.ret_rep.clone();
+        let cname = c_ident(&f.cname);
+        let impl_name = format!("{}__impl", cname);
+        let ret_ty = c_type(&rrep);
+        let par_ty = c_type(&prep);
+        let (cond, key) = match prep {
+            Rep::Big => (
+                "p_0.big == NULL && (uint64_t)p_0.v < 1024u".to_string(),
+                "p_0.v".to_string(),
+            ),
+            _ => ("(uint64_t)p_0 < 1024u".to_string(), "p_0".to_string()),
+        };
+        let _ = writeln!(self.out, "static {} {}({} p_0) {{", ret_ty, cname, par_ty);
+        let _ = writeln!(self.out, "  if (__builtin_expect({}, 1)) {{", cond);
+        let _ = writeln!(self.out, "    int64_t k = {};", key);
+        let _ = writeln!(self.out, "    static unsigned char nx_memo_used[1024];");
+        let _ = writeln!(self.out, "    static {} nx_memo_val[1024];", ret_ty);
+        let _ = writeln!(self.out, "    if (nx_memo_used[k]) return nx_memo_val[k];");
+        let _ = writeln!(self.out, "    {} r = {}(p_0);", ret_ty, impl_name);
+        let _ = writeln!(self.out, "    nx_memo_val[k] = r;");
+        let _ = writeln!(self.out, "    nx_memo_used[k] = 1;");
+        let _ = writeln!(self.out, "    return r;");
+        let _ = writeln!(self.out, "  }}");
+        let _ = writeln!(self.out, "  return {}(p_0);", impl_name);
+        let _ = writeln!(self.out, "}}\n");
+        Ok(())
+    }
+
+    fn emit_func_body(&mut self, f: &Func) -> Result<(), String> {
         let sig = self.fn_sig(f);
         let _ = writeln!(self.out, "{} {{", sig);
         for (v, info) in f.values.iter().enumerate() {
@@ -613,7 +735,7 @@ impl<'a> Cg<'a> {
         let to_double = |e: &str, r: &Rep| -> Result<String, String> {
             match r {
                 Rep::Float => Ok(e.to_string()),
-                Rep::I64 | Rep::I32 | Rep::Bool | Rep::I128 => Ok(format!("((double)({}))", e)),
+                Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool | Rep::I128 => Ok(format!("((double)({}))", e)),
                 Rep::Big => Ok(format!("nx_int_to_f64({})", e)),
                 _ => Err(format!("cannot use {:?} in floating-point operation", r)),
             }
@@ -673,13 +795,24 @@ impl<'a> Cg<'a> {
             }
         }
 
-        let ia = matches!(ra, Rep::I64 | Rep::I32 | Rep::Bool);
-        let ib = matches!(rb, Rep::I64 | Rep::I32 | Rep::Bool);
-        let res_i64ish = matches!(res, Rep::I64 | Rep::I32 | Rep::Bool | Rep::I128);
+        let ia = matches!(ra, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+        let ib = matches!(rb, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+        let res_i64ish = matches!(res, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool | Rep::I128);
         if ia && ib && res_i64ish {
             let x = format!("((int64_t)({}))", ae);
             let y = format!("((int64_t)({}))", be);
+            // A result represented as `Rep::I64` has been proven by range
+            // analysis to fit in a signed 64-bit integer, so plain signed C
+            // arithmetic is semantics-preserving.  Signed arithmetic also
+            // carries no-overflow information that lets the C backend reason
+            // about loop trip counts and induction variables (matching what
+            // it can do for ordinary signed C/C++ loops).  Other narrow
+            // representations keep explicit wrapping semantics.
+            let signed_safe = matches!(res, Rep::I64);
             let expr = match op {
+                BinOp::Add if signed_safe => format!("(({}) + ({}))", x, y),
+                BinOp::Sub if signed_safe => format!("(({}) - ({}))", x, y),
+                BinOp::Mul if signed_safe => format!("(({}) * ({}))", x, y),
                 BinOp::Add => format!(
                     "((int64_t)((uint64_t)({}) + (uint64_t)({})))",
                     x, y
@@ -709,7 +842,7 @@ impl<'a> Cg<'a> {
         let to_big = |e: &str, r: &Rep| -> Result<String, String> {
             match r {
                 Rep::Big => Ok(e.to_string()),
-                Rep::I64 | Rep::I32 | Rep::Bool => {
+                Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
                     Ok(format!("nx_int_from_i64((int64_t)({}))", e))
                 }
                 _ => Err(format!("cannot use {:?} in integer operation", r)),
@@ -798,7 +931,7 @@ impl<'a> Cg<'a> {
                 Ok(format!("nx_dict_contains({}, {})", ce, n))
             }
             Rep::List(er) => match &**er {
-                Rep::I64 | Rep::I32 => {
+                Rep::I8 | Rep::I64 | Rep::I32 => {
                     let n = convert_expr(&ne, &nr, &Rep::I64)?;
                     Ok(format!("nx_list_contains_i64({}, {})", ce, n))
                 }
@@ -913,7 +1046,7 @@ impl<'a> Cg<'a> {
         let is_num = |r: &Rep| {
             matches!(
                 r,
-                Rep::I64 | Rep::I32 | Rep::I128 | Rep::Big | Rep::Float | Rep::Bool
+                Rep::I8 | Rep::I64 | Rep::I32 | Rep::I128 | Rep::Big | Rep::Float | Rep::Bool
             )
         };
 
@@ -1058,6 +1191,7 @@ impl<'a> Cg<'a> {
                 let e = match &res_rep {
                     Rep::Any => format!("nxv_from_i64({})", i64_lit(*x)),
                     Rep::Big => format!("nx_int_from_i64({})", i64_lit(*x)),
+                    Rep::U256 => format!("nx_u256_from_i64({})", i64_lit(*x)),
                     Rep::Float => format!("((double)({}))", i64_lit(*x)),
                     Rep::I32 => format!("((int32_t)({}))", i64_lit(*x)),
                     _ => i64_lit(*x),
@@ -1069,6 +1203,7 @@ impl<'a> Cg<'a> {
                 let e = match &res_rep {
                     Rep::Any => format!("nxv_from_int(nx_int_from_dec({}))", lit),
                     Rep::Big => format!("nx_int_from_dec({})", lit),
+                    Rep::U256 => format!("nx_u256_from_int(nx_int_from_dec({}))", lit),
                     Rep::Float => format!("nx_int_to_f64(nx_int_from_dec({}))", lit),
                     Rep::I32 => format!("((int32_t)nx_int_to_i64(nx_int_from_dec({})))", lit),
                     _ => match s.parse::<i64>() {
@@ -1275,6 +1410,37 @@ impl<'a> Cg<'a> {
                     _ => return Err(format!("subscript on unsupported rep {:?}", orep)),
                 }
             }
+            InstKind::GetItemUnchecked { obj, key } => {
+                let orep = f.values[*obj].rep.clone();
+                let krep = f.values[*key].rep.clone();
+                let oe = format!("v{}", obj);
+                let ke = format!("v{}", key);
+                match &orep {
+                    Rep::List(er) => {
+                        let k = convert_expr(&ke, &krep, &Rep::I64)?;
+                        let g = get_call_u(er, &oe, &k);
+                        let e = convert_expr(&g, er, &res_rep)?;
+                        self.assign(&lv, &e);
+                    }
+                    _ => return Err(format!("unchecked subscript on unsupported rep {:?}", orep)),
+                }
+            }
+            InstKind::SetItemUnchecked { obj, key, val } => {
+                let orep = f.values[*obj].rep.clone();
+                let krep = f.values[*key].rep.clone();
+                let oe = format!("v{}", obj);
+                let ke = format!("v{}", key);
+                match &orep {
+                    Rep::List(er) => {
+                        let k = convert_expr(&ke, &krep, &Rep::I64)?;
+                        let ve = self.cv(f, *val, er)?;
+                        let call = set_call_u(er, &oe, &k, &ve);
+                        let _ = writeln!(self.out, "  {};", call);
+                    }
+                    _ => return Err(format!("unchecked item assignment on unsupported rep {:?}", orep)),
+                }
+                self.assign(&lv, &zero_expr(&res_rep));
+            }
             InstKind::SetItem { obj, key, val } => {
                 let orep = f.values[*obj].rep.clone();
                 let krep = f.values[*key].rep.clone();
@@ -1333,31 +1499,100 @@ impl<'a> Cg<'a> {
             }
             InstKind::BigMulLow { a, b, bits, square } => {
                 let _ = square;
-                let x = self.cv(f, *a, &Rep::Big)?;
-                let y = self.cv(f, *b, &Rep::Big)?;
-                let expr = format!("nx_big_mullo({}, {}, {}u)", x, y, bits);
-                let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
-                self.assign(&lv, &e);
+                if matches!(res_rep, Rep::U256) {
+                    let x = self.cv(f, *a, &Rep::U256)?;
+                    let y = self.cv(f, *b, &Rep::U256)?;
+                    let expr = format!("nx_u256_mul_low({}, {}, {}u)", x, y, bits);
+                    self.assign(&lv, &expr);
+                } else {
+                    let x = self.cv(f, *a, &Rep::Big)?;
+                    let y = self.cv(f, *b, &Rep::Big)?;
+                    let expr = format!("nx_big_mullo({}, {}, {}u)", x, y, bits);
+                    let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
+                    self.assign(&lv, &e);
+                }
             }
             InstKind::BigAddLow { a, b, bits } => {
-                let x = self.cv(f, *a, &Rep::Big)?;
-                let y = self.cv(f, *b, &Rep::Big)?;
-                let expr = format!("nx_big_addl({}, {}, {}u)", x, y, bits);
-                let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
-                self.assign(&lv, &e);
+                if matches!(res_rep, Rep::U256) {
+                    let x = self.cv(f, *a, &Rep::U256)?;
+                    let y = self.cv(f, *b, &Rep::U256)?;
+                    let expr = format!("nx_u256_add_low({}, {}, {}u)", x, y, bits);
+                    self.assign(&lv, &expr);
+                } else {
+                    let x = self.cv(f, *a, &Rep::Big)?;
+                    let y = self.cv(f, *b, &Rep::Big)?;
+                    let expr = format!("nx_big_addl({}, {}, {}u)", x, y, bits);
+                    let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
+                    self.assign(&lv, &e);
+                }
             }
-            InstKind::BigMulSmallAddLow { a, small, add, bits } => {
-                let x = self.cv(f, *a, &Rep::Big)?;
-                let y = self.cv(f, *add, &Rep::Big)?;
-                let expr = format!(
-                    "nx_big_mul_small_add_low({}, {}, {}, {}u)",
-                    x,
-                    i64_lit(*small),
-                    y,
-                    bits
-                );
-                let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
-                self.assign(&lv, &e);
+            InstKind::BigMulSmallAddLow { a, small, add, bits, add_small } => {
+                if matches!(res_rep, Rep::U256) {
+                    let x = self.cv(f, *a, &Rep::U256)?;
+                    let expr = if *add_small {
+                        let y = self.i64v(f, *add)?;
+                        format!(
+                            "nx_u256_mul_small_add_low64({}, {}, (uint64_t){}, {}u)",
+                            x,
+                            i64_lit(*small),
+                            y,
+                            bits
+                        )
+                    } else {
+                        let y = self.cv(f, *add, &Rep::U256)?;
+                        format!(
+                            "nx_u256_mul_small_add_low({}, {}, {}, {}u)",
+                            x,
+                            i64_lit(*small),
+                            y,
+                            bits
+                        )
+                    };
+                    self.assign(&lv, &expr);
+                } else {
+                    let x = self.cv(f, *a, &Rep::Big)?;
+                    let y = self.cv(f, *add, &Rep::Big)?;
+                    let expr = format!(
+                        "nx_big_mul_small_add_low({}, {}, {}, {}u)",
+                        x,
+                        i64_lit(*small),
+                        y,
+                        bits
+                    );
+                    let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
+                    self.assign(&lv, &e);
+                }
+            }
+            InstKind::BigMulAddLow { a, b, add, bits, square, add_small } => {
+                if matches!(res_rep, Rep::U256) {
+                    let x = self.cv(f, *a, &Rep::U256)?;
+                    let expr = if *square && *add_small {
+                        let z = self.i64v(f, *add)?;
+                        format!(
+                            "nx_u256_square_add_low64({}, (uint64_t){}, {}u)",
+                            x, z, bits
+                        )
+                    } else {
+                        let z = self.cv(f, *add, &Rep::U256)?;
+                        if *square {
+                            format!("nx_u256_square_add_low({}, {}, {}u)", x, z, bits)
+                        } else {
+                            let y = self.cv(f, *b, &Rep::U256)?;
+                            format!("nx_u256_mul_add_low({}, {}, {}, {}u)", x, y, z, bits)
+                        }
+                    };
+                    self.assign(&lv, &expr);
+                } else {
+                    let x = self.cv(f, *a, &Rep::Big)?;
+                    let y = self.cv(f, *b, &Rep::Big)?;
+                    let z = self.cv(f, *add, &Rep::Big)?;
+                    let expr = format!(
+                        "nx_big_mul_add_low({}, {}, {}, {}u)",
+                        x, y, z, bits
+                    );
+                    let e = convert_expr(&expr, &Rep::Big, &res_rep)?;
+                    self.assign(&lv, &e);
+                }
             }
             InstKind::Copy(src) => {
                 let e = self.cv(f, *src, &res_rep)?;
@@ -1424,8 +1659,11 @@ impl<'a> Cg<'a> {
                         self.i64v(f, args[2])?,
                     ),
                 };
-                let expr = format!("nx_range_list({}, {}, {})", start, stop, step);
-                let nat = Rep::List(Box::new(Rep::I64));
+                let (kind, nat) = match &res_rep {
+                    Rep::List(er) => (list_kind(er), res_rep.clone()),
+                    _ => ("LX_I64", Rep::List(Box::new(Rep::I64))),
+                };
+                let expr = format!("nx_range_list({}, {}, {}, {})", start, stop, step, kind);
                 let e = convert_expr(&expr, &nat, res_rep)?;
                 self.assign(lv, &e);
             }
@@ -1435,7 +1673,9 @@ impl<'a> Cg<'a> {
                 let e = format!("v{}", a);
                 let (expr, nat) = match &r {
                     Rep::List(er) => match &**er {
-                        Rep::I64 | Rep::I32 => (format!("nx_list_sum_i64({})", e), Rep::Big),
+                        Rep::I8 | Rep::I64 | Rep::I32 => {
+                            (format!("nx_list_sum_i64({})", e), Rep::Big)
+                        }
                         Rep::Big => (format!("nx_list_sum_big({})", e), Rep::Big),
                         Rep::Float => (format!("nx_list_sum_f64({})", e), Rep::Float),
                         _ => (format!("nx_list_sum_v({})", e), Rep::Any),
@@ -1453,7 +1693,7 @@ impl<'a> Cg<'a> {
                 let e = format!("v{}", a);
                 let (expr, nat) = match &r {
                     Rep::List(er) => match &**er {
-                        Rep::I64 | Rep::I32 => (
+                        Rep::I8 | Rep::I64 | Rep::I32 => (
                             format!(
                                 "{}({})",
                                 if is_min { "nx_list_min_i64" } else { "nx_list_max_i64" },
@@ -1527,7 +1767,7 @@ impl<'a> Cg<'a> {
                 let expr = match res_rep {
                     Rep::Big => match &r {
                         Rep::Big => e.clone(),
-                        Rep::I64 | Rep::I32 | Rep::Bool => {
+                        Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
                             format!("nx_int_from_i64((int64_t)({}))", e)
                         }
                         Rep::I128 => format!("nx_int_from_i128({})", e),
@@ -1536,9 +1776,9 @@ impl<'a> Cg<'a> {
                         Rep::Any => format!("nxv_to_int({})", e),
                         _ => return Err(format!("int() from rep {:?}", r)),
                     },
-                    Rep::I64 | Rep::I32 => {
+                    Rep::I8 | Rep::I64 | Rep::I32 => {
                         let inner = match &r {
-                            Rep::I64 | Rep::I32 | Rep::Bool => e.clone(),
+                            Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => e.clone(),
                             Rep::Big => format!("nx_int_to_i64({})", e),
                             Rep::Float => format!("((int64_t)({}))", e),
                             Rep::Str => format!("nx_int_to_i64(nx_int_from_dec(({})->data))", e),
@@ -1554,7 +1794,7 @@ impl<'a> Cg<'a> {
                     Rep::Any => {
                         let int_expr = match &r {
                             Rep::Big => format!("nxv_from_int({})", e),
-                            Rep::I64 | Rep::I32 | Rep::Bool => {
+                            Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
                                 format!("nxv_from_i64((int64_t)({}))", e)
                             }
                             Rep::Float => {
@@ -1578,7 +1818,7 @@ impl<'a> Cg<'a> {
                 let e = format!("v{}", a);
                 let fexpr = match &r {
                     Rep::Float => e.clone(),
-                    Rep::I64 | Rep::I32 | Rep::Bool => format!("((double)({}))", e),
+                    Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => format!("((double)({}))", e),
                     Rep::Big => format!("nx_int_to_f64({})", e),
                     Rep::Str => format!("strtod(({})->data, NULL)", e),
                     Rep::Any => format!("nxv_to_f64({})", e),
@@ -1599,7 +1839,9 @@ impl<'a> Cg<'a> {
                 } else {
                     let sexpr = match &r {
                         Rep::Str => e.clone(),
-                        Rep::I64 | Rep::I32 => format!("nx_str_from_i64((int64_t)({}))", e),
+                        Rep::I8 | Rep::I64 | Rep::I32 => {
+                            format!("nx_str_from_i64((int64_t)({}))", e)
+                        }
                         Rep::Big => format!("nx_str_from_big({})", e),
                         Rep::Float => format!("nx_str_from_f64({})", e),
                         Rep::Bool => format!("nx_str_from_bool({})", e),
@@ -1698,7 +1940,7 @@ impl<'a> Cg<'a> {
                 let r = f.values[*a].rep.clone();
                 let e = format!("v{}", a);
                 let expr = match &r {
-                    Rep::I64 | Rep::I32 | Rep::Bool => {
+                    Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => {
                         format!("nx_abs_i64((int64_t)({}))", e)
                     }
                     Rep::Big => format!("nx_int_abs({})", e),
@@ -1744,7 +1986,7 @@ impl<'a> Cg<'a> {
                 let r = f.values[*a].rep.clone();
                 let e = format!("v{}", a);
                 let expr = match &r {
-                    Rep::I64 | Rep::I32 | Rep::Bool => format!("((int64_t)({}))", e),
+                    Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool => format!("((int64_t)({}))", e),
                     Rep::Big => format!("nx_int_to_i64({})", e),
                     Rep::Float => format!("((int64_t)({}))", e),
                     Rep::Object(_) | Rep::Str | Rep::List(_) | Rep::Dict(..) | Rep::Set(_)
@@ -1832,6 +2074,25 @@ impl<'a> Cg<'a> {
                 };
                 self.set_expr(lv, &expr, &Rep::I64, res_rep)?;
             }
+            Builtin::StrCharCmpAscii(negate) => {
+                if args.len() != 3 {
+                    return Err("StrCharCmpAscii expects 3 arguments".to_string());
+                }
+                if !matches!(f.values[args[0]].rep, Rep::Str) {
+                    return Err("StrCharCmpAscii expects a string operand".to_string());
+                }
+                let s = format!("v{}", args[0]);
+                let idx = self.i64v(f, args[1])?;
+                let code = match f.insts.get(&args[2]) {
+                    Some(InstKind::ConstStr(lit)) if lit.is_ascii() && lit.len() == 1 => {
+                        lit.as_bytes()[0]
+                    }
+                    _ => return Err("StrCharCmpAscii expects a one-byte ASCII literal".to_string()),
+                };
+                let cmp = format!("nx_str_char_eq_ascii({}, {}, (unsigned char){})", s, idx, code);
+                let expr = if *negate { format!("(!{})", cmp) } else { cmp };
+                self.set_expr(lv, &expr, &Rep::Bool, res_rep)?;
+            }
             Builtin::ListAppend => {
                 if args.len() != 2 {
                     return Err("ListAppend expects 2 arguments".to_string());
@@ -1872,6 +2133,16 @@ impl<'a> Cg<'a> {
                 let out = convert_expr(&expr, &Rep::Str, res_rep)?;
                 self.assign(lv, &out);
             }
+            Builtin::StrSplitCount => {
+                if args.len() != 2 {
+                    return Err("StrSplitCount expects 2 arguments".to_string());
+                }
+                let s = self.cv(f, args[0], &Rep::Str)?;
+                let sep = self.cv(f, args[1], &Rep::Str)?;
+                let expr = format!("nx_str_split_count({}, {})", s, sep);
+                let out = convert_expr(&expr, &Rep::I64, res_rep)?;
+                self.assign(lv, &out);
+            }
             Builtin::Raise => {
                 if let Some(a) = args.first() {
                     let s = self.cv(f, *a, &Rep::Str)?;
@@ -1881,24 +2152,92 @@ impl<'a> Cg<'a> {
                 }
                 self.assign(lv, &zero_expr(res_rep));
             }
-            Builtin::ModPos => {
+            Builtin::ModPosSmall => {
                 if args.len() != 2 {
-                    return Err("ModPos expects 2 arguments".to_string());
+                    return Err("ModPosSmall expects 2 arguments".to_string());
                 }
                 let ra = f.values[args[0]].rep.clone();
                 let rb = f.values[args[1]].rep.clone();
-                let ia = matches!(ra, Rep::I64 | Rep::I32 | Rep::Bool);
-                let ib = matches!(rb, Rep::I64 | Rep::I32 | Rep::Bool);
-                if ia && ib && matches!(res_rep, Rep::I64 | Rep::I32 | Rep::Bool) {
+                let ia = matches!(ra, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+                let ib = matches!(rb, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+                if ia && ib && matches!(res_rep, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool) {
                     let x = format!("((int64_t)(v{}))", args[0]);
                     let y = format!("((int64_t)(v{}))", args[1]);
-                    let expr = format!("nx_fmod_i64({}, {})", x, y);
+                    let expr = format!("(({x} >= {y}) ? ({x} - {y}) : {x})");
                     let out = convert_expr(&expr, &Rep::I64, res_rep)?;
                     self.assign(lv, &out);
                 } else {
                     let expr = self.bin_expr(f, BinOp::Mod, args[0], args[1], res_rep)?;
                     self.assign(lv, &expr);
                 }
+            }
+            Builtin::ModPosU32 => {
+                if args.len() != 2 {
+                    return Err("ModPosU32 expects 2 arguments".to_string());
+                }
+                let ra = f.values[args[0]].rep.clone();
+                let rb = f.values[args[1]].rep.clone();
+                let ia = matches!(ra, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+                let ib = matches!(rb, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+                if ia && ib && matches!(res_rep, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool) {
+                    // Range analysis proved 0 <= a <= u32::MAX and
+                    // 0 < b <= u32::MAX, so 32-bit unsigned remainder is exact.
+                    let x = format!("((uint32_t)(int64_t)(v{}))", args[0]);
+                    let y = format!("((uint32_t)(int64_t)(v{}))", args[1]);
+                    let expr = format!("((int64_t)({} % {}))", x, y);
+                    let out = convert_expr(&expr, &Rep::I64, res_rep)?;
+                    self.assign(lv, &out);
+                } else {
+                    let expr = self.bin_expr(f, BinOp::Mod, args[0], args[1], res_rep)?;
+                    self.assign(lv, &expr);
+                }
+            }
+            Builtin::ModPos => {
+                if args.len() != 2 {
+                    return Err("ModPos expects 2 arguments".to_string());
+                }
+                let ra = f.values[args[0]].rep.clone();
+                let rb = f.values[args[1]].rep.clone();
+                let ia = matches!(ra, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+                let ib = matches!(rb, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool);
+                if ia && ib && matches!(res_rep, Rep::I8 | Rep::I64 | Rep::I32 | Rep::Bool) {
+                    // The pass only emits ModPos when 0 <= a and b > 0, so the
+                    // unsigned remainder equals Python's floor modulo.
+                    let x = format!("((uint64_t)(int64_t)(v{}))", args[0]);
+                    let y = format!("((uint64_t)(int64_t)(v{}))", args[1]);
+                    let expr = format!("((int64_t)({} % {}))", x, y);
+                    let out = convert_expr(&expr, &Rep::I64, res_rep)?;
+                    self.assign(lv, &out);
+                } else {
+                    let expr = self.bin_expr(f, BinOp::Mod, args[0], args[1], res_rep)?;
+                    self.assign(lv, &expr);
+                }
+            }
+            Builtin::RecipApOk => {
+                if args.len() != 4 {
+                    return Err("RecipApOk expects 4 arguments".to_string());
+                }
+                let x0 = self.cv(f, args[0], &Rep::Float)?;
+                let step = self.cv(f, args[1], &Rep::Float)?;
+                let i0 = self.cv(f, args[2], &Rep::I64)?;
+                let end = self.cv(f, args[3], &Rep::I64)?;
+                let expr = format!("nx_recip_ap_ok({}, {}, {}, {})", x0, step, i0, end);
+                self.set_expr(lv, &expr, &Rep::Bool, res_rep)?;
+            }
+            Builtin::RecipApSum => {
+                if args.len() != 5 {
+                    return Err("RecipApSum expects 5 arguments".to_string());
+                }
+                let s = self.cv(f, args[0], &Rep::Float)?;
+                let x0 = self.cv(f, args[1], &Rep::Float)?;
+                let step = self.cv(f, args[2], &Rep::Float)?;
+                let i0 = self.cv(f, args[3], &Rep::I64)?;
+                let end = self.cv(f, args[4], &Rep::I64)?;
+                let expr = format!(
+                    "nx_fp_recip_ap_sum({}, {}, {}, {}, {})",
+                    s, x0, step, i0, end
+                );
+                self.set_expr(lv, &expr, &Rep::Float, res_rep)?;
             }
         }
         Ok(())
@@ -2004,7 +2343,7 @@ impl<'a> Cg<'a> {
                     let av = self.any(f, *a)?;
                     let _ = writeln!(
                         self.out,
-                        "  nx_list_extend_v(nxv_from_list({}), {});",
+                        "  nx_list_extend_v({}, {});",
                         oe, av
                     );
                     self.assign(lv, &zero_expr(res_rep));
@@ -2102,6 +2441,22 @@ impl<'a> Cg<'a> {
                 }
                 _ => self.emit_generic_method(f, lv, obj, method, args, res_rep)?,
             },
+            Rep::Dict(..) => match method {
+                "keys" | "values" if args.is_empty() => {
+                    if let Rep::List(er) = res_rep {
+                        let fname = if method == "keys" {
+                            "nx_dict_keys_list_kind"
+                        } else {
+                            "nx_dict_values_list_kind"
+                        };
+                        let expr = format!("{}({}, {})", fname, oe, list_kind(er));
+                        self.assign(lv, &expr);
+                    } else {
+                        self.emit_generic_method(f, lv, obj, method, args, res_rep)?;
+                    }
+                }
+                _ => self.emit_generic_method(f, lv, obj, method, args, res_rep)?,
+            },
             Rep::Set(_) => match method {
                 "add" => {
                     let a = self.any(f, *args.first().ok_or("add() takes an argument")?)?;
@@ -2192,6 +2547,9 @@ pub fn compile_module(
         .arg(&out_path)
         .arg("-lm");
     let result = cmd.output();
+    if let Ok(keep) = std::env::var("NYXO_KEEP_C") {
+        let _ = std::fs::copy(&tmp, keep);
+    }
     let _ = std::fs::remove_file(&tmp);
     match result {
         Ok(out) if out.status.success() => Ok(out_path),

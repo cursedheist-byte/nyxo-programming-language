@@ -267,6 +267,13 @@ impl<'a> Infer<'a> {
                 _ => Ty::Undef,
             },
             Builtin::StrNext => Ty::Int,
+            Builtin::StrCharCmpAscii(_) => {
+                if args.len() == 3 {
+                    self.join_value(func, args[0], &Ty::Str);
+                    self.join_value(func, args[1], &Ty::Int);
+                }
+                Ty::Bool
+            }
             Builtin::ListAppend => Ty::None,
             Builtin::StrJoin => {
                 if args.len() == 2 {
@@ -275,8 +282,17 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Str
             }
+            Builtin::StrSplitCount => {
+                if args.len() == 2 {
+                    self.join_value(func, args[0], &Ty::Str);
+                    self.join_value(func, args[1], &Ty::Str);
+                }
+                Ty::Int
+            }
             Builtin::Raise => Ty::None,
-            Builtin::ModPos => a0,
+            Builtin::ModPos | Builtin::ModPosSmall | Builtin::ModPosU32 => a0,
+            Builtin::RecipApOk => Ty::Bool,
+            Builtin::RecipApSum => Ty::Float,
         };
         // Generic constraint propagation for builtin args.
         match kind {
@@ -602,7 +618,8 @@ impl<'a> Infer<'a> {
                 }
                 InstKind::BigMulLow { .. }
                 | InstKind::BigAddLow { .. }
-                | InstKind::BigMulSmallAddLow { .. } => {
+                | InstKind::BigMulSmallAddLow { .. }
+                | InstKind::BigMulAddLow { .. } => {
                     self.join_value(&mut func, v, &Ty::Int);
                 }
                 InstKind::Copy(a) => {

@@ -5,12 +5,15 @@
 //! C low-level code generation (codegen.rs) -> clang -> standalone native
 //! executable.
 
+pub mod bce;
 pub mod codegen;
+pub mod fp_recip;
 pub mod ir;
 pub mod lower;
 pub mod opt;
 pub mod range;
 pub mod types;
+pub mod unroll;
 
 pub use ir::*;
 
