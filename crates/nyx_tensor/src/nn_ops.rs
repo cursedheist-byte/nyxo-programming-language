@@ -49,25 +49,11 @@ fn map_f32(a: &Tensor, f: impl Fn(f32) -> f32) -> Tensor {
 fn sigmoid_f32(x: f32) -> f32 {
     // Stable logistic: for x >= 0 use 1/(1+e^-x); for x < 0 use e^x/(1+e^x).
     if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + crate::cpu::fast_exp_f32(-x))
     } else {
-        let e = x.exp();
+        let e = crate::cpu::fast_exp_f32(x);
         e / (1.0 + e)
     }
-}
-
-#[inline]
-fn erf_approx_f32(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };
-    let x = x.abs();
-    let t = 1.0f32 / (1.0f32 + 0.3275911f32 * x);
-    let y = 1.0f32
-        - (((((1.061405429f32 * t - 1.453152027f32) * t) + 1.421413741f32) * t - 0.284496736f32)
-            * t
-            + 0.254829592f32)
-            * t
-            * (-x * x).exp();
-    sign * y
 }
 
 pub fn sigmoid(a: &Tensor) -> Result<Tensor> {
@@ -108,7 +94,27 @@ pub fn tanh(a: &Tensor) -> Result<Tensor> {
 
 pub fn relu(a: &Tensor) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
-        return Ok(map_f32(a, |x| if x > 0.0 { x } else { 0.0 }));
+        let src = a.contiguous();
+        let n = src.numel();
+        let mut st = Storage::F32(if n == 0 {
+            AlignedVec::zeros(0)
+        } else {
+            // Every element is copied then transformed below.
+            unsafe { AlignedVec::uninit(n) }
+        });
+        if n > 0 {
+            let xs = src.storage.as_f32_slice().expect("F32 storage");
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            out[..n].copy_from_slice(&xs[src.offset..src.offset + n]);
+            crate::cpu::relu_f32_inplace(&mut out[..n]);
+        }
+        return Ok(Tensor::from_storage(
+            st,
+            src.shape.clone(),
+            contiguous_strides(&src.shape),
+            0,
+            Device::Cpu,
+        ));
     }
     if a.dtype().is_float() {
         unary_map(a, |x| if x > 0.0 { x } else { 0.0 })
@@ -154,15 +160,28 @@ pub fn erf_approx(x: f64) -> f64 {
 /// Exact GELU (using erf approximation) or the tanh approximation.
 pub fn gelu(a: &Tensor, approximate_tanh: bool) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
-        let c = (2.0f32 / std::f32::consts::PI).sqrt();
-        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-        return Ok(map_f32(a, move |x| {
-            if approximate_tanh {
+        if approximate_tanh {
+            let c = (2.0f32 / std::f32::consts::PI).sqrt();
+            return Ok(map_f32(a, move |x| {
                 0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
-            } else {
-                0.5 * x * (1.0 + erf_approx_f32(x * inv_sqrt2))
-            }
-        }));
+            }));
+        }
+        let src = a.contiguous();
+        let n = src.numel();
+        let mut st = Storage::F32(AlignedVec::zeros(n));
+        if n > 0 {
+            let xs = src.storage.as_f32_slice().expect("F32 storage");
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            out[..n].copy_from_slice(&xs[src.offset..src.offset + n]);
+            crate::cpu::gelu_f32_inplace(&mut out[..n]);
+        }
+        return Ok(Tensor::from_storage(
+            st,
+            src.shape.clone(),
+            contiguous_strides(&src.shape),
+            0,
+            Device::Cpu,
+        ));
     }
     let out = float_out(a);
     let src = a.contiguous();
@@ -196,7 +215,7 @@ pub fn silu(a: &Tensor) -> Result<Tensor> {
 
 pub fn exp(a: &Tensor) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
-        return Ok(map_f32(a, |x| x.exp()));
+        return Ok(map_f32(a, crate::cpu::fast_exp_f32));
     }
     unary_map(a, |x| x.exp())
 }
@@ -273,10 +292,10 @@ fn softmax_last_axis_f32(src: &Tensor, axis_len: usize, outer: usize, log: bool)
                 let mut s3 = 0.0f32;
                 let mut j = 0usize;
                 while j < body {
-                    let e0 = (x[j] - m).exp();
-                    let e1 = (x[j + 1] - m).exp();
-                    let e2 = (x[j + 2] - m).exp();
-                    let e3 = (x[j + 3] - m).exp();
+                    let e0 = crate::cpu::fast_exp_f32(x[j] - m);
+                    let e1 = crate::cpu::fast_exp_f32(x[j + 1] - m);
+                    let e2 = crate::cpu::fast_exp_f32(x[j + 2] - m);
+                    let e3 = crate::cpu::fast_exp_f32(x[j + 3] - m);
                     dst[j] = e0;
                     dst[j + 1] = e1;
                     dst[j + 2] = e2;
@@ -289,7 +308,7 @@ fn softmax_last_axis_f32(src: &Tensor, axis_len: usize, outer: usize, log: bool)
                 }
                 sum = (s0 + s1) + (s2 + s3);
                 while j < axis_len {
-                    let e = (x[j] - m).exp();
+                    let e = crate::cpu::fast_exp_f32(x[j] - m);
                     dst[j] = e;
                     sum += e;
                     j += 1;
@@ -310,9 +329,7 @@ fn softmax_last_axis_f32(src: &Tensor, axis_len: usize, outer: usize, log: bool)
                     }
                 }
             } else {
-                for j in 0..axis_len {
-                    dst[j] = dst[j] / sum;
-                }
+                crate::cpu::scale_f32_inplace(dst, 1.0 / sum);
             }
         });
     }
@@ -899,19 +916,48 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
         let ids = indices.to_vec_i64();
         let ws = wc.storage.as_f32_slice().expect("F32 storage");
         let base = wc.offset;
+        for &id in &ids {
+            if id < 0 || id as usize >= vocab {
+                return Err(TensorError::IndexOutOfBounds(format!(
+                    "embedding index {} out of range for vocab size {}",
+                    id, vocab
+                )));
+            }
+        }
         let mut st = Storage::F32(AlignedVec::zeros(n * row));
         if n > 0 && row > 0 {
             let out = st.as_f32_slice_mut().expect("F32 output storage");
-            for (k, &id) in ids.iter().enumerate() {
-                if id < 0 || id as usize >= vocab {
-                    return Err(TensorError::IndexOutOfBounds(format!(
-                        "embedding index {} out of range for vocab size {}",
-                        id, vocab
-                    )));
+            struct ConstF32(*const f32);
+            unsafe impl Send for ConstF32 {}
+            unsafe impl Sync for ConstF32 {}
+            struct MutF32(*mut f32);
+            unsafe impl Send for MutF32 {}
+            unsafe impl Sync for MutF32 {}
+            let ws_ptr = ConstF32(unsafe { ws.as_ptr().add(base) });
+            let out_ptr = MutF32(out.as_mut_ptr());
+            let threads = if n * row >= 32_768 {
+                crate::cpu::configured_threads().min(n).max(1)
+            } else {
+                1
+            };
+            let tasks = if threads > 1 { (threads * 4).min(n) } else { 1 };
+            let wsrc = ws_ptr.0 as usize;
+            let odst = out_ptr.0 as usize;
+            crate::cpu::parallel_for(tasks, threads.min(tasks), move |t| {
+                let k0 = t * n / tasks;
+                let k1 = (t + 1) * n / tasks;
+                let src_base = wsrc as *const f32;
+                let dst_base = odst as *mut f32;
+                // SAFETY: row ranges are disjoint per task, every index was
+                // bounds-checked above, and both allocations outlive the call.
+                unsafe {
+                    for k in k0..k1 {
+                        let src = src_base.add(ids[k] as usize * row);
+                        let dst = dst_base.add(k * row);
+                        std::ptr::copy_nonoverlapping(src, dst, row);
+                    }
                 }
-                let src = base + id as usize * row;
-                out[k * row..(k + 1) * row].copy_from_slice(&ws[src..src + row]);
-            }
+            });
         }
         return Ok(Tensor::from_storage(
             st,

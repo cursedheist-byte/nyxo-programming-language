@@ -153,11 +153,27 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(name: impl Into<String>, provider: Box<dyn Provider>) -> Agent {
+        Agent::new_with_tools(
+            name,
+            provider,
+            Arc::new(ToolRegistry::with_compute_tools()),
+        )
+    }
+
+    /// Construct an agent with an explicit shared tool registry, without
+    /// constructing the default compute tools first.  Callers that register
+    /// their own tools (or deliberately run without any) avoid the unused
+    /// default registry setup.
+    pub fn new_with_tools(
+        name: impl Into<String>,
+        provider: Box<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+    ) -> Agent {
         Agent {
             name: name.into(),
             system_prompt: None,
             provider,
-            tools: Arc::new(ToolRegistry::with_compute_tools()),
+            tools,
             memory: None,
             limits: AgentLimits::default(),
             temperature: None,

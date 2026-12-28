@@ -7,7 +7,7 @@
 //! (RGBA).  16-bit and sub-byte PNGs, Adam7 interlacing and JPEG are rejected
 //! with explicit errors rather than silently approximated.
 
-use crate::inflate::{crc32, zlib_compress_stored, zlib_decompress};
+use crate::inflate::{crc32, zlib_decompress, Adler32};
 use crate::{MediaError, Result};
 use nyx_tensor::{DType, Tensor};
 
@@ -540,8 +540,9 @@ fn decode_png_impl(bytes: &[u8]) -> Result<Image> {
         ));
     }
     let raw = zlib_decompress(&idat, raw_len).map_err(MediaError::Format)?;
-    // Unfilter scanlines.
+    // Unfilter scanlines with filter-specialised row loops.
     let mut recon = vec![0u8; hdr.height * stride];
+    let bpp = hdr.bpp;
     for y in 0..hdr.height {
         let src_off = y * (stride + 1);
         let filter = raw[src_off];
@@ -553,29 +554,7 @@ fn decode_png_impl(bytes: &[u8]) -> Result<Image> {
             None
         };
         let cur = &mut cur_rows[..stride];
-        for i in 0..stride {
-            let x = row[i];
-            let a = if i >= hdr.bpp { cur[i - hdr.bpp] } else { 0 };
-            let b = prev.map(|p| p[i]).unwrap_or(0);
-            let c = if i >= hdr.bpp {
-                prev.map(|p| p[i - hdr.bpp]).unwrap_or(0)
-            } else {
-                0
-            };
-            cur[i] = match filter {
-                0 => x,
-                1 => x.wrapping_add(a),
-                2 => x.wrapping_add(b),
-                3 => x.wrapping_add(((a as u16 + b as u16) / 2) as u8),
-                4 => x.wrapping_add(paeth(a, b, c)),
-                other => {
-                    return Err(MediaError::Format(format!(
-                        "invalid PNG filter type {}",
-                        other
-                    )))
-                }
-            };
-        }
+        unfilter_row(filter, bpp, row, prev, cur)?;
     }
     // Expand to interleaved 8-bit pixels.
     let pixels = hdr.width * hdr.height;
@@ -651,6 +630,141 @@ fn decode_png_impl(bytes: &[u8]) -> Result<Image> {
     Image::new(hdr.width, hdr.height, channels, out)
 }
 
+fn unfilter_row(
+    filter: u8,
+    bpp: usize,
+    row: &[u8],
+    prev: Option<&[u8]>,
+    cur: &mut [u8],
+) -> Result<()> {
+    let stride = row.len();
+    match filter {
+        0 => cur.copy_from_slice(row),
+        1 => {
+            // Sub: each byte lane (mod bpp) is an independent prefix sum.
+            let head = bpp.min(stride);
+            cur[..head].copy_from_slice(&row[..head]);
+            match bpp {
+                1 => {
+                    let mut acc = cur[0];
+                    for i in 1..stride {
+                        acc = row[i].wrapping_add(acc);
+                        cur[i] = acc;
+                    }
+                }
+                2 => {
+                    let mut a0 = cur[0];
+                    let mut a1 = cur[1];
+                    let mut i = 2;
+                    while i < stride {
+                        a0 = row[i].wrapping_add(a0);
+                        a1 = row[i + 1].wrapping_add(a1);
+                        cur[i] = a0;
+                        cur[i + 1] = a1;
+                        i += 2;
+                    }
+                }
+                3 => {
+                    let mut a0 = cur[0];
+                    let mut a1 = cur[1];
+                    let mut a2 = cur[2];
+                    let mut i = 3;
+                    while i < stride {
+                        a0 = row[i].wrapping_add(a0);
+                        a1 = row[i + 1].wrapping_add(a1);
+                        a2 = row[i + 2].wrapping_add(a2);
+                        cur[i] = a0;
+                        cur[i + 1] = a1;
+                        cur[i + 2] = a2;
+                        i += 3;
+                    }
+                }
+                4 => {
+                    let mut a0 = cur[0];
+                    let mut a1 = cur[1];
+                    let mut a2 = cur[2];
+                    let mut a3 = cur[3];
+                    let mut i = 4;
+                    while i < stride {
+                        a0 = row[i].wrapping_add(a0);
+                        a1 = row[i + 1].wrapping_add(a1);
+                        a2 = row[i + 2].wrapping_add(a2);
+                        a3 = row[i + 3].wrapping_add(a3);
+                        cur[i] = a0;
+                        cur[i + 1] = a1;
+                        cur[i + 2] = a2;
+                        cur[i + 3] = a3;
+                        i += 4;
+                    }
+                }
+                _ => {
+                    for i in bpp..stride {
+                        cur[i] = row[i].wrapping_add(cur[i - bpp]);
+                    }
+                }
+            }
+        }
+        2 => match prev {
+            Some(p) => {
+                for i in 0..stride {
+                    cur[i] = row[i].wrapping_add(p[i]);
+                }
+            }
+            None => cur.copy_from_slice(row),
+        },
+        3 => match prev {
+            Some(p) => {
+                let head = bpp.min(stride);
+                for i in 0..head {
+                    cur[i] = row[i].wrapping_add(p[i] >> 1);
+                }
+                for i in bpp..stride {
+                    let a = cur[i - bpp] as u16;
+                    let b = p[i] as u16;
+                    cur[i] = row[i].wrapping_add(((a + b) >> 1) as u8);
+                }
+            }
+            None => {
+                let head = bpp.min(stride);
+                cur[..head].copy_from_slice(&row[..head]);
+                for i in bpp..stride {
+                    cur[i] = row[i].wrapping_add(cur[i - bpp] >> 1);
+                }
+            }
+        },
+        4 => match prev {
+            Some(p) => {
+                let head = bpp.min(stride);
+                // With a = 0 and c = 0, Paeth(a, b, c) reduces to b.
+                for i in 0..head {
+                    cur[i] = row[i].wrapping_add(p[i]);
+                }
+                for i in bpp..stride {
+                    let a = cur[i - bpp];
+                    let b = p[i];
+                    let c = p[i - bpp];
+                    cur[i] = row[i].wrapping_add(paeth(a, b, c));
+                }
+            }
+            None => {
+                let head = bpp.min(stride);
+                cur[..head].copy_from_slice(&row[..head]);
+                for i in bpp..stride {
+                    let a = cur[i - bpp];
+                    cur[i] = row[i].wrapping_add(paeth(a, 0, 0));
+                }
+            }
+        },
+        other => {
+            return Err(MediaError::Format(format!(
+                "invalid PNG filter type {}",
+                other
+            )))
+        }
+    }
+    Ok(())
+}
+
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let p = a as i32 + b as i32 - c as i32;
     let pa = (p - a as i32).abs();
@@ -666,6 +780,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 }
 
 fn encode_png_impl(img: &Image) -> Vec<u8> {
+    const STORED_CHUNK: usize = 65_531;
     let color_type: u8 = match img.channels {
         1 => 0,
         2 => 4,
@@ -673,22 +788,72 @@ fn encode_png_impl(img: &Image) -> Vec<u8> {
         4 => 6,
         _ => unreachable!(),
     };
-    let mut out = Vec::new();
-    out.extend_from_slice(&PNG_SIG);
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(img.width as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(img.height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
-    write_chunk(&mut out, b"IHDR", &ihdr);
     let c = img.channels as usize;
     let stride = img.width * c;
-    let mut raw = Vec::with_capacity((stride + 1) * img.height);
-    for y in 0..img.height {
-        raw.push(0);
-        raw.extend_from_slice(&img.data[y * stride..(y + 1) * stride]);
+    let raw_len = (stride + 1) * img.height;
+    let n_blocks = if raw_len == 0 {
+        0
+    } else {
+        (raw_len + STORED_CHUNK - 1) / STORED_CHUNK
+    };
+    let z_len = 2 + if raw_len == 0 { 5 } else { raw_len + n_blocks * 5 } + 4;
+    let mut out = Vec::with_capacity(8 + 25 + 12 + z_len + 12 + 32);
+    out.extend_from_slice(&PNG_SIG);
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&(img.width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(img.height as u32).to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = color_type;
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    // Assemble the IDAT payload (zlib header, stored DEFLATE blocks, Adler-32)
+    // directly in the output buffer with no intermediate scanline or zlib copy.
+    out.extend_from_slice(&(z_len as u32).to_be_bytes());
+    let idat_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.push(0x78);
+    out.push(0x01);
+    if raw_len == 0 {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        out.extend_from_slice(&1u32.to_be_bytes());
+    } else {
+        let mut adler = Adler32::new();
+        let mut remaining = raw_len;
+        let mut row = 0usize;
+        let mut col = 0usize; // 0 = filter byte pending, 1..=stride = row bytes
+        while remaining > 0 {
+            let block_len = remaining.min(STORED_CHUNK);
+            let last = block_len == remaining;
+            out.push(if last { 1 } else { 0 });
+            out.extend_from_slice(&(block_len as u16).to_le_bytes());
+            out.extend_from_slice(&(!(block_len as u16)).to_le_bytes());
+            let mut left = block_len;
+            while left > 0 {
+                if col == 0 {
+                    out.push(0);
+                    adler.update(&[0]);
+                    col = 1;
+                    left -= 1;
+                } else {
+                    let data_col = col - 1;
+                    let take = left.min(stride - data_col);
+                    let src = &img.data[row * stride + data_col
+                        ..row * stride + data_col + take];
+                    out.extend_from_slice(src);
+                    adler.update(src);
+                    left -= take;
+                    col += take;
+                    if col == stride + 1 {
+                        col = 0;
+                        row += 1;
+                    }
+                }
+            }
+            remaining -= block_len;
+        }
+        out.extend_from_slice(&adler.finish().to_be_bytes());
     }
-    let z = zlib_compress_stored(&raw);
-    write_chunk(&mut out, b"IDAT", &z);
+    let crc = crc32(&out[idat_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
     write_chunk(&mut out, b"IEND", &[]);
     out
 }

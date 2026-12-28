@@ -405,6 +405,7 @@ fn quant_packed_representations_are_exact() {
         zero_points: vec![10.0],
         groups_per_row: 1,
         group_size: 6,
+        packed_cache: Default::default(),
     };
     let d = manual.dequantize().unwrap().to_vec_f32();
     // Stored INT8 values are two's complement, so raw byte 255 decodes to -1:

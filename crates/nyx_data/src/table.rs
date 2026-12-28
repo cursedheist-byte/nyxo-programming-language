@@ -2,9 +2,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
+
+use crate::pool;
 
 use crate::column::Column;
-use crate::value::{hash_finish, splitmix64, value_cmp, CmpOp, DataType, Value};
+use crate::value::{float_order, hash_finish, splitmix64, value_cmp, CmpOp, DataType, Value};
 use crate::{DataError, Result};
 
 /// A set of equal-length named columns.  Column names are unique and
@@ -21,6 +25,134 @@ pub struct Table {
 pub enum SortOrder {
     Ascending,
     Descending,
+}
+
+/// Pass-through hasher for keys that are already splitmix64-mixed by
+/// `hash_keys`; avoids a second SipHash round over the 64-bit digest.
+#[derive(Default)]
+struct IdentityHasher(u64);
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.rotate_left(8) ^ b as u64;
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+type FastMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityHasher>>;
+
+/// Typed, pre-resolved view of one sort key.  Hoists column dispatch and
+/// validity lookup out of the comparator for the O(n log n) sort loop.
+enum SortView<'a> {
+    Int {
+        values: &'a [i64],
+        valid: &'a [bool],
+        desc: bool,
+    },
+    Float {
+        values: &'a [f64],
+        valid: &'a [bool],
+        desc: bool,
+    },
+    Bool {
+        values: &'a [bool],
+        valid: &'a [bool],
+        desc: bool,
+    },
+    Str {
+        data: &'a [u8],
+        offsets: &'a [u32],
+        valid: &'a [bool],
+        desc: bool,
+    },
+}
+
+impl<'a> SortView<'a> {
+    fn from_column(col: &'a Column, order: SortOrder) -> SortView<'a> {
+        let desc = order == SortOrder::Descending;
+        match col {
+            Column::Int { values, valid } => SortView::Int { values, valid, desc },
+            Column::Float { values, valid } => SortView::Float { values, valid, desc },
+            Column::Bool { values, valid } => SortView::Bool { values, valid, desc },
+            Column::Str {
+                data,
+                offsets,
+                valid,
+            } => SortView::Str {
+                data: data.as_bytes(),
+                offsets,
+                valid,
+                desc,
+            },
+        }
+    }
+
+    #[inline]
+    fn cmp(&self, a: usize, b: usize) -> Ordering {
+        #[inline(always)]
+        fn finish(ord: Ordering, desc: bool) -> Ordering {
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        match self {
+            SortView::Int { values, valid, desc } => {
+                match (valid[a], valid[b]) {
+                    (false, false) => Ordering::Equal,
+                    (false, true) => Ordering::Greater,
+                    (true, false) => Ordering::Less,
+                    (true, true) => finish(values[a].cmp(&values[b]), *desc),
+                }
+            }
+            SortView::Float { values, valid, desc } => {
+                match (valid[a], valid[b]) {
+                    (false, false) => Ordering::Equal,
+                    (false, true) => Ordering::Greater,
+                    (true, false) => Ordering::Less,
+                    (true, true) => {
+                        finish(float_order(values[a], values[b]).unwrap_or(Ordering::Equal), *desc)
+                    }
+                }
+            }
+            SortView::Bool { values, valid, desc } => {
+                match (valid[a], valid[b]) {
+                    (false, false) => Ordering::Equal,
+                    (false, true) => Ordering::Greater,
+                    (true, false) => Ordering::Less,
+                    (true, true) => finish(values[a].cmp(&values[b]), *desc),
+                }
+            }
+            SortView::Str {
+                data,
+                offsets,
+                valid,
+                desc,
+            } => {
+                match (valid[a], valid[b]) {
+                    (false, false) => Ordering::Equal,
+                    (false, true) => Ordering::Greater,
+                    (true, false) => Ordering::Less,
+                    (true, true) => {
+                        let sa = &data[offsets[a] as usize..offsets[a + 1] as usize];
+                        let sb = &data[offsets[b] as usize..offsets[b + 1] as usize];
+                        finish(sa.cmp(sb), *desc)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Join flavour.  Null keys match null keys (matching `pandas.merge`).
@@ -328,10 +460,30 @@ impl Table {
                 self.num_rows()
             )));
         }
-        let mut cols = Vec::with_capacity(self.columns.len());
-        for col in &self.columns {
-            cols.push(col.filter_mask(mask)?);
-        }
+        // Materialise the kept row indices once, then gather each column with
+        // trusted u32 indices (no per-column mask rescan or index validation).
+        let indices: Vec<u32> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(r, &keep)| if keep { Some(r as u32) } else { None })
+            .collect();
+        let ncols = self.columns.len();
+        let threads = pool::configured_threads();
+        let cols: Vec<Column> = if ncols >= 2 && indices.len() >= 1024 && threads > 1 {
+            let slots: Vec<OnceLock<Column>> = (0..ncols).map(|_| OnceLock::new()).collect();
+            pool::parallel_for(ncols, threads.min(ncols), |ci| {
+                let _ = slots[ci].set(self.columns[ci].take_u32(&indices));
+            });
+            slots
+                .into_iter()
+                .map(|s| s.into_inner().expect("filter column slot"))
+                .collect()
+        } else {
+            self.columns
+                .iter()
+                .map(|col| col.take_u32(&indices))
+                .collect()
+        };
         Ok(Table {
             names: self.names.clone(),
             columns: cols,
@@ -344,10 +496,7 @@ impl Table {
         let i = self.col_idx(column)?;
         let col = &self.columns[i];
         col.validate_predicate(op, literal)?;
-        let mut mask = Vec::with_capacity(self.num_rows());
-        for r in 0..self.num_rows() {
-            mask.push(col.matches(r, op, literal));
-        }
+        let mask = col.predicate_mask(op, literal);
         self.filter_mask(&mask)
     }
 
@@ -364,14 +513,10 @@ impl Table {
             self.columns[i].validate_predicate(*op, lit)?;
             resolved.push((i, *op, lit.clone()));
         }
-        let mut mask = vec![true; self.num_rows()];
-        for (ci, op, lit) in &resolved {
-            let col = &self.columns[*ci];
-            for (r, m) in mask.iter_mut().enumerate() {
-                if *m && !col.matches(r, *op, lit) {
-                    *m = false;
-                }
-            }
+        let (ci0, op0, lit0) = &resolved[0];
+        let mut mask = self.columns[*ci0].predicate_mask(*op0, lit0);
+        for (ci, op, lit) in resolved.iter().skip(1) {
+            self.columns[*ci].mask_matches(*op, lit, &mut mask);
         }
         self.filter_mask(&mask)
     }
@@ -406,30 +551,6 @@ impl Table {
     // Sorting
     // -----------------------------------------------------------------
 
-    fn cmp_rows(&self, key_cols: &[(usize, SortOrder)], a: usize, b: usize) -> Ordering {
-        for &(ci, order) in key_cols {
-            let col = &self.columns[ci];
-            let va = col.is_valid(a);
-            let vb = col.is_valid(b);
-            let ord = match (va, vb) {
-                (false, false) => Ordering::Equal,
-                // Nulls always sort last, independent of direction.
-                (false, true) => return Ordering::Greater,
-                (true, false) => return Ordering::Less,
-                (true, true) => col.cmp_non_null(a, b),
-            };
-            let ord = if order == SortOrder::Descending {
-                ord.reverse()
-            } else {
-                ord
-            };
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        Ordering::Equal
-    }
-
     /// Stable sort by one or more keys (nulls last, ties keep input order).
     pub fn sort_by(&self, keys: &[(&str, SortOrder)]) -> Result<Table> {
         if keys.is_empty() {
@@ -439,10 +560,27 @@ impl Table {
         }
         let mut key_cols = Vec::with_capacity(keys.len());
         for (name, order) in keys {
-            key_cols.push((self.col_idx(name)?, *order));
+            let ci = self.col_idx(name)?;
+            key_cols.push(SortView::from_column(&self.columns[ci], *order));
         }
         let mut indices: Vec<usize> = (0..self.num_rows()).collect();
-        indices.sort_by(|&a, &b| self.cmp_rows(&key_cols, a, b));
+        // Stable insertion sort for short inputs, stable merge sort otherwise,
+        // matching the previous stability guarantees.
+        match key_cols.as_slice() {
+            [k] => indices.sort_by(|&a, &b| k.cmp(a, b)),
+            [k0, k1] => indices.sort_by(|&a, &b| {
+                k0.cmp(a, b).then_with(|| k1.cmp(a, b))
+            }),
+            many => indices.sort_by(|&a, &b| {
+                for k in many {
+                    let o = k.cmp(a, b);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            }),
+        }
         self.take(&indices)
     }
 
@@ -502,7 +640,7 @@ impl Table {
 
     /// Remove duplicate rows, keeping the first occurrence of each.
     pub fn distinct(&self) -> Result<Table> {
-        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut buckets: FastMap<Vec<usize>> = FastMap::default();
         let mut kept: Vec<usize> = Vec::new();
         for row in 0..self.num_rows() {
             let h = self.hash_keys_all(row);
@@ -616,7 +754,7 @@ impl Table {
             });
         }
 
-        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut buckets: FastMap<Vec<usize>> = FastMap::default();
         let mut group_first: Vec<usize> = Vec::new();
         let mut group_accs: Vec<Vec<Acc>> = Vec::new();
 
@@ -742,48 +880,263 @@ impl Table {
             right_payload.push(i);
         }
 
-        let mut table: HashMap<u64, Vec<usize>> = HashMap::new();
-        for rr in 0..right.num_rows() {
-            let h = right.hash_keys(&right_keys, rr);
-            table.entry(h).or_default().push(rr);
+        let lrows = self.num_rows();
+        let rrows = right.num_rows();
+        if lrows >= u32::MAX as usize || rrows >= u32::MAX as usize {
+            return Err(DataError::Index(
+                "join input exceeds supported row count".to_string(),
+            ));
         }
-
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        for lr in 0..self.num_rows() {
-            let h = self.hash_keys(&left_keys, lr);
-            let mut matched = false;
-            if let Some(cands) = table.get(&h) {
-                for &rr in cands {
-                    let mut eq = true;
-                    for (lk, rk) in left_keys.iter().zip(right_keys.iter()) {
-                        if !self.columns[*lk].cross_eq_at(lr, &right.columns[*rk], rr) {
-                            eq = false;
-                            break;
+        let threads = pool::configured_threads();
+        let mut left_idx: Vec<u32> = Vec::new();
+        let mut right_idx: Vec<u32> = Vec::new();
+        const NULL_IDX: u32 = u32::MAX;
+        // Fast path: a single Int key uses a flat open-addressed bucket table
+        // with per-row link chains instead of a hash map of heap-allocated
+        // row vectors.  Chains are built in reverse row order so traversal
+        // emits right rows ascending; large probes are split into contiguous
+        // left-row chunks merged in order to preserve left-row ordering.
+        if left_keys.len() == 1 {
+            if let (
+                Column::Int {
+                    values: lvals,
+                    valid: lvalid,
+                },
+                Column::Int {
+                    values: rvals,
+                    valid: rvalid,
+                },
+            ) = (&self.columns[left_keys[0]], &right.columns[right_keys[0]])
+            {
+                let cap = if rrows == 0 {
+                    16
+                } else {
+                    (rrows * 2).next_power_of_two().max(16)
+                };
+                let mask = cap - 1;
+                #[inline]
+                fn join_hash(k: i64) -> usize {
+                    let mut z = (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    z ^= z >> 32;
+                    z as usize
+                }
+                let mut head = vec![NULL_IDX; cap];
+                let mut next = vec![NULL_IDX; rrows];
+                let rall = rvalid.iter().all(|&v| v);
+                let lall = lvalid.iter().all(|&v| v);
+                let mut null_head = NULL_IDX;
+                if rall {
+                    for rr in (0..rrows).rev() {
+                        let slot = join_hash(rvals[rr]) & mask;
+                        next[rr] = head[slot];
+                        head[slot] = rr as u32;
+                    }
+                } else {
+                    for rr in (0..rrows).rev() {
+                        if !rvalid[rr] {
+                            next[rr] = null_head;
+                            null_head = rr as u32;
+                        } else {
+                            let slot = join_hash(rvals[rr]) & mask;
+                            next[rr] = head[slot];
+                            head[slot] = rr as u32;
                         }
                     }
-                    if eq {
-                        pairs.push((lr, rr));
-                        matched = true;
+                }
+                let left_join = how == JoinType::Left;
+                let par_probe = lrows >= 16_384 && threads > 1;
+                let merge_chunks = |slots: Vec<OnceLock<(Vec<u32>, Vec<u32>)>>| {
+                    let total: usize = slots
+                        .iter()
+                        .filter_map(|s| s.get())
+                        .map(|p| p.0.len())
+                        .sum();
+                    let mut li = Vec::with_capacity(total);
+                    let mut ri = Vec::with_capacity(total);
+                    for s in slots {
+                        let (a, b) = s.into_inner().expect("join chunk slot");
+                        li.extend_from_slice(&a);
+                        ri.extend_from_slice(&b);
+                    }
+                    (li, ri)
+                };
+                if rall && lall {
+                    let probe = |lo: usize, hi: usize| -> (Vec<u32>, Vec<u32>) {
+                        let est = ((hi - lo).saturating_mul(rrows) / lrows.max(1)).max(16);
+                        let mut li = Vec::with_capacity(est);
+                        let mut ri = Vec::with_capacity(est);
+                        for lr in lo..hi {
+                            let lv = lvals[lr];
+                            let mut cur = head[join_hash(lv) & mask];
+                            let mut matched = false;
+                            while cur != NULL_IDX {
+                                let rr = cur as usize;
+                                if rvals[rr] == lv {
+                                    li.push(lr as u32);
+                                    ri.push(cur);
+                                    matched = true;
+                                }
+                                cur = next[rr];
+                            }
+                            if !matched && left_join {
+                                li.push(lr as u32);
+                                ri.push(NULL_IDX);
+                            }
+                        }
+                        (li, ri)
+                    };
+                    if par_probe {
+                        let nchunks = threads.min((lrows + 4095) / 4096).max(1);
+                        let chunk = (lrows + nchunks - 1) / nchunks;
+                        let slots: Vec<OnceLock<(Vec<u32>, Vec<u32>)>> =
+                            (0..nchunks).map(|_| OnceLock::new()).collect();
+                        pool::parallel_for(nchunks, threads.min(nchunks), |ci| {
+                            let lo = ci * chunk;
+                            let hi = (lo + chunk).min(lrows);
+                            let part = if lo < hi {
+                                probe(lo, hi)
+                            } else {
+                                (Vec::new(), Vec::new())
+                            };
+                            let _ = slots[ci].set(part);
+                        });
+                        let (li, ri) = merge_chunks(slots);
+                        left_idx = li;
+                        right_idx = ri;
+                    } else {
+                        let (li, ri) = probe(0, lrows);
+                        left_idx = li;
+                        right_idx = ri;
+                    }
+                } else {
+                    let probe = |lo: usize, hi: usize| -> (Vec<u32>, Vec<u32>) {
+                        let est = ((hi - lo).saturating_mul(rrows) / lrows.max(1)).max(16);
+                        let mut li = Vec::with_capacity(est);
+                        let mut ri = Vec::with_capacity(est);
+                        for lr in lo..hi {
+                            let lv_ok = lall || lvalid[lr];
+                            let lv = lvals[lr];
+                            let mut cur = if lv_ok {
+                                let mut c = head[join_hash(lv) & mask];
+                                if !rall {
+                                    while c != NULL_IDX
+                                        && rvalid[c as usize]
+                                        && rvals[c as usize] != lv
+                                    {
+                                        c = next[c as usize];
+                                    }
+                                }
+                                c
+                            } else {
+                                null_head
+                            };
+                            let mut matched = false;
+                            while cur != NULL_IDX {
+                                let rr = cur as usize;
+                                if !rall && rvalid[rr] {
+                                    if rvals[rr] != lv {
+                                        cur = next[rr];
+                                        continue;
+                                    }
+                                }
+                                li.push(lr as u32);
+                                ri.push(cur);
+                                matched = true;
+                                cur = next[rr];
+                            }
+                            if !matched && left_join {
+                                li.push(lr as u32);
+                                ri.push(NULL_IDX);
+                            }
+                        }
+                        (li, ri)
+                    };
+                    if par_probe {
+                        let nchunks = threads.min((lrows + 4095) / 4096).max(1);
+                        let chunk = (lrows + nchunks - 1) / nchunks;
+                        let slots: Vec<OnceLock<(Vec<u32>, Vec<u32>)>> =
+                            (0..nchunks).map(|_| OnceLock::new()).collect();
+                        pool::parallel_for(nchunks, threads.min(nchunks), |ci| {
+                            let lo = ci * chunk;
+                            let hi = (lo + chunk).min(lrows);
+                            let part = if lo < hi {
+                                probe(lo, hi)
+                            } else {
+                                (Vec::new(), Vec::new())
+                            };
+                            let _ = slots[ci].set(part);
+                        });
+                        let (li, ri) = merge_chunks(slots);
+                        left_idx = li;
+                        right_idx = ri;
+                    } else {
+                        let (li, ri) = probe(0, lrows);
+                        left_idx = li;
+                        right_idx = ri;
                     }
                 }
+            } else {
+                return Err(DataError::Schema(
+                    "join key type mismatch".to_string(),
+                ));
             }
-            if !matched && how == JoinType::Left {
-                pairs.push((lr, usize::MAX));
+        } else {
+            let mut table: FastMap<Vec<usize>> = FastMap::default();
+            for rr in 0..rrows {
+                let h = right.hash_keys(&right_keys, rr);
+                table.entry(h).or_default().push(rr);
+            }
+            let left_join = how == JoinType::Left;
+            for lr in 0..lrows {
+                let h = self.hash_keys(&left_keys, lr);
+                let mut matched = false;
+                if let Some(cands) = table.get(&h) {
+                    for &rr in cands {
+                        let mut eq = true;
+                        for (lk, rk) in left_keys.iter().zip(right_keys.iter()) {
+                            if !self.columns[*lk].cross_eq_at(lr, &right.columns[*rk], rr) {
+                                eq = false;
+                                break;
+                            }
+                        }
+                        if eq {
+                            left_idx.push(lr as u32);
+                            right_idx.push(rr as u32);
+                            matched = true;
+                        }
+                    }
+                }
+                if !matched && left_join {
+                    left_idx.push(lr as u32);
+                    right_idx.push(NULL_IDX);
+                }
             }
         }
 
-        let left_idx: Vec<usize> = pairs.iter().map(|p| p.0).collect();
-        let right_sel: Vec<Option<usize>> = pairs
-            .iter()
-            .map(|p| if p.1 == usize::MAX { None } else { Some(p.1) })
-            .collect();
-        let mut out_cols: Vec<Column> = Vec::with_capacity(out_names.len());
-        for col in &self.columns {
-            out_cols.push(col.take(&left_idx)?);
-        }
-        for &ci in &right_payload {
-            out_cols.push(right.columns[ci].take_nullable(&right_sel)?);
-        }
+        let nleft = self.columns.len();
+        let nout = nleft + right_payload.len();
+        let gather = |slot: usize| -> Column {
+            if slot < nleft {
+                self.columns[slot].take_u32(&left_idx)
+            } else {
+                let ci = right_payload[slot - nleft];
+                right.columns[ci].take_u32(&right_idx)
+            }
+        };
+        let out_cols: Vec<Column> =
+            if nout >= 2 && left_idx.len() >= 512 && threads > 1 {
+                let slots: Vec<OnceLock<Column>> =
+                    (0..nout).map(|_| OnceLock::new()).collect();
+                pool::parallel_for(nout, threads.min(nout), |i| {
+                    let _ = slots[i].set(gather(i));
+                });
+                slots
+                    .into_iter()
+                    .map(|s| s.into_inner().expect("join column slot"))
+                    .collect()
+            } else {
+                (0..nout).map(gather).collect()
+            };
         Table::new(out_names, out_cols)
     }
 

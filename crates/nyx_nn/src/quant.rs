@@ -30,10 +30,56 @@
 //! analytically.  Quantization is a lossy transform: outputs differ from the
 //! f32 reference and this is reported, never hidden.
 
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
 use nyx_tensor::cpu::configured_threads;
-use nyx_tensor::{cpu, DType, Tensor};
+use nyx_tensor::{cpu, AlignedVec, DType, Storage, Tensor};
 
 use crate::{NnError, Result};
+
+/// Lazily-built panel-major f32 dequantisation cache for a quantized weight.
+///
+/// The cache is derived data: it is ignored by `PartialEq`, not counted by
+/// [`QuantizedTensor::memory_bytes`] (which reports the stored quantized
+/// representation), and its size is reported separately by
+/// [`QuantizedTensor::packed_cache_bytes`] / [`QuantizedTensor::total_memory_bytes`].
+#[derive(Clone, Default)]
+pub struct QuantPackedCache {
+    inner: Arc<OnceLock<Arc<PackedPanels>>>,
+}
+
+impl fmt::Debug for QuantPackedCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.inner.get() {
+            Some(p) => format!("packed {} bytes", p.data.len() * 4),
+            None => "empty".to_string(),
+        };
+        write!(f, "QuantPackedCache({})", state)
+    }
+}
+
+impl PartialEq for QuantPackedCache {
+    fn eq(&self, _other: &Self) -> bool {
+        // Derived cache; equality of the quantized tensor compares the stored
+        // packed values/scales/zero points only.
+        true
+    }
+}
+
+struct PackedPanels {
+    n_full: usize,
+    data: Vec<f32>,
+}
+
+impl QuantPackedCache {
+    fn bytes(&self) -> usize {
+        self.inner
+            .get()
+            .map(|p| p.data.len() * 4)
+            .unwrap_or(0)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -178,6 +224,9 @@ pub struct QuantizedTensor {
     /// Elements per group for per-channel / group-wise schemes (`numel` for
     /// per-tensor).
     pub group_size: usize,
+    /// Derived panel-major f32 dequantisation cache populated on the first
+    /// large-batch [`quantized_matmul`] call.  Ignored by `PartialEq`.
+    pub packed_cache: QuantPackedCache,
 }
 
 impl QuantizedTensor {
@@ -214,6 +263,17 @@ impl QuantizedTensor {
             granularity: self.granularity,
             symmetric: self.symmetric,
         }
+    }
+
+    /// Bytes currently held by the derived panel-major f32 cache (0 until the
+    /// first large-batch `quantized_matmul` call populates it).
+    pub fn packed_cache_bytes(&self) -> usize {
+        self.packed_cache.bytes()
+    }
+
+    /// Stored quantized bytes plus any derived packed-panel cache bytes.
+    pub fn total_memory_bytes(&self) -> usize {
+        self.memory_bytes() + self.packed_cache_bytes()
     }
 
     #[inline]
@@ -401,6 +461,7 @@ impl QuantizedTensor {
             zero_points,
             groups_per_row,
             group_size,
+            packed_cache: QuantPackedCache::default(),
         })
     }
 
@@ -807,7 +868,12 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
         )
     })?;
     let bv: Option<Vec<f32>> = bias.map(|b| b.contiguous().to_vec_f32());
-    let mut out = vec![0.0f32; m * n];
+    // Every output element is written by the packed GEMM + tail loop or by
+    // the direct quantized row loop below, followed by the optional bias add;
+    // keep the result in aligned storage directly instead of zero-filling and
+    // copying through a temporary Vec.
+    let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
+    let out: &mut [f32] = storage.as_f32_slice_mut().expect("F32 output storage");
     let wq: &[u8] = &w.q;
     let scales: &[f32] = &w.scales;
     let zps: &[f32] = &w.zero_points;
@@ -823,9 +889,18 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
     let use_packed = m >= 8 && n_full >= 16 && k >= 16;
     if use_packed {
         // Pack only the full 16-column panels; any column tail is handled
-        // directly below so the GEMM kernel never writes out of bounds.
-        let packed = pack_weight_panels_full(w, n_full / 16);
-        cpu::gemm_f32_packed_panels(xv, &packed, &mut out, m, k, n_full, n);
+        // directly below so the GEMM kernel never writes out of bounds.  The
+        // panel-major f32 copy is derived from the quantized payload and is
+        // reused across calls with the same weight (first large batch pays
+        // the dequantisation/packing cost; later calls skip it).
+        let panels = n_full / 16;
+        let packed = w.packed_cache.inner.get_or_init(|| {
+            Arc::new(PackedPanels {
+                n_full,
+                data: pack_weight_panels_full(w, panels),
+            })
+        });
+        cpu::gemm_f32_packed_panels(xv, &packed.data, out, m, k, packed.n_full, n);
         if n_full < n {
             for row in 0..m {
                 let xrow = &xv[row * k..(row + 1) * k];
@@ -883,7 +958,8 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
     let mut yshape = xshape;
     let last = yshape.len() - 1;
     yshape[last] = n;
-    Ok(Tensor::from_slice_f32(&yshape, &out)?)
+    Tensor::from_storage_checked(storage, &yshape)
+        .map_err(|e| NnError::Shape(e.to_string()))
 }
 
 #[cfg(test)]

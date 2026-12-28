@@ -1,6 +1,6 @@
 //! Elementwise kernels, reductions, matrix multiplication and random fills.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cpu;
 use crate::{
@@ -17,6 +17,17 @@ pub enum BinaryOp {
     Pow,
     Max,
     Min,
+}
+
+#[inline]
+fn f32_bin_op(op: BinaryOp) -> Option<cpu::F32BinOp> {
+    match op {
+        BinaryOp::Add => Some(cpu::F32BinOp::Add),
+        BinaryOp::Sub => Some(cpu::F32BinOp::Sub),
+        BinaryOp::Mul => Some(cpu::F32BinOp::Mul),
+        BinaryOp::Div => Some(cpu::F32BinOp::Div),
+        _ => None,
+    }
 }
 
 /// Map an operand view to the broadcast output shape, returning logical
@@ -111,7 +122,6 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
     let (sa, oa) = broadcast_strides(a, &out_shape)?;
     let (sb, ob) = broadcast_strides(b, &out_shape)?;
     let n: usize = out_shape.iter().product();
-    let mut storage = Storage::zeros(out_dtype, n);
     let int_out = !out_dtype.is_float() && out_dtype != DType::Bool;
     let a_int = !a.dtype().is_float() && a.dtype() != DType::Bool;
     let b_int = !b.dtype().is_float() && b.dtype() != DType::Bool;
@@ -120,7 +130,7 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
     if n == 0 {
         let strides = contiguous_strides(&out_shape);
         return Ok(Tensor::from_storage(
-            storage,
+            Storage::zeros(out_dtype, 0),
             out_shape,
             strides,
             0,
@@ -133,7 +143,9 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
     if out_dtype == DType::F32 && a.dtype() == DType::F32 && b.dtype() == DType::F32 {
         let av = a.storage.as_f32_slice().expect("F32 storage");
         let bv = b.storage.as_f32_slice().expect("F32 storage");
-        let mut store = Storage::F32(AlignedVec::zeros(n));
+        // Every branch below writes all n output elements before returning,
+        // so the buffer can skip the zero-fill of `zeros`.
+        let mut store = Storage::F32(unsafe { AlignedVec::uninit(n) });
         {
             let out = store.as_f32_slice_mut().expect("F32 output storage");
             macro_rules! bin_rows {
@@ -204,69 +216,75 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
                 && a.shape[0] == cols
                 && a.is_contiguous();
             if a_full && b_full {
-                match op {
-                    BinaryOp::Add => bin_same!(|x: f32, y: f32| x + y),
-                    BinaryOp::Sub => bin_same!(|x: f32, y: f32| x - y),
-                    BinaryOp::Mul => bin_same!(|x: f32, y: f32| x * y),
-                    BinaryOp::Div => bin_same!(|x: f32, y: f32| x / y),
-                    BinaryOp::Pow => bin_same!(|x: f32, y: f32| x.powf(y)),
-                    BinaryOp::Max => bin_same!(|x: f32, y: f32| x.max(y)),
-                    BinaryOp::Min => bin_same!(|x: f32, y: f32| x.min(y)),
+                if let Some(bop) = f32_bin_op(op) {
+                    cpu::binary_f32(bop, &av[oa..oa + n], &bv[ob..ob + n], out);
+                } else {
+                    match op {
+                        BinaryOp::Pow => bin_same!(|x: f32, y: f32| x.powf(y)),
+                        BinaryOp::Max => bin_same!(|x: f32, y: f32| x.max(y)),
+                        BinaryOp::Min => bin_same!(|x: f32, y: f32| x.min(y)),
+                        _ => unreachable!(),
+                    }
                 }
             } else if b_bias {
-                // Row-wise bias add (transformer linear layers, MLP, ...).
-                match op {
-                    BinaryOp::Add => bin_rows!(|x: f32, y: f32| x + y),
-                    BinaryOp::Sub => bin_rows!(|x: f32, y: f32| x - y),
-                    BinaryOp::Mul => bin_rows!(|x: f32, y: f32| x * y),
-                    BinaryOp::Div => bin_rows!(|x: f32, y: f32| x / y),
-                    BinaryOp::Pow => bin_rows!(|x: f32, y: f32| x.powf(y)),
-                    BinaryOp::Max => bin_rows!(|x: f32, y: f32| x.max(y)),
-                    BinaryOp::Min => bin_rows!(|x: f32, y: f32| x.min(y)),
+                // Row-wise bias op (transformer linear layers, MLP, ...).
+                if let Some(bop) = f32_bin_op(op) {
+                    let rows = n / cols;
+                    let bslice = &bv[ob..ob + cols];
+                    for r in 0..rows {
+                        let base = r * cols;
+                        cpu::binary_f32(
+                            bop,
+                            &av[oa + base..oa + base + cols],
+                            bslice,
+                            &mut out[base..base + cols],
+                        );
+                    }
+                } else {
+                    match op {
+                        BinaryOp::Pow => bin_rows!(|x: f32, y: f32| x.powf(y)),
+                        BinaryOp::Max => bin_rows!(|x: f32, y: f32| x.max(y)),
+                        BinaryOp::Min => bin_rows!(|x: f32, y: f32| x.min(y)),
+                        _ => unreachable!(),
+                    }
                 }
             } else if a_bias {
                 // Left-hand 1-D bias against full right operand.
                 let rows = n / cols;
-                for r in 0..rows {
-                    let base = r * cols;
-                    let xrow = &av[oa..oa + cols];
-                    let yrow = &bv[ob + base..ob + base + cols];
-                    let orow = &mut out[base..base + cols];
-                    match op {
-                        BinaryOp::Add => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j] + yrow[j];
+                if let Some(bop) = f32_bin_op(op) {
+                    let aslice = &av[oa..oa + cols];
+                    for r in 0..rows {
+                        let base = r * cols;
+                        cpu::binary_f32(
+                            bop,
+                            aslice,
+                            &bv[ob + base..ob + base + cols],
+                            &mut out[base..base + cols],
+                        );
+                    }
+                } else {
+                    for r in 0..rows {
+                        let base = r * cols;
+                        let xrow = &av[oa..oa + cols];
+                        let yrow = &bv[ob + base..ob + base + cols];
+                        let orow = &mut out[base..base + cols];
+                        match op {
+                            BinaryOp::Pow => {
+                                for j in 0..cols {
+                                    orow[j] = xrow[j].powf(yrow[j]);
+                                }
                             }
-                        }
-                        BinaryOp::Sub => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j] - yrow[j];
+                            BinaryOp::Max => {
+                                for j in 0..cols {
+                                    orow[j] = xrow[j].max(yrow[j]);
+                                }
                             }
-                        }
-                        BinaryOp::Mul => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j] * yrow[j];
+                            BinaryOp::Min => {
+                                for j in 0..cols {
+                                    orow[j] = xrow[j].min(yrow[j]);
+                                }
                             }
-                        }
-                        BinaryOp::Div => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j] / yrow[j];
-                            }
-                        }
-                        BinaryOp::Pow => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j].powf(yrow[j]);
-                            }
-                        }
-                        BinaryOp::Max => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j].max(yrow[j]);
-                            }
-                        }
-                        BinaryOp::Min => {
-                            for j in 0..cols {
-                                orow[j] = xrow[j].min(yrow[j]);
-                            }
+                            _ => unreachable!(),
                         }
                     }
                 }
@@ -283,6 +301,7 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
         });
     }
 
+    let mut storage = Storage::zeros(out_dtype, n);
     let mut off = 0usize;
     let ndim = out_shape.len();
     let mut idx = vec![0usize; ndim];
@@ -376,41 +395,26 @@ pub fn scalar_op(a: &Tensor, scalar: f64, op: BinaryOp) -> Result<Tensor> {
         if n > 0 {
             let out = st.as_f32_slice_mut().expect("F32 output storage");
             let x = &xs[src.offset..src.offset + n];
-            match op {
-                BinaryOp::Add => {
-                    for i in 0..n {
-                        out[i] = x[i] + s;
+            if let Some(bop) = f32_bin_op(op) {
+                cpu::scalar_f32(bop, x, s, out);
+            } else {
+                match op {
+                    BinaryOp::Pow => {
+                        for i in 0..n {
+                            out[i] = x[i].powf(s);
+                        }
                     }
-                }
-                BinaryOp::Sub => {
-                    for i in 0..n {
-                        out[i] = x[i] - s;
+                    BinaryOp::Max => {
+                        for i in 0..n {
+                            out[i] = x[i].max(s);
+                        }
                     }
-                }
-                BinaryOp::Mul => {
-                    for i in 0..n {
-                        out[i] = x[i] * s;
+                    BinaryOp::Min => {
+                        for i in 0..n {
+                            out[i] = x[i].min(s);
+                        }
                     }
-                }
-                BinaryOp::Div => {
-                    for i in 0..n {
-                        out[i] = x[i] / s;
-                    }
-                }
-                BinaryOp::Pow => {
-                    for i in 0..n {
-                        out[i] = x[i].powf(s);
-                    }
-                }
-                BinaryOp::Max => {
-                    for i in 0..n {
-                        out[i] = x[i].max(s);
-                    }
-                }
-                BinaryOp::Min => {
-                    for i in 0..n {
-                        out[i] = x[i].min(s);
-                    }
+                    _ => unreachable!(),
                 }
             }
         }
@@ -561,8 +565,131 @@ pub fn equal(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// Comparison against a scalar (returns Bool tensor).
 pub fn compare_scalar(a: &Tensor, s: f64, kind: CompareKind) -> Result<Tensor> {
     let src = a.contiguous();
+    let n = src.numel();
+    // Typed contiguous fast paths: avoid per-element Storage dispatch while
+    // preserving the exact f64 promotion semantics of Storage::get_f64.
+    macro_rules! compare_float {
+        ($vals:expr) => {{
+            let vals = $vals;
+            let mut bytes = AlignedVec::<u8>::zeros(n);
+            let dst = bytes.as_mut_slice();
+            match kind {
+                CompareKind::Lt => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) < s) as u8;
+                    }
+                }
+                CompareKind::Le => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) <= s) as u8;
+                    }
+                }
+                CompareKind::Gt => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) > s) as u8;
+                    }
+                }
+                CompareKind::Ge => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) >= s) as u8;
+                    }
+                }
+                CompareKind::Eq => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) == s) as u8;
+                    }
+                }
+                CompareKind::Ne => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) != s) as u8;
+                    }
+                }
+            }
+            return Ok(Tensor::from_storage(
+                Storage::Bool(bytes),
+                src.shape.clone(),
+                contiguous_strides(&src.shape),
+                0,
+                Device::Cpu,
+            ));
+        }};
+    }
+    match src.storage.as_ref() {
+        Storage::F32(v) => compare_float!(&v[..n]),
+        Storage::F64(v) => compare_float!(&v[..n]),
+        Storage::I64(v) => compare_float!(&v[..n]),
+        Storage::U8(v) => {
+            let vals = &v[..n];
+            let mut bytes = AlignedVec::<u8>::zeros(n);
+            let dst = bytes.as_mut_slice();
+            match kind {
+                CompareKind::Lt => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) < s) as u8;
+                    }
+                }
+                CompareKind::Le => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) <= s) as u8;
+                    }
+                }
+                CompareKind::Gt => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) > s) as u8;
+                    }
+                }
+                CompareKind::Ge => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) >= s) as u8;
+                    }
+                }
+                CompareKind::Eq => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) == s) as u8;
+                    }
+                }
+                CompareKind::Ne => {
+                    for i in 0..n {
+                        dst[i] = ((vals[i] as f64) != s) as u8;
+                    }
+                }
+            }
+            return Ok(Tensor::from_storage(
+                Storage::Bool(bytes),
+                src.shape.clone(),
+                contiguous_strides(&src.shape),
+                0,
+                Device::Cpu,
+            ));
+        }
+        Storage::Bool(v) => {
+            // Storage::get_f64 maps any non-zero byte to 1.0 and zero to 0.0.
+            let vals = &v[..n];
+            let mut bytes = AlignedVec::<u8>::zeros(n);
+            let dst = bytes.as_mut_slice();
+            for i in 0..n {
+                let x = (vals[i] != 0) as i64 as f64;
+                dst[i] = match kind {
+                    CompareKind::Lt => x < s,
+                    CompareKind::Le => x <= s,
+                    CompareKind::Gt => x > s,
+                    CompareKind::Ge => x >= s,
+                    CompareKind::Eq => x == s,
+                    CompareKind::Ne => x != s,
+                } as u8;
+            }
+            return Ok(Tensor::from_storage(
+                Storage::Bool(bytes),
+                src.shape.clone(),
+                contiguous_strides(&src.shape),
+                0,
+                Device::Cpu,
+            ));
+        }
+        _ => {}
+    }
     let mut out = Tensor::zeros(&src.shape, DType::Bool);
-    for i in 0..src.numel() {
+    for i in 0..n {
         let x = src.storage.get_f64(i);
         let b = match kind {
             CompareKind::Lt => x < s,
@@ -649,6 +776,108 @@ fn matmul_generic_2d(
     out
 }
 
+
+// ---------------------------------------------------------------------------
+// Bounded cache of packed 16-column B panels for repeated matmul weights
+// ---------------------------------------------------------------------------
+
+struct PackedBEntry {
+    ptr: usize,
+    elems: usize,
+    k: usize,
+    n: usize,
+    transposed: bool,
+    packed: Arc<Vec<f32>>,
+    /// Pins the source allocation so its address cannot be reused while the
+    /// cache entry is alive.  Copy-on-write mutations in `Tensor::storage_mut`
+    /// clone the storage once a cache entry shares it, so stale data is never
+    /// observed.
+    _pin: Arc<Storage>,
+}
+
+const PACKED_B_MAX_ENTRIES: usize = 16;
+const PACKED_B_MAX_BYTES: usize = 64 * 1024 * 1024;
+const PACKED_B_MIN_BYTES: usize = 16 * 1024;
+
+fn packed_b_cache() -> &'static Mutex<Vec<PackedBEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<PackedBEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Packed-B cache lookup.  With `transposed=false`, `b` is the row-major
+/// `[k, n]` matrix itself.  With `transposed=true`, `b` is the underlying
+/// row-major `[n, k]` buffer and the logical operand is its transpose
+/// (`B[p, j] = b[j * k + p]`), matching the `[1, k]` strides of a transposed
+/// matmul operand.  Only operands with `n % 16 == 0` use the packed kernels.
+fn get_packed_b(
+    storage: Arc<Storage>,
+    b: &[f32],
+    k: usize,
+    n: usize,
+    transposed: bool,
+) -> Option<Arc<Vec<f32>>> {
+    if k == 0 || n == 0 || n % 16 != 0 {
+        return None;
+    }
+    let elems = k * n;
+    if elems * 4 < PACKED_B_MIN_BYTES || b.len() < elems {
+        return None;
+    }
+    let ptr = b.as_ptr() as usize;
+    {
+        let mut guard = packed_b_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|e| {
+            e.ptr == ptr
+                && e.elems == elems
+                && e.k == k
+                && e.n == n
+                && e.transposed == transposed
+        }) {
+            let entry = guard.remove(pos);
+            let packed = Arc::clone(&entry.packed);
+            guard.push(entry);
+            return Some(packed);
+        }
+    }
+    let packed = Arc::new(if transposed {
+        cpu::pack_b_panels_transposed_f32(&b[..elems], k, n)
+    } else {
+        cpu::pack_b_panels_f32(&b[..elems], k, n)
+    });
+    let mut guard = packed_b_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|e| {
+        e.ptr == ptr
+            && e.elems == elems
+            && e.k == k
+            && e.n == n
+            && e.transposed == transposed
+    }) {
+        let entry = guard.remove(pos);
+        let existing = Arc::clone(&entry.packed);
+        guard.push(entry);
+        return Some(existing);
+    }
+    guard.push(PackedBEntry {
+        ptr,
+        elems,
+        k,
+        n,
+        transposed,
+        packed: Arc::clone(&packed),
+        _pin: storage,
+    });
+    let mut total: usize = guard.iter().map(|e| e.packed.len() * 4).sum();
+    while guard.len() > PACKED_B_MAX_ENTRIES || total > PACKED_B_MAX_BYTES {
+        let removed = guard.remove(0);
+        total = total.saturating_sub(removed.packed.len() * 4);
+    }
+    Some(packed)
+}
+
 /// 2-D matrix multiply for a specific output dtype.
 fn matmul_2d_dtype(
     a: &Tensor,
@@ -664,23 +893,92 @@ fn matmul_2d_dtype(
         && a.device() == Device::Cpu
         && b.device() == Device::Cpu
     {
-        let ac = a.contiguous();
-        let bc = b.contiguous();
-        let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
-        let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
-        let mut storage = Storage::F32(AlignedVec::zeros(m * n));
+        let afull = a.storage.as_f32_slice().expect("F32 storage");
+        let bfull = b.storage.as_f32_slice().expect("F32 storage");
+        let nonzero = m > 0 && k > 0 && n > 0;
+        let a_contig = a.is_contiguous() && a.offset + m * k <= afull.len();
+        let b_contig = b.is_contiguous() && b.offset + k * n <= bfull.len();
+        // Degenerate transposed views of a dense row-major buffer: logical
+        // `[rows, cols]` with strides `[1, rows]` (e.g. `swap_last_two` in the
+        // matmul backward pass).  Only exact stride matches take these paths.
+        let a_transposed = nonzero
+            && !a_contig
+            && a.strides == [1, m]
+            && a.offset + (k - 1) * m + (m - 1) < afull.len();
+        let b_transposed = nonzero
+            && !b_contig
+            && b.strides == [1, k]
+            && b.offset + (n - 1) * k + (k - 1) < bfull.len();
+        // Every F32 GEMM path below writes all m*n output elements (the packed
+        // path only runs when n is a multiple of 16, so there is no column
+        // tail).  Using uninitialised storage avoids a redundant zero-fill of
+        // the output buffer on every matmul.
+        let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
         {
             let out = storage.as_f32_slice_mut().expect("F32 output storage");
-            let a_off = ac.offset;
-            let b_off = bc.offset;
-            cpu::gemm_f32(
-                &av[a_off..a_off + m * k],
-                &bv[b_off..b_off + k * n],
-                out,
-                m,
-                k,
-                n,
-            );
+            let mut done = false;
+            if b_contig {
+                let bslice = &bfull[b.offset..b.offset + k * n];
+                if let Some(packed) =
+                    get_packed_b(Arc::clone(&b.storage), bslice, k, n, false)
+                {
+                    if a_transposed {
+                        cpu::gemm_f32_a_transposed_packed(
+                            afull,
+                            a.offset,
+                            &packed,
+                            out,
+                            m,
+                            k,
+                            n,
+                        );
+                    } else {
+                        let ac = a.contiguous();
+                        let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
+                        let a_off = ac.offset;
+                        cpu::gemm_f32_packed_panels(
+                            &av[a_off..a_off + m * k],
+                            &packed,
+                            out,
+                            m,
+                            k,
+                            n,
+                            n,
+                        );
+                    }
+                    done = true;
+                }
+            } else if b_transposed && a_contig && n % 16 == 0 {
+                let bslice = &bfull[b.offset..b.offset + k * n];
+                if let Some(packed) = get_packed_b(Arc::clone(&b.storage), bslice, k, n, true) {
+                    cpu::gemm_f32_packed_panels(
+                        &afull[a.offset..a.offset + m * k],
+                        &packed,
+                        out,
+                        m,
+                        k,
+                        n,
+                        n,
+                    );
+                    done = true;
+                }
+            }
+            if !done {
+                let ac = a.contiguous();
+                let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
+                let a_off = ac.offset;
+                let bc = b.contiguous();
+                let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
+                let b_off = bc.offset;
+                cpu::gemm_f32(
+                    &av[a_off..a_off + m * k],
+                    &bv[b_off..b_off + k * n],
+                    out,
+                    m,
+                    k,
+                    n,
+                );
+            }
         }
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
@@ -973,9 +1271,20 @@ pub fn sum_all(a: &Tensor) -> Result<Tensor> {
     };
     let mut out = Tensor::zeros(&[], out_dtype);
     if out_dtype.is_float() {
+        let n = src.numel();
         let mut acc = 0.0f64;
-        for i in 0..src.numel() {
-            acc += src.storage.get_f64(i);
+        if let Some(v) = src.storage.as_f32_slice() {
+            for &x in &v[..n] {
+                acc += x as f64;
+            }
+        } else if let Some(v) = src.storage.as_f64_slice() {
+            for &x in &v[..n] {
+                acc += x;
+            }
+        } else {
+            for i in 0..n {
+                acc += src.storage.get_f64(i);
+            }
         }
         out.storage_mut().set_f64(0, acc);
     } else {
@@ -1038,11 +1347,103 @@ pub fn sum_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
         DType::I64
     };
     let out_n: usize = out_shape.iter().product();
-    let mut storage = Storage::zeros(out_dtype, out_n);
     let src = a.contiguous();
     let axis_len = src.shape[axis];
     let outer: usize = src.shape[..axis].iter().product();
     let inner: usize = src.shape[axis + 1..].iter().product();
+    // Typed f32/f64 reductions avoid per-element Storage dispatch while
+    // retaining the f64 accumulation order and rounding of the generic loop.
+    if out_dtype.is_float() {
+        if let Some(vals) = src.storage.as_f32_slice() {
+            let vals = &vals[..src.numel()];
+            let mut outv = vec![0.0f32; out_n];
+            if inner == 1 {
+                for o in 0..outer {
+                    let base = o * axis_len;
+                    let mut acc = 0.0f64;
+                    for p in 0..axis_len {
+                        acc += vals[base + p] as f64;
+                    }
+                    outv[o] = acc as f32;
+                }
+            } else if outer == 1 {
+                let mut accs = vec![0.0f64; inner];
+                for p in 0..axis_len {
+                    let base = p * inner;
+                    for i in 0..inner {
+                        accs[i] += vals[base + i] as f64;
+                    }
+                }
+                for i in 0..inner {
+                    outv[i] = accs[i] as f32;
+                }
+            } else {
+                for o in 0..outer {
+                    for i in 0..inner {
+                        let mut acc = 0.0f64;
+                        for p in 0..axis_len {
+                            let idx = (o * axis_len + p) * inner + i;
+                            acc += vals[idx] as f64;
+                        }
+                        outv[o * inner + i] = acc as f32;
+                    }
+                }
+            }
+            let storage = Storage::F32(AlignedVec::from_slice(&outv));
+            return Ok(Tensor {
+                storage: Arc::new(storage),
+                shape: out_shape.clone(),
+                strides: contiguous_strides(&out_shape),
+                offset: 0,
+                device: Device::Cpu,
+            });
+        }
+        if let Some(vals) = src.storage.as_f64_slice() {
+            let vals = &vals[..src.numel()];
+            let mut outv = vec![0.0f64; out_n];
+            if inner == 1 {
+                for o in 0..outer {
+                    let base = o * axis_len;
+                    let mut acc = 0.0f64;
+                    for p in 0..axis_len {
+                        acc += vals[base + p];
+                    }
+                    outv[o] = acc;
+                }
+            } else if outer == 1 {
+                let mut accs = vec![0.0f64; inner];
+                for p in 0..axis_len {
+                    let base = p * inner;
+                    for i in 0..inner {
+                        accs[i] += vals[base + i];
+                    }
+                }
+                for i in 0..inner {
+                    outv[i] = accs[i];
+                }
+            } else {
+                for o in 0..outer {
+                    for i in 0..inner {
+                        let mut acc = 0.0f64;
+                        for p in 0..axis_len {
+                            let idx = (o * axis_len + p) * inner + i;
+                            acc += vals[idx];
+                        }
+                        outv[o * inner + i] = acc;
+                    }
+                }
+            }
+            let storage = Storage::F64(AlignedVec::from_slice(&outv));
+            return Ok(Tensor {
+                storage: Arc::new(storage),
+                shape: out_shape.clone(),
+                strides: contiguous_strides(&out_shape),
+                offset: 0,
+                device: Device::Cpu,
+            });
+        }
+    }
+    let mut storage = Storage::zeros(out_dtype, out_n);
     for o in 0..outer {
         for i in 0..inner {
             if out_dtype.is_float() {

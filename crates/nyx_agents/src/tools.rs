@@ -1184,18 +1184,24 @@ pub struct JsonQueryTool;
 
 impl Tool for JsonQueryTool {
     fn spec(&self) -> ToolSpec {
-        let mut ptr = simple_schema("string");
-        ptr.set("minLength", Json::int(1));
-        let params = object_schema(
-            vec![("input", Json::obj()), ("pointer", ptr)],
-            &["input", "pointer"],
-        );
-        ToolSpec::new(
-            "json_query",
-            "Select a value from a JSON document with an RFC 6901 pointer.",
-            params,
-            vec![Capability::Compute],
-        )
+        // Built-in schemas are constant; cache the constructed spec so
+        // repeated registry creation (e.g. per-request agents) only clones it.
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            let mut ptr = simple_schema("string");
+            ptr.set("minLength", Json::int(1));
+            let params = object_schema(
+                vec![("input", Json::obj()), ("pointer", ptr)],
+                &["input", "pointer"],
+            );
+            ToolSpec::new(
+                "json_query",
+                "Select a value from a JSON document with an RFC 6901 pointer.",
+                params,
+                vec![Capability::Compute],
+            )
+        })
+        .clone()
     }
 
     fn call(&self, args: &Json, _ctx: &CallContext) -> Result<Json> {
@@ -1494,16 +1500,20 @@ pub struct CalculatorTool;
 
 impl Tool for CalculatorTool {
     fn spec(&self) -> ToolSpec {
-        let mut expr = simple_schema("string");
-        expr.set("minLength", Json::int(1));
-        expr.set("maxLength", Json::int(256));
-        let params = object_schema(vec![("expression", expr)], &["expression"]);
-        ToolSpec::new(
-            "calculate",
-            "Evaluate an arithmetic expression supporting + - * / % ^, parentheses and common math functions (sqrt, abs, floor, ceil, round, sin, cos, tan, ln, log10, exp, pow, min, max).",
-            params,
-            vec![Capability::Compute],
-        )
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            let mut expr = simple_schema("string");
+            expr.set("minLength", Json::int(1));
+            expr.set("maxLength", Json::int(256));
+            let params = object_schema(vec![("expression", expr)], &["expression"]);
+            ToolSpec::new(
+                "calculate",
+                "Evaluate an arithmetic expression supporting + - * / % ^, parentheses and common math functions (sqrt, abs, floor, ceil, round, sin, cos, tan, ln, log10, exp, pow, min, max).",
+                params,
+                vec![Capability::Compute],
+            )
+        })
+        .clone()
     }
 
     fn call(&self, args: &Json, _ctx: &CallContext) -> Result<Json> {

@@ -39,11 +39,16 @@ pub trait Optimizer {
 fn grad_as_param(p: &Parameter) -> Option<(Tensor, Tensor)> {
     let g = p.grad()?;
     let data = p.data();
-    let g = if g.dtype() != data.dtype() {
+    let mut g = if g.dtype() != data.dtype() {
         g.cast(data.dtype())
     } else {
         g
     };
+    // Backward ops may hand back strided views (e.g. a transposed Linear
+    // weight gradient); optimizers operate on dense buffers.
+    if !g.is_contiguous() {
+        g = g.contiguous();
+    }
     Some((data, g))
 }
 
@@ -300,6 +305,71 @@ impl AdamW {
         })
     }
 
+    /// Fused single-pass AdamW update for contiguous CPU f32 parameters.
+    /// Performs the identical IEEE-754 f32 operation sequence as the generic
+    /// tensor-op path below, but without the intermediate tensor allocations
+    /// and kernel launches (13+ temporaries per parameter per step).
+    fn update_one_f32_fast(
+        &mut self,
+        i: usize,
+        data: &Tensor,
+        g: &Tensor,
+        bc1: f64,
+        bc2: f64,
+    ) -> Option<Tensor> {
+        let ds = data.as_f32_slice()?;
+        let gs = g.as_f32_slice()?;
+        let n = ds.len();
+        if gs.len() != n {
+            return None;
+        }
+        let shape = data.shape().to_vec();
+        if self.m[i].is_none() {
+            self.m[i] = Some(Tensor::zeros(&shape, DType::F32));
+        }
+        if self.v[i].is_none() {
+            self.v[i] = Some(Tensor::zeros(&shape, DType::F32));
+        }
+        let ms = self.m[i].as_mut()?.as_f32_slice_mut()?;
+        let vs = self.v[i].as_mut()?.as_f32_slice_mut()?;
+        if ms.len() != n || vs.len() != n {
+            return None;
+        }
+        let beta1 = self.beta1 as f32;
+        let one_minus_beta1 = (1.0 - self.beta1) as f32;
+        let beta2 = self.beta2 as f32;
+        let one_minus_beta2 = (1.0 - self.beta2) as f32;
+        let wd = self.weight_decay as f32;
+        let lr = self.lr as f32;
+        let eps = self.eps as f32;
+        let bc1f = bc1 as f32;
+        let bc2f = bc2 as f32;
+        let coupled = !self.decoupled && self.weight_decay != 0.0;
+        let decoupled = self.decoupled && self.weight_decay != 0.0;
+        let mut out = vec![0.0f32; n];
+        for j in 0..n {
+            let p = ds[j];
+            let mut grad = gs[j];
+            if coupled {
+                grad = grad + p * wd;
+            }
+            let m_prev = ms[j];
+            let v_prev = vs[j];
+            let m_new = m_prev * beta1 + grad * one_minus_beta1;
+            let grad_sq = grad * grad;
+            let v_new = v_prev * beta2 + grad_sq * one_minus_beta2;
+            ms[j] = m_new;
+            vs[j] = v_new;
+            let m_hat = m_new / bc1f;
+            let v_hat = v_new / bc2f;
+            let denom = v_hat.sqrt() + eps;
+            let update = m_hat / denom;
+            let step_term = if decoupled { update + p * wd } else { update };
+            out[j] = p - step_term * lr;
+        }
+        Tensor::from_slice_f32(&shape, &out).ok()
+    }
+
     fn update_one(
         &mut self,
         i: usize,
@@ -308,6 +378,11 @@ impl AdamW {
         bc1: f64,
         bc2: f64,
     ) -> Result<Tensor> {
+        if data.dtype() == DType::F32 && g.dtype() == DType::F32 {
+            if let Some(updated) = self.update_one_f32_fast(i, data, g, bc1, bc2) {
+                return Ok(updated);
+            }
+        }
         let mut grad = g.clone();
         if !self.decoupled && self.weight_decay != 0.0 {
             grad = add_opt(&grad, &T::mul_scalar(data, self.weight_decay)?)?;

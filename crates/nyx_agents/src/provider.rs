@@ -1310,6 +1310,7 @@ pub struct MockProvider {
     name: String,
     turns: Mutex<VecDeque<MockTurn>>,
     requests: Mutex<Vec<CompletionRequest>>,
+    record_requests: bool,
     delta_chars: usize,
 }
 
@@ -1319,12 +1320,23 @@ impl MockProvider {
             name: name.into(),
             turns: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
+            record_requests: true,
             delta_chars: 12,
         }
     }
     pub fn with_delta_chars(mut self, chars: usize) -> MockProvider {
         self.delta_chars = chars.max(1);
         self
+    }
+    /// Enable or disable the request log.  Recording clones every request
+    /// (including tool schemas) into `requests()`; callers that only consume
+    /// responses can turn it off to avoid that test-double bookkeeping.
+    pub fn with_request_log(mut self, enabled: bool) -> MockProvider {
+        self.record_requests = enabled;
+        self
+    }
+    pub fn without_request_log(self) -> MockProvider {
+        self.with_request_log(false)
     }
     pub fn push(&self, turn: MockTurn) {
         self.turns.lock().unwrap().push_back(turn);
@@ -1358,7 +1370,9 @@ impl MockProvider {
     }
 
     fn next(&self, request: &CompletionRequest) -> Result<CompletionResponse> {
-        self.requests.lock().unwrap().push(request.clone());
+        if self.record_requests {
+            self.requests.lock().unwrap().push(request.clone());
+        }
         let turn = self.turns.lock().unwrap().pop_front();
         let prompt_tokens: u64 = request
             .messages
@@ -1449,9 +1463,21 @@ impl Provider for MockProvider {
         let resp = self.next(request)?;
         if resp.message.tool_calls.is_empty() {
             if let Some(text) = &resp.message.content {
-                for chunk in split_chunks(text, self.delta_chars) {
+                // Walk chunks in place; no temporary Vec of chunk slices.
+                let mut start = 0usize;
+                let mut count = 0usize;
+                for (idx, _) in text.char_indices() {
+                    if count == self.delta_chars {
+                        ctx.check()?;
+                        on_delta(&text[start..idx]);
+                        start = idx;
+                        count = 0;
+                    }
+                    count += 1;
+                }
+                if start < text.len() {
                     ctx.check()?;
-                    on_delta(chunk);
+                    on_delta(&text[start..]);
                 }
             }
         }

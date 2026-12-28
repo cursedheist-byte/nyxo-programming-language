@@ -387,6 +387,137 @@ pub fn hann_window(n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Precomputed radix-2 complex FFT plan (bit-reversal table and per-stage
+/// twiddle factors), reused across all frames of an STFT.
+struct ComplexFftPlan {
+    n: usize,
+    rev: Vec<u32>,
+    stages: Vec<(usize, Vec<f32>, Vec<f32>)>,
+}
+
+impl ComplexFftPlan {
+    fn new(n: usize) -> Self {
+        let bits = n.trailing_zeros();
+        let mut rev = vec![0u32; n];
+        for i in 0..n {
+            rev[i] = (i as u32).reverse_bits() >> (32 - bits);
+        }
+        let mut stages = Vec::new();
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let mut wr = Vec::with_capacity(half);
+            let mut wi = Vec::with_capacity(half);
+            for k in 0..half {
+                let angle = -2.0 * std::f64::consts::PI * k as f64 / len as f64;
+                wr.push(angle.cos() as f32);
+                wi.push(angle.sin() as f32);
+            }
+            stages.push((len, wr, wi));
+            len <<= 1;
+        }
+        ComplexFftPlan { n, rev, stages }
+    }
+
+    #[inline]
+    fn run(&self, re: &mut [f32], im: &mut [f32]) {
+        let n = self.n;
+        for i in 0..n {
+            let j = self.rev[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        for (len, wr, wi) in &self.stages {
+            let len = *len;
+            let half = len / 2;
+            let mut base = 0usize;
+            while base < n {
+                for k in 0..half {
+                    let c = wr[k];
+                    let s = wi[k];
+                    let xr = re[base + k + half];
+                    let xi = im[base + k + half];
+                    let vr = xr * c - xi * s;
+                    let vi = xr * s + xi * c;
+                    let ur = re[base + k];
+                    let ui = im[base + k];
+                    re[base + k] = ur + vr;
+                    im[base + k] = ui + vi;
+                    re[base + k + half] = ur - vr;
+                    im[base + k + half] = ui - vi;
+                }
+                base += len;
+            }
+        }
+    }
+}
+
+/// Real-input FFT plan for a power-of-two length `n`: runs a complex FFT of
+/// length `n/2` over the even/odd samples and combines the bins to obtain the
+/// power spectrum `|X[k]|^2` for `k = 0..=n/2`.
+struct RealFftPlan {
+    n: usize,
+    m: usize,
+    complex: ComplexFftPlan,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl RealFftPlan {
+    fn new(n: usize) -> Self {
+        let m = n / 2;
+        let complex = ComplexFftPlan::new(m);
+        let mut cos = vec![0f32; m];
+        let mut sin = vec![0f32; m];
+        for k in 0..m {
+            let angle = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+            cos[k] = angle.cos() as f32;
+            sin[k] = angle.sin() as f32;
+        }
+        RealFftPlan {
+            n,
+            m,
+            complex,
+            cos,
+            sin,
+        }
+    }
+
+    /// `re`/`im` hold the packed even/odd input samples (length `n/2`).
+    /// Writes `n/2+1` power-spectrum bins into `power`.
+    #[inline]
+    fn real_power(&self, re: &mut [f32], im: &mut [f32], power: &mut [f32]) {
+        let m = self.m;
+        self.complex.run(re, im);
+        let z0r = re[0];
+        let z0i = im[0];
+        let x0 = z0r + z0i;
+        power[0] = x0 * x0;
+        let xm = z0r - z0i;
+        power[m] = xm * xm;
+        for k in 1..m {
+            let ar = re[k];
+            let ai = im[k];
+            let ur = re[m - k];
+            let ui = im[m - k];
+            let er = 0.5 * (ar + ur);
+            let ei = 0.5 * (ai - ui);
+            let dr = ar - ur;
+            let di = ai + ui;
+            let c = self.cos[k];
+            let s = self.sin[k];
+            let wr = c * dr + s * di;
+            let wi = c * di - s * dr;
+            let xr = er + 0.5 * wi;
+            let xi = ei - 0.5 * wr;
+            power[k] = xr * xr + xi * xi;
+        }
+        let _ = self.n;
+    }
+}
+
 /// Magnitude STFT without padding.  Returns a flat `[frames, bins]` buffer
 /// with `frames = 1 + (samples.len() - n_fft) / hop` (0 when shorter than
 /// `n_fft`) and `bins = n_fft / 2 + 1`.
@@ -419,18 +550,32 @@ pub fn stft_magnitude(
     }
     let frames = 1 + (samples.len() - n_fft) / hop;
     let mut out = vec![0f32; frames * bins];
-    let mut re = vec![0f32; n_fft];
-    let mut im = vec![0f32; n_fft];
+    let m = n_fft / 2;
+    let plan = RealFftPlan::new(n_fft);
+    let mut re = vec![0f32; m];
+    let mut im = vec![0f32; m];
+    let mut power = vec![0f32; bins];
     for f in 0..frames {
         let start = f * hop;
-        for i in 0..n_fft {
-            let w = window.map(|w| w[i]).unwrap_or(1.0);
-            re[i] = samples[start + i] * w;
-            im[i] = 0.0;
+        let seg = &samples[start..start + n_fft];
+        match window {
+            Some(w) => {
+                for j in 0..m {
+                    re[j] = seg[2 * j] * w[2 * j];
+                    im[j] = seg[2 * j + 1] * w[2 * j + 1];
+                }
+            }
+            None => {
+                for j in 0..m {
+                    re[j] = seg[2 * j];
+                    im[j] = seg[2 * j + 1];
+                }
+            }
         }
-        fft(&mut re, &mut im)?;
+        plan.real_power(&mut re, &mut im, &mut power);
+        let dst = &mut out[f * bins..(f + 1) * bins];
         for k in 0..bins {
-            out[f * bins + k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
+            dst[k] = power[k].sqrt();
         }
     }
     Ok((frames, bins, out))
@@ -504,6 +649,11 @@ pub fn mel_filterbank(
 
 /// Log-mel spectrogram: power STFT with a Hann window, mel filterbank and
 /// natural log of `max(energy, 1e-10)`.  Returns a tensor `[n_mels, frames]`.
+///
+/// Uses a real-input FFT (half-length complex transform), exploits the
+/// sparsity of the triangular mel filters, fuses power-spectrum computation
+/// with the filterbank accumulation and parallelises across frames over the
+/// shared CPU worker pool.
 pub fn log_mel_spectrogram(
     samples: &[f32],
     sample_rate: u32,
@@ -513,20 +663,97 @@ pub fn log_mel_spectrogram(
     fmin: f32,
     fmax: f32,
 ) -> Result<Tensor> {
+    if n_fft < 2 || !n_fft.is_power_of_two() {
+        return Err(MediaError::Format(
+            "STFT n_fft must be a power of two >= 2".to_string(),
+        ));
+    }
+    if hop == 0 {
+        return Err(MediaError::Format("STFT hop must be positive".to_string()));
+    }
+    if n_mels == 0 {
+        return Err(MediaError::Format("n_mels must be positive".to_string()));
+    }
     let window = hann_window(n_fft);
-    let (frames, bins, mag) = stft_magnitude(samples, n_fft, hop, Some(&window))?;
     let fb = mel_filterbank(sample_rate, n_fft, n_mels, fmin, fmax)?;
-    let mut out = vec![0f32; n_mels * frames];
-    for f in 0..frames {
-        let mag_frame = &mag[f * bins..(f + 1) * bins];
-        for m in 0..n_mels {
-            let filt = &fb[m * bins..(m + 1) * bins];
-            let mut acc = 0f64;
-            for k in 0..bins {
-                let p = mag_frame[k] as f64;
-                acc += p * p * filt[k] as f64;
+    let bins = n_fft / 2 + 1;
+    if samples.len() < n_fft {
+        return Tensor::from_slice_f32(&[n_mels, 0], &[]).map_err(MediaError::from);
+    }
+    let frames = 1 + (samples.len() - n_fft) / hop;
+    // Sparse nonzero span of every triangular filter.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(n_mels);
+    for m in 0..n_mels {
+        let row = &fb[m * bins..(m + 1) * bins];
+        let start = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+        let end = row.iter().rposition(|&w| w != 0.0).map(|i| i + 1).unwrap_or(0);
+        spans.push((start, end));
+    }
+    let plan = RealFftPlan::new(n_fft);
+    let m_len = n_fft / 2;
+    let threads = nyx_tensor::cpu::configured_threads().min(frames).max(1);
+    let tasks = (threads * 4).min(frames);
+    // Frame-major scratch: each task owns a disjoint contiguous range.
+    let mut framed = vec![0f32; frames * n_mels];
+
+    struct SendPtr(*mut f32);
+    // SAFETY: used only to hand disjoint output ranges to pool workers.
+    unsafe impl Send for SendPtr {}
+    unsafe impl Sync for SendPtr {}
+    impl SendPtr {
+        #[inline]
+        fn get(&self) -> *mut f32 {
+            self.0
+        }
+    }
+
+    let out_ptr = SendPtr(framed.as_mut_ptr());
+    {
+        let window = &window;
+        let fb = &fb;
+        let spans = &spans;
+        let samples = samples;
+        let plan = &plan;
+        nyx_tensor::cpu::parallel_for(tasks, threads.min(tasks), move |t| {
+            let f0 = t * frames / tasks;
+            let f1 = (t + 1) * frames / tasks;
+            if f0 >= f1 {
+                return;
             }
-            out[m * frames + f] = (acc.max(1e-10)).ln() as f32;
+            let mut re = vec![0f32; m_len];
+            let mut im = vec![0f32; m_len];
+            let mut power = vec![0f32; bins];
+            for f in f0..f1 {
+                let start = f * hop;
+                let seg = &samples[start..start + n_fft];
+                for j in 0..m_len {
+                    re[j] = seg[2 * j] * window[2 * j];
+                    im[j] = seg[2 * j + 1] * window[2 * j + 1];
+                }
+                plan.real_power(&mut re, &mut im, &mut power);
+                // SAFETY: task `t` writes only frames `f0..f1`, which are
+                // disjoint from every other task's range, and `framed` is
+                // alive for the whole synchronous dispatch.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(out_ptr.get().add(f * n_mels), n_mels)
+                };
+                for (m, &(s, e)) in spans.iter().enumerate() {
+                    let filt = &fb[m * bins + s..m * bins + e];
+                    let p = &power[s..e];
+                    let mut acc = 0f64;
+                    for k in 0..p.len() {
+                        acc += p[k] as f64 * filt[k] as f64;
+                    }
+                    dst[m] = (acc.max(1e-10)).ln() as f32;
+                }
+            }
+        });
+    }
+    let mut out = vec![0f32; n_mels * frames];
+    for m in 0..n_mels {
+        let dst = &mut out[m * frames..(m + 1) * frames];
+        for f in 0..frames {
+            dst[f] = framed[f * n_mels + m];
         }
     }
     Tensor::from_slice_f32(&[n_mels, frames], &out).map_err(MediaError::from)

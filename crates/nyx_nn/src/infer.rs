@@ -21,9 +21,12 @@
 //! weights are quantized (weight-only quantization).  Activations and the KV
 //! cache remain f32.
 
+use std::sync::Arc;
+
+use nyx_tensor::cpu;
 use nyx_tensor::nn_ops as N;
 use nyx_tensor::ops as T;
-use nyx_tensor::{DType, Tensor};
+use nyx_tensor::{AlignedVec, DType, Storage, Tensor};
 
 use crate::attention::fused_attention;
 use crate::layers::{Linear, NormLayer};
@@ -507,6 +510,926 @@ fn concat_seq(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 }
 
 // ---------------------------------------------------------------------------
+// Pre-packed plain-f32 execution plan (used for unquantized engines)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct FastConst(*const f32);
+// SAFETY: points into an immutable input buffer that outlives the synchronous call.
+unsafe impl Send for FastConst {}
+unsafe impl Sync for FastConst {}
+
+#[derive(Clone, Copy)]
+struct FastMut(*mut f32);
+// SAFETY: each worker/task writes a disjoint row/chunk of the output buffer.
+unsafe impl Send for FastMut {}
+unsafe impl Sync for FastMut {}
+
+fn pack_wt_panels(wt: &[f32], k: usize, n: usize) -> Vec<f32> {
+    let panels = n / 16;
+    let mut packed = vec![0.0f32; panels * 16 * k];
+    for jp in 0..panels {
+        let col = jp * 16;
+        let dst_panel = &mut packed[jp * k * 16..(jp + 1) * k * 16];
+        for p in 0..k {
+            dst_panel[p * 16..p * 16 + 16]
+                .copy_from_slice(&wt[p * n + col..p * n + col + 16]);
+        }
+    }
+    packed
+}
+
+/// Pre-transposed f32 linear with its output columns pre-packed into the
+/// 16-wide panels consumed by `nyx_tensor::cpu::gemm_f32_packed_panels`.
+#[derive(Clone)]
+struct FastLinear {
+    in_features: usize,
+    out_features: usize,
+    n_full: usize,
+    packed: std::sync::Arc<Vec<f32>>,
+    wt: Tensor,
+    bias: Option<Vec<f32>>,
+}
+
+impl FastLinear {
+    fn from_wt_bias(wt: &Tensor, bias: Option<&Tensor>, k: usize, n: usize) -> Result<Self> {
+        let wt = wt.contiguous();
+        let wv = wt
+            .as_f32_slice()
+            .ok_or_else(|| NnError::Invalid("FastLinear weight is not f32".to_string()))?;
+        if wv.len() != k * n {
+            return Err(NnError::Shape(format!(
+                "FastLinear weight has {} values, expected {}x{}",
+                wv.len(),
+                k,
+                n
+            )));
+        }
+        let packed = pack_wt_panels(wv, k, n);
+        let bias = match bias {
+            Some(b) => Some(
+                b.contiguous()
+                    .as_f32_slice()
+                    .ok_or_else(|| NnError::Invalid("FastLinear bias is not f32".to_string()))?
+                    .to_vec(),
+            ),
+            None => None,
+        };
+        Ok(FastLinear {
+            in_features: k,
+            out_features: n,
+            n_full: (n / 16) * 16,
+            packed: std::sync::Arc::new(packed),
+            wt,
+            bias,
+        })
+    }
+
+    fn from_infer(l: &InferLinear) -> Result<Self> {
+        let InferWeight::F32 { wt, bias } = &l.weight else {
+            return Err(NnError::Invalid(
+                "FastLinear requires an f32 InferLinear".to_string(),
+            ));
+        };
+        Self::from_wt_bias(wt, bias.as_ref(), l.in_features, l.out_features)
+    }
+
+    /// `out[m, out_features] = x[m, in_features] @ W^T + bias`.
+    fn forward_into(&self, x: &[f32], m: usize, out: &mut [f32]) {
+        let k = self.in_features;
+        let n = self.out_features;
+        debug_assert!(x.len() >= m * k);
+        debug_assert!(out.len() >= m * n);
+        if m == 0 {
+            return;
+        }
+        if self.n_full > 0 {
+            cpu::gemm_f32_packed_panels(
+                x,
+                &self.packed,
+                out,
+                m,
+                k,
+                self.n_full,
+                n,
+            );
+        }
+        if self.n_full < n {
+            let wt = self.wt.as_f32_slice().expect("FastLinear wt f32");
+            for r in 0..m {
+                let xr = &x[r * k..(r + 1) * k];
+                let orow = &mut out[r * n..(r + 1) * n];
+                for j in self.n_full..n {
+                    let mut acc = 0.0f32;
+                    for p in 0..k {
+                        acc += xr[p] * wt[p * n + j];
+                    }
+                    orow[j] = acc;
+                }
+            }
+        }
+        if let Some(b) = &self.bias {
+            for r in 0..m {
+                let orow = &mut out[r * n..(r + 1) * n];
+                for j in 0..n {
+                    orow[j] += b[j];
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FastNorm {
+    weight: Vec<f32>,
+    bias: Option<Vec<f32>>,
+    rms: bool,
+    eps: f64,
+    dim: usize,
+}
+
+impl FastNorm {
+    fn from_infer(n: &InferNorm) -> Result<Self> {
+        let weight = n
+            .weight
+            .contiguous()
+            .as_f32_slice()
+            .ok_or_else(|| NnError::Invalid("norm weight is not f32".to_string()))?
+            .to_vec();
+        let bias = match &n.bias {
+            Some(b) => Some(
+                b.contiguous()
+                    .as_f32_slice()
+                    .ok_or_else(|| NnError::Invalid("norm bias is not f32".to_string()))?
+                    .to_vec(),
+            ),
+            None => None,
+        };
+        Ok(FastNorm {
+            weight,
+            bias,
+            rms: n.rms,
+            eps: n.eps,
+            dim: n.dim,
+        })
+    }
+
+    fn forward_into(&self, x: &[f32], out: &mut [f32]) {
+        let group = self.dim;
+        let rows = x.len() / group;
+        debug_assert_eq!(x.len(), rows * group);
+        debug_assert!(out.len() >= x.len());
+        let w = &self.weight;
+        let b = self.bias.as_deref();
+        let eps32 = self.eps as f32;
+        let inv_group = 1.0f32 / group as f32;
+        cpu::parallel_rows_f32(&mut out[..rows * group], rows, group, |r, dst| {
+            let xr = &x[r * group..(r + 1) * group];
+            if self.rms {
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let mut a3 = 0.0f32;
+                let mut i = 0usize;
+                while i + 4 <= group {
+                    let d0 = xr[i];
+                    let d1 = xr[i + 1];
+                    let d2 = xr[i + 2];
+                    let d3 = xr[i + 3];
+                    a0 += d0 * d0;
+                    a1 += d1 * d1;
+                    a2 += d2 * d2;
+                    a3 += d3 * d3;
+                    i += 4;
+                }
+                let mut ss = (a0 + a1) + (a2 + a3);
+                while i < group {
+                    ss += xr[i] * xr[i];
+                    i += 1;
+                }
+                let inv = 1.0f32 / (ss * inv_group + eps32).sqrt();
+                for i in 0..group {
+                    dst[i] = xr[i] * inv * w[i];
+                }
+            } else {
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let mut a3 = 0.0f32;
+                let mut i = 0usize;
+                while i + 4 <= group {
+                    a0 += xr[i];
+                    a1 += xr[i + 1];
+                    a2 += xr[i + 2];
+                    a3 += xr[i + 3];
+                    i += 4;
+                }
+                let mut mean = (a0 + a1) + (a2 + a3);
+                while i < group {
+                    mean += xr[i];
+                    i += 1;
+                }
+                mean *= inv_group;
+                let mut v0 = 0.0f32;
+                let mut v1 = 0.0f32;
+                let mut v2 = 0.0f32;
+                let mut v3 = 0.0f32;
+                let mut i = 0usize;
+                while i + 4 <= group {
+                    let d0 = xr[i] - mean;
+                    let d1 = xr[i + 1] - mean;
+                    let d2 = xr[i + 2] - mean;
+                    let d3 = xr[i + 3] - mean;
+                    v0 += d0 * d0;
+                    v1 += d1 * d1;
+                    v2 += d2 * d2;
+                    v3 += d3 * d3;
+                    i += 4;
+                }
+                let mut var = (v0 + v1) + (v2 + v3);
+                while i < group {
+                    let d = xr[i] - mean;
+                    var += d * d;
+                    i += 1;
+                }
+                var *= inv_group;
+                let inv = 1.0f32 / (var + eps32).sqrt();
+                match b {
+                    Some(b) => {
+                        for i in 0..group {
+                            dst[i] = (xr[i] - mean) * inv * w[i] + b[i];
+                        }
+                    }
+                    None => {
+                        for i in 0..group {
+                            dst[i] = (xr[i] - mean) * inv * w[i];
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[inline]
+fn sigmoid_fast_f32(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + cpu::fast_exp_f32(-x))
+    } else {
+        let e = cpu::fast_exp_f32(x);
+        e / (1.0 + e)
+    }
+}
+
+fn apply_activation_inplace(buf: &mut [f32], act: Activation) {
+    match act {
+        Activation::Relu => {
+            for v in buf.iter_mut() {
+                if *v < 0.0 {
+                    *v = 0.0;
+                }
+            }
+        }
+        Activation::Tanh => {
+            for v in buf.iter_mut() {
+                *v = v.tanh();
+            }
+        }
+        Activation::Silu => {
+            for v in buf.iter_mut() {
+                *v = *v * sigmoid_fast_f32(*v);
+            }
+        }
+        Activation::Gelu => {
+            cpu::gelu_f32_inplace(buf);
+        }
+        Activation::GeluTanh => {
+            let c = (2.0f32 / std::f32::consts::PI).sqrt();
+            for v in buf.iter_mut() {
+                let x = *v;
+                *v = 0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh());
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FastAttention {
+    q_proj: FastLinear,
+    k_proj: FastLinear,
+    v_proj: FastLinear,
+    o_proj: FastLinear,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+}
+
+#[derive(Clone)]
+enum FastMlp {
+    Standard {
+        fc1: FastLinear,
+        fc2: FastLinear,
+        activation: Activation,
+    },
+    SwiGlu {
+        gate: FastLinear,
+        up: FastLinear,
+        down: FastLinear,
+    },
+}
+
+#[derive(Clone)]
+struct FastBlock {
+    attn: FastAttention,
+    norm1: FastNorm,
+    norm2: FastNorm,
+    mlp: FastMlp,
+}
+
+/// Reusable activation buffers for the plain-f32 inference plan.  Growing a
+/// buffer once (during warm-up) avoids per-call heap allocation and zero-fill
+/// of the multi-megabyte intermediate tensors on every forward pass.  The
+/// mutex makes concurrent calls on a shared engine safe while keeping the
+/// plan `Clone`.
+#[derive(Default)]
+struct FastScratch {
+    x: Vec<f32>,
+    h1: Vec<f32>,
+    h2: Vec<f32>,
+    q: Vec<f32>,
+    k_raw: Vec<f32>,
+    v_raw: Vec<f32>,
+    k_all: Vec<f32>,
+    v_all: Vec<f32>,
+    ctx: Vec<f32>,
+    ao: Vec<f32>,
+    a1: Vec<f32>,
+    m: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+}
+
+impl FastScratch {
+    #[inline]
+    fn ensure(buf: &mut Vec<f32>, len: usize) {
+        if buf.len() < len {
+            buf.resize(len, 0.0);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FastF32Model {
+    token_emb: Tensor,
+    position_emb: Option<Tensor>,
+    blocks: Vec<FastBlock>,
+    norm_f: FastNorm,
+    lm_head: Option<FastLinear>,
+    tied_head: Option<FastLinear>,
+    rope: Option<InferRope>,
+    scratch: Arc<std::sync::Mutex<FastScratch>>,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attention_chunk_d32_avx(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    hq: usize,
+    hkv: usize,
+    tq: usize,
+    s: usize,
+    start_pos: usize,
+    causal: bool,
+    r0: usize,
+    r1: usize,
+) {
+    use std::arch::x86_64::*;
+    let d = 32usize;
+    let group = hq / hkv;
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let zero = _mm256_setzero_ps();
+    for row in r0..r1 {
+        let bh = row / tq;
+        let ti = row % tq;
+        let hi = bh % hq;
+        let bi = bh / hq;
+        let hk = hi / group;
+        let allowed = if causal {
+            (start_pos + ti + 1).min(s)
+        } else {
+            s
+        };
+        let qoff = ((bi * tq + ti) * hq + hi) * d;
+        let qp = q.add(qoff);
+        let q0 = _mm256_loadu_ps(qp);
+        let q1 = _mm256_loadu_ps(qp.add(8));
+        let q2 = _mm256_loadu_ps(qp.add(16));
+        let q3 = _mm256_loadu_ps(qp.add(24));
+        let kbase = (bi * hkv + hk) * s * d;
+        let vbase = kbase;
+        let ooff = ((bi * tq + ti) * hq + hi) * d;
+        let mut a0 = zero;
+        let mut a1 = zero;
+        let mut a2 = zero;
+        let mut a3 = zero;
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+        for j in 0..allowed {
+            let kp = k.add(kbase + j * d);
+            let p0 = _mm256_mul_ps(q0, _mm256_loadu_ps(kp));
+            let p1 = _mm256_mul_ps(q1, _mm256_loadu_ps(kp.add(8)));
+            let p2 = _mm256_mul_ps(q2, _mm256_loadu_ps(kp.add(16)));
+            let p3 = _mm256_mul_ps(q3, _mm256_loadu_ps(kp.add(24)));
+            let sumv = _mm256_add_ps(
+                _mm256_add_ps(p0, p1),
+                _mm256_add_ps(p2, p3),
+            );
+            let hi128 = _mm256_extractf128_ps(sumv, 1);
+            let lo128 = _mm256_castps256_ps128(sumv);
+            let sv = _mm_add_ps(lo128, hi128);
+            let sh = _mm_movehl_ps(sv, sv);
+            let sv = _mm_add_ps(sv, sh);
+            let sh = _mm_shuffle_ps(sv, sv, 1);
+            let sc = _mm_cvtss_f32(_mm_add_ss(sv, sh)) * scale;
+            if sc > m {
+                let alpha = if m == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    cpu::fast_exp_f32(m - sc)
+                };
+                let av = _mm256_set1_ps(alpha);
+                a0 = _mm256_mul_ps(a0, av);
+                a1 = _mm256_mul_ps(a1, av);
+                a2 = _mm256_mul_ps(a2, av);
+                a3 = _mm256_mul_ps(a3, av);
+                l *= alpha;
+                m = sc;
+            }
+            let w = cpu::fast_exp_f32(sc - m);
+            l += w;
+            let wv = _mm256_set1_ps(w);
+            let vp = v.add(vbase + j * d);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(wv, _mm256_loadu_ps(vp)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(wv, _mm256_loadu_ps(vp.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(wv, _mm256_loadu_ps(vp.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(wv, _mm256_loadu_ps(vp.add(24))));
+        }
+        let inv = if l > 0.0 { 1.0f32 / l } else { 0.0 };
+        let iv = _mm256_set1_ps(inv);
+        let op = out.add(ooff);
+        _mm256_storeu_ps(op, _mm256_mul_ps(a0, iv));
+        _mm256_storeu_ps(op.add(8), _mm256_mul_ps(a1, iv));
+        _mm256_storeu_ps(op.add(16), _mm256_mul_ps(a2, iv));
+        _mm256_storeu_ps(op.add(24), _mm256_mul_ps(a3, iv));
+    }
+}
+
+impl FastF32Model {
+    fn apply_rope_bthd(
+        rope: &InferRope,
+        buf: &mut [f32],
+        b: usize,
+        t: usize,
+        h: usize,
+        start_pos: usize,
+    ) {
+        let d = rope.head_dim;
+        let half = rope.half;
+        for bi in 0..b {
+            for ti in 0..t {
+                let pos = start_pos + ti;
+                let c = &rope.cos[pos * half..(pos + 1) * half];
+                let s = &rope.sin[pos * half..(pos + 1) * half];
+                for hi in 0..h {
+                    let off = ((bi * t + ti) * h + hi) * d;
+                    for j in 0..half {
+                        let x1 = buf[off + j];
+                        let x2 = buf[off + j + half];
+                        buf[off + j] = x1 * c[j] - x2 * s[j];
+                        buf[off + j + half] = x2 * c[j] + x1 * s[j];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convert new keys/values from `[T, Hkv*D]` (B=1) into a `[1,Hkv,S,D]`
+    /// cache buffer, appending to an optional previous cache in one copy.
+    fn append_kv(
+        prev: Option<&(Tensor, Tensor)>,
+        new_k: &[f32],
+        new_v: &[f32],
+        batch: usize,
+        hkv: usize,
+        t: usize,
+        d: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let s_prev = match prev {
+            Some((pk, pv)) => {
+                let ks = pk.shape();
+                let vs = pv.shape();
+                if ks.len() != 4
+                    || vs.len() != 4
+                    || ks[0] != 1
+                    || ks[1] != hkv
+                    || ks[3] != d
+                    || vs != ks
+                {
+                    return Err(NnError::Shape(format!(
+                        "KV cache shape mismatch: k {:?}, v {:?}, expected [1,{},S,{}]",
+                        ks, vs, hkv, d
+                    )));
+                }
+                ks[2]
+            }
+            None => 0,
+        };
+        let s = s_prev + t;
+        let n = batch * hkv * s * d;
+        let mut ka = AlignedVec::<f32>::zeros(n);
+        let mut va = AlignedVec::<f32>::zeros(n);
+        {
+            let ks = ka.as_mut_slice();
+            let vs = va.as_mut_slice();
+            if let Some((pk, pv)) = prev {
+                if batch != 1 {
+                    return Err(NnError::Shape(format!(
+                        "KV cache append supports batch 1, got {}",
+                        batch
+                    )));
+                }
+                let pk_s = pk.as_f32_slice().ok_or_else(|| {
+                    NnError::Invalid("KV cache key tensor is not contiguous f32".to_string())
+                })?;
+                let pv_s = pv.as_f32_slice().ok_or_else(|| {
+                    NnError::Invalid("KV cache value tensor is not contiguous f32".to_string())
+                })?;
+                for hk in 0..hkv {
+                    let prev_len = s_prev * d;
+                    ks[hk * s * d..hk * s * d + prev_len]
+                        .copy_from_slice(&pk_s[hk * s_prev * d..(hk + 1) * s_prev * d]);
+                    vs[hk * s * d..hk * s * d + prev_len]
+                        .copy_from_slice(&pv_s[hk * s_prev * d..(hk + 1) * s_prev * d]);
+                }
+            }
+            for bi in 0..batch {
+                for ti in 0..t {
+                    for hk in 0..hkv {
+                        let src = ((bi * t + ti) * hkv + hk) * d;
+                        let dst = ((bi * hkv + hk) * s + s_prev + ti) * d;
+                        ks[dst..dst + d].copy_from_slice(&new_k[src..src + d]);
+                        vs[dst..dst + d].copy_from_slice(&new_v[src..src + d]);
+                    }
+                }
+            }
+        }
+        let shape = [batch, hkv, s, d];
+        let kt = Tensor::from_storage_checked(Storage::F32(ka), &shape)
+            .map_err(|e| NnError::Invalid(e.to_string()))?;
+        let vt = Tensor::from_storage_checked(Storage::F32(va), &shape)
+            .map_err(|e| NnError::Invalid(e.to_string()))?;
+        Ok((kt, vt))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_bthd_into(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        out: &mut [f32],
+        b: usize,
+        hq: usize,
+        hkv: usize,
+        tq: usize,
+        s: usize,
+        d: usize,
+        causal: bool,
+        start_pos: usize,
+    ) {
+        let group = hq / hkv;
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let rows = b * hq * tq;
+        let work = rows * s * d;
+        let threads = if work >= 131_072 {
+            cpu::configured_threads().min(4).min(rows).max(1)
+        } else {
+            1
+        };
+        let q_ptr = FastConst(q.as_ptr());
+        let k_ptr = FastConst(k.as_ptr());
+        let v_ptr = FastConst(v.as_ptr());
+        let o_ptr = FastMut(out.as_mut_ptr());
+        let rows_per = rows.div_ceil(threads).max(1);
+        let tasks = rows.div_ceil(rows_per);
+        let run_chunk = move |chunk: usize| {
+            let (q_ptr, k_ptr, v_ptr, o_ptr) = (q_ptr, k_ptr, v_ptr, o_ptr);
+            let r0 = chunk * rows_per;
+            let r1 = (r0 + rows_per).min(rows);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if d == 32 && is_x86_feature_detected!("avx") {
+                    // SAFETY: AVX1 detected; q/k/v/out regions match the
+                    // validated shapes and this chunk's rows are disjoint.
+                    unsafe {
+                        attention_chunk_d32_avx(
+                            q_ptr.0, k_ptr.0, v_ptr.0, o_ptr.0, hq, hkv, tq, s,
+                            start_pos, causal, r0, r1,
+                        );
+                    }
+                    return;
+                }
+            }
+            let mut acc = vec![0.0f32; d];
+            for row in r0..r1 {
+                let bh = row / tq;
+                let ti = row % tq;
+                let hi = bh % hq;
+                let bi = bh / hq;
+                let hk = hi / group;
+                let allowed = if causal {
+                    (start_pos + ti + 1).min(s)
+                } else {
+                    s
+                };
+                // SAFETY: q,k,v are immutable and outlive the synchronous call;
+                // `row` is unique to this chunk and `out` has rows*d elements.
+                let qoff = ((bi * tq + ti) * hq + hi) * d;
+                let qrow = unsafe { std::slice::from_raw_parts(q_ptr.0.add(qoff), d) };
+                let kbase = (bi * hkv + hk) * s * d;
+                let vbase = kbase;
+                let ooff = ((bi * tq + ti) * hq + hi) * d;
+                let orow = unsafe { std::slice::from_raw_parts_mut(o_ptr.0.add(ooff), d) };
+                acc.fill(0.0);
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                for j in 0..allowed {
+                    let krow = unsafe {
+                        std::slice::from_raw_parts(k_ptr.0.add(kbase + j * d), d)
+                    };
+                    let sc = cpu::dot_f32(qrow, krow) * scale;
+                    if sc > m {
+                        let alpha = if m == f32::NEG_INFINITY {
+                            0.0
+                        } else {
+                            cpu::fast_exp_f32(m - sc)
+                        };
+                        for a in acc.iter_mut() {
+                            *a *= alpha;
+                        }
+                        l *= alpha;
+                        m = sc;
+                    }
+                    let w = cpu::fast_exp_f32(sc - m);
+                    l += w;
+                    let vrow = unsafe {
+                        std::slice::from_raw_parts(v_ptr.0.add(vbase + j * d), d)
+                    };
+                    for dd in 0..d {
+                        acc[dd] += w * vrow[dd];
+                    }
+                }
+                let inv = if l > 0.0 { 1.0 / l } else { 0.0 };
+                for dd in 0..d {
+                    orow[dd] = acc[dd] * inv;
+                }
+            }
+        };
+        if tasks <= 1 {
+            run_chunk(0);
+        } else {
+            cpu::parallel_for(tasks, tasks, run_chunk);
+        }
+    }
+
+    fn run(
+        &self,
+        ids: &[i64],
+        batch: usize,
+        t: usize,
+        start_pos: usize,
+        mut cache: Option<&mut InferKvCache>,
+    ) -> Result<Tensor> {
+        let bt = batch * t;
+        let hidden = self.norm_f.dim;
+        let vocab = match (&self.lm_head, &self.tied_head) {
+            (Some(h), _) => h.out_features,
+            (_, Some(h)) => h.out_features,
+            _ => {
+                return Err(NnError::Invalid(
+                    "engine has neither lm_head nor tied embeddings".to_string(),
+                ))
+            }
+        };
+        let mut guard = self
+            .scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let s = &mut *guard;
+        let n_hidden = bt * hidden;
+        FastScratch::ensure(&mut s.x, n_hidden);
+        FastScratch::ensure(&mut s.h1, n_hidden);
+        FastScratch::ensure(&mut s.h2, n_hidden);
+        // Embeddings (gather + optional learned position addition).
+        let emb = self.token_emb.as_f32_slice().ok_or_else(|| {
+            NnError::Invalid("token embedding is not contiguous f32".to_string())
+        })?;
+        for i in 0..bt {
+            let id = ids[i] as usize;
+            let src = id * hidden;
+            s.x[i * hidden..(i + 1) * hidden].copy_from_slice(&emb[src..src + hidden]);
+        }
+        if let Some(pe) = &self.position_emb {
+            let pv = pe.as_f32_slice().ok_or_else(|| {
+                NnError::Invalid("position embedding is not contiguous f32".to_string())
+            })?;
+            for bi in 0..batch {
+                for ti in 0..t {
+                    let dst = (bi * t + ti) * hidden;
+                    let src = (start_pos + ti) * hidden;
+                    for j in 0..hidden {
+                        s.x[dst + j] += pv[src + j];
+                    }
+                }
+            }
+        }
+
+        for (li, block) in self.blocks.iter().enumerate() {
+            let att = &block.attn;
+            let hq = att.n_heads;
+            let hkv = att.n_kv_heads;
+            let d = att.head_dim;
+            let n_q = bt * hq * d;
+            let n_kv_new = bt * hkv * d;
+            FastScratch::ensure(&mut s.q, n_q);
+            FastScratch::ensure(&mut s.k_raw, n_kv_new);
+            FastScratch::ensure(&mut s.v_raw, n_kv_new);
+            FastScratch::ensure(&mut s.ctx, n_q);
+            FastScratch::ensure(&mut s.ao, n_hidden);
+            block.norm1.forward_into(&s.x[..n_hidden], &mut s.h1[..n_hidden]);
+            att.q_proj.forward_into(&s.h1[..n_hidden], bt, &mut s.q[..n_q]);
+            att.k_proj
+                .forward_into(&s.h1[..n_hidden], bt, &mut s.k_raw[..n_kv_new]);
+            att.v_proj
+                .forward_into(&s.h1[..n_hidden], bt, &mut s.v_raw[..n_kv_new]);
+            if let Some(rope) = &self.rope {
+                if start_pos + t > rope.max_seq {
+                    return Err(NnError::Shape(format!(
+                        "RoPE positions {}..{} exceed max_seq {}",
+                        start_pos,
+                        start_pos + t,
+                        rope.max_seq
+                    )));
+                }
+                Self::apply_rope_bthd(rope, &mut s.q[..n_q], batch, t, hq, start_pos);
+                Self::apply_rope_bthd(rope, &mut s.k_raw[..n_kv_new], batch, t, hkv, start_pos);
+            }
+            let seq = start_pos + t;
+            match cache.as_deref_mut() {
+                Some(c) => {
+                    if batch != 1 {
+                        return Err(NnError::Shape(format!(
+                            "KV-cached inference supports batch 1, got {}",
+                            batch
+                        )));
+                    }
+                    let prev = c.layers.get(li).and_then(|l| l.as_ref());
+                    let (ka, va) = Self::append_kv(
+                        prev,
+                        &s.k_raw[..n_kv_new],
+                        &s.v_raw[..n_kv_new],
+                        batch,
+                        hkv,
+                        t,
+                        d,
+                    )?;
+                    c.layers[li] = Some((ka.clone(), va.clone()));
+                    let k_s = ka.as_f32_slice().ok_or_else(|| {
+                        NnError::Invalid("attention keys not contiguous f32".to_string())
+                    })?;
+                    let v_s = va.as_f32_slice().ok_or_else(|| {
+                        NnError::Invalid("attention values not contiguous f32".to_string())
+                    })?;
+                    Self::attention_bthd_into(
+                        &s.q[..n_q],
+                        k_s,
+                        v_s,
+                        &mut s.ctx[..n_q],
+                        batch,
+                        hq,
+                        hkv,
+                        t,
+                        seq,
+                        d,
+                        true,
+                        start_pos,
+                    );
+                }
+                None => {
+                    let n_kv = batch * hkv * seq * d;
+                    FastScratch::ensure(&mut s.k_all, n_kv);
+                    FastScratch::ensure(&mut s.v_all, n_kv);
+                    for bi in 0..batch {
+                        for ti in 0..t {
+                            for hk in 0..hkv {
+                                let src = ((bi * t + ti) * hkv + hk) * d;
+                                let dst = ((bi * hkv + hk) * seq + ti) * d;
+                                s.k_all[dst..dst + d]
+                                    .copy_from_slice(&s.k_raw[src..src + d]);
+                                s.v_all[dst..dst + d]
+                                    .copy_from_slice(&s.v_raw[src..src + d]);
+                            }
+                        }
+                    }
+                    Self::attention_bthd_into(
+                        &s.q[..n_q],
+                        &s.k_all[..n_kv],
+                        &s.v_all[..n_kv],
+                        &mut s.ctx[..n_q],
+                        batch,
+                        hq,
+                        hkv,
+                        t,
+                        seq,
+                        d,
+                        true,
+                        start_pos,
+                    );
+                }
+            }
+            att.o_proj.forward_into(&s.ctx[..n_q], bt, &mut s.ao[..n_hidden]);
+            for i in 0..n_hidden {
+                s.x[i] += s.ao[i];
+            }
+            block.norm2.forward_into(&s.x[..n_hidden], &mut s.h2[..n_hidden]);
+            match &block.mlp {
+                FastMlp::Standard {
+                    fc1,
+                    fc2,
+                    activation,
+                } => {
+                    let ff = fc1.out_features;
+                    let n_ff = bt * ff;
+                    FastScratch::ensure(&mut s.a1, n_ff);
+                    FastScratch::ensure(&mut s.m, n_hidden);
+                    fc1.forward_into(&s.h2[..n_hidden], bt, &mut s.a1[..n_ff]);
+                    if bt >= 2 && n_ff >= 32_768 {
+                        cpu::parallel_rows_f32(&mut s.a1[..n_ff], bt, ff, |_, row| {
+                            apply_activation_inplace(row, *activation)
+                        });
+                    } else {
+                        apply_activation_inplace(&mut s.a1[..n_ff], *activation);
+                    }
+                    fc2.forward_into(&s.a1[..n_ff], bt, &mut s.m[..n_hidden]);
+                    for i in 0..n_hidden {
+                        s.x[i] += s.m[i];
+                    }
+                }
+                FastMlp::SwiGlu { gate, up, down } => {
+                    let ff = gate.out_features;
+                    let n_ff = bt * ff;
+                    FastScratch::ensure(&mut s.gate, n_ff);
+                    FastScratch::ensure(&mut s.up, n_ff);
+                    FastScratch::ensure(&mut s.m, n_hidden);
+                    gate.forward_into(&s.h2[..n_hidden], bt, &mut s.gate[..n_ff]);
+                    up.forward_into(&s.h2[..n_hidden], bt, &mut s.up[..n_ff]);
+                    for i in 0..n_ff {
+                        let v = s.gate[i];
+                        s.gate[i] = v * sigmoid_fast_f32(v) * s.up[i];
+                    }
+                    down.forward_into(&s.gate[..n_ff], bt, &mut s.m[..n_hidden]);
+                    for i in 0..n_hidden {
+                        s.x[i] += s.m[i];
+                    }
+                }
+            }
+        }
+        if let Some(c) = cache.as_deref_mut() {
+            c.seq_len = start_pos + t;
+        }
+        self.norm_f.forward_into(&s.x[..n_hidden], &mut s.h1[..n_hidden]);
+        // The LM head overwrites every output element (full panels plus any
+        // scalar tail in `FastLinear::forward_into`), so storage needs no
+        // zero-fill or intermediate logits copy.
+        let mut storage = Storage::F32(unsafe { AlignedVec::uninit(bt * vocab) });
+        {
+            let logits_out = storage.as_f32_slice_mut().expect("F32 logits storage");
+            match (&self.lm_head, &self.tied_head) {
+                (Some(head), _) => head.forward_into(&s.h1[..n_hidden], bt, logits_out),
+                (_, Some(head)) => head.forward_into(&s.h1[..n_hidden], bt, logits_out),
+                _ => unreachable!(),
+            }
+        }
+        let shape = [batch, t, vocab];
+        Tensor::from_storage_checked(storage, &shape)
+            .map_err(|e| NnError::Invalid(e.to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
@@ -531,6 +1454,8 @@ pub struct CausalLMEngine {
     pub f32_weight_bytes: usize,
     /// Number of scalar linear-layer weights (before quantization).
     pub linear_parameters: usize,
+    /// Pre-packed f32 execution plan (unquantized engines only).
+    fast_f32: Option<std::sync::Arc<FastF32Model>>,
 }
 
 /// Alias emphasising the primary use case (weight-only quantized inference).
@@ -664,6 +1589,67 @@ impl CausalLMEngine {
         // Linear parameters (source, unquantized count) are exposed for
         // compression reporting; norms/embeddings are never quantized.
         let _ = linear_parameters;
+        let fast_f32 = if quantization.is_none() {
+            let mut fblocks = Vec::with_capacity(blocks.len());
+            for b in &blocks {
+                let attn = &b.attn;
+                let fmlp = match &b.mlp {
+                    InferMlp::Standard {
+                        fc1,
+                        fc2,
+                        activation,
+                    } => FastMlp::Standard {
+                        fc1: FastLinear::from_infer(fc1)?,
+                        fc2: FastLinear::from_infer(fc2)?,
+                        activation: *activation,
+                    },
+                    InferMlp::SwiGlu { gate, up, down } => FastMlp::SwiGlu {
+                        gate: FastLinear::from_infer(gate)?,
+                        up: FastLinear::from_infer(up)?,
+                        down: FastLinear::from_infer(down)?,
+                    },
+                };
+                fblocks.push(FastBlock {
+                    attn: FastAttention {
+                        q_proj: FastLinear::from_infer(&attn.q_proj)?,
+                        k_proj: FastLinear::from_infer(&attn.k_proj)?,
+                        v_proj: FastLinear::from_infer(&attn.v_proj)?,
+                        o_proj: FastLinear::from_infer(&attn.o_proj)?,
+                        n_heads: attn.n_heads,
+                        n_kv_heads: attn.n_kv_heads,
+                        head_dim: attn.head_dim,
+                    },
+                    norm1: FastNorm::from_infer(&b.norm1)?,
+                    norm2: FastNorm::from_infer(&b.norm2)?,
+                    mlp: fmlp,
+                });
+            }
+            let flm = match &lm_head {
+                Some(h) => Some(FastLinear::from_infer(h)?),
+                None => None,
+            };
+            let tied = match (&lm_head, &tied_head_t) {
+                (None, Some(w)) => Some(FastLinear::from_wt_bias(
+                    w,
+                    None,
+                    cfg.hidden_size,
+                    cfg.vocab_size,
+                )?),
+                _ => None,
+            };
+            Some(std::sync::Arc::new(FastF32Model {
+                token_emb: token_emb.clone(),
+                position_emb: position_emb.clone(),
+                blocks: fblocks,
+                norm_f: FastNorm::from_infer(&norm_f)?,
+                lm_head: flm,
+                tied_head: tied,
+                rope: rope.clone(),
+                scratch: Arc::new(std::sync::Mutex::new(FastScratch::default())),
+            }))
+        } else {
+            None
+        };
         Ok(CausalLMEngine {
             config: cfg.clone(),
             token_emb,
@@ -677,6 +1663,7 @@ impl CausalLMEngine {
             weight_bytes,
             f32_weight_bytes,
             linear_parameters,
+            fast_f32,
         })
     }
 
@@ -767,6 +1754,9 @@ impl CausalLMEngine {
         start_pos: usize,
         mut cache: Option<&mut InferKvCache>,
     ) -> Result<Tensor> {
+        if let Some(fast) = &self.fast_f32 {
+            return fast.run(ids, batch, t, start_pos, cache);
+        }
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let mut x = self.embed(ids, batch, t, start_pos)?;

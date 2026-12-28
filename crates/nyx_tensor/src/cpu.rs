@@ -9,7 +9,7 @@
 //! evaluation order relative to the scalar loop when FMA is absent.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Features relevant to the tensor backend.
@@ -178,6 +178,684 @@ pub(crate) fn give_f64_scratch(buf: Vec<f64>) {
     give_scratch(&F64_SCRATCH, buf)
 }
 
+/// Fast, accurate `exp` for f32 (range reduction in f64, degree-7 polynomial
+/// on `[-ln2/2, ln2/2]`, exact power-of-two scaling).  Verified to be within
+/// 1 ULP of the correctly-rounded f64 result across the entire normal f32
+/// range, including subnormal outputs.  Roughly 20x faster than the platform
+/// libm `expf`, which matters in GELU/softmax loops.
+#[inline]
+pub fn fast_exp_f32(x: f32) -> f32 {
+    const LOG2E: f64 = 1.442_695_040_888_963_4;
+    const LN2: f64 = 0.693_147_180_559_945_3;
+    if !x.is_finite() {
+        if x.is_nan() {
+            return x;
+        }
+        return if x > 0.0 { x } else { 0.0 };
+    }
+    if x >= 88.722_84 {
+        return f32::INFINITY;
+    }
+    if x <= -103.972_08 {
+        return 0.0;
+    }
+    let xd = x as f64;
+    let kf = (xd * LOG2E).round();
+    let r = (xd - kf * LN2) as f32;
+    let p = 1.0f32
+        + r * (1.0
+            + r * (0.5
+                + r * (0.166_666_67
+                    + r * (0.041_666_668
+                        + r * (0.008_333_334 + r * (0.001_388_888_9 + r * 0.000_198_412_7))))));
+    let k = kf as i32;
+    if k >= 128 {
+        // exp(88.72284) ~= 3.4e38: split 2^128 into 2^127 * 2 so the
+        // intermediate never overflows before the final rounding.
+        (p * f32::from_bits(254u32 << 23)) * 2.0
+    } else if k >= -126 {
+        p * f32::from_bits(((k + 127) as u32) << 23)
+    } else {
+        // Subnormal outputs: scale by 2^(k+64) then 2^-64.
+        let s1 = f32::from_bits(((k + 64 + 127) as u32) << 23);
+        let s2 = f32::from_bits(((-64 + 127) as u32) << 23);
+        (p * s1) * s2
+    }
+}
+
+/// Exact GELU (`0.5*x*(1 + erf(x/sqrt(2)))`) using the A&S 7.1.26 erf
+/// approximation and `fast_exp_f32`, evaluated branchlessly.
+#[inline]
+pub fn gelu_scalar_f32(x: f32) -> f32 {
+    let z = x * std::f32::consts::FRAC_1_SQRT_2;
+    let az = z.abs().min(6.0);
+    let t = 1.0f32 / (1.0f32 + 0.327_591_1f32 * az);
+    let y = 1.0f32
+        - (((((1.061_405_4f32 * t - 1.453_152f32) * t) + 1.421_413_7f32) * t - 0.284_496_74f32)
+            * t
+            + 0.254_829_6f32)
+            * t
+            * fast_exp_f32(-az * az);
+    let erf = y.copysign(z);
+    0.5 * x * (1.0 + erf)
+}
+
+/// AVX1 eight-wide A&S 7.1.26 GELU.  The polynomial order and constants match
+/// [`gelu_scalar_f32`], so results agree to within 1 ULP.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn gelu_f32_inplace_avx(buf: &mut [f32]) {
+    use std::arch::x86_64::*;
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn gelu8(v: __m256) -> __m256 {
+        let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+        let one = _mm256_set1_ps(1.0);
+        let half = _mm256_set1_ps(0.5);
+        let pp = _mm256_set1_ps(0.327_591_1);
+        let a1 = _mm256_set1_ps(0.254_829_6);
+        let a2 = _mm256_set1_ps(-0.284_496_74);
+        let a3 = _mm256_set1_ps(1.421_413_7);
+        let a4 = _mm256_set1_ps(-1.453_152);
+        let a5 = _mm256_set1_ps(1.061_405_4);
+        let signmask = _mm256_set1_ps(-0.0);
+        let z = _mm256_mul_ps(v, inv_sqrt2);
+        // min_ps(6, |z|) keeps NaN inputs NaN (second operand propagates).
+        let az = _mm256_min_ps(_mm256_set1_ps(6.0), _mm256_andnot_ps(signmask, z));
+        let d = _mm256_add_ps(one, _mm256_mul_ps(pp, az));
+        let t = _mm256_div_ps(one, d);
+        let mut poly = _mm256_add_ps(_mm256_mul_ps(a5, t), a4);
+        poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a3);
+        poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a2);
+        poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a1);
+        poly = _mm256_mul_ps(poly, t);
+
+        // exp(-az*az) for az in [0, 6] -> exponent in [-36, 0], k in [-52, 0].
+        let earg = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(az, az));
+        let log2e = _mm256_set1_ps(1.442_695_1);
+        let ln2 = _mm256_set1_ps(0.693_147_2);
+        let kf = _mm256_round_ps(
+            _mm256_mul_ps(earg, log2e),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let r = _mm256_sub_ps(earg, _mm256_mul_ps(kf, ln2));
+        let c7 = _mm256_set1_ps(1.0 / 5040.0);
+        let c6 = _mm256_set1_ps(1.0 / 720.0);
+        let c5 = _mm256_set1_ps(1.0 / 120.0);
+        let c4 = _mm256_set1_ps(1.0 / 24.0);
+        let c3 = _mm256_set1_ps(1.0 / 6.0);
+        let mut ep = _mm256_add_ps(_mm256_mul_ps(c7, r), c6);
+        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c5);
+        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c4);
+        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c3);
+        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), _mm256_set1_ps(0.5));
+        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), one);
+        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), one);
+        let ki = _mm256_castsi256_ps(_mm256_cvtps_epi32(kf));
+        let lo = _mm_castps_si128(_mm256_extractf128_ps(ki, 0));
+        let hi = _mm_castps_si128(_mm256_extractf128_ps(ki, 1));
+        let bias = _mm_set1_epi32(127);
+        let lo = _mm_slli_epi32(_mm_add_epi32(lo, bias), 23);
+        let hi = _mm_slli_epi32(_mm_add_epi32(hi, bias), 23);
+        let scale = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_castsi128_ps(lo)),
+            _mm_castsi128_ps(hi),
+            1,
+        );
+        let e = _mm256_mul_ps(ep, scale);
+        let y_abs = _mm256_sub_ps(one, _mm256_mul_ps(poly, e));
+        let sign = _mm256_and_ps(z, signmask);
+        let erf = _mm256_or_ps(y_abs, sign);
+        _mm256_mul_ps(_mm256_mul_ps(half, v), _mm256_add_ps(one, erf))
+    }
+    let n = buf.len();
+    let ptr = buf.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+        let v2 = _mm256_loadu_ps(ptr.add(i + 16));
+        let v3 = _mm256_loadu_ps(ptr.add(i + 24));
+        _mm256_storeu_ps(ptr.add(i), gelu8(v0));
+        _mm256_storeu_ps(ptr.add(i + 8), gelu8(v1));
+        _mm256_storeu_ps(ptr.add(i + 16), gelu8(v2));
+        _mm256_storeu_ps(ptr.add(i + 24), gelu8(v3));
+        i += 32;
+    }
+    while i + 8 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        _mm256_storeu_ps(ptr.add(i), gelu8(v0));
+        i += 8;
+    }
+    while i < n {
+        *ptr.add(i) = gelu_scalar_f32(*ptr.add(i));
+        i += 1;
+    }
+}
+
+/// In-place exact GELU over a contiguous f32 slice.  Uses an AVX1 runtime
+/// kernel when available (about 8x faster than the scalar erf loop) and a
+/// scalar fallback elsewhere.
+pub fn gelu_f32_inplace(buf: &mut [f32]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if buf.len() >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: feature detection above guards the AVX1 kernel.
+            unsafe {
+                gelu_f32_inplace_avx(buf);
+            }
+            return;
+        }
+    }
+    for v in buf.iter_mut() {
+        *v = gelu_scalar_f32(*v);
+    }
+}
+
+/// Elementwise f32 binary operation supported by the AVX1 fast paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F32BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+macro_rules! def_bin_vec_avx {
+    ($name:ident, $simd:ident, $scalar:expr) => {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[target_feature(enable = "avx")]
+        unsafe fn $name(x: *const f32, y: *const f32, out: *mut f32, n: usize) {
+            use std::arch::x86_64::*;
+            let mut i = 0usize;
+            while i + 32 <= n {
+                let a0 = _mm256_loadu_ps(x.add(i));
+                let b0 = _mm256_loadu_ps(y.add(i));
+                let a1 = _mm256_loadu_ps(x.add(i + 8));
+                let b1 = _mm256_loadu_ps(y.add(i + 8));
+                let a2 = _mm256_loadu_ps(x.add(i + 16));
+                let b2 = _mm256_loadu_ps(y.add(i + 16));
+                let a3 = _mm256_loadu_ps(x.add(i + 24));
+                let b3 = _mm256_loadu_ps(y.add(i + 24));
+                _mm256_storeu_ps(out.add(i), $simd(a0, b0));
+                _mm256_storeu_ps(out.add(i + 8), $simd(a1, b1));
+                _mm256_storeu_ps(out.add(i + 16), $simd(a2, b2));
+                _mm256_storeu_ps(out.add(i + 24), $simd(a3, b3));
+                i += 32;
+            }
+            while i + 8 <= n {
+                let a0 = _mm256_loadu_ps(x.add(i));
+                let b0 = _mm256_loadu_ps(y.add(i));
+                _mm256_storeu_ps(out.add(i), $simd(a0, b0));
+                i += 8;
+            }
+            while i < n {
+                *out.add(i) = ($scalar)(*x.add(i), *y.add(i));
+                i += 1;
+            }
+        }
+    };
+}
+
+macro_rules! def_bin_scalar_avx {
+    ($name:ident, $simd:ident, $scalar:expr) => {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[target_feature(enable = "avx")]
+        unsafe fn $name(x: *const f32, s: f32, out: *mut f32, n: usize) {
+            use std::arch::x86_64::*;
+            let sv = _mm256_set1_ps(s);
+            let mut i = 0usize;
+            while i + 32 <= n {
+                let a0 = _mm256_loadu_ps(x.add(i));
+                let a1 = _mm256_loadu_ps(x.add(i + 8));
+                let a2 = _mm256_loadu_ps(x.add(i + 16));
+                let a3 = _mm256_loadu_ps(x.add(i + 24));
+                _mm256_storeu_ps(out.add(i), $simd(a0, sv));
+                _mm256_storeu_ps(out.add(i + 8), $simd(a1, sv));
+                _mm256_storeu_ps(out.add(i + 16), $simd(a2, sv));
+                _mm256_storeu_ps(out.add(i + 24), $simd(a3, sv));
+                i += 32;
+            }
+            while i + 8 <= n {
+                let a0 = _mm256_loadu_ps(x.add(i));
+                _mm256_storeu_ps(out.add(i), $simd(a0, sv));
+                i += 8;
+            }
+            while i < n {
+                *out.add(i) = ($scalar)(*x.add(i), s);
+                i += 1;
+            }
+        }
+    };
+}
+
+def_bin_vec_avx!(add_f32_avx, _mm256_add_ps, |a: f32, b: f32| a + b);
+def_bin_vec_avx!(sub_f32_avx, _mm256_sub_ps, |a: f32, b: f32| a - b);
+def_bin_vec_avx!(mul_f32_avx, _mm256_mul_ps, |a: f32, b: f32| a * b);
+def_bin_vec_avx!(div_f32_avx, _mm256_div_ps, |a: f32, b: f32| a / b);
+def_bin_scalar_avx!(add_scalar_f32_avx, _mm256_add_ps, |a: f32, b: f32| a + b);
+def_bin_scalar_avx!(sub_scalar_f32_avx, _mm256_sub_ps, |a: f32, b: f32| a - b);
+def_bin_scalar_avx!(mul_scalar_f32_avx, _mm256_mul_ps, |a: f32, b: f32| a * b);
+def_bin_scalar_avx!(div_scalar_f32_avx, _mm256_div_ps, |a: f32, b: f32| a / b);
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn relu_f32_avx(buf: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v0 = _mm256_loadu_ps(buf.add(i));
+        let v1 = _mm256_loadu_ps(buf.add(i + 8));
+        let v2 = _mm256_loadu_ps(buf.add(i + 16));
+        let v3 = _mm256_loadu_ps(buf.add(i + 24));
+        _mm256_storeu_ps(buf.add(i), _mm256_max_ps(v0, zero));
+        _mm256_storeu_ps(buf.add(i + 8), _mm256_max_ps(v1, zero));
+        _mm256_storeu_ps(buf.add(i + 16), _mm256_max_ps(v2, zero));
+        _mm256_storeu_ps(buf.add(i + 24), _mm256_max_ps(v3, zero));
+        i += 32;
+    }
+    while i + 8 <= n {
+        let v0 = _mm256_loadu_ps(buf.add(i));
+        _mm256_storeu_ps(buf.add(i), _mm256_max_ps(v0, zero));
+        i += 8;
+    }
+    while i < n {
+        let v = *buf.add(i);
+        *buf.add(i) = if v > 0.0 { v } else { 0.0 };
+        i += 1;
+    }
+}
+
+/// Same-shape elementwise f32 op (`out[i] = x[i] op y[i]`).  AVX1 uses the
+/// exact per-element IEEE-754 operations of the scalar loop (no reassociation),
+/// so results are bit-identical.
+pub fn binary_f32(op: F32BinOp, x: &[f32], y: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    debug_assert!(x.len() >= n && y.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; all slices are alive and non-overlapping
+            // by Rust's aliasing rules and have at least `n` elements.
+            unsafe {
+                let (xp, yp, op_ptr) = (x.as_ptr(), y.as_ptr(), out.as_mut_ptr());
+                match op {
+                    F32BinOp::Add => add_f32_avx(xp, yp, op_ptr, n),
+                    F32BinOp::Sub => sub_f32_avx(xp, yp, op_ptr, n),
+                    F32BinOp::Mul => mul_f32_avx(xp, yp, op_ptr, n),
+                    F32BinOp::Div => div_f32_avx(xp, yp, op_ptr, n),
+                }
+            }
+            return;
+        }
+    }
+    match op {
+        F32BinOp::Add => {
+            for i in 0..n {
+                out[i] = x[i] + y[i];
+            }
+        }
+        F32BinOp::Sub => {
+            for i in 0..n {
+                out[i] = x[i] - y[i];
+            }
+        }
+        F32BinOp::Mul => {
+            for i in 0..n {
+                out[i] = x[i] * y[i];
+            }
+        }
+        F32BinOp::Div => {
+            for i in 0..n {
+                out[i] = x[i] / y[i];
+            }
+        }
+    }
+}
+
+/// Elementwise f32 op with a broadcast scalar (`out[i] = x[i] op s`).
+pub fn scalar_f32(op: F32BinOp, x: &[f32], s: f32, out: &mut [f32]) {
+    let n = out.len();
+    debug_assert!(x.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; slices are alive with at least `n` elements.
+            unsafe {
+                let (xp, op_ptr) = (x.as_ptr(), out.as_mut_ptr());
+                match op {
+                    F32BinOp::Add => add_scalar_f32_avx(xp, s, op_ptr, n),
+                    F32BinOp::Sub => sub_scalar_f32_avx(xp, s, op_ptr, n),
+                    F32BinOp::Mul => mul_scalar_f32_avx(xp, s, op_ptr, n),
+                    F32BinOp::Div => div_scalar_f32_avx(xp, s, op_ptr, n),
+                }
+            }
+            return;
+        }
+    }
+    match op {
+        F32BinOp::Add => {
+            for i in 0..n {
+                out[i] = x[i] + s;
+            }
+        }
+        F32BinOp::Sub => {
+            for i in 0..n {
+                out[i] = x[i] - s;
+            }
+        }
+        F32BinOp::Mul => {
+            for i in 0..n {
+                out[i] = x[i] * s;
+            }
+        }
+        F32BinOp::Div => {
+            for i in 0..n {
+                out[i] = x[i] / s;
+            }
+        }
+    }
+}
+
+/// In-place multiply: `buf[i] *= s`.
+pub fn scale_f32_inplace(buf: &mut [f32], s: f32) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; `buf` is a valid mutable slice of `n`.
+            unsafe {
+                let ptr = buf.as_mut_ptr();
+                let sv = s;
+                // Reuse the AVX scalar loop in place: x and out are the same
+                // allocation, which is safe because each 8-wide load completes
+                // before the corresponding store and lanes are independent.
+                mul_scalar_f32_avx(ptr, sv, ptr, n);
+            }
+            return;
+        }
+    }
+    for v in buf.iter_mut() {
+        *v *= s;
+    }
+}
+
+/// In-place ReLU matching `if x > 0 { x } else { 0 }` (NaN -> +0).
+pub fn relu_f32_inplace(buf: &mut [f32]) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; `buf` is valid for `n` elements.
+            unsafe {
+                relu_f32_avx(buf.as_mut_ptr(), n);
+            }
+            return;
+        }
+    }
+    for v in buf.iter_mut() {
+        *v = if *v > 0.0 { *v } else { 0.0 };
+    }
+}
+
+/// In-place ReLU backward matching `g * (x > 0 ? 1.0 : 0.0)` bit-for-bit:
+/// positive inputs pass the gradient through unchanged; non-positive inputs
+/// (including NaN) multiply by zero so signed zeros, infinities and NaNs
+/// follow the same IEEE-754 results as the unfused compare/cast/mul path.
+pub fn relu_backward_f32(x: &[f32], g: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    debug_assert!(x.len() >= n && g.len() >= n);
+    for i in 0..n {
+        let xi = x[i];
+        let gi = g[i];
+        out[i] = if xi > 0.0 { gi } else { gi * 0.0 };
+    }
+}
+
+/// Cache-blocked transpose of a compact `[rows, cols]` view with strides
+/// `[1, rows]` (source element `(i, j)` at `src[sbase + i + j*rows]`) into
+/// destination row-major `[rows, cols]` at `dst[dbase + i*cols + j]`.
+fn transpose_f32_blocked(src: &[f32], sbase: usize, dst: &mut [f32], dbase: usize, rows: usize, cols: usize) {
+    const TILE: usize = 16;
+    debug_assert!(sbase + rows * cols <= src.len());
+    debug_assert!(dbase + rows * cols <= dst.len());
+    // SAFETY: bounds asserted above; every (i, j) writes a unique element.
+    unsafe {
+        let sp = src.as_ptr().add(sbase);
+        let dp = dst.as_mut_ptr().add(dbase);
+        let mut jb = 0usize;
+        while jb < cols {
+            let j1 = (jb + TILE).min(cols);
+            let mut ib = 0usize;
+            while ib < rows {
+                let i1 = (ib + TILE).min(rows);
+                let mut j = jb;
+                while j < j1 {
+                    let sr = sp.add(j * rows);
+                    let mut i = ib;
+                    while i < i1 {
+                        *dp.add(i * cols + j) = *sr.add(i);
+                        i += 1;
+                    }
+                    j += 1;
+                }
+                ib += TILE;
+            }
+            jb += TILE;
+        }
+    }
+}
+
+/// Cache-blocked transpose of a `[rows, cols]` view with source leading
+/// dimension `ld` (`ld >= rows`): source element `(i, j)` is at
+/// `src[sbase + i + j*ld]`; destination is compact row-major `[rows, cols]` at
+/// `dst[dbase + i*cols + j]`.  Used for transposed head views that are slices
+/// of a wider matrix (for example a `[S, Dh]` block inside `[S, H*Dh]`).
+fn transpose_f32_blocked_ld(
+    src: &[f32],
+    sbase: usize,
+    dst: &mut [f32],
+    dbase: usize,
+    rows: usize,
+    cols: usize,
+    ld: usize,
+) {
+    const TILE: usize = 16;
+    debug_assert!(rows <= ld);
+    debug_assert!(sbase + (cols.saturating_sub(1)) * ld + rows <= src.len());
+    debug_assert!(dbase + rows * cols <= dst.len());
+    // SAFETY: bounds asserted above; every (i, j) writes a unique element.
+    unsafe {
+        let sp = src.as_ptr().add(sbase);
+        let dp = dst.as_mut_ptr().add(dbase);
+        let mut jb = 0usize;
+        while jb < cols {
+            let j1 = (jb + TILE).min(cols);
+            let mut ib = 0usize;
+            while ib < rows {
+                let i1 = (ib + TILE).min(rows);
+                let mut j = jb;
+                while j < j1 {
+                    let sr = sp.add(j * ld);
+                    let mut i = ib;
+                    while i < i1 {
+                        *dp.add(i * cols + j) = *sr.add(i);
+                        i += 1;
+                    }
+                    j += 1;
+                }
+                ib += TILE;
+            }
+            jb += TILE;
+        }
+    }
+}
+
+/// Gather an f32 view described by `shape`/`strides` (base `offset` inside
+/// `src`) into row-major `dst` (`dst.len() == numel`).
+///
+/// Fast paths cover the layouts produced by attention permutes/transposes:
+/// an innermost stride of 1 copies contiguous rows, compact batched 2-D
+/// transposes (strides `[1, rows]`) and leading-dimension batched transposes
+/// (strides `[..., 1, ld]`, `ld >= rows`) use a cache-blocked transpose.  Any
+/// other layout falls back to a generic multi-index loop.
+pub fn gather_f32(src: &[f32], offset: usize, shape: &[usize], strides: &[usize], dst: &mut [f32]) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    let ndim = shape.len();
+    // Validate the highest accessed offset once; malformed views fall back to
+    // the bounds-checked generic loop (which panics deterministically).
+    let mut max_off = offset;
+    let mut valid = offset < src.len();
+    if valid {
+        for d in 0..ndim {
+            let span = (shape[d] - 1).saturating_mul(strides[d]);
+            match max_off.checked_add(span) {
+                Some(v) if v < src.len() => max_off = v,
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+    }
+    if valid {
+        if ndim == 0 {
+            dst[0] = src[offset];
+            return;
+        }
+        // Innermost stride 1: every prefix row is a contiguous memcpy.
+        if strides[ndim - 1] == 1 {
+            let inner = shape[ndim - 1];
+            let rows = n / inner;
+            let prefix_ndim = ndim - 1;
+            let mut idx = vec![0usize; prefix_ndim];
+            for r in 0..rows {
+                let mut cur = offset;
+                for d in 0..prefix_ndim {
+                    cur += idx[d] * strides[d];
+                }
+                // SAFETY: validated max_off bounds this row inside `src`, and
+                // row `r` lies inside `dst` because rows * inner == n.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(cur),
+                        dst.as_mut_ptr().add(r * inner),
+                        inner,
+                    );
+                }
+                for d in (0..prefix_ndim).rev() {
+                    idx[d] += 1;
+                    if idx[d] < shape[d] {
+                        break;
+                    }
+                    idx[d] = 0;
+                }
+            }
+            return;
+        }
+        // Batched 2-D transpose: shape [..., rows, cols], strides
+        // [..., 1, rows], with contiguous batch prefixes.
+        if ndim >= 2 && strides[ndim - 2] == 1 && strides[ndim - 1] == shape[ndim - 2] {
+            let rows = shape[ndim - 2];
+            let cols = shape[ndim - 1];
+            let batch_stride = rows * cols;
+            let prefix_ndim = ndim - 2;
+            let mut batch = 1usize;
+            let mut contiguous = true;
+            for d in 0..prefix_ndim {
+                batch *= shape[d];
+            }
+            let mut expect = batch_stride;
+            for d in (0..prefix_ndim).rev() {
+                if strides[d] != expect {
+                    contiguous = false;
+                    break;
+                }
+                expect = match expect.checked_mul(shape[d]) {
+                    Some(v) => v,
+                    None => {
+                        contiguous = false;
+                        break;
+                    }
+                };
+            }
+            if contiguous {
+                for b in 0..batch {
+                    let sbase = offset + b * batch_stride;
+                    let dbase = b * batch_stride;
+                    transpose_f32_blocked(src, sbase, dst, dbase, rows, cols);
+                }
+                return;
+            }
+        }
+        // Batched 2-D transpose with a wider source leading dimension, e.g. a
+        // transposed `[S, Dh]` head view inside a `[S, H*Dh]` projection.
+        // Shape `[..., rows, cols]`, strides `[..., 1, ld]` with `ld >= rows`;
+        // each batch prefix (arbitrary strides) writes a contiguous block.
+        if ndim >= 2 && strides[ndim - 2] == 1 {
+            let rows = shape[ndim - 2];
+            let cols = shape[ndim - 1];
+            let ld = strides[ndim - 1];
+            if rows > 0 && cols > 0 && ld >= rows {
+                let prefix_ndim = ndim - 2;
+                let mut batch = 1usize;
+                for d in 0..prefix_ndim {
+                    batch *= shape[d];
+                }
+                let mat = rows * cols;
+                let mut idx = vec![0usize; prefix_ndim];
+                for b in 0..batch {
+                    let mut sbase = offset;
+                    for d in 0..prefix_ndim {
+                        sbase += idx[d] * strides[d];
+                    }
+                    transpose_f32_blocked_ld(src, sbase, dst, b * mat, rows, cols, ld);
+                    for d in (0..prefix_ndim).rev() {
+                        idx[d] += 1;
+                        if idx[d] < shape[d] {
+                            break;
+                        }
+                        idx[d] = 0;
+                    }
+                }
+                return;
+            }
+        }
+    }
+    // Generic multi-index gather.
+    let mut idx = vec![0usize; ndim];
+    for flat in 0..n {
+        let mut off = offset;
+        for d in 0..ndim {
+            off += idx[d] * strides[d];
+        }
+        dst[flat] = src[off];
+        for d in (0..ndim).rev() {
+            idx[d] += 1;
+            if idx[d] < shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+}
+
 /// Scalar dot product for f32 slices of equal length.
 #[inline]
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
@@ -285,19 +963,27 @@ type Job = Arc<dyn Fn(usize) + Send + Sync + 'static>;
 struct PoolState {
     job: Option<Job>,
     remaining: usize,
-    participants: usize,
     busy: bool,
 }
 
 struct ThreadPool {
     state: Mutex<PoolState>,
-    start_cv: Condvar,
+    /// One wake-up condvar per worker.  A dispatch only signals the workers
+    /// that actually participate in the job, so idle workers stay parked and
+    /// do not compete for CPU with the active math threads.
+    worker_cvs: Vec<Condvar>,
     done_cv: Condvar,
     generation: AtomicU64,
+    /// Number of participants in the current job, written before `generation`
+    /// is bumped and read by workers after observing the generation change.
+    participants: AtomicUsize,
     /// Number of participating workers that have not yet finished the current
     /// job.  The dispatching thread spins on this counter instead of sleeping
     /// on a condvar, avoiding an OS wake-up on the critical path.
     remaining: AtomicUsize,
+    /// Per-worker "currently parked on its condvar" flags, guarded by `state`
+    /// so the dispatcher only issues a condvar notification when needed.
+    sleeping: Vec<AtomicBool>,
     workers: AtomicUsize,
 }
 
@@ -344,13 +1030,14 @@ fn pool() -> &'static Arc<ThreadPool> {
             state: Mutex::new(PoolState {
                 job: None,
                 remaining: 0,
-                participants: 1,
                 busy: false,
             }),
-            start_cv: Condvar::new(),
+            worker_cvs: (0..planned).map(|_| Condvar::new()).collect(),
             done_cv: Condvar::new(),
             generation: AtomicU64::new(0),
+            participants: AtomicUsize::new(1),
             remaining: AtomicUsize::new(0),
+            sleeping: (0..planned).map(|_| AtomicBool::new(false)).collect(),
             workers: AtomicUsize::new(planned),
         });
         for idx in 0..planned {
@@ -369,65 +1056,63 @@ fn pool() -> &'static Arc<ThreadPool> {
 /// Workers spin briefly before parking on the condvar.  A hot pool avoids the
 /// OS wake-up cost for back-to-back dispatches inside a single op (GEMM pack +
 /// compute, batched matmul, attention) and across repeated calls; when idle for
-/// longer than the window they park and consume no CPU.
+/// longer than the window they park and consume no CPU.  Workers that are not
+/// selected for a job park immediately instead of spinning, so a 2- or
+/// 4-thread dispatch never burns CPU on the remaining pool threads.
 const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
 /// The dispatching thread spins this long for its helpers, then parks on the
 /// condvar instead of burning CPU on the tail of long jobs.
 const DISPATCHER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
 
 fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
+    let idx = id - 1;
     let mut seen = 0u64;
-    loop {
-        let deadline = std::time::Instant::now() + WORKER_SPIN_WINDOW;
+    'outer: loop {
+        let mut deadline = std::time::Instant::now() + WORKER_SPIN_WINDOW;
         loop {
-            if pool.generation.load(Ordering::Acquire) != seen {
-                break;
+            let g = pool.generation.load(Ordering::Acquire);
+            if g != seen {
+                seen = g;
+                if id < pool.participants.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Not selected for this job: park right away for the next one.
+                deadline = std::time::Instant::now();
+            }
+            if std::time::Instant::now() >= deadline {
+                let mut st = lock_state(&pool.state);
+                pool.sleeping[idx].store(true, Ordering::Release);
+                while pool.generation.load(Ordering::Acquire) == seen {
+                    st = wait_state(&pool.worker_cvs[idx], st);
+                }
+                pool.sleeping[idx].store(false, Ordering::Relaxed);
+                drop(st);
+                continue 'outer;
             }
             let mut spins = 0u32;
-            let mut ready = false;
             while spins < 256 {
                 if pool.generation.load(Ordering::Acquire) != seen {
-                    ready = true;
                     break;
                 }
                 spins += 1;
                 std::hint::spin_loop();
             }
-            if ready {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let mut st = lock_state(&pool.state);
-                while pool.generation.load(Ordering::Acquire) == seen {
-                    st = wait_state(&pool.start_cv, st);
-                }
-                break;
-            }
         }
-        let gen = pool.generation.load(Ordering::Acquire);
-        if gen == seen {
-            continue;
-        }
-        seen = gen;
-        let (job, participants) = {
+        let job = {
             let st = lock_state(&pool.state);
             match st.job.clone() {
-                Some(j) => (j, st.participants),
-                None => continue,
+                Some(j) => j,
+                None => continue 'outer,
             }
         };
-        if id < participants {
-            // Only participating workers run and complete the job; idle workers
-            // that merely observed the new generation must not count down.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(id)));
-            pool.remaining.fetch_sub(1, Ordering::AcqRel);
-            let mut st = lock_state(&pool.state);
-            if st.remaining > 0 {
-                st.remaining -= 1;
-                if st.remaining == 0 {
-                    st.busy = false;
-                    pool.done_cv.notify_all();
-                }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(id)));
+        pool.remaining.fetch_sub(1, Ordering::AcqRel);
+        let mut st = lock_state(&pool.state);
+        if st.remaining > 0 {
+            st.remaining -= 1;
+            if st.remaining == 0 {
+                st.busy = false;
+                pool.done_cv.notify_all();
             }
         }
     }
@@ -446,12 +1131,16 @@ fn dispatch_pool(threads: usize, job: Job) {
         st = wait_state(&p.done_cv, st);
     }
     st.busy = true;
-    st.participants = participants;
     st.remaining = participants - 1;
     st.job = Some(Arc::clone(&job));
     p.remaining.store(participants - 1, Ordering::Release);
+    p.participants.store(participants, Ordering::Relaxed);
     p.generation.fetch_add(1, Ordering::Release);
-    p.start_cv.notify_all();
+    for idx in 0..participants - 1 {
+        if p.sleeping[idx].load(Ordering::Relaxed) {
+            p.worker_cvs[idx].notify_one();
+        }
+    }
     drop(st);
 
     let panicked =
@@ -623,6 +1312,123 @@ unsafe fn micro_4x16_avx1(
     _mm256_storeu_ps(c.add(3 * cs + 8), c31);
 }
 
+/// Multiply a 6-row by 16-column tile.  Twelve accumulator registers plus two
+/// packed-B vectors and one broadcast leave one YMM register free on AVX1,
+/// increasing B-register reuse by 50% over the 4x16 tile while preserving the
+/// same left-to-right k accumulation order per output element.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn micro_6x16_avx1(
+    a: *const f32,
+    b: *const f32,
+    c: *mut f32,
+    k: usize,
+    bs: usize,
+    cs: usize,
+) {
+    use std::arch::x86_64::*;
+    let a1 = a.add(k);
+    let a2 = a.add(2 * k);
+    let a3 = a.add(3 * k);
+    let a4 = a.add(4 * k);
+    let a5 = a.add(5 * k);
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut c40 = _mm256_setzero_ps();
+    let mut c41 = _mm256_setzero_ps();
+    let mut c50 = _mm256_setzero_ps();
+    let mut c51 = _mm256_setzero_ps();
+    let mut bp = b;
+    let mut p = 0usize;
+    while p + 2 <= k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let av = _mm256_broadcast_ss(&*a.add(p));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a1.add(p));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a2.add(p));
+        c20 = _mm256_add_ps(c20, _mm256_mul_ps(av, b0));
+        c21 = _mm256_add_ps(c21, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a3.add(p));
+        c30 = _mm256_add_ps(c30, _mm256_mul_ps(av, b0));
+        c31 = _mm256_add_ps(c31, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a4.add(p));
+        c40 = _mm256_add_ps(c40, _mm256_mul_ps(av, b0));
+        c41 = _mm256_add_ps(c41, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a5.add(p));
+        c50 = _mm256_add_ps(c50, _mm256_mul_ps(av, b0));
+        c51 = _mm256_add_ps(c51, _mm256_mul_ps(av, b1));
+
+        let bp1 = bp.add(bs);
+        let b0 = _mm256_loadu_ps(bp1);
+        let b1 = _mm256_loadu_ps(bp1.add(8));
+        let p1 = p + 1;
+        let av = _mm256_broadcast_ss(&*a.add(p1));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a1.add(p1));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a2.add(p1));
+        c20 = _mm256_add_ps(c20, _mm256_mul_ps(av, b0));
+        c21 = _mm256_add_ps(c21, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a3.add(p1));
+        c30 = _mm256_add_ps(c30, _mm256_mul_ps(av, b0));
+        c31 = _mm256_add_ps(c31, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a4.add(p1));
+        c40 = _mm256_add_ps(c40, _mm256_mul_ps(av, b0));
+        c41 = _mm256_add_ps(c41, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a5.add(p1));
+        c50 = _mm256_add_ps(c50, _mm256_mul_ps(av, b0));
+        c51 = _mm256_add_ps(c51, _mm256_mul_ps(av, b1));
+        bp = bp1.add(bs);
+        p += 2;
+    }
+    if p < k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let av = _mm256_broadcast_ss(&*a.add(p));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a1.add(p));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a2.add(p));
+        c20 = _mm256_add_ps(c20, _mm256_mul_ps(av, b0));
+        c21 = _mm256_add_ps(c21, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a3.add(p));
+        c30 = _mm256_add_ps(c30, _mm256_mul_ps(av, b0));
+        c31 = _mm256_add_ps(c31, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a4.add(p));
+        c40 = _mm256_add_ps(c40, _mm256_mul_ps(av, b0));
+        c41 = _mm256_add_ps(c41, _mm256_mul_ps(av, b1));
+        let av = _mm256_broadcast_ss(&*a5.add(p));
+        c50 = _mm256_add_ps(c50, _mm256_mul_ps(av, b0));
+        c51 = _mm256_add_ps(c51, _mm256_mul_ps(av, b1));
+    }
+    _mm256_storeu_ps(c, c00);
+    _mm256_storeu_ps(c.add(8), c01);
+    _mm256_storeu_ps(c.add(cs), c10);
+    _mm256_storeu_ps(c.add(cs + 8), c11);
+    _mm256_storeu_ps(c.add(2 * cs), c20);
+    _mm256_storeu_ps(c.add(2 * cs + 8), c21);
+    _mm256_storeu_ps(c.add(3 * cs), c30);
+    _mm256_storeu_ps(c.add(3 * cs + 8), c31);
+    _mm256_storeu_ps(c.add(4 * cs), c40);
+    _mm256_storeu_ps(c.add(4 * cs + 8), c41);
+    _mm256_storeu_ps(c.add(5 * cs), c50);
+    _mm256_storeu_ps(c.add(5 * cs + 8), c51);
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx")]
 unsafe fn micro_1x16_avx1(
@@ -766,6 +1572,10 @@ unsafe fn gemm_f32_task(
         let mut i = row_start;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if use_avx {
+            while i + 6 <= row_end {
+                micro_6x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n);
+                i += 6;
+            }
             while i + 4 <= row_end {
                 micro_4x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n);
                 i += 4;
@@ -843,6 +1653,77 @@ fn pack_b_panels_into(b: &[f32], k: usize, n: usize, n_full: usize, packed: &mut
     }
 }
 
+/// Pack a logically transposed `k x n` matrix into the same panel-major
+/// layout as [`pack_b_panels_f32`].  `src` is the underlying dense `n x k`
+/// row-major buffer, so `B[p, j] = src[j * k + p]`.
+pub fn pack_b_panels_transposed_f32(src: &[f32], k: usize, n: usize) -> Vec<f32> {
+    debug_assert!(src.len() >= k * n);
+    let n_full = (n / 16) * 16;
+    let panels = n_full / 16;
+    if panels == 0 || k == 0 {
+        return Vec::new();
+    }
+    let mut packed = vec![0.0f32; n_full * k];
+    let sptr = SendConstF32(src.as_ptr());
+    let pptr = SendMutF32(packed.as_mut_ptr());
+    let pack_threads = if n_full * k >= 65_536 {
+        configured_threads().min(panels).max(1)
+    } else {
+        1
+    };
+    parallel_for(panels, pack_threads, move |jp: usize| {
+        // SAFETY: each panel owns a disjoint range of `packed`, and `src` is
+        // immutable for the duration of this synchronous call.
+        unsafe {
+            let dst = pptr.get().add(jp * k * 16);
+            let j_base = jp * 16;
+            for lane in 0..16 {
+                let col = sptr.get().add((j_base + lane) * k);
+                for p in 0..k {
+                    *dst.add(p * 16 + lane) = *col.add(p);
+                }
+            }
+        }
+    });
+    packed
+}
+
+/// Pack the full 16-column panels of a row-major `k x n` matrix into the
+/// panel-major layout consumed by [`gemm_f32_packed_panels`].  Large panels
+/// are packed in parallel over the shared pool.
+pub fn pack_b_panels_f32(b: &[f32], k: usize, n: usize) -> Vec<f32> {
+    debug_assert!(b.len() >= k * n);
+    let n_full = (n / 16) * 16;
+    let panels = n_full / 16;
+    if panels == 0 || k == 0 {
+        return Vec::new();
+    }
+    let mut packed = vec![0.0f32; n_full * k];
+    let bptr = SendConstF32(b.as_ptr());
+    let pptr = SendMutF32(packed.as_mut_ptr());
+    let pack_threads = if n_full * k >= 65_536 {
+        configured_threads().min(panels).max(1)
+    } else {
+        1
+    };
+    parallel_for(panels, pack_threads, move |jp: usize| {
+        // SAFETY: each panel owns a disjoint range of `packed`, and `b` is
+        // immutable for the duration of this synchronous call.
+        unsafe {
+            let dst = pptr.get().add(jp * k * 16);
+            let src_col = jp * 16;
+            for p in 0..k {
+                std::ptr::copy_nonoverlapping(
+                    bptr.get().add(p * n + src_col),
+                    dst.add(p * 16),
+                    16,
+                );
+            }
+        }
+    });
+    packed
+}
+
 /// Serial native f32 matrix multiply (never touches the thread pool).  Used
 /// for small products and inside batch-parallel jobs.
 pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
@@ -883,31 +1764,7 @@ pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, 
 /// contiguous.  Large products pack B into 16-column panels, then use the
 /// reusable thread pool with AVX1 4x16 register-blocked microkernels and
 /// dynamic row-band scheduling; small products stay on the calling thread.
-pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
-    debug_assert!(a.len() >= m * k);
-    debug_assert!(b.len() >= k * n);
-    debug_assert!(c.len() >= m * n);
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        for v in c[..m * n].iter_mut() {
-            *v = 0.0;
-        }
-        return;
-    }
-    let work = m * n * k;
-    let threads = if work >= 100_000 {
-        configured_threads().min((m + 3) / 4).max(1)
-    } else {
-        1
-    };
-    let task_rows: usize = if m >= 64 { 16 } else { 4 };
-    let n_tasks = (m + task_rows - 1) / task_rows;
-
-    // Pack B into 16-column panels (panel-major layout).  Only full panels are
-    // packed; the remaining <16 columns are handled directly from `b`.
-    let n_full = (n / 16) * 16;
+fn pack_b_for_gemm(b: &[f32], k: usize, n: usize, n_full: usize) -> Vec<f32> {
     let panels = n_full / 16;
     let mut packed = vec![0.0f32; n_full * k];
     if panels > 0 {
@@ -934,6 +1791,39 @@ pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usiz
             }
         });
     }
+    packed
+}
+
+/// Native f32 matrix multiply: `c[m, n] = a[m, k] * b[k, n]`, all row-major
+/// contiguous.  Large products pack B into 16-column panels, then use the
+/// reusable thread pool with AVX1 4x16 register-blocked microkernels and
+/// dynamic row-band scheduling; small products stay on the calling thread.
+pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    debug_assert!(a.len() >= m * k);
+    debug_assert!(b.len() >= k * n);
+    debug_assert!(c.len() >= m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for v in c[..m * n].iter_mut() {
+            *v = 0.0;
+        }
+        return;
+    }
+    let work = m * n * k;
+    let threads = if work >= 100_000 {
+        configured_threads().min((m + 3) / 4).max(1)
+    } else {
+        1
+    };
+    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let n_tasks = (m + task_rows - 1) / task_rows;
+
+    // Pack B into 16-column panels (panel-major layout).  Only full panels are
+    // packed; the remaining <16 columns are handled directly from `b`.
+    let n_full = (n / 16) * 16;
+    let packed = pack_b_for_gemm(b, k, n, n_full);
 
     let a_ptr = SendConstF32(a.as_ptr());
     let b_ptr = SendConstF32(b.as_ptr());
@@ -956,6 +1846,87 @@ pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usiz
                     n_full,
                     r0,
                     r1,
+                );
+            }
+        }
+    });
+}
+
+/// Native f32 matrix multiply for a transposed A view with pre-packed B:
+/// `a` holds the dense row-major buffer of shape `[k, m]` starting at `a_off`,
+/// representing the logical `m x k` matrix `A[i, p] = a[a_off + p * m + i]`,
+/// and `packed` holds the 16-column panel-major packing of `B` (`k x n`,
+/// `n % 16 == 0`).  Each worker gathers its own small A row band into a
+/// contiguous scratch buffer and reuses it across all N panels, avoiding the
+/// full-matrix transpose copy the generic path would allocate.
+pub fn gemm_f32_a_transposed_packed(
+    a: &[f32],
+    a_off: usize,
+    packed: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    debug_assert!(a.len() >= a_off + m * k);
+    debug_assert!(n % 16 == 0);
+    debug_assert!(packed.len() >= k * n);
+    debug_assert!(c.len() >= m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for v in c[..m * n].iter_mut() {
+            *v = 0.0;
+        }
+        return;
+    }
+    let work = m * n * k;
+    let cap = if work < 16_000_000 {
+        configured_threads().min(4)
+    } else {
+        configured_threads()
+    };
+    let threads = if work >= 100_000 {
+        cap.min((m + 3) / 4).max(1)
+    } else {
+        1
+    };
+    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let n_tasks = (m + task_rows - 1) / task_rows;
+    let a_ptr = SendConstF32(a.as_ptr());
+    let pb_ptr = SendConstF32(packed.as_ptr());
+    let c_ptr = SendMutF32(c.as_mut_ptr());
+    parallel_for(n_tasks, threads, move |t: usize| {
+        let r0 = t * task_rows;
+        let r1 = (r0 + task_rows).min(m);
+        if r0 < r1 {
+            let band = r1 - r0;
+            let mut abuf = vec![0.0f32; band * k];
+            // Gather the band from the transposed source; reads are contiguous
+            // along the band for each p, writes are row-major into abuf.
+            for p in 0..k {
+                let src_base = a_off + p * m + r0;
+                // SAFETY: indices are bounded by the assertions above and r0 + band <= m.
+                unsafe {
+                    let src = a_ptr.get().add(src_base);
+                    for li in 0..band {
+                        abuf[li * k + p] = *src.add(li);
+                    }
+                }
+            }
+            // SAFETY: abuf is row-major `band x k`, all inputs are alive, and
+            // distinct tasks write disjoint output row bands.
+            unsafe {
+                gemm_f32_packed_task(
+                    abuf.as_ptr(),
+                    pb_ptr.get(),
+                    c_ptr.get().add(r0 * n),
+                    k,
+                    n,
+                    n,
+                    0,
+                    band,
                 );
             }
         }
@@ -997,8 +1968,13 @@ pub fn gemm_f32_packed_panels(
         return;
     }
     let work = m * n_pad * k;
+    let avail = configured_threads();
+    // Small shapes are latency-bound: on SMT hosts using every logical CPU
+    // adds dispatch/synchronisation cost and hyperthread contention.  Cap
+    // small GEMMs at 4 workers; large GEMMs still use the full pool.
+    let cap = if work < 16_000_000 { avail.min(4) } else { avail };
     let threads = if work >= 100_000 {
-        configured_threads().min((m + 3) / 4).max(1)
+        cap.min((m + 3) / 4).max(1)
     } else {
         1
     };
@@ -1050,6 +2026,10 @@ unsafe fn gemm_f32_packed_task(
         let mut i = row_start;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if use_avx {
+            while i + 6 <= row_end {
+                micro_6x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out);
+                i += 6;
+            }
             while i + 4 <= row_end {
                 micro_4x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out);
                 i += 4;

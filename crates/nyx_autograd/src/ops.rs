@@ -207,6 +207,17 @@ pub fn relu(a: &Var) -> VResult<Var> {
     let out = N::relu(&ad)?;
     let dtype = ad.dtype();
     Ok(make_op(vec![a.clone()], out, "relu", move |g| {
+        if dtype == DType::F32 && g.dtype() == DType::F32 {
+            let xsrc = ad.contiguous();
+            let gsrc = g.contiguous();
+            let n = gsrc.numel();
+            let xv = xsrc.as_f32_slice().expect("contiguous F32 storage");
+            let gv = gsrc.as_f32_slice().expect("contiguous F32 storage");
+            let mut outv = vec![0.0f32; n];
+            nyx_tensor::cpu::relu_backward_f32(xv, gv, &mut outv);
+            let t = Tensor::from_slice_f32(gsrc.shape(), &outv)?;
+            return Ok(vec![Some(t)]);
+        }
         let mask = T::compare_scalar(&ad, 0.0, T::CompareKind::Gt)?.cast(dtype);
         Ok(vec![Some(T::mul(g, &mask)?)])
     }))
@@ -347,6 +358,8 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
     let b_shape = bd.shape().to_vec();
     let a_1d = ad.ndim() == 1;
     let b_1d = bd.ndim() == 1;
+    let need_da = a.requires_grad();
+    let need_db = b.requires_grad();
     let a2_shape = if a_1d {
         vec![1, ad.shape()[0]]
     } else {
@@ -384,16 +397,31 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
             } else {
                 bd.clone()
             };
-            // dA = dC @ B^T, dB = A^T @ dC (batched, then unbroadcast).
-            let da2 = T::matmul(&dc2, &swap_last_two(&b2_view)?)?;
-            let db2 = T::matmul(&swap_last_two(&a2_view)?, &dc2)?;
-            let da = unbroadcast(&da2, &a2_shape)?
-                .reshape(&a_shape)?
-                .contiguous();
-            let db = unbroadcast(&db2, &b2_shape)?
-                .reshape(&b_shape)?
-                .contiguous();
-            Ok(vec![Some(da), Some(db)])
+            // dA = dC @ B^T, dB = A^T @ dC (batched, then unbroadcast).  Only
+            // compute the gradients whose operand actually requires grad; e.g.
+            // the constant input of a first layer does not need dX, which
+            // avoids a full GEMM in training backward passes.
+            let da = if need_da {
+                let da2 = T::matmul(&dc2, &swap_last_two(&b2_view)?)?;
+                Some(
+                    unbroadcast(&da2, &a2_shape)?
+                        .reshape(&a_shape)?
+                        .contiguous(),
+                )
+            } else {
+                None
+            };
+            let db = if need_db {
+                let db2 = T::matmul(&swap_last_two(&a2_view)?, &dc2)?;
+                Some(
+                    unbroadcast(&db2, &b2_shape)?
+                        .reshape(&b_shape)?
+                        .contiguous(),
+                )
+            } else {
+                None
+            };
+            Ok(vec![da, db])
         },
     ))
 }
@@ -556,7 +584,11 @@ pub fn reshape(a: &Var, shape: &[usize]) -> VResult<Var> {
 pub fn transpose(a: &Var, d0: usize, d1: usize) -> VResult<Var> {
     let out = a.data().transpose(d0, d1)?;
     Ok(make_op(vec![a.clone()], out, "transpose", move |g| {
-        Ok(vec![Some(g.transpose(d0, d1)?.contiguous())])
+        // Return a strided view; consumers that need a dense buffer (optimizer
+        // updates, the matmul kernels) materialise it themselves.  For the
+        // ubiquitous Linear weight transpose this avoids an extra full-matrix
+        // copy-transpose during backward.
+        Ok(vec![Some(g.transpose(d0, d1)?)])
     }))
 }
 

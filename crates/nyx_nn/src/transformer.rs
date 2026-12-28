@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use nyx_autograd::ops as A;
 use nyx_autograd::Var;
@@ -28,7 +29,7 @@ fn derive_seed(seed: u64, salt: u64) -> u64 {
 // Configuration
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -935,6 +936,13 @@ impl TransformerBlock {
 /// incremental decoding with a [`KvCache`] so each generated token costs one
 /// query position instead of a full re-prefill.
 #[derive(Clone)]
+struct FastPathCache {
+    config: ModelConfig,
+    weights: Vec<Tensor>,
+    engine: crate::infer::CausalLMEngine,
+}
+
+#[derive(Clone)]
 pub struct CausalLM {
     pub config: ModelConfig,
     pub token_emb: Embedding,
@@ -943,6 +951,10 @@ pub struct CausalLM {
     pub norm_f: NormLayer,
     pub lm_head: Option<Linear>,
     pub rope: Option<RopeCache>,
+    /// Lazily built plain-tensor execution plan for inference calls.  Shared
+    /// between clones of the model and rebuilt whenever the config or any
+    /// parameter storage changes.
+    fast_cache: Arc<Mutex<Option<FastPathCache>>>,
 }
 
 impl CausalLM {
@@ -1015,7 +1027,127 @@ impl CausalLM {
             norm_f,
             lm_head,
             rope,
+            fast_cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn push_linear_weights(l: &Linear, out: &mut Vec<Tensor>) {
+        out.push(l.weight.data());
+        if let Some(b) = &l.bias {
+            out.push(b.data());
+        }
+    }
+
+    fn push_norm_weights(n: &NormLayer, out: &mut Vec<Tensor>) {
+        match n {
+            NormLayer::Layer(l) => {
+                out.push(l.weight.data());
+                out.push(l.bias.data());
+            }
+            NormLayer::Rms(r) => out.push(r.weight.data()),
+        }
+    }
+
+    /// Snapshot every parameter tensor whose contents feed the forward pass.
+    /// Keeping the `Tensor` clones alive pins each storage allocation so that
+    /// any replacement (or copy-on-write mutation) is detected by pointer
+    /// comparison in `fast_engine`.
+    fn weight_snapshot(&self) -> Vec<Tensor> {
+        let mut out = Vec::new();
+        out.push(self.token_emb.weight.data());
+        if let Some(pe) = &self.position_emb {
+            out.push(pe.weight.data());
+        }
+        for b in &self.blocks {
+            for l in [&b.attn.q_proj, &b.attn.k_proj, &b.attn.v_proj, &b.attn.o_proj] {
+                Self::push_linear_weights(l, &mut out);
+            }
+            Self::push_norm_weights(&b.norm1, &mut out);
+            Self::push_norm_weights(&b.norm2, &mut out);
+            match &b.mlp.mlp {
+                Mlp::Standard { fc1, fc2, .. } => {
+                    Self::push_linear_weights(fc1, &mut out);
+                    Self::push_linear_weights(fc2, &mut out);
+                }
+                Mlp::SwiGlu { gate, up, down } => {
+                    Self::push_linear_weights(gate, &mut out);
+                    Self::push_linear_weights(up, &mut out);
+                    Self::push_linear_weights(down, &mut out);
+                }
+            }
+        }
+        Self::push_norm_weights(&self.norm_f, &mut out);
+        if let Some(h) = &self.lm_head {
+            Self::push_linear_weights(h, &mut out);
+        }
+        out
+    }
+
+    fn fast_path_eligible(&self) -> bool {
+        if self.config.dtype != DType::F32 || self.config.dropout != 0.0 {
+            return false;
+        }
+        if self.blocks.iter().any(|b| !b.attn.causal) {
+            return false;
+        }
+        let no_lora = |l: &Linear| l.lora.is_none();
+        if self.lm_head.as_ref().map_or(false, |h| !no_lora(h)) {
+            return false;
+        }
+        self.blocks.iter().all(|b| {
+            no_lora(&b.attn.q_proj)
+                && no_lora(&b.attn.k_proj)
+                && no_lora(&b.attn.v_proj)
+                && no_lora(&b.attn.o_proj)
+                && match &b.mlp.mlp {
+                    Mlp::Standard { fc1, fc2, .. } => no_lora(fc1) && no_lora(fc2),
+                    Mlp::SwiGlu { gate, up, down } => {
+                        no_lora(gate) && no_lora(up) && no_lora(down)
+                    }
+                }
+        })
+    }
+
+    fn fast_engine(&self) -> Result<Option<crate::infer::CausalLMEngine>> {
+        if !self.fast_path_eligible() {
+            return Ok(None);
+        }
+        let snapshot = self.weight_snapshot();
+        let mut guard = self
+            .fast_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cache) = guard.as_ref() {
+            if cache.config == self.config
+                && cache.weights.len() == snapshot.len()
+                && cache.weights.iter().zip(snapshot.iter()).all(|(a, b)| {
+                    // Sharing the allocation alone is not enough: a parameter
+                    // can be replaced by a different view (shape, strides,
+                    // offset, dtype or device) over the same storage.  Every
+                    // component that feeds the cached fast weights must match.
+                    a.shares_storage_with(b)
+                        && a.shape() == b.shape()
+                        && a.strides() == b.strides()
+                        && a.storage_offset() == b.storage_offset()
+                        && a.dtype() == b.dtype()
+                        && a.device() == b.device()
+                })
+            {
+                return Ok(Some(cache.engine.clone()));
+            }
+        }
+        let engine = match crate::infer::CausalLMEngine::from_causal_lm(self, None) {
+            Ok(e) => e,
+            // Unsupported layouts fall back to the generic autograd-free path
+            // (which performs its own validation and reports its own errors).
+            Err(_) => return Ok(None),
+        };
+        *guard = Some(FastPathCache {
+            config: self.config.clone(),
+            weights: snapshot,
+            engine: engine.clone(),
+        });
+        Ok(Some(engine))
     }
 
     /// Number of scalar parameters.
@@ -1113,6 +1245,12 @@ impl CausalLM {
                 t, self.config.max_seq_len
             )));
         }
+        if !nyx_autograd::is_grad_enabled() {
+            if let Some(engine) = self.fast_engine()? {
+                let logits = engine.forward_tokens(tokens)?;
+                return Ok(Var::leaf(logits));
+            }
+        }
         let mut x = self.embeddings(tokens, 0)?;
         for block in &self.blocks {
             x = block.forward_block(&x, self.rope.as_ref())?;
@@ -1127,6 +1265,18 @@ impl CausalLM {
             return Err(NnError::Invalid(
                 "forward_cached requires at least one token".to_string(),
             ));
+        }
+        // `forward_cached` returns plain logits (no autograd graph), so the
+        // plain-tensor plan is always valid here regardless of grad mode.
+        if let Some(engine) = self.fast_engine()? {
+            let mut icache = crate::infer::InferKvCache {
+                layers: cache.layers.clone(),
+                seq_len: cache.seq_len,
+            };
+            let logits = engine.forward_cached(token_ids, &mut icache)?;
+            cache.layers = icache.layers;
+            cache.seq_len = icache.seq_len;
+            return Ok(logits);
         }
         if cache.layers.len() != self.blocks.len() {
             if cache.layers.is_empty() && cache.seq_len == 0 {

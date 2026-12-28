@@ -20,8 +20,9 @@
 //!
 //! Strings are stored in a single contiguous arena per column (offsets +
 //! validity bitmap), so parsing, filtering and taking rows copy bytes rather
-//! than allocating a `String` per cell.  All operations are single-threaded
-//! and deterministic.
+//! than allocating a `String` per cell.  Results are deterministic; large
+//! filter/join column gathers use a bounded persistent worker pool (honouring
+//! `NYXO_NUM_THREADS`, defaulting to the logical CPU count).
 //!
 //! ```
 //! use nyx_data::{read_csv, Agg, AggOp, CmpOp, Table, Value};
@@ -37,6 +38,7 @@
 //! assert_eq!(grouped.get(0, "sum_amount").unwrap(), Value::Float(12.0));
 //! ```
 
+mod pool;
 pub mod column;
 pub mod csv;
 pub mod jsonl;

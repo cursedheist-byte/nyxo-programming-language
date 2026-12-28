@@ -276,6 +276,31 @@ impl<T: Copy> AlignedVec<T> {
         out
     }
 
+    /// Allocate uninitialised storage for callers whose kernel writes every
+    /// element before any read.  Avoids the redundant zero-fill of `zeros` for
+    /// large GEMM output buffers.
+    ///
+    /// # Safety
+    /// The caller must initialise every element of the returned buffer before
+    /// reading from it or exposing it through a safe API.
+    pub unsafe fn uninit(len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                _marker: std::marker::PhantomData,
+            };
+        }
+        let layout = Self::layout(len);
+        let raw = std::alloc::alloc(layout) as *mut T;
+        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self {
+            ptr,
+            len,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -953,6 +978,11 @@ impl Tensor {
         self.device
     }
 
+    /// Element offset of this view inside its underlying storage.
+    pub fn storage_offset(&self) -> usize {
+        self.offset
+    }
+
     pub fn ndim(&self) -> usize {
         self.shape.len()
     }
@@ -1059,21 +1089,7 @@ impl Tensor {
             let mut st = Storage::F32(AlignedVec::zeros(n));
             if n > 0 {
                 let dst = st.as_f32_slice_mut().expect("F32 output storage");
-                let mut idx = vec![0usize; ndim];
-                for flat in 0..n {
-                    let mut off = self.offset;
-                    for d in 0..ndim {
-                        off += idx[d] * self.strides[d];
-                    }
-                    dst[flat] = src[off];
-                    for d in (0..ndim).rev() {
-                        idx[d] += 1;
-                        if idx[d] < self.shape[d] {
-                            break;
-                        }
-                        idx[d] = 0;
-                    }
-                }
+                crate::cpu::gather_f32(src, self.offset, &self.shape, &self.strides, dst);
             }
             return Tensor::from_storage(
                 st,
@@ -1137,6 +1153,28 @@ impl Tensor {
             return None;
         }
         Some(&src[self.offset..self.offset + n])
+    }
+
+    /// Whether two tensors point at the same underlying allocation (ignoring
+    /// view offsets/shapes).  Useful for cheap cache-invalidation checks:
+    /// replacing a parameter's storage (or mutating through `Arc::make_mut`)
+    /// breaks sharing, while clones of an unchanged tensor keep it.
+    pub fn shares_storage_with(&self, other: &Tensor) -> bool {
+        std::sync::Arc::ptr_eq(&self.storage, &other.storage)
+    }
+
+    /// Writable contiguous f32 slice for a CPU F32 tensor.  Non-compact views
+    /// are first materialised into a private contiguous copy.
+    pub fn as_f32_slice_mut(&mut self) -> Option<&mut [f32]> {
+        if self.dtype() != DType::F32 || self.device != Device::Cpu {
+            return None;
+        }
+        let n = self.numel();
+        if !(self.is_contiguous() && self.offset == 0 && self.storage.len() == n) {
+            *self = self.contiguous();
+        }
+        let st = Arc::make_mut(&mut self.storage);
+        st.as_f32_slice_mut().map(|s| &mut s[..n])
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {
@@ -1267,8 +1305,111 @@ impl Tensor {
             return self.clone();
         }
         let n = self.numel();
-        let mut out = Tensor::zeros(&self.shape, dtype);
         let src = self.contiguous();
+        // Typed contiguous conversions avoid per-element Storage dispatch and
+        // preserve the exact rounding of the generic set_f64/get_i64 paths.
+        match (src.storage.as_ref(), dtype) {
+            (Storage::Bool(v), DType::F32) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f32; n];
+                for i in 0..n {
+                    outv[i] = (vals[i] != 0) as i64 as f32;
+                }
+                return Tensor::from_storage(
+                    Storage::F32(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            (Storage::Bool(v), DType::F64) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f64; n];
+                for i in 0..n {
+                    outv[i] = (vals[i] != 0) as i64 as f64;
+                }
+                return Tensor::from_storage(
+                    Storage::F64(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            (Storage::F32(v), DType::F64) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f64; n];
+                for i in 0..n {
+                    outv[i] = vals[i] as f64;
+                }
+                return Tensor::from_storage(
+                    Storage::F64(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            (Storage::F64(v), DType::F32) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f32; n];
+                for i in 0..n {
+                    outv[i] = vals[i] as f32;
+                }
+                return Tensor::from_storage(
+                    Storage::F32(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            (Storage::U8(v), DType::F32) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f32; n];
+                for i in 0..n {
+                    outv[i] = vals[i] as f64 as f32;
+                }
+                return Tensor::from_storage(
+                    Storage::F32(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            (Storage::U8(v), DType::F64) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f64; n];
+                for i in 0..n {
+                    outv[i] = vals[i] as f64;
+                }
+                return Tensor::from_storage(
+                    Storage::F64(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            (Storage::I64(v), DType::F64) => {
+                let vals = &v[src.offset..src.offset + n];
+                let mut outv = vec![0.0f64; n];
+                for i in 0..n {
+                    outv[i] = vals[i] as f64;
+                }
+                return Tensor::from_storage(
+                    Storage::F64(AlignedVec::from_slice(&outv)),
+                    self.shape.clone(),
+                    contiguous_strides(&self.shape),
+                    0,
+                    Device::Cpu,
+                );
+            }
+            _ => {}
+        }
+        let mut out = Tensor::zeros(&self.shape, dtype);
         for i in 0..n {
             if self.dtype().is_float() {
                 out.storage_mut().set_f64(i, src.storage.get_f64(i));
