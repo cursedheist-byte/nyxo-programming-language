@@ -12,14 +12,16 @@ source through the `nyx_ai` package and is exercised by the executable examples
 in [`examples/ai/`](../../examples/ai/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU (protocol 2.1: 53 benchmark rows, 29 matched reference rows verified);
-CUDA is an explicit, compiled-out boundary that fails loudly and is never
-substituted with CPU; NYXO loses most kernel/model/quantized-matmul rows to
-OpenBLAS and ONNX Runtime and only wins a minority honestly reported; the
-fused CPU attention kernel is not FlashAttention; HF/ONNX support is a
-validated subset. See [STATUS.md](STATUS.md) for the component-by-component
-matrix and [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the
-full report.
+CPU (protocol 2.2: 58 benchmark rows, 29 matched reference rows verified;
+training includes a public finite-difference gradcheck API, fixed partial-group
+gradient accumulation and exact dropout checkpoint resume, with F32-only
+training and mixed precision explicitly rejected); CUDA is an explicit,
+compiled-out boundary that fails loudly and is never substituted with CPU;
+NYXO loses most kernel/model/quantized-matmul rows to OpenBLAS and ONNX
+Runtime and only wins a minority honestly reported; the fused CPU attention
+kernel is not FlashAttention; HF/ONNX support is a validated subset. See
+[STATUS.md](STATUS.md) for the component-by-component matrix and
+[NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the full report.
 
 ## Quick start
 
@@ -69,7 +71,8 @@ bridge), [ADR-0013](../adr/0013-ai-graph-optimization-and-benchmarks.md)
 [ADR-0014](../adr/0014-nyxo-gpu-backend.md) (OpenCL GPU backend),
 [ADR-0015](../adr/0015-aot-tensor-compiler.md) (AOT tensor compiler),
 [ADR-0016](../adr/0016-inference-quantization-interop.md) (inference,
-quantization and interop),
+quantization and interop), [ADR-0017](../adr/0017-training-engine-hardening.md)
+(training hardening, gradcheck, accumulation, dropout resume, F32-only),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
 results for the reference host).
@@ -148,12 +151,18 @@ that do not import `nyx_ai` do not enter that code path.
   `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`).
-- Protocol 2.1 pooled results on the reference host (see
-  `benchmarks/ai/RESULTS.md`): domain A 6/12 wins (tensor 5/8, quantized
-  matmul 0/3, fused attention 1/1 vs a materialised reference); domain C 2/13
-  wins vs ONNX Runtime 1.30.0 (`engine.decode_step` and `engine.generate`;
-  module rows and `engine.forward` lose); domain D 0/4; domains B/E and 12 GPU
-  rows are NYXO-only. No PyTorch/transformers comparison exists.
+- Protocol 2.2 pooled results on the reference host (see
+  `benchmarks/ai/RESULTS.md`): domain A 6/12 wins, geomean S = 0.598 (tensor
+  5/8, quantized matmul 0/3, fused attention 1/1 vs a materialised reference);
+  domain B 9 NYXO-only rows (including gradcheck, LoRA, accumulation and
+  checkpoint rows); domain C 2/13 wins, geomean S = 0.297 vs ONNX Runtime
+  1.30.0 (`engine.decode_step` and `engine.generate`; module rows and
+  `engine.forward` lose); domain D 0/4 wins, geomean S = 0.075 (plus 2
+  NYXO-only retriever rows); domain E 4 NYXO-only; 12 GPU rows NYXO-only. No
+  PyTorch/transformers comparison exists.
+- Training is F32-only and `Trainer::new` rejects non-F32 models; mixed
+  precision/AMP and loss scaling are not implemented. `nyx_autograd::gradcheck`
+  is a public Rust API (not wrapped in the `nyx_ai` runtime bridge).
 - Quantization is weight-only inference (INT8/INT4, per-tensor/per-channel/
   group, symmetric/affine) with a scalar fused kernel; no activation
   quantization, integer GEMM or quantized training. Externally quantized model

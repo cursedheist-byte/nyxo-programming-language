@@ -5,8 +5,9 @@ Measured numbers for the reference host are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
 preserved in `benchmarks/ai/results/raw/`. This page documents the rules the
 suite follows so results can be interpreted and reproduced honestly. The
-current static protocol is version 2.1 (`benchmark_protocol.json`, 53 rows:
-41 CPU/NYXO + 12 real OpenCL GPU rows; manifest 2.1).
+current static protocol is version 2.2 (`benchmark_protocol.json`, 58 rows:
+46 CPU/NYXO + 12 real OpenCL GPU rows = 29 matched reference rows + 17 CPU
+NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.2).
 
 ## Rules
 
@@ -18,8 +19,9 @@ current static protocol is version 2.1 (`benchmark_protocol.json`, 53 rows:
    Runtime 1.30.0 (CPUExecutionProvider) for the hand-encoded ONNX model graph.
 2. **Identical inputs and workloads.** Both harnesses use the same
    deterministic generator so f32 inputs and weights are bit-identical; shapes,
-   dtypes (float32 compute), warmup steps and measured iteration counts match
-   row by row. The ONNX Runtime model reference executes the same exported
+   dtypes (matched rows use float32 compute; float64 is used only for the
+   finite-difference gradcheck rows), warmup steps and measured iteration
+   counts match row by row. The ONNX Runtime model reference executes the same exported
    Safetensors checkpoint (`results/model_export/`, 295,552 parameters, seed 7),
    the same token id inputs and the same greedy loop.
 3. **Three independent runs, median reported.** Each run is a fresh process.
@@ -39,10 +41,22 @@ current static protocol is version 2.1 (`benchmark_protocol.json`, 53 rows:
      7.1.26 erf approximation while ORT uses exact erf;
    - greedy generation rows: exact equality of the 24 `generated_token_ids` and
      of `finish_reason` (`exact_token_ids`);
-   - NYXO-only quantized model rows: pre-registered `self_check` against the
-     NYXO f32 engine on identical inputs (`max_abs_diff_vs_f32_engine <= 0.05`
-     for INT8 per-channel and `<= 0.5` for INT4 group-32) plus
-     `self_verified == true`; a failed self-check fails the run.
+   - NYXO-only rows use protocol-declared `self_check` entries validated by
+     `compare_results.py` (metric bound plus `self_verified == true`; a failed
+     self-check fails the run):
+     - quantized model rows: `max_abs_diff_vs_f32_engine <= 0.05` (INT8
+       per-channel) and `<= 0.5` (INT4 group-32);
+     - `gradcheck.mlp.*` and `gradcheck.causal_lm.*`: `gradcheck_max_abs_error
+       <= 1e-5` with `self_verified=true`, where the measured code is the public
+       `nyx_autograd::gradcheck` pass (explicit f64 tolerances, zero failed
+       elements; the CausalLM row checks 8 of 1296 sampled elements);
+     - `trainer.grad_accum.*`: `max_abs_weight_diff_vs_reference <= 2e-4`
+       (plus loss <= 1e-4 and grad norm <= 2e-3 inside the harness) against a
+       manual full-batch-mean reference for a partial final accumulation group;
+     - `trainer.checkpoint_roundtrip.*`: `checkpoint_weights_max_abs_diff == 0`
+       with optimizer diff 0, dropout state restored and counters equal;
+     - `causal_lm.lora_train_step.*`: `loss_last_measured <
+       loss_first_measured` (inequality).
    A row that fails verification makes the script exit non-zero. Rows are
    labelled PASS/FAIL in `results/comparison.md`.
 5. **Fair comparison, clearly split.** The Python/NumPy side sets
@@ -118,8 +132,13 @@ current static protocol is version 2.1 (`benchmark_protocol.json`, 53 rows:
   sequential tool steps, `VectorIndex` cosine top-10 over 2048x128 with and
   without a metadata filter, `Retriever` search over 480 chunks and
   `build_context` with a 900-char budget.
-- **Training rows (NYXO-only):** MLP train step/forward+backward/AdamW, tiny
-  CausalLM train step (domain B).
+- **Training rows (domain B, NYXO-only):** MLP train step / forward+backward /
+  AdamW, tiny CausalLM train step, plus P5 rows: public `gradcheck` over a f64
+  2-layer MLP (192/192 elements), sampled `gradcheck` through a f64 CausalLM
+  (8/1296 elements across 4 tensors), LoRA training step (adapters only,
+  loss decrease verified), `Trainer` partial-group gradient accumulation
+  (4 micro-batches, accum=3, equivalence to manual reference), and dropout
+  checkpoint save+load roundtrip (weights, optimizer, dropout state).
 - **Real GPU rows (OpenCL 1.1, NYXO-only):** 12 rows (startup cold/warm, H2D/D2H
   4 MiB, add/SiLU 1M, GEMV, GEMM, sum, softmax, LayerNorm, fused attention).
 
@@ -142,22 +161,24 @@ current static protocol is version 2.1 (`benchmark_protocol.json`, 53 rows:
 `T_NYXO` and `T_ref` are pooled medians of all raw per-rep timings across the
 three runs; `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
 `R_throughput = P_NYXO / P_ref`. Per-domain summaries are never combined into
-one score. In protocol 2.1 on the reference host:
+one score. In protocol 2.2 on the reference host:
 
-- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 0.657.
+- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 0.598.
   Tensor rows: 5/8 wins (bmm, softmax, LayerNorm, embedding, attention; loses
-  matmul, MLP, transformer block). Quantized matmul: 0/3 wins, S = 0.114
-  (INT8 per-channel), 0.080 (INT8 affine per-tensor), 0.055 (INT4 group-32) —
+  matmul, MLP, transformer block). Quantized matmul: 0/3 wins, S = 0.112
+  (INT8 per-channel), 0.078 (INT8 affine per-tensor), 0.053 (INT4 group-32) —
   the scalar fused kernel loses heavily to pre-dequantized OpenBLAS SGEMM.
-  Fused attention: 1/1 win, S = 3.76, against the materialised reference only
+  Fused attention: 1/1 win, S = 3.338, against the materialised reference only
   (not a FlashAttention claim).
-- **Domain B (ML training):** 4 NYXO-only rows, no reference.
+- **Domain B (ML training):** 9 NYXO-only rows (4 training steps + 5 P5
+  gradcheck/LoRA/grad-accum/checkpoint rows), no external reference.
 - **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 2/13, geometric
-  mean S = 0.312. Module `CausalLM` rows lose (S = 0.17..0.30). Plain-tensor
-  engine: forward S = 0.64 (loss), decode-step ctx32 S = 1.18 (win), greedy
-  generate S = 1.20 (win). Two NYXO-only quantized model rows pass their
+  mean S = 0.297. Module `CausalLM` rows lose (S = 0.158..0.283). Plain-tensor
+  engine: forward S = 0.461 (loss), decode-step ctx32 S = 1.145 (win), greedy
+  generate S = 1.044 (win). Two NYXO-only quantized model rows pass their
   pre-registered self-checks and are not counted as wins/losses.
-- **Domain D (4 matched vs Python):** 0/4 wins, geometric mean S = 0.084.
+- **Domain D (4 matched vs Python):** 0/4 wins, geometric mean S = 0.075;
+  plus 2 NYXO-only retriever rows.
 - **Domain E (agents):** 4 NYXO-only rows, no reference.
 - **GPU (12 rows):** NYXO-only, reported separately with `gpu_vs_cpu_nyxo`
   informational comparison.

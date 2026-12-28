@@ -27,7 +27,7 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | Crate | Source | Responsibility |
 |---|---|---|
 | `nyx_tensor` | `crates/nyx_tensor/src/{lib,cpu,ops,nn_ops}.rs` | Dtype/device/storage/views, runtime CPU detection, aligned buffers and pooling, AVX1/scalar kernels, elementwise/broadcast/matmul/reduction ops, NN primitives |
-| `nyx_autograd` | `crates/nyx_autograd/src/{lib,ops}.rs` | `Var` (tensor + graph node), tape construction, reverse-mode backward, no-grad, grad check helpers |
+| `nyx_autograd` | `crates/nyx_autograd/src/{lib,ops,gradcheck}.rs` | `Var` (tensor + graph node), tape construction, reverse-mode backward, no-grad, public finite-difference `gradcheck` API |
 | `nyx_json` | `crates/nyx_json/src/lib.rs` | Dependency-free JSON value/parser/serializer shared by NN formats, agents and benchmarks |
 | `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer (HF BPE subset JSON), datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, weight-only quantization (`quant.rs`), attention kernels (`attention.rs`), plain-tensor inference engine (`infer.rs`), Hugging Face config/state-dict/checkpoint interop (`hf.rs`), formats |
 | `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers, tools/policies/sandbox/audit, agent loop, workflows/checkpoints, memory store, documents/chunking/embedding/vector index/retriever/RAG |
@@ -88,8 +88,23 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
   slice/select/narrow/split/concat/stack, embedding, layer_norm, rms_norm,
   batch_norm, conv2d, pool2d, dropout, NLL/cross-entropy. Broadcasting
   gradients are reduced back to the input shape (`unbroadcast`).
+- **Public finite-difference checker (`gradcheck.rs`, ADR-0017):**
+  `gradcheck(build, inputs, &GradCheckConfig)` compares analytic reverse-mode
+  gradients against central differences `(f(x+eps) - f(x-eps)) / (2*eps)`
+  computed under `no_grad`, element by element, against
+  `|a - n| <= atol + rtol * max(|a|, |n|)`. `GradCheckConfig` presets:
+  float64 `(eps 1e-6, atol 1e-5, rtol 1e-4)`, float32 `(1e-2, 2e-3, 2e-2)`;
+  `for_dtype` accepts F32/F64 only; `max_elements_per_input` deterministically
+  samples evenly spread elements. Output must be scalar with `requires_grad`;
+  inputs must be F32/F64 floating leaves with `requires_grad`. Perturbed input
+  data is restored and input gradients cleared unconditionally. `GradCheckReport`
+  records `passed`, per-input checked/total/failed counts, `max_abs_error`,
+  `max_rel_error`, the worst element and up to 32 failures, with `summary()`
+  and `into_result()`. Builders must be deterministic (no stateful stochastic
+  modules).
 - Verified against finite differences and analytic references in
-  `crates/nyx_autograd/tests/autograd_tests.rs` and example 02.
+  `crates/nyx_autograd/tests/autograd_tests.rs`, `gradcheck_api_test.rs`,
+  `crates/nyx_nn/tests/p5_training_test.rs` and example 02.
 
 ## Neural networks, transformer and training (`nyx_nn`)
 
@@ -118,6 +133,26 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
   `stop_sequences`, `eos_token_id`, `min_new_tokens`; `FinishReason`
   (`Length`, `Eos`, `StopSequence`); callback-based streaming and
   `generate_greedy`. See [TRAINING.md](TRAINING.md) for the trainer.
+- **Trainer (`train.rs`, ADR-0017):** `Trainer::new(model, TrainConfig)`
+  rejects models whose `ModelConfig.dtype != DType::F32` (mixed precision is
+  not implemented or verified). Gradient accumulation scales each micro-batch
+  group by its actual group length (`min(grad_accum_steps, remaining
+  micro-batches)`), so a final partial group is a mean over its micro-batches
+  and still triggers an optimiser step. Checkpoints write
+  `model.safetensors`, `optimizer.safetensors`, `train_config.json` and
+  `train_state.json`; `train_state.json` includes `dropout_state` as
+  `{seed, counter}` decimal-string pairs per dropout site (two per block:
+  attention, MLP). `CausalLM::dropout_state()/restore_dropout_state()` snapshot
+  and restore per-site `(seed, counter)` values; `Dropout` and
+  `MultiHeadAttention` expose seed/counter accessors. `load_checkpoint`
+  restores weights, optimizer state, counters and dropout state (when
+  present); legacy checkpoints without `dropout_state` load with a fresh mask
+  sequence.
+- **LoRA (`CausalLM::apply_lora`):** attaches adapters to the attention
+  projections and MLP projections of every block, freezes token embeddings,
+  norms and LM head, and leaves only adapter parameters trainable;
+  `merge_lora()` folds adapters into base weights. Verified by finite
+  differences in `p5_training_test.rs` and a Domain-B benchmark row.
 - **Attention kernels (`attention.rs`):** `reference_attention` materialises
   the score matrix (GQA head mapping `h / (Hq/Hkv)`, scale `1/sqrt(D)`, causal
   bound `key_pos <= start_pos + query_pos`, softmax, `P @ V`);

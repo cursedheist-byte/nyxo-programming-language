@@ -186,7 +186,10 @@ External validation performed on the reference host:
 
 - `Parameter`/module `state_dict()` returns named tensors; `CausalLM.save(dir)`
   stores NYXO config JSON + Safetensors weights; `CausalLM.save_hf(dir)` /
-  `load_hf(dir)` use HF Llama names. `Trainer` checkpoints add `trainer.json`.
+  `load_hf(dir)` use HF Llama names. `Trainer` checkpoints contain
+  `model.safetensors`, `optimizer.safetensors`, `train_config.json` and
+  `train_state.json` (trainer counters plus `dropout_state` seed/counter
+  pairs, decimal strings; ADR-0017).
 
 ## Validation summary
 
