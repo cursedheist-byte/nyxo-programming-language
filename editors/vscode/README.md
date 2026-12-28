@@ -2,18 +2,23 @@
 
 Extension ID: `nyxo.nyxo-language-support`
 
-This extension adds `.nyx` language recognition, NYXO syntax highlighting, indentation and bracket support, snippets, completions and hovers, parser diagnostics from `nyxo check`, and execution through the real NYXO CLI.
+This extension adds `.nyx` language recognition, NYXO syntax highlighting, indentation and bracket support, snippets, completions and hovers, parser diagnostics from `nyxo check`, formatting via `nyxo fmt`, profiling, test execution, deployment bundles and environment diagnostics through the real NYXO CLI.
 
 ## Requirements
 
 - Visual Studio Code 1.85 or newer.
 - A built NYXO CLI executable, or a Rust/Cargo toolchain and the NYXO source workspace if you need to build it from the extension.
 
-The supported CLI commands were verified from the current CLI source and help output:
+The CLI commands used by the extension are verified from the current CLI help output:
 
 ```text
 nyxo run <file>
 nyxo check <file>
+nyxo fmt <file>
+nyxo profile <file>
+nyxo test <dir>
+nyxo deploy <path> [--aot]
+nyxo doctor [path]
 nyxo version
 ```
 
@@ -66,6 +71,16 @@ Output appears in the **NYXO** Output channel. Standard error is prefixed with [
 
 The extension's check command runs `nyxo check <file>` on open and save by default. Turn this off with `nyxo.checkOnSave: false`, or run **NYXO: Check File** manually. Parser errors use the CLI's own diagnostic codes and locations in the Problems panel. Runtime tracebacks are also mapped to Problems when the CLI provides a source location. The current CLI does not report general undefined-name or static type diagnostics, so the extension does not invent them.
 
+## Profile, format, test, deploy and doctor
+
+All of these commands call the real CLI and print its actual stdout/stderr and exit code in the **NYXO** Output channel:
+
+- **NYXO: Profile File** (`nyxo profile <file>`) runs the active file with the default tier-3 runtime and shows the profile on stderr.
+- **NYXO: Format File (nyxo fmt)** saves the active file, runs `nyxo fmt <file>` and applies the returned source as a workspace edit. It is also registered as the document formatter for `.nyx`. On failure the CLI diagnostics are shown in the Problems panel and the file is left unchanged.
+- **NYXO: Run Tests** runs `nyxo test <tests>` from the workspace root (or the active file's directory). The test directory is configurable with `nyxo.testDirectory` (default `tests`); a passing/failed notification reports the result.
+- **NYXO: Deploy Bundle** deploys the workspace project (`nyxo.json`) or active `.nyx` file. A Quick Pick chooses a **Source bundle** (`nyxo deploy <path>`) or **Native AOT bundle** (`nyxo deploy <path> --aot`; requires a C compiler on `PATH`). Output defaults to `dist/<name>` and an existing non-empty output directory is refused by the CLI.
+- **NYXO: Run Doctor** runs `nyxo doctor [workspace]` (or validates the bundle when the workspace is a deployment bundle) and reports tool, CPU, JIT, OpenCL/CUDA and native-AOT diagnostics, plus project validation. Missing GPUs or compilers are reported as information by `doctor`; an invalid project or bundle exits 1 and shows a warning.
+
 ## Language features and support status
 
 Syntax rules follow the current NYXO front end: its lexer is based on CPython syntax, with NYXO's `.nyx` statement forms. The extension includes Python-compatible lexical patterns plus NYXO language registration; highlighting is editor grammar support, not a replacement parser.
@@ -82,7 +97,7 @@ Completions include the verified lexer keywords, core runtime built-ins and nati
 The native AI stack is available to `.nyx` programs through `import nyx_ai` / `from nyx_ai import ...` when run with the current NYXO CLI on the interpreter/VM tiers (the native AOT compiler does not support `nyx_ai` imports). The extension provides editor support only; it does not bundle an AI runtime or GPU backend:
 
 - `nyx_ai` appears in module completions, and `from nyx_ai import ...` offers top-level exports (`Tensor`, `Var`, `var`, `no_grad`, `nn`, `optim`, `losses`, `formats`, `agents`, `graph`, `generate`, `generate_greedy`, `train_bpe`, `split_tokens`).
-- Hovering `nyx_ai.<name>` (or the exported names) shows a short, verified description, e.g. that CUDA is unavailable in this build.
+- Hovering `nyx_ai.<name>` (or the exported names) shows a short, verified description, e.g. that CUDA is unavailable in this build. This includes the `nyx_ai.graph` GPU subset: `GpuCompiledGraph` / `graph.GpuCompiledGraph`, `compile_gpu`, `run_gpu`, `run_graph_gpu` and `check_gpu_supported` (float32 OpenCL subset; unsupported ops raise `NotImplementedError` at compile time; no CPU fallback; CUDA is not compiled into this build).
 - Snippets (`nyxai`, `tensor`, `aistep`, `causallm`, `nyxagents`) insert working API shapes based on the executable examples in `examples/ai/`.
 - Running an AI example works through the normal **NYXO: Run File** command, e.g. `examples/ai/01_tensor_basics.nyx`. Output appears in the NYXO Output channel. Full AI documentation is in `docs/ai/` in the NYXO repository.
 
@@ -103,7 +118,8 @@ See the sample files `examples/hello.nyx` and `examples/display.nyx`. These use 
 ```powershell
 npm install
 npm run compile
+npm run smoke          # headless checks against a real nyxo executable (set NYXO_TEST_EXE if not on PATH)
 npm run package
 ```
 
-The packaged file is `nyxo-language-support-0.1.0.vsix` in this directory. `npm run compile` checks the TypeScript extension source; package and manual VS Code execution are separate verification steps.
+The packaged file is `nyxo-language-support-0.1.0.vsix` in this directory (rebuilt from the current `src/extension.ts` and `out/extension.js`). `npm run compile` type-checks the TypeScript extension source, and `npm run smoke` (`test/extension_smoke.js`) loads the compiled `out/extension.js` with a minimal `vscode` API stub. It verifies command registration, package contributions, completions, hovers, format diagnostics/edits, and runs the CLI-backed commands (`nyxo test`, `nyxo deploy` + `nyxo verify`, `nyxo doctor`, `nyxo profile`) against the scaffolded project and a real `nyxo` executable. The build host does not have the VS Code desktop application installed, so interactive UI behavior inside a live VS Code window was not exercised; the smoke harness covers activation, providers and command wiring headlessly.

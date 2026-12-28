@@ -28,6 +28,7 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0020](0020-nyx-data-columnar-engine.md) | Omniversal P9: dependency-light columnar data engine `nyx_data` (typed nullable columns with string arena, RFC 4180 CSV/JSONL, filters, stable multi-key sort, hash group-by, hash join, seeded split), protocol 2.5 Domain F rows vs pandas 3.0.5 | Accepted (implementation record) |
 | [0021](0021-aig-opencl-gpu-execution.md) | Omniversal P10: explicit OpenCL execution of an f32 `nyx_aig` graph subset (`GpuCompiledGraph`/`run_graph_gpu`, compile-time `UnsupportedOp`/no CPU fallback, device-resident path) and `nyx_ai.graph` runtime bridge (`compile_gpu`/`run_gpu`/`GpuCompiledGraph`) | Accepted (implementation record; protocol 2.5 unchanged) |
 | [0022](0022-cli-project-deploy-and-doctor.md) | Omniversal P11: `nyxo new` scaffold (`nyxo.json`), `nyxo doctor` environment/project/bundle diagnostics (human + JSON), `nyxo deploy` bundles with SHA-256 manifest/launchers/optional AOT, `nyxo verify` integrity checks | Accepted (implementation record; integrity, not signing) |
+| [0023](0023-vscode-extension-cli-integration.md) | Omniversal P12: VS Code extension commands for format/profile/test/deploy/doctor backed by the real CLI, P10 GPU-graph hovers, and a headless `npm run smoke` harness against `out/extension.js` | Accepted (implementation record; no live VS Code window tested) |
 
 ## Adding an ADR
 

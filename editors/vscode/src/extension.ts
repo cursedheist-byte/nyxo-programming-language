@@ -32,7 +32,13 @@ const nyxAiSymbols: Record<string, string> = {
   losses: 'nyx_ai losses: mse_loss, l1_loss, cross_entropy_loss, nll_loss, bce_with_logits_loss.',
   formats: 'nyx_ai model formats: Safetensors, GGUF subset, ONNX subset, tokenizer JSON.',
   agents: 'nyx_ai agents and RAG: providers, ToolRegistry, Agent, workflows, memory, VectorIndex, Retriever.',
-  graph: 'nyx_ai graph optimizer: Graph, CompiledGraph, run_graph (CPU kernels; CUDA is unavailable in this build).',
+  graph: 'nyx_ai graph optimizer: Graph, CompiledGraph, run_graph (CPU kernels). Explicit OpenCL subset: GpuCompiledGraph, compile_gpu(), run_gpu(), run_graph_gpu(), check_gpu_supported() (float32 only; unsupported ops raise NotImplementedError; CUDA is unavailable in this build).',
+  'graph.Graph': 'nyx_ai.graph.Graph: build an explicit computation graph (input, constant, ops, set_outputs); compile()/run_graph() for CPU, compile_gpu()/run_gpu() for the explicit OpenCL subset. set_device("cuda") fails explicitly in this build.',
+  'graph.GpuCompiledGraph': 'nyx_ai.graph.GpuCompiledGraph: compiled float32 graph for the OpenCL subset. Construct with compile_gpu() or GpuCompiledGraph(graph); open()/is_open(), run(inputs), last_stats(), inputs(), report(), stats(), graph(). Unsupported ops fail at compile time with NotImplementedError (no silent CPU fallback).',
+  compile_gpu: 'Graph.compile_gpu(): validate and compile a float32 graph for the explicit OpenCL subset without opening a GPU device.',
+  run_gpu: 'Graph.run_gpu(inputs): compile for the explicit OpenCL subset and run on the default OpenCL context, returning CPU tensors.',
+  run_graph_gpu: 'nyx_ai.graph.run_graph_gpu(graph, inputs): compile and run a graph on the default OpenCL context in one call.',
+  check_gpu_supported: 'nyx_ai.graph.check_gpu_supported(graph): raise NotImplementedError naming the first node outside the f32 OpenCL subset, otherwise return True.',
   generate: 'nyx_ai sampling helper for CausalLM (temperature, top-k, top-p, repetition penalty, stop sequences).',
   generate_greedy: 'nyx_ai greedy generation helper for CausalLM.',
   train_bpe: 'nyx_ai BPE tokenizer trainer.',
@@ -182,24 +188,152 @@ function startOutputProcess(command: string, args: string[], cwd: string, onExit
   });
 }
 
-async function runFile(): Promise<void> {
-  const editor = ensureNyxoEditor();
-  if (!editor) return;
-  if (!await editor.document.save()) return;
+function requireExecutable(): string | undefined {
   const executable = findExecutable();
   if (!executable) {
     updateStatus();
     void vscode.window.showErrorMessage('NYXO CLI was not found. Select a runtime or set nyxo.executablePath.');
-    return;
   }
+  return executable;
+}
+
+function busyWarning(): boolean {
   if (activeProcess) {
     void vscode.window.showWarningMessage('A NYXO process is already running. Stop it before starting another.');
-    return;
+    return true;
   }
+  return false;
+}
+
+async function runFileWith(command: 'run' | 'profile'): Promise<void> {
+  const editor = ensureNyxoEditor();
+  if (!editor) return;
+  if (!await editor.document.save()) return;
+  const executable = requireExecutable();
+  if (!executable) return;
+  if (busyWarning()) return;
   diagnostics.delete(editor.document.uri);
-  startOutputProcess(executable, ['run', editor.document.uri.fsPath], workingDirectory(editor.document.uri), result => {
+  startOutputProcess(executable, [command, editor.document.uri.fsPath], workingDirectory(editor.document.uri), result => {
     const runtimeErrors = parseRuntimeError(result.stderr, editor.document.uri.fsPath);
     if (runtimeErrors.length) diagnostics.set(editor.document.uri, runtimeErrors);
+  });
+}
+
+async function runFile(): Promise<void> {
+  return runFileWith('run');
+}
+
+async function profileFile(): Promise<void> {
+  return runFileWith('profile');
+}
+
+async function formatDocument(): Promise<boolean> {
+  const editor = ensureNyxoEditor();
+  if (!editor) return false;
+  if (!await editor.document.save()) return false;
+  const executable = requireExecutable();
+  if (!executable) return false;
+  const result = await collectProcess(executable, ['fmt', editor.document.uri.fsPath], workingDirectory(editor.document.uri));
+  if (result.code !== 0) {
+    const items = diagnosticFromCliLine(result.stderr + result.stdout, editor.document.uri.fsPath, vscode.DiagnosticSeverity.Error);
+    diagnostics.set(editor.document.uri, items);
+    output.show(true);
+    output.appendLine('$ ' + executable + ' fmt ' + editor.document.uri.fsPath);
+    if (result.stderr.trim()) output.appendLine('[stderr] ' + result.stderr.trimEnd());
+    void vscode.window.showErrorMessage('nyxo fmt failed; see the Problems panel and the NYXO output.');
+    return false;
+  }
+  diagnostics.delete(editor.document.uri);
+  const formatted = result.stdout;
+  if (formatted === editor.document.getText()) return true;
+  const edit = new vscode.WorkspaceEdit();
+  const fullRange = new vscode.Range(editor.document.positionAt(0), editor.document.positionAt(editor.document.getText().length));
+  edit.replace(editor.document.uri, fullRange, formatted);
+  return vscode.workspace.applyEdit(edit);
+}
+
+class NyxoFormattingProvider implements vscode.DocumentFormattingEditProvider {
+  async provideDocumentFormattingEdits(document: vscode.TextDocument): Promise<vscode.TextEdit[]> {
+    if (document.languageId !== 'nyxo' || document.isUntitled) return [];
+    const executable = findExecutable();
+    if (!executable) return [];
+    const result = await collectProcess(executable, ['fmt', document.uri.fsPath], workingDirectory(document.uri));
+    if (result.code !== 0) return [];
+    if (result.stdout === document.getText()) return [];
+    return [vscode.TextEdit.replace(new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), result.stdout)];
+  }
+}
+
+async function runTests(): Promise<void> {
+  const executable = requireExecutable();
+  if (!executable) return;
+  if (busyWarning()) return;
+  const active = vscode.window.activeTextEditor?.document;
+  const editorDoc = active && active.languageId === 'nyxo' ? active : undefined;
+  const folder = (editorDoc ? workspaceFor(editorDoc.uri) : undefined) ?? vscode.workspace.workspaceFolders?.[0];
+  const configured = (config().get<string>('testDirectory', 'tests') || 'tests').trim() || 'tests';
+  let cwd: string;
+  if (folder) cwd = folder.uri.fsPath;
+  else if (editorDoc) cwd = dirname(editorDoc.uri.fsPath);
+  else {
+    void vscode.window.showErrorMessage('Open a NYXO project folder or .nyx file before running tests.');
+    return;
+  }
+  const target = resolve(cwd, configured);
+  startOutputProcess(executable, ['test', target], cwd, result => {
+    if (result.code === 0) void vscode.window.showInformationMessage('NYXO tests passed.');
+    else void vscode.window.showErrorMessage(`NYXO tests failed with exit code ${result.code ?? 1}.`);
+  });
+}
+
+async function deployBundle(): Promise<void> {
+  const executable = requireExecutable();
+  if (!executable) return;
+  if (busyWarning()) return;
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  const editor = vscode.window.activeTextEditor;
+  let source: string | undefined;
+  let cwd: string;
+  if (folder && existsSync(join(folder.uri.fsPath, 'nyxo.json'))) {
+    source = folder.uri.fsPath;
+    cwd = folder.uri.fsPath;
+  } else if (editor && editor.document.languageId === 'nyxo' && !editor.document.isUntitled) {
+    if (!await editor.document.save()) return;
+    source = editor.document.uri.fsPath;
+    cwd = workspaceFor(editor.document.uri)?.uri.fsPath ?? dirname(source);
+  } else if (folder) {
+    source = folder.uri.fsPath;
+    cwd = folder.uri.fsPath;
+  } else {
+    void vscode.window.showErrorMessage('Open a NYXO project folder (with nyxo.json) or a .nyx file before deploying.');
+    return;
+  }
+  const choice = await vscode.window.showQuickPick([
+    { label: 'Source bundle', description: 'app/ payload, run.cmd/run.sh launchers, SHA-256 manifest (needs nyxo on PATH)' },
+    { label: 'Native AOT bundle', description: 'also compiles the entry with the native backend (needs a C compiler)' }
+  ], { placeHolder: 'NYXO deploy: choose bundle type' });
+  if (!choice) return;
+  const args = ['deploy', source];
+  if (choice.label === 'Native AOT bundle') args.push('--aot');
+  startOutputProcess(executable, args, cwd, result => {
+    if (result.code === 0) void vscode.window.showInformationMessage('NYXO deployment bundle created; see the NYXO output for the output directory.');
+    else void vscode.window.showErrorMessage(`NYXO deploy failed with exit code ${result.code ?? 1}.`);
+  });
+}
+
+async function runDoctor(): Promise<void> {
+  const executable = requireExecutable();
+  if (!executable) return;
+  if (busyWarning()) return;
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  const cwd = folder?.uri.fsPath ?? workingDirectory();
+  const args = ['doctor'];
+  if (folder && (existsSync(join(folder.uri.fsPath, 'nyxo.json')) || existsSync(join(folder.uri.fsPath, 'nyxo-deploy.json')))) {
+    args.push(folder.uri.fsPath);
+  }
+  startOutputProcess(executable, args, cwd, result => {
+    if (result.code === 0) void vscode.window.showInformationMessage('NYXO doctor report complete.');
+    else void vscode.window.showWarningMessage(`NYXO doctor reported a problem (exit code ${result.code ?? 1}); see the NYXO output.`);
   });
 }
 
@@ -371,7 +505,10 @@ class NyxoHoverProvider implements vscode.HoverProvider {
       range: 'Produces an integer range for iteration.'
     };
     const aiKey = word.startsWith('nyx_ai.') ? word.slice('nyx_ai.'.length) : word;
-    const aiDescription = nyxAiSymbols[aiKey];
+    let aiDescription = nyxAiSymbols[aiKey];
+    if (!aiDescription && aiKey.includes('.')) {
+      aiDescription = nyxAiSymbols[aiKey.slice(aiKey.lastIndexOf('.') + 1)];
+    }
     if (aiDescription) return new vscode.Hover(new vscode.MarkdownString(aiDescription), range);
     const description = descriptions[word];
     if (description) return new vscode.Hover(new vscode.MarkdownString(description), range);
@@ -398,8 +535,14 @@ export function activate(context: vscode.ExtensionContext): void {
       const editor = ensureNyxoEditor();
       if (editor) await checkDocument(editor.document);
     }),
+    vscode.commands.registerCommand('nyxo.formatDocument', async () => { await formatDocument(); }),
+    vscode.commands.registerCommand('nyxo.profileFile', profileFile),
+    vscode.commands.registerCommand('nyxo.runTests', runTests),
+    vscode.commands.registerCommand('nyxo.deployBundle', deployBundle),
+    vscode.commands.registerCommand('nyxo.runDoctor', runDoctor),
     vscode.languages.registerCompletionItemProvider({ language: 'nyxo' }, new NyxoCompletionProvider(), '.', '@'),
     vscode.languages.registerHoverProvider({ language: 'nyxo' }, new NyxoHoverProvider()),
+    vscode.languages.registerDocumentFormattingEditProvider({ language: 'nyxo' }, new NyxoFormattingProvider()),
     vscode.workspace.onDidSaveTextDocument(document => {
       if (document.languageId === 'nyxo' && config().get<boolean>('checkOnSave', true)) void checkDocument(document);
     }),

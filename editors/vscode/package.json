@@ -22,13 +22,20 @@
       { "command": "nyxo.selectRuntime", "title": "NYXO: Select NYXO Runtime" },
       { "command": "nyxo.buildCli", "title": "NYXO: Build NYXO CLI" },
       { "command": "nyxo.openTerminal", "title": "NYXO: Open NYXO Terminal" },
-      { "command": "nyxo.checkFile", "title": "NYXO: Check File" }
+      { "command": "nyxo.checkFile", "title": "NYXO: Check File" },
+      { "command": "nyxo.formatDocument", "title": "NYXO: Format File (nyxo fmt)" },
+      { "command": "nyxo.profileFile", "title": "NYXO: Profile File" },
+      { "command": "nyxo.runTests", "title": "NYXO: Run Tests" },
+      { "command": "nyxo.deployBundle", "title": "NYXO: Deploy Bundle" },
+      { "command": "nyxo.runDoctor", "title": "NYXO: Run Doctor" }
     ],
     "menus": {
       "editor/title": [{ "command": "nyxo.runFile", "when": "resourceExtname == .nyx", "group": "navigation@1" }],
       "editor/context": [
         { "command": "nyxo.runFile", "when": "resourceExtname == .nyx", "group": "navigation@1" },
-        { "command": "nyxo.checkFile", "when": "resourceExtname == .nyx", "group": "navigation@2" }
+        { "command": "nyxo.checkFile", "when": "resourceExtname == .nyx", "group": "navigation@2" },
+        { "command": "nyxo.profileFile", "when": "resourceExtname == .nyx", "group": "navigation@3" },
+        { "command": "nyxo.formatDocument", "when": "resourceExtname == .nyx", "group": "1_modification@1" }
       ]
     },
     "keybindings": [{ "command": "nyxo.runFile", "key": "ctrl+f5", "when": "editorTextFocus && resourceExtname == .nyx" }],
@@ -37,11 +44,12 @@
       "properties": {
         "nyxo.executablePath": { "type": "string", "default": "", "description": "Path to the NYXO CLI executable. Empty means discover `nyxo` or `nyxo.exe` on PATH." },
         "nyxo.runtimeWorkspace": { "type": "string", "default": "", "description": "Rust workspace containing crates/nyxo_cli, used by NYXO: Build NYXO CLI." },
-        "nyxo.checkOnSave": { "type": "boolean", "default": true, "description": "Run `nyxo check` when a .nyx file is saved or opened." }
+        "nyxo.checkOnSave": { "type": "boolean", "default": true, "description": "Run `nyxo check` when a .nyx file is saved or opened." },
+        "nyxo.testDirectory": { "type": "string", "default": "tests", "description": "Directory (relative to the workspace folder) passed to `nyxo test` by NYXO: Run Tests." }
       }
     }
   },
-  "scripts": { "compile": "tsc -p .", "watch": "tsc -watch -p .", "vscode:prepublish": "npm run compile", "package": "vsce package --allow-missing-repository" },
+  "scripts": { "compile": "tsc -p .", "watch": "tsc -watch -p .", "smoke": "node test/extension_smoke.js", "vscode:prepublish": "npm run compile", "package": "vsce package --allow-missing-repository" },
   "devDependencies": {
     "@types/node": "^20.17.0",
     "@types/vscode": "^1.85.0",
