@@ -68,6 +68,12 @@ pub enum Layer {
 pub struct SeqObj {
     pub layers: Vec<Layer>,
     pub training: bool,
+    /// Compile configuration set by `model.compile(optimizer=..., loss=...)`.
+    pub compile: Option<super::nyxo::train::CompileConfig>,
+    /// Parameter-bound optimizer built lazily on the first `fit()`.
+    pub optimizer: Option<Rc<RefCell<Box<dyn Optimizer>>>>,
+    /// Device the model was placed on (`"cpu"` in this build).
+    pub device: String,
 }
 
 impl Layer {
@@ -170,16 +176,16 @@ impl Module for Layer {
     }
 }
 
-fn wrap_layer(layer: Layer) -> Value {
+pub(crate) fn wrap_layer(layer: Layer) -> Value {
     let (key, name) = layer.kind();
     new_native(key, name, "nyx_ai.nn", Rc::new(layer))
 }
 
-fn layer_of(v: &Value) -> Option<Layer> {
+pub(crate) fn layer_of(v: &Value) -> Option<Layer> {
     native_rc::<Layer>(v).map(|rc| (*rc).clone())
 }
 
-fn fmt_layer(layer: &Layer) -> String {
+pub(crate) fn fmt_layer(layer: &Layer) -> String {
     match layer {
         Layer::Linear(l) => {
             let l = l.borrow();
@@ -419,7 +425,7 @@ fn shape_list(shape: &[usize]) -> Value {
 // Layer construction
 // ---------------------------------------------------------------------------
 
-fn construct_layer(
+pub(crate) fn construct_layer(
     key: &str,
     args: &[Value],
     kwargs: &[(String, Value)],
@@ -701,6 +707,9 @@ fn construct_layer(
                 SeqObj {
                     layers,
                     training: true,
+                    compile: None,
+                    optimizer: None,
+                    device: "cpu".to_string(),
                 },
             )))))
         }
@@ -869,6 +878,8 @@ fn layer_attr(layer: &Layer, name: &str) -> Option<Result<Value, NyxError>> {
             let b = s.borrow();
             match name {
                 "training" => Some(Ok(Value::Bool(b.training))),
+                "compiled" => Some(Ok(Value::Bool(b.compile.is_some()))),
+                "device" => Some(Ok(Value::str(&b.device))),
                 "layers" => Some(Ok(Value::list(
                     b.layers.iter().cloned().map(wrap_layer).collect(),
                 ))),
@@ -907,9 +918,20 @@ const LAYER_METHODS: &[&str] = &[
     "pool",
     "run",
     "zero_grad",
+    "compile",
+    "fit",
+    "evaluate",
+    "predict",
+    "predict_proba",
+    "predict_classes",
+    "summary",
+    "save",
+    "to",
+    "count_params",
 ];
 
 fn layer_method(
+    interp: &mut Interp,
     name: &str,
     layer: &Layer,
     args: &[Value],
@@ -1080,6 +1102,23 @@ fn layer_method(
                 Ok(Value::None)
             }
         },
+        other
+            if matches!(
+                other,
+                "compile"
+                    | "fit"
+                    | "evaluate"
+                    | "predict"
+                    | "predict_proba"
+                    | "predict_classes"
+                    | "summary"
+                    | "save"
+                    | "to"
+                    | "count_params"
+            ) =>
+        {
+            super::nyxo::train::layer_training_method(interp, other, layer, args, kwargs)
+        }
         other => Err(NyxError::attribute_error(format!(
             "layer has no method '{}'",
             other
@@ -3633,11 +3672,11 @@ pub fn call_method(
     name: &str,
     args: &[Value],
     kwargs: &[(String, Value)],
-    _interp: &mut Interp,
+    interp: &mut Interp,
 ) -> Option<Result<Value, NyxError>> {
     let recv = args.first()?;
     if let Some(layer) = layer_of(recv) {
-        return Some(layer_method(name, &layer, args, kwargs));
+        return Some(layer_method(interp, name, &layer, args, kwargs));
     }
     if native_rc::<ParamObj>(recv).is_some() {
         return Some(param_method(name, recv, args));

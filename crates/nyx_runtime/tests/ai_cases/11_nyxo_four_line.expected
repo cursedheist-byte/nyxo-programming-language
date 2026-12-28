@@ -1,0 +1,21 @@
+data: Dataset(n=36, task=classification, x_shape=[36, 2], features=2, target=label)
+classes: ['bird', 'cat', 'dog'] task: classification
+task/shapes: (36, 2) (36,) 2
+split: 27 9 True False
+before compile: 99 False cpu
+after compile: True 3
+loss: 0.721 -> 0.0001
+train acc: 1.0 epochs: 80
+eval keys: ['accuracy', 'loss']
+val acc: 1.0 val loss: 0.0001
+val labels: [0, 2, 0, 2, 0, 2, 1, 0, 2]
+pred labels: [0, 2, 0, 2, 0, 2, 1, 0, 2]
+perfect: True
+proba: (9, 3) 1.0 True
+reload: True cpu 99
+reload acc equal: True
+reload preds equal: True
+layer0: 2 16
+resume epochs: 2 True
+regression: regression (24, 1) (24, 1)
+reg loss: 4.725 -> 0.0003 True

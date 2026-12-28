@@ -1,0 +1,67 @@
+# The high-level nyxo.ai four-line workflow: dataset -> model -> compile -> fit,
+# plus evaluation, probabilities, checkpoint round-trip and resume.
+import nyxo.ai as ai
+
+# Deterministic three-cluster CSV: cat near (0, 0), dog near (2, 2),
+# bird near (0, 2).
+rows = ["x1,x2,label"]
+for i in range(12):
+    a = i * 0.01
+    rows.append(str(a) + "," + str(a * 0.5) + ",cat")
+    rows.append(str(2.0 + a) + "," + str(2.0 + a * 0.5) + ",dog")
+    rows.append(str(a) + "," + str(2.0 + a * 0.5) + ",bird")
+open("m4_toy.csv", "w").write("\n".join(rows) + "\n")
+
+data = ai.Dataset.from_csv("m4_toy.csv", target="label")
+print("data:", str(data))
+print("classes:", data.classes, "task:", data.task)
+print("task/shapes:", data.x_shape, data.y_shape, data.num_features)
+
+norm = data.normalize()
+train, val = norm.split(0.25, seed=3)
+print("split:", len(train), len(val), norm.normalized, train.normalized)
+
+model = ai.Sequential([
+    ai.Dense(2, 16),
+    ai.GELU(),
+    ai.Dense(16, 3),
+])
+print("before compile:", model.count_params(), model.compiled, model.device)
+model.compile(optimizer=ai.AdamW(lr=0.05), loss=ai.CrossEntropy())
+print("after compile:", model.compiled, len(model))
+
+h = model.fit(train, epochs=80, batch_size=4, verbose=False, seed=7)
+print("loss:", round(h["loss"][0], 3), "->", round(h["loss"][-1], 4))
+print("train acc:", h["accuracy"][-1], "epochs:", h["epochs"])
+ev = model.evaluate(val)
+print("eval keys:", sorted(ev.keys()))
+print("val acc:", round(ev["accuracy"], 3), "val loss:", round(ev["loss"], 4))
+
+pred = model.predict_classes(val)
+print("val labels:", val.y.tolist())
+print("pred labels:", pred.tolist())
+same = pred.tolist() == val.y.tolist()
+print("perfect:", same)
+proba = model.predict_proba(val)
+row0 = proba[0].tolist()
+print("proba:", proba.shape, round(sum(row0), 5), row0[0] >= 0.0 and row0[0] <= 1.0)
+
+model.save("m4_toy.nyxk")
+loaded = ai.load_model("m4_toy.nyxk")
+print("reload:", loaded.compiled, loaded.device, loaded.count_params())
+print("reload acc equal:", loaded.evaluate(val)["accuracy"] == ev["accuracy"])
+print("reload preds equal:", loaded.predict_classes(val).tolist() == pred.tolist())
+print("layer0:", loaded.layers[0].in_features, loaded.layers[0].out_features)
+
+res = loaded.fit(train, epochs=2, batch_size=8, verbose=False, seed=9)
+print("resume epochs:", len(res["loss"]), res["loss"][0] <= h["loss"][-1] + 0.05)
+
+# Regression path with the same four-line shape.
+rx = [[i * 0.1 - 1.0] for i in range(24)]
+ry = [3.0 * (i * 0.1 - 1.0) - 0.5 for i in range(24)]
+rdata = ai.Dataset.from_arrays(rx, ry)
+reg = ai.Sequential([ai.Dense(1, 12), ai.Tanh(), ai.Dense(12, 1)])
+reg.compile(optimizer=ai.Adam(lr=0.05), loss=ai.MSELoss(), metrics=["mae", "mse"])
+rh = reg.fit(rdata, epochs=160, batch_size=8, verbose=False)
+print("regression:", rdata.task, rdata.x_shape, rdata.y_shape)
+print("reg loss:", round(rh["loss"][0], 3), "->", round(rh["loss"][-1], 4), rh["mae"][-1] < 0.05)

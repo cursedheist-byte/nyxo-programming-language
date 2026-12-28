@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod graph;
 pub mod nn;
+pub mod nyxo;
 pub mod tensor;
 
 use std::any::Any;
@@ -228,6 +229,22 @@ pub fn dict_value(pairs: Vec<(String, Value)>) -> Value {
     Value::Dict(Rc::new(RefCell::new(d)))
 }
 
+/// Write native text to the interpreter's standard output, honouring the
+/// active `@display` sink and live-flush mode exactly like `print` does.
+pub fn write_stdout(interp: &mut Interp, text: &str) {
+    if crate::directives::route_stdout(text) {
+        return;
+    }
+    interp.stdout.extend_from_slice(text.as_bytes());
+    if interp.flush_output {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = lock.write_all(text.as_bytes());
+        let _ = lock.flush();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
@@ -255,6 +272,9 @@ pub fn get_attr(value: &Value, name: &str) -> Result<Value, NyxError> {
         return r;
     }
     if let Some(r) = graph::get_attr(value, name) {
+        return r;
+    }
+    if let Some(r) = nyxo::get_attr(value, name) {
         return r;
     }
     if name == "__repr__" || name == "__str__" {
@@ -315,6 +335,9 @@ pub fn call_fn(
     if let Some(r) = graph::call_fn(name, args, kwargs, interp) {
         return r;
     }
+    if let Some(r) = nyxo::call_fn(name, args, kwargs, interp) {
+        return r;
+    }
     Err(NyxError::name_error(format!(
         "unknown nyx_ai function '{}'",
         name
@@ -350,6 +373,9 @@ pub fn call_method(
             if let Some(r) = graph::static_call(&key, name, rest, kwargs) {
                 return r;
             }
+            if let Some(r) = nyxo::static_call(&key, name, rest, kwargs) {
+                return r;
+            }
             return Err(NyxError::attribute_error(format!(
                 "type '{}' has no static method '{}'",
                 key, name
@@ -366,6 +392,9 @@ pub fn call_method(
         return r;
     }
     if let Some(r) = graph::call_method(name, args, kwargs, interp) {
+        return r;
+    }
+    if let Some(r) = nyxo::call_method(name, args, kwargs, interp) {
         return r;
     }
     if name == "__repr__" || name == "__str__" {
@@ -402,6 +431,9 @@ pub fn construct(
     if let Some(r) = graph::construct(key, &args, &kwargs, interp) {
         return r;
     }
+    if let Some(r) = nyxo::construct(key, &args, &kwargs) {
+        return r;
+    }
     Err(NyxError::type_error(format!(
         "cannot construct native type '{}'",
         key
@@ -423,7 +455,7 @@ pub fn is_module(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("nyx_ai.") {
         return SUBMODULES.contains(&rest);
     }
-    false
+    nyxo::is_module(name)
 }
 
 thread_local! {
@@ -439,6 +471,7 @@ fn module_for_key(key: &str) -> &'static str {
         Some("agents") => "nyx_ai.agents",
         Some("data") => "nyx_ai.data",
         Some("graph") => "nyx_ai.graph",
+        Some("nyxo") => "nyxo.ai",
         _ => "nyx_ai",
     }
 }
@@ -464,6 +497,9 @@ fn build_module_dict(items: &[(&'static str, &'static str)]) -> Value {
 
 /// The module namespace for `nyx_ai` or one of its submodules.
 pub fn module_for(name: &str) -> Value {
+    if let Some(v) = nyxo::module_for(name) {
+        return v;
+    }
     // Submodule lookups are keyed individually so the cached dict is replaced
     // below with the right namespace.
     let cache_key: &'static str = match name {

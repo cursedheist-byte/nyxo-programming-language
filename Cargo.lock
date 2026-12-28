@@ -114,6 +114,7 @@ dependencies = [
  "nyx_agents",
  "nyx_aig",
  "nyx_autograd",
+ "nyx_data",
  "nyx_frontend",
  "nyx_json",
  "nyx_nn",
