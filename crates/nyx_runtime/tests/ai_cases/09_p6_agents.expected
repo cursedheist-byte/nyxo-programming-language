@@ -1,0 +1,10 @@
+openai: openai-compatible gpt-demo https://api.example.com/v1/chat/completions
+bad rate limit: True
+short rate limit: True
+limits default: 1 16 4 1
+limits workers: 4
+batch1: batch done 2 8 [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0]
+batch4: batch done 2 8 [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0]
+same order: True True
+errors: [None, None, None, None, None, None, None, None]
+set limits: 2 6 4

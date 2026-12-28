@@ -9,6 +9,9 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomOrdering};
 
 use nyx_json::Json;
 
@@ -305,7 +308,7 @@ struct Entry {
 }
 
 #[inline]
-fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len();
     let chunks = n / 4;
     let mut s0 = 0.0f64;
@@ -326,11 +329,11 @@ fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
     s
 }
 
-fn norm_sq_f64(a: &[f32]) -> f64 {
+pub(crate) fn norm_sq_f64(a: &[f32]) -> f64 {
     a.iter().map(|&x| (x as f64) * (x as f64)).sum()
 }
 
-fn check_vector(v: &[f32], dim: usize) -> Result<()> {
+pub(crate) fn check_vector(v: &[f32], dim: usize) -> Result<()> {
     if v.len() != dim {
         return Err(AgentError::Vector(format!(
             "vector has dimension {} but index expects {}",
@@ -346,7 +349,7 @@ fn check_vector(v: &[f32], dim: usize) -> Result<()> {
     Ok(())
 }
 
-fn normalize_metadata(metadata: Json) -> Result<Json> {
+pub(crate) fn normalize_metadata(metadata: Json) -> Result<Json> {
     match metadata {
         Json::Object(_) => Ok(metadata),
         Json::Null => Ok(Json::obj()),
@@ -356,6 +359,90 @@ fn normalize_metadata(metadata: Json) -> Result<Json> {
         ))),
     }
 }
+
+/// Encode an `f32` vector as a JSON array of numbers.  The serializer emits
+/// the shortest round-tripping f64 form of each (exact) widened f32 value, so
+/// loading restores every component bit-for-bit.
+pub(crate) fn vector_to_json(v: &[f32]) -> Json {
+    Json::Array(v.iter().map(|&x| Json::float(x as f64)).collect())
+}
+
+pub(crate) fn vector_from_json(j: &Json, dim: usize, what: &str) -> Result<Vec<f32>> {
+    let items = j.as_array().ok_or_else(|| {
+        AgentError::Invalid(format!("{} must be an array of numbers", what))
+    })?;
+    if items.len() != dim {
+        return Err(AgentError::Vector(format!(
+            "{} has dimension {} but index expects {}",
+            what,
+            items.len(),
+            dim
+        )));
+    }
+    let mut out = Vec::with_capacity(dim);
+    for (i, item) in items.iter().enumerate() {
+        let x = item.as_f64().ok_or_else(|| {
+            AgentError::Invalid(format!("{}[{}] must be a number", what, i))
+        })?;
+        let f = x as f32;
+        if !f.is_finite() {
+            return Err(AgentError::Vector(format!(
+                "{}[{}] is not a finite float32 value",
+                what, i
+            )));
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// Format a JSON document to `path` atomically: write a uniquely named
+/// sibling temp file, then rename it over the destination.
+pub(crate) fn write_json_atomic(path: &Path, json: &Json) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                AgentError::Io(format!("cannot create '{}': {}", parent.display(), e))
+            })?;
+        }
+    }
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = TMP_COUNTER.fetch_add(1, AtomOrdering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "index".to_string());
+    let tmp = path.with_file_name(format!(
+        "{}.tmp-{}-{}",
+        file_name,
+        std::process::id(),
+        nonce
+    ));
+    fs::write(&tmp, json.stringify()).map_err(|e| {
+        AgentError::Io(format!("cannot write '{}': {}", tmp.display(), e))
+    })?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AgentError::Io(format!(
+            "cannot replace '{}': {}",
+            path.display(),
+            e
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_json_file(path: &Path, what: &str) -> Result<Json> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        AgentError::Io(format!("cannot read {} '{}': {}", what, path.display(), e))
+    })?;
+    Json::parse(&text).map_err(|e| {
+        AgentError::Invalid(format!("{} '{}' is not valid JSON: {}", what, path.display(), e))
+    })
+}
+
+/// Format tag written by [`VectorIndex::to_json`].
+pub const VECTOR_INDEX_FORMAT: &str = "nyxo.vector_index.v1";
 
 pub struct VectorIndex {
     dim: usize,
@@ -546,5 +633,92 @@ impl VectorIndex {
         filter: Option<&Filter>,
     ) -> Result<Vec<Vec<SearchHit>>> {
         queries.iter().map(|q| self.search(q, k, filter)).collect()
+    }
+
+    /// Serialize the full index (dimension, metric, entries and metadata).
+    /// Vectors round-trip bit-for-bit because f32 values are widened exactly
+    /// to f64 and parsed back.
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::obj();
+        o.set("format", Json::str(VECTOR_INDEX_FORMAT));
+        o.set("dim", Json::int(self.dim as i64));
+        o.set("metric", Json::str(self.metric.as_str()));
+        let entries: Vec<Json> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let mut je = Json::obj();
+                je.set("id", Json::str(e.id.clone()));
+                je.set("vector", vector_to_json(&e.vector));
+                je.set("metadata", e.metadata.clone());
+                je
+            })
+            .collect();
+        o.set("entries", Json::Array(entries));
+        o
+    }
+
+    /// Rebuild an index from [`VectorIndex::to_json`] output, validating
+    /// every entry (dimension, finiteness, duplicate ids, metadata type).
+    pub fn from_json(j: &Json) -> Result<VectorIndex> {
+        let format = j
+            .get("format")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AgentError::Invalid("vector index is missing 'format'".to_string()))?;
+        if format != VECTOR_INDEX_FORMAT {
+            return Err(AgentError::Invalid(format!(
+                "unsupported vector index format '{}' (expected '{}')",
+                format, VECTOR_INDEX_FORMAT
+            )));
+        }
+        let dim_i = j
+            .get("dim")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| AgentError::Invalid("vector index is missing integer 'dim'".to_string()))?;
+        if dim_i <= 0 || dim_i > 16_777_216 {
+            return Err(AgentError::Invalid(format!(
+                "invalid vector index dimension {}",
+                dim_i
+            )));
+        }
+        let dim = dim_i as usize;
+        let metric_s = j
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AgentError::Invalid("vector index is missing 'metric'".to_string()))?;
+        let metric = Metric::parse(metric_s)?;
+        let items = j
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                AgentError::Invalid("vector index is missing 'entries' array".to_string())
+            })?;
+        let mut index = VectorIndex::new(dim, metric)?;
+        for (i, item) in items.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AgentError::Invalid(format!("entries[{}] is missing string 'id'", i))
+                })?;
+            let vec_json = item.get("vector").ok_or_else(|| {
+                AgentError::Invalid(format!("entries[{}] is missing 'vector'", i))
+            })?;
+            let vector = vector_from_json(vec_json, dim, &format!("entries[{}].vector", i))?;
+            let metadata = item.get("metadata").cloned().unwrap_or(Json::Null);
+            index.add(id, &vector, metadata)?;
+        }
+        Ok(index)
+    }
+
+    /// Persist the index as JSON, replacing `path` atomically.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        write_json_atomic(path.as_ref(), &self.to_json())
+    }
+
+    /// Load an index previously written by [`VectorIndex::save`].
+    pub fn load(path: impl AsRef<Path>) -> Result<VectorIndex> {
+        let json = read_json_file(path.as_ref(), "vector index")?;
+        VectorIndex::from_json(&json)
     }
 }

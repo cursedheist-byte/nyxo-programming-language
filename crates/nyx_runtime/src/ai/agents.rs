@@ -221,6 +221,55 @@ fn apply_openai_kwargs(
             p.default_max_tokens = Some(as_usize(v, "default_max_tokens")? as u64);
         }
     }
+    let mut retry = p.retry_policy().clone();
+    let mut retry_changed = false;
+    if let Some(v) = kwarg(kwargs, "retry_attempts") {
+        if !matches!(v, Value::None) {
+            retry.max_attempts = as_usize(v, "retry_attempts")?;
+            retry_changed = true;
+        }
+    }
+    if let Some(v) = kwarg(kwargs, "retry_base_backoff_ms") {
+        if !matches!(v, Value::None) {
+            retry.base_backoff_ms = as_usize(v, "retry_base_backoff_ms")? as u64;
+            retry_changed = true;
+        }
+    }
+    if let Some(v) = kwarg(kwargs, "retry_max_backoff_ms") {
+        if !matches!(v, Value::None) {
+            retry.max_backoff_ms = as_usize(v, "retry_max_backoff_ms")? as u64;
+            retry_changed = true;
+        }
+    }
+    if let Some(v) = kwarg(kwargs, "retry_max_retry_after_ms") {
+        if !matches!(v, Value::None) {
+            retry.max_retry_after_ms = as_usize(v, "retry_max_retry_after_ms")? as u64;
+            retry_changed = true;
+        }
+    }
+    if retry_changed {
+        p = p.with_retry_policy(retry);
+    }
+    if let Some(v) = kwarg(kwargs, "rate_limit") {
+        if !matches!(v, Value::None) {
+            let items = seq_items(v).ok_or_else(|| {
+                NyxError::type_error("rate_limit must be a [max_requests, window_ms] pair")
+            })?;
+            if items.len() != 2 {
+                return Err(NyxError::value_error(
+                    "rate_limit must be a [max_requests, window_ms] pair",
+                ));
+            }
+            let max_requests = as_usize(&items[0], "rate_limit")?;
+            let window_ms = as_usize(&items[1], "rate_limit")? as u64;
+            if max_requests == 0 {
+                return Err(NyxError::value_error(
+                    "rate_limit max_requests must be positive",
+                ));
+            }
+            p = p.with_rate_limit(max_requests, Duration::from_millis(window_ms));
+        }
+    }
     Ok(p)
 }
 
@@ -693,6 +742,9 @@ fn agent_limits_from_value(v: &Value, base: &AgentLimits) -> Result<AgentLimits,
     if let Some(x) = j.get("memory_recall").and_then(|x| x.as_i64()) {
         l.memory_recall = x.max(0) as usize;
     }
+    if let Some(x) = j.get("max_parallel_tools").and_then(|x| x.as_i64()) {
+        l.max_parallel_tools = x.max(1) as usize;
+    }
     Ok(l)
 }
 
@@ -718,6 +770,10 @@ fn limits_to_json(l: &AgentLimits) -> Json {
         (
             "memory_recall".to_string(),
             Json::Int(l.memory_recall as i64),
+        ),
+        (
+            "max_parallel_tools".to_string(),
+            Json::Int(l.max_parallel_tools as i64),
         ),
     ])
 }
@@ -1099,6 +1155,10 @@ fn agent_method(
                 Some(as_string_arg(v, "prompt")?)
             };
             Ok(Value::None)
+        }
+        "limits" | "get_limits" => {
+            let a = obj.agent.borrow();
+            Ok(json_to_value(&limits_to_json(&a.limits)))
         }
         "set_limits" => {
             let v = arg_at(args, 1, "set_limits")?;

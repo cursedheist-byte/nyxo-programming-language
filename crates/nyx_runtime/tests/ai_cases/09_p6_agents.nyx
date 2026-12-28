@@ -1,0 +1,65 @@
+# P6 runtime bridge: provider retry/rate-limit options, agent limits including
+# max_parallel_tools, and bounded parallel tool batches through NYXO source.
+from nyx_ai import agents as ag
+
+oai = ag.OpenAIProvider(
+    "https://api.example.com/v1",
+    "gpt-demo",
+    api_key_env="NYXO_P6_TEST_KEY",
+    request_timeout_ms=1500,
+    retry_attempts=3,
+    retry_base_backoff_ms=10,
+    retry_max_backoff_ms=250,
+    retry_max_retry_after_ms=5000,
+    rate_limit=[2, 60000],
+    header=["X-P6", "1"],
+)
+print("openai:", oai.name(), oai.model(), oai.endpoint())
+
+try:
+    ag.OpenAIProvider("https://api.example.com/v1", "gpt-demo", rate_limit=[0, 1000])
+except ValueError as e:
+    print("bad rate limit:", "max_requests" in str(e))
+try:
+    ag.OpenAIProvider("https://api.example.com/v1", "gpt-demo", rate_limit=[1])
+except ValueError as e:
+    print("short rate limit:", "pair" in str(e))
+
+def make_calls(provider):
+    calls = []
+    for i in range(8):
+        calls.append({
+            "id": "c" + str(i),
+            "name": "calculate",
+            "arguments": {"expression": str(i) + " + " + str(i)},
+        })
+    provider.push_tool_calls(calls)
+
+def run_batch(workers):
+    reg = ag.ToolRegistry.compute_tools()
+    mp = ag.MockProvider("batch")
+    make_calls(mp)
+    mp.push_text("batch done")
+    agent = ag.Agent(
+        "batch",
+        mp,
+        tools=reg,
+        limits={
+            "max_steps": 4,
+            "max_tool_calls": 16,
+            "max_parallel_tools": workers,
+        },
+    )
+    res = agent.run("go")
+    return agent, res
+
+a1, r1 = run_batch(1)
+a4, r4 = run_batch(4)
+print("limits default:", a1.limits()["max_parallel_tools"], a1.limits()["max_tool_calls"], a1.limits()["max_steps"], a1.limits()["provider_retries"])
+print("limits workers:", a4.limits()["max_parallel_tools"])
+print("batch1:", r1["output"], r1["steps"], len(r1["tool_calls"]), [c["result"]["value"] for c in r1["tool_calls"]])
+print("batch4:", r4["output"], r4["steps"], len(r4["tool_calls"]), [c["result"]["value"] for c in r4["tool_calls"]])
+print("same order:", [c["id"] for c in r1["tool_calls"]] == [c["id"] for c in r4["tool_calls"]], [c["name"] for c in r4["tool_calls"]] == ["calculate"] * 8)
+print("errors:", [c["error"] for c in r4["tool_calls"]])
+a4.set_limits({"max_parallel_tools": 2, "max_tool_calls": 6})
+print("set limits:", a4.limits()["max_parallel_tools"], a4.limits()["max_tool_calls"], a4.limits()["max_steps"])

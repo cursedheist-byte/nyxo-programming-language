@@ -9,6 +9,7 @@
 use std::fmt;
 
 pub mod agent;
+pub mod ann;
 pub mod chunk;
 pub mod data;
 pub mod embed;
@@ -17,8 +18,11 @@ pub mod message;
 pub mod provider;
 pub mod retriever;
 pub mod schema;
+pub mod sse;
 pub mod tools;
 pub mod vector;
+#[cfg(windows)]
+pub mod winhttp;
 pub mod workflow;
 
 pub use message::{Message, Role, ToolCall};

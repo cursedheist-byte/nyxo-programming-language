@@ -27,6 +27,11 @@ pub struct AgentLimits {
     pub provider_retry_backoff_ms: u64,
     /// Number of memories injected into the prompt when memory is enabled.
     pub memory_recall: usize,
+    /// Maximum tool calls from one assistant message that may execute
+    /// concurrently (default 1 = strictly sequential).  Batches never exceed
+    /// the remaining `max_tool_calls` budget, so a batch cannot run a call
+    /// that would have been rejected sequentially.
+    pub max_parallel_tools: usize,
 }
 
 impl Default for AgentLimits {
@@ -38,6 +43,7 @@ impl Default for AgentLimits {
             provider_retries: 1,
             provider_retry_backoff_ms: 0,
             memory_recall: 3,
+            max_parallel_tools: 1,
         }
     }
 }
@@ -382,80 +388,161 @@ impl Agent {
                 agent
                     .conversation
                     .push(Message::assistant_tool_calls(content, calls.clone()));
-                for call in calls {
+                let max_parallel = agent.limits.max_parallel_tools.max(1);
+                let mut index = 0usize;
+                while index < calls.len() {
                     ctx.check()?;
-                    if total_tool_calls >= agent.limits.max_tool_calls {
+                    let remaining_budget = agent
+                        .limits
+                        .max_tool_calls
+                        .saturating_sub(total_tool_calls);
+                    if remaining_budget == 0 {
                         return Err(AgentError::BudgetExceeded(format!(
                             "agent '{}' exceeded max_tool_calls ({})",
                             agent.name, agent.limits.max_tool_calls
                         )));
                     }
-                    total_tool_calls += 1;
-                    on_event(&AgentEvent::ToolCallStarted {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    });
-                    let started = Instant::now();
-                    let outcome = tools.execute(&call.name, &call.arguments, ctx);
-                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    match outcome {
-                        Ok(value) => {
-                            agent.conversation.push(Message::tool_result(
-                                call.id.clone(),
-                                call.name.clone(),
-                                value.stringify(),
-                            ));
-                            on_event(&AgentEvent::ToolCallFinished {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                ok: true,
-                                elapsed_ms,
-                                error: None,
-                            });
-                            records.push(ToolCallRecord {
-                                id: call.id,
-                                name: call.name,
-                                arguments: call.arguments,
-                                result: Some(value),
-                                error: None,
-                                elapsed_ms,
-                            });
+                    // Cap the batch at the remaining call budget so parallel
+                    // execution can never run a call that sequential
+                    // execution would have rejected before running it.
+                    let batch_len = max_parallel
+                        .min(remaining_budget)
+                        .min(calls.len() - index);
+                    let batch = &calls[index..index + batch_len];
+                    index += batch_len;
+                    total_tool_calls += batch_len;
+                    for call in batch {
+                        on_event(&AgentEvent::ToolCallStarted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
+                    }
+                    type CallOutcome = (Result<Json>, f64, Option<crate::tools::ToolEvent>);
+                    let outcomes: Vec<CallOutcome> = if batch_len == 1 {
+                        let call = &batch[0];
+                        let started = Instant::now();
+                        let (result, event) =
+                            tools.execute_deferred(&call.name, &call.arguments, ctx);
+                        vec![(
+                            result,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            event,
+                        )]
+                    } else {
+                        // Bounded parallel batch: `max_parallel` threads at
+                        // most (the batch size is already capped).  Results
+                        // are collected in input order, so conversation
+                        // messages, records and Finished events are
+                        // deterministic regardless of completion order.
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch
+                                .iter()
+                                .map(|call| {
+                                    let tools = &tools;
+                                    scope.spawn(move || {
+                                        let started = Instant::now();
+                                        let (result, event) = tools.execute_deferred(
+                                            &call.name,
+                                            &call.arguments,
+                                            ctx,
+                                        );
+                                        (
+                                            result,
+                                            started.elapsed().as_secs_f64() * 1000.0,
+                                            event,
+                                        )
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| {
+                                    h.join()
+                                        .expect("tool worker thread panicked")
+                                })
+                                .collect()
+                        })
+                    };
+                    // Registry telemetry events are delivered on this thread
+                    // in input order (never from worker threads).
+                    for (_, _, event) in &outcomes {
+                        if let Some(ev) = event {
+                            tools.emit_event(ev);
                         }
-                        Err(e) => {
-                            let fatal = matches!(
-                                e,
-                                AgentError::Cancelled(_) | AgentError::BudgetExceeded(_)
-                            ) || ctx.is_expired();
-                            if fatal {
-                                return Err(e);
+                    }
+                    // Process every outcome of the batch so each started call
+                    // receives exactly one Finished event and record in input
+                    // order.  Fatal errors are surfaced after the batch has
+                    // been fully reported; the conversation as a whole is
+                    // rolled back by `run_with_options` in that case.
+                    let mut fatal_error: Option<AgentError> = None;
+                    for (call, (outcome, elapsed_ms, _)) in
+                        batch.iter().zip(outcomes.into_iter())
+                    {
+                        match outcome {
+                            Ok(value) => {
+                                agent.conversation.push(Message::tool_result(
+                                    call.id.clone(),
+                                    call.name.clone(),
+                                    value.stringify(),
+                                ));
+                                on_event(&AgentEvent::ToolCallFinished {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    ok: true,
+                                    elapsed_ms,
+                                    error: None,
+                                });
+                                records.push(ToolCallRecord {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: call.arguments.clone(),
+                                    result: Some(value),
+                                    error: None,
+                                    elapsed_ms,
+                                });
                             }
-                            let mut inner = Json::obj();
-                            inner.set("kind", Json::str(e.kind()));
-                            inner.set("message", Json::str(e.to_string()));
-                            let mut payload = Json::obj();
-                            payload.set("error", inner);
-                            agent.conversation.push(Message::tool_result(
-                                call.id.clone(),
-                                call.name.clone(),
-                                payload.stringify(),
-                            ));
-                            on_event(&AgentEvent::ToolCallFinished {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                ok: false,
-                                elapsed_ms,
-                                error: Some(e.to_string()),
-                            });
-                            records.push(ToolCallRecord {
-                                id: call.id,
-                                name: call.name,
-                                arguments: call.arguments,
-                                result: None,
-                                error: Some(e.to_string()),
-                                elapsed_ms,
-                            });
+                            Err(e) => {
+                                let fatal = matches!(
+                                    e,
+                                    AgentError::Cancelled(_) | AgentError::BudgetExceeded(_)
+                                ) || ctx.is_expired();
+                                let error_text = e.to_string();
+                                if !fatal {
+                                    let mut inner = Json::obj();
+                                    inner.set("kind", Json::str(e.kind()));
+                                    inner.set("message", Json::str(error_text.clone()));
+                                    let mut payload = Json::obj();
+                                    payload.set("error", inner);
+                                    agent.conversation.push(Message::tool_result(
+                                        call.id.clone(),
+                                        call.name.clone(),
+                                        payload.stringify(),
+                                    ));
+                                } else if fatal_error.is_none() {
+                                    fatal_error = Some(e);
+                                }
+                                on_event(&AgentEvent::ToolCallFinished {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    ok: false,
+                                    elapsed_ms,
+                                    error: Some(error_text.clone()),
+                                });
+                                records.push(ToolCallRecord {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: call.arguments.clone(),
+                                    result: None,
+                                    error: Some(error_text),
+                                    elapsed_ms,
+                                });
+                            }
                         }
+                    }
+                    if let Some(err) = fatal_error {
+                        return Err(err);
                     }
                 }
                 continue;

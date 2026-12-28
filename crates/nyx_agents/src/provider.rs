@@ -1,14 +1,22 @@
 //! Provider-independent completion interface plus two kinds of adapters:
 //!
 //! * [`OpenAiCompatibleProvider`] speaks the OpenAI `/chat/completions` JSON
-//!   wire format.  It never contains credentials: API keys are read from an
-//!   environment variable at call time and only placed in the `Authorization`
-//!   header (never logged, never included in error messages).
-//!   Because the standard library has no TLS client, network I/O goes through
-//!   the [`HttpTransport`] trait.  [`TcpHttpTransport`] supports plain
-//!   `http://` endpoints (for example a local llama.cpp/Ollama-style server or
-//!   a mock server in tests); HTTPS endpoints require injecting a transport
-//!   backed by a TLS client.
+//!   wire format, including incremental SSE streaming (`stream: true`).  It
+//!   never contains credentials: API keys are read from an environment
+//!   variable at call time and only placed in the `Authorization` header
+//!   (never logged, never included in error messages).
+//!   Network I/O goes through the [`HttpTransport`] trait.  On Windows the
+//!   default transport is [`crate::winhttp::WinHttpTransport`]: a
+//!   zero-dependency HTTP/HTTPS client using the OS WinHTTP stack with system
+//!   certificate validation, timeouts, chunk streaming, cancellation,
+//!   connection reuse and response size caps.  On other platforms the default
+//!   falls back to [`TcpHttpTransport`], which only supports plain `http://`
+//!   (the standard library has no TLS client) and rejects `https://`
+//!   explicitly.
+//!   [`OpenAiCompatibleProvider`] also provides an opt-in transport-level
+//!   retry policy (exponential backoff, `Retry-After` honoured for 429/503),
+//!   an optional client-side sliding-window rate limiter, and deterministic
+//!   mapping of HTTP status/transport failures to [`AgentError`].
 //! * [`MockProvider`] and [`EchoProvider`] are deterministic offline providers
 //!   for tests, examples and benchmarks.
 
@@ -16,12 +24,13 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nyx_json::Json;
 
 use crate::message::{Message, Role, ToolCall};
-use crate::tools::{CallContext, ToolSpec};
+use crate::sse::OpenAiStreamDecoder;
+use crate::tools::{CallContext, CancellationToken, ToolSpec};
 use crate::{AgentError, Result};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -157,7 +166,20 @@ impl<T: Provider + ?Sized> Provider for Arc<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
+    /// Response headers with lower-cased names (e.g. `content-type`,
+    /// `retry-after`).
+    pub headers: Vec<(String, String)>,
     pub body: String,
+}
+
+impl HttpResponse {
+    /// First header value matching `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 pub trait HttpTransport: Send + Sync {
@@ -170,6 +192,53 @@ pub trait HttpTransport: Send + Sync {
         body: &str,
         timeout: Option<Duration>,
     ) -> Result<HttpResponse>;
+
+    /// POST a JSON body and deliver response body chunks to `on_chunk` as they
+    /// arrive (best effort; transports without incremental decoding may call
+    /// it once with the full body).  The default implementation delegates to
+    /// [`HttpTransport::post_json`] and delivers the completed body once.
+    /// Returning an error from `on_chunk` aborts the read and is propagated.
+    #[allow(unused_variables)]
+    fn post_json_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        timeout: Option<Duration>,
+        cancel: Option<&CancellationToken>,
+        on_chunk: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<HttpResponse> {
+        let cancelled = || {
+            cancel
+                .map(|c| c.is_cancelled())
+                .unwrap_or(false)
+        };
+        if cancelled() {
+            return Err(AgentError::Cancelled("HTTP request cancelled".to_string()));
+        }
+        let response = self.post_json(url, headers, body, timeout)?;
+        if cancelled() {
+            return Err(AgentError::Cancelled("HTTP request cancelled".to_string()));
+        }
+        if !response.body.is_empty() {
+            on_chunk(&response.body)?;
+        }
+        Ok(response)
+    }
+}
+
+/// Default transport for a platform: WinHTTP-backed HTTP/HTTPS on Windows,
+/// plain-HTTP `TcpHttpTransport` elsewhere (where `https://` is rejected
+/// explicitly because no TLS backend ships with the standard library).
+pub fn default_transport() -> Arc<dyn HttpTransport> {
+    #[cfg(windows)]
+    {
+        Arc::new(crate::winhttp::WinHttpTransport::default())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(TcpHttpTransport::default())
+    }
 }
 
 /// Minimal plain-HTTP/1.1 transport built on `std::net::TcpStream`.
@@ -398,11 +467,15 @@ impl HttpTransport for TcpHttpTransport {
                 Err(e) => return Err(io_err(e)),
             }
         }
-        let (status, _headers, body_bytes) = parse_http_response(&raw)?;
+        let (status, headers, body_bytes) = parse_http_response(&raw)?;
         let body = String::from_utf8(body_bytes).map_err(|_| {
             AgentError::Transport("HTTP response body is not valid UTF-8".to_string())
         })?;
-        Ok(HttpResponse { status, body })
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 }
 
@@ -538,6 +611,158 @@ fn extract_error_message(body: &str) -> String {
     }
 }
 
+/// Transport-level retry policy for [`OpenAiCompatibleProvider`].
+///
+/// The default is `max_attempts = 1` (no transport-level retry): the agent
+/// loop already retries provider calls when configured with
+/// `AgentLimits::provider_retries`, and callers of `Provider::complete`
+/// directly keep the historical single-attempt behavior.  Set
+/// `max_attempts > 1` to let the provider retry transient transport errors
+/// and transient HTTP statuses (408/429/5xx) itself, honoring `Retry-After`
+/// on 429/503 responses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderRetryPolicy {
+    pub max_attempts: usize,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    /// Upper bound applied to a server-provided `Retry-After` delay.
+    pub max_retry_after_ms: u64,
+}
+
+impl Default for ProviderRetryPolicy {
+    fn default() -> Self {
+        ProviderRetryPolicy {
+            max_attempts: 1,
+            base_backoff_ms: 250,
+            max_backoff_ms: 8_000,
+            max_retry_after_ms: 60_000,
+        }
+    }
+}
+
+impl ProviderRetryPolicy {
+    /// Retry policy with `max_attempts` total attempts (including the first).
+    pub fn attempts(max_attempts: usize) -> ProviderRetryPolicy {
+        ProviderRetryPolicy {
+            max_attempts: max_attempts.max(1),
+            ..ProviderRetryPolicy::default()
+        }
+    }
+    pub fn with_backoff_ms(mut self, base_backoff_ms: u64, max_backoff_ms: u64) -> ProviderRetryPolicy {
+        self.base_backoff_ms = base_backoff_ms;
+        self.max_backoff_ms = max_backoff_ms.max(base_backoff_ms);
+        self
+    }
+    pub fn with_max_retry_after_ms(mut self, max_retry_after_ms: u64) -> ProviderRetryPolicy {
+        self.max_retry_after_ms = max_retry_after_ms;
+        self
+    }
+}
+
+/// Client-side sliding-window rate limit: at most `max_requests` provider
+/// attempts (retries included) may start in any `window`.  Waiting is
+/// interruptible by the call context's cancellation token and deadline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimit {
+    pub max_requests: usize,
+    pub window: Duration,
+}
+
+impl RateLimit {
+    pub fn new(max_requests: usize, window: Duration) -> RateLimit {
+        RateLimit {
+            max_requests: max_requests.max(1),
+            window,
+        }
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_imf_fixdate(value: &str) -> Option<SystemTime> {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let hour: u64 = hms[0].parse().ok()?;
+    let minute: u64 = hms[1].parse().ok()?;
+    let second: u64 = hms[2].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = days as u64 * 86_400 + hour * 3_600 + minute * 60 + second.min(59);
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// Parse an HTTP `Retry-After` value: either delay-seconds or an IMF-fixdate.
+/// A date in the past yields `Some(Duration::ZERO)`.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = v.parse().ok()?;
+        return Some(Duration::from_secs(secs));
+    }
+    let when = parse_imf_fixdate(v)?;
+    match when.duration_since(SystemTime::now()) {
+        Ok(d) => Some(d),
+        Err(_) => Some(Duration::ZERO),
+    }
+}
+
+struct AttemptFailure {
+    error: AgentError,
+    retry_after: Option<Duration>,
+    retryable: bool,
+}
+
+impl AttemptFailure {
+    fn transient(error: AgentError) -> AttemptFailure {
+        let retryable = error.is_transient();
+        AttemptFailure {
+            error,
+            retry_after: None,
+            retryable,
+        }
+    }
+}
+
 pub struct OpenAiCompatibleProvider {
     base_url: String,
     model: String,
@@ -547,6 +772,9 @@ pub struct OpenAiCompatibleProvider {
     transport: Arc<dyn HttpTransport>,
     extra_headers: Vec<(String, String)>,
     request_timeout: Duration,
+    retry_policy: ProviderRetryPolicy,
+    rate_limit: Option<RateLimit>,
+    rate_window: Mutex<VecDeque<Instant>>,
     pub default_temperature: Option<f64>,
     pub default_max_tokens: Option<u64>,
 }
@@ -557,9 +785,12 @@ impl OpenAiCompatibleProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             api_key_env: None,
-            transport: Arc::new(TcpHttpTransport::default()),
+            transport: default_transport(),
             extra_headers: Vec::new(),
             request_timeout: Duration::from_secs(60),
+            retry_policy: ProviderRetryPolicy::default(),
+            rate_limit: None,
+            rate_window: Mutex::new(VecDeque::new()),
             default_temperature: None,
             default_max_tokens: None,
         }
@@ -610,6 +841,26 @@ impl OpenAiCompatibleProvider {
         self
     }
 
+    /// Configure transport-level retries (default: single attempt).
+    pub fn with_retry_policy(mut self, policy: ProviderRetryPolicy) -> OpenAiCompatibleProvider {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Enable a client-side sliding-window rate limit on provider attempts.
+    pub fn with_rate_limit(mut self, max_requests: usize, window: Duration) -> OpenAiCompatibleProvider {
+        self.rate_limit = Some(RateLimit::new(max_requests, window));
+        self
+    }
+
+    pub fn retry_policy(&self) -> &ProviderRetryPolicy {
+        &self.retry_policy
+    }
+
+    pub fn rate_limit(&self) -> Option<&RateLimit> {
+        self.rate_limit.as_ref()
+    }
+
     pub fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
@@ -657,6 +908,133 @@ impl OpenAiCompatibleProvider {
     }
 }
 
+/// Sleep for `duration` while observing cancellation and the call deadline.
+/// Slices are short so cancellation is noticed promptly.
+fn sleep_interruptible(duration: Duration, ctx: &CallContext) -> Result<()> {
+    let target = Instant::now() + duration;
+    loop {
+        ctx.check()?;
+        let now = Instant::now();
+        if now >= target {
+            return Ok(());
+        }
+        let mut slice = (target - now).min(Duration::from_millis(10));
+        if let Some(deadline) = ctx.deadline {
+            if deadline > now {
+                slice = slice.min(deadline - now);
+            }
+        }
+        std::thread::sleep(slice);
+    }
+}
+
+impl OpenAiCompatibleProvider {
+    /// Wait until the sliding-window rate limiter allows one more attempt.
+    fn acquire_rate_slot(&self, ctx: &CallContext) -> Result<()> {
+        let Some(limit) = &self.rate_limit else {
+            return Ok(());
+        };
+        let window = limit.window.max(Duration::from_millis(1));
+        let max_requests = limit.max_requests.max(1);
+        loop {
+            ctx.check()?;
+            let wait = {
+                let mut guard = self.rate_window.lock().map_err(|_| {
+                    AgentError::Invalid("rate limiter lock poisoned".to_string())
+                })?;
+                let now = Instant::now();
+                while let Some(front) = guard.front() {
+                    if now.duration_since(*front) >= window {
+                        guard.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if guard.len() < max_requests {
+                    guard.push_back(now);
+                    return Ok(());
+                }
+                let oldest = *guard.front().expect("non-empty when full");
+                window.saturating_sub(now.duration_since(oldest))
+            };
+            sleep_interruptible(wait.max(Duration::from_millis(1)), ctx)?;
+        }
+    }
+
+    fn status_failure(&self, response: &HttpResponse, streamed_body: Option<&str>) -> AttemptFailure {
+        let body = match streamed_body {
+            Some(b) if !b.trim().is_empty() => b,
+            _ => response.body.as_str(),
+        };
+        let message = extract_error_message(body);
+        let status = response.status;
+        let retry_after = response
+            .header("retry-after")
+            .and_then(parse_retry_after)
+            .or_else(|| {
+                response
+                    .header("retry-after-ms")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(Duration::from_millis)
+            });
+        let retryable = status == 408 || status == 429 || status >= 500;
+        AttemptFailure {
+            error: AgentError::ProviderHttp { status, message },
+            retry_after,
+            retryable,
+        }
+    }
+
+    fn timeout_for(&self, ctx: &CallContext) -> Duration {
+        match ctx.remaining() {
+            Some(rem) => rem.min(self.request_timeout),
+            None => self.request_timeout,
+        }
+    }
+
+    /// Run `attempt` under the transport retry policy and rate limiter.
+    /// `attempt` returns `Ok` for a 2xx response and an [`AttemptFailure`]
+    /// otherwise; transient failures are retried with exponential backoff
+    /// (or the server's `Retry-After`, capped by the policy).
+    fn run_attempts<F>(&self, ctx: &CallContext, mut attempt: F) -> Result<HttpResponse>
+    where
+        F: FnMut(usize, &CallContext) -> std::result::Result<HttpResponse, AttemptFailure>,
+    {
+        let policy = &self.retry_policy;
+        let max_attempts = policy.max_attempts.max(1);
+        for attempt_no in 1..=max_attempts {
+            ctx.check()?;
+            self.acquire_rate_slot(ctx)?;
+            let failure = match attempt(attempt_no, ctx) {
+                Ok(resp) => return Ok(resp),
+                Err(f) => f,
+            };
+            if !failure.retryable
+                || attempt_no >= max_attempts
+                || matches!(failure.error, AgentError::Cancelled(_))
+                || ctx.cancel.is_cancelled()
+                || ctx.is_expired()
+            {
+                return Err(failure.error);
+            }
+            let delay = match failure.retry_after {
+                Some(ra) => ra.min(Duration::from_millis(policy.max_retry_after_ms)),
+                None => {
+                    let shift = (attempt_no as u32 - 1).min(20);
+                    let exp = policy.base_backoff_ms.saturating_mul(1u64 << shift);
+                    Duration::from_millis(exp.min(policy.max_backoff_ms))
+                }
+            };
+            if !delay.is_zero() {
+                sleep_interruptible(delay, ctx)?;
+            }
+        }
+        Err(AgentError::Provider(
+            "retry policy configured with zero attempts".to_string(),
+        ))
+    }
+}
+
 impl Provider for OpenAiCompatibleProvider {
     fn name(&self) -> &str {
         "openai-compatible"
@@ -673,29 +1051,103 @@ impl Provider for OpenAiCompatibleProvider {
         ctx.check()?;
         let headers = self.auth_headers()?;
         let payload = self.build_payload(request).stringify();
-        let timeout = match ctx.remaining() {
-            Some(rem) => rem.min(self.request_timeout),
-            None => self.request_timeout,
-        };
-        let response =
-            self.transport
-                .post_json(&self.endpoint(), &headers, &payload, Some(timeout));
+        let response = self.run_attempts(ctx, |_attempt, ctx| {
+            let timeout = self.timeout_for(ctx);
+            match self
+                .transport
+                .post_json(&self.endpoint(), &headers, &payload, Some(timeout))
+            {
+                Ok(resp) if (200..300).contains(&resp.status) => Ok(resp),
+                Ok(resp) => Err(self.status_failure(&resp, None)),
+                Err(e) => Err(AttemptFailure::transient(e)),
+            }
+        })?;
         ctx.check()?;
-        let response = response?;
-        if (200..300).contains(&response.status) {
-            return parse_openai_response(&response.body);
+        parse_openai_response(&response.body)
+    }
+
+    fn stream(
+        &self,
+        request: &CompletionRequest,
+        ctx: &CallContext,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<CompletionResponse> {
+        ctx.check()?;
+        let headers = self.auth_headers()?;
+        let mut payload_json = self.build_payload(request);
+        payload_json.set("stream", Json::Bool(true));
+        let payload = payload_json.stringify();
+        let mut decoder = OpenAiStreamDecoder::new();
+        let response = self.run_attempts(ctx, |_attempt, ctx| {
+            decoder = OpenAiStreamDecoder::new();
+            let timeout = self.timeout_for(ctx);
+            let mut cb_err: Option<AgentError> = None;
+            let result = {
+                let dec = &mut decoder;
+                let mut on_chunk = |chunk: &str| -> Result<()> {
+                    match dec.feed(chunk, &mut |d| on_delta(d)) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            cb_err = Some(e);
+                            Err(AgentError::Provider(msg))
+                        }
+                    }
+                };
+                self.transport.post_json_stream(
+                    &self.endpoint(),
+                    &headers,
+                    &payload,
+                    Some(timeout),
+                    Some(&ctx.cancel),
+                    &mut on_chunk,
+                )
+            };
+            match result {
+                Ok(resp) if (200..300).contains(&resp.status) => Ok(resp),
+                Ok(resp) => Err(self.status_failure(&resp, Some(decoder.raw_body()))),
+                Err(e) => match cb_err.take() {
+                    Some(orig) => Err(AttemptFailure::transient(orig)),
+                    None => Err(AttemptFailure::transient(e)),
+                },
+            }
+        })?;
+        ctx.check()?;
+        // Transports are required to forward chunks, but if a custom transport
+        // returned a body without invoking the callback, feed it now.
+        if !decoder.saw_sse() && decoder.raw_body().is_empty() && !response.body.is_empty() {
+            decoder.feed(&response.body, &mut |d| on_delta(d))?;
         }
-        let message = extract_error_message(&response.body);
-        if response.status == 408 || response.status == 429 || response.status >= 500 {
-            return Err(AgentError::ProviderHttp {
-                status: response.status,
-                message,
-            });
+        let content_type = response
+            .header("content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if decoder.saw_sse() {
+            return match decoder.finish(&mut |d| on_delta(d))? {
+                Some(resp) => Ok(resp),
+                None => Err(AgentError::Provider("empty streaming response".to_string())),
+            };
         }
-        Err(AgentError::ProviderHttp {
-            status: response.status,
-            message,
-        })
+        if content_type.contains("text/event-stream") {
+            return Err(AgentError::Provider(
+                "server advertised an event stream but sent no SSE events".to_string(),
+            ));
+        }
+        // The server ignored `stream: true` and answered with a regular JSON
+        // completion; parse it the same way as `complete`.
+        let raw = decoder.raw_body();
+        let body = if raw.trim().is_empty() {
+            response.body.as_str()
+        } else {
+            raw
+        };
+        let resp = parse_openai_response(body)?;
+        if let Some(content) = &resp.message.content {
+            if !content.is_empty() {
+                on_delta(content);
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -919,6 +1371,93 @@ impl EchoProvider {
     }
     pub fn call_count(&self) -> u64 {
         *self.calls.lock().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(" 12 "), Some(Duration::from_secs(12)));
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after("soon"), None);
+        // Past fixed date -> zero.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(Duration::ZERO)
+        );
+        // Future fixed date.
+        let future = parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT").unwrap();
+        assert!(future > Duration::from_secs(365 * 24 * 3600));
+        // Wrong weekday/zone/format is rejected.
+        assert_eq!(parse_retry_after("Sun, 06 Nov 1994 08:49:37 PST"), None);
+        assert_eq!(parse_retry_after("1994-11-06T08:49:37Z"), None);
+        // Sanity: a date one hour ahead is parsed as a positive delay below 2h.
+        let when = SystemTime::now() + Duration::from_secs(3600);
+        let secs = when
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        // Convert days since epoch to civil date (Howard Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let text = format!(
+            "Mon, {:02} {} {} {:02}:{:02}:{:02} GMT",
+            d,
+            months[(m - 1) as usize],
+            year,
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        );
+        let parsed = parse_retry_after(&text).unwrap();
+        assert!(
+            parsed > Duration::from_secs(3500) && parsed <= Duration::from_secs(3700),
+            "{} -> {:?}",
+            text,
+            parsed
+        );
+    }
+
+    #[test]
+    fn retry_policy_and_rate_limit_builders() {
+        let d = ProviderRetryPolicy::default();
+        assert_eq!(d.max_attempts, 1);
+        let p = ProviderRetryPolicy::attempts(0);
+        assert_eq!(p.max_attempts, 1);
+        let p = ProviderRetryPolicy::attempts(4).with_backoff_ms(10, 5).with_max_retry_after_ms(0);
+        assert_eq!(p.max_attempts, 4);
+        assert_eq!(p.base_backoff_ms, 10);
+        assert_eq!(p.max_backoff_ms, 10); // never below base
+        assert_eq!(p.max_retry_after_ms, 0);
+        let r = RateLimit::new(0, Duration::from_secs(1));
+        assert_eq!(r.max_requests, 1);
+
+        let prov = OpenAiCompatibleProvider::new("http://127.0.0.1:1/v1", "m");
+        assert_eq!(prov.retry_policy().max_attempts, 1);
+        assert!(prov.rate_limit().is_none());
+        let prov = prov
+            .with_retry_policy(ProviderRetryPolicy::attempts(3))
+            .with_rate_limit(5, Duration::from_millis(500));
+        assert_eq!(prov.retry_policy().max_attempts, 3);
+        assert_eq!(prov.rate_limit().unwrap().max_requests, 5);
     }
 }
 

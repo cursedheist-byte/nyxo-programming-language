@@ -515,6 +515,9 @@ impl AuditOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
+    /// Run correlation id assigned by [`ToolRegistry::begin_run`]
+    /// (0 = executed before the first `begin_run`).
+    pub run: u64,
     pub tool: String,
     /// Redacted, truncated JSON arguments.
     pub arguments: String,
@@ -528,6 +531,7 @@ impl AuditEntry {
     pub fn to_json(&self) -> Json {
         let mut o = Json::obj();
         o.set("seq", Json::int(self.seq as i64));
+        o.set("run", Json::int(self.run as i64));
         o.set("tool", Json::str(self.tool.clone()));
         o.set("arguments", Json::str(self.arguments.clone()));
         o.set("outcome", Json::str(self.outcome.as_str()));
@@ -623,12 +627,230 @@ impl AuditLog {
 /// Event emitted around tool execution for observability / streaming UIs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolEvent {
+    pub run: u64,
     pub tool: String,
     pub ok: bool,
     pub outcome: AuditOutcome,
     pub attempts: usize,
     pub duration_ms: f64,
     pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Typed tool arguments
+// ---------------------------------------------------------------------------
+
+/// Typed accessors over the JSON object passed to a tool.
+///
+/// Schema validation has already run by the time a tool executes, but this
+/// wrapper lets tools written with `register_fn` / `FnTool` extract fields
+/// without hand-writing `get`/`as_str` chains and produces consistent
+/// [`AgentError::Validation`] messages when a caller invokes the tool
+/// directly or the schema is permissive.  Strings returned borrow from the
+/// underlying arguments.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolArgs<'a> {
+    value: &'a Json,
+}
+
+impl<'a> ToolArgs<'a> {
+    pub fn new(value: &'a Json) -> ToolArgs<'a> {
+        ToolArgs { value }
+    }
+
+    /// The raw underlying JSON value.
+    pub fn raw(&self) -> &'a Json {
+        self.value
+    }
+
+    /// All argument keys (empty when the arguments are not an object).
+    pub fn keys(&self) -> Vec<&'a str> {
+        match self.value {
+            Json::Object(entries) => entries.iter().map(|(k, _)| k.as_str()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// True when the key exists and is not JSON `null`.
+    pub fn has(&self, key: &str) -> bool {
+        self.value.get(key).map_or(false, |v| !v.is_null())
+    }
+
+    /// Raw value for `key` (including `null`), if present.
+    pub fn get(&self, key: &str) -> Option<&'a Json> {
+        self.value.get(key)
+    }
+
+    /// Reject keys that are not in `allowed` (guards against typos and
+    /// silently ignored parameters in hand-written tools).
+    pub fn reject_unknown_keys(&self, allowed: &[&str]) -> Result<()> {
+        for key in self.keys() {
+            if !allowed.contains(&key) {
+                return Err(AgentError::Validation(format!(
+                    "unknown argument '{}'",
+                    key
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn required(&self, key: &str) -> Result<&'a Json> {
+        match self.value.get(key) {
+            Some(v) if !v.is_null() => Ok(v),
+            _ => Err(AgentError::Validation(format!(
+                "'{}' is required",
+                key
+            ))),
+        }
+    }
+
+    fn optional(&self, key: &str) -> Option<&'a Json> {
+        self.value.get(key).filter(|v| !v.is_null())
+    }
+
+    pub fn str(&self, key: &str) -> Result<&'a str> {
+        self.required(key)?
+            .as_str()
+            .ok_or_else(|| AgentError::Validation(format!("'{}' must be a string", key)))
+    }
+
+    pub fn opt_str(&self, key: &str) -> Result<Option<&'a str>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| AgentError::Validation(format!("'{}' must be a string", key))),
+        }
+    }
+
+    pub fn bool(&self, key: &str) -> Result<bool> {
+        self.required(key)?
+            .as_bool()
+            .ok_or_else(|| AgentError::Validation(format!("'{}' must be a boolean", key)))
+    }
+
+    pub fn opt_bool(&self, key: &str) -> Result<Option<bool>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| AgentError::Validation(format!("'{}' must be a boolean", key))),
+        }
+    }
+
+    pub fn i64(&self, key: &str) -> Result<i64> {
+        self.required(key)?
+            .as_i64()
+            .ok_or_else(|| AgentError::Validation(format!("'{}' must be an integer", key)))
+    }
+
+    pub fn opt_i64(&self, key: &str) -> Result<Option<i64>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| AgentError::Validation(format!("'{}' must be an integer", key))),
+        }
+    }
+
+    pub fn u64(&self, key: &str) -> Result<u64> {
+        let n = self.i64(key)?;
+        if n < 0 {
+            return Err(AgentError::Validation(format!(
+                "'{}' must be a non-negative integer",
+                key
+            )));
+        }
+        Ok(n as u64)
+    }
+
+    pub fn opt_u64(&self, key: &str) -> Result<Option<u64>> {
+        match self.opt_i64(key)? {
+            None => Ok(None),
+            Some(n) if n >= 0 => Ok(Some(n as u64)),
+            Some(_) => Err(AgentError::Validation(format!(
+                "'{}' must be a non-negative integer",
+                key
+            ))),
+        }
+    }
+
+    pub fn usize(&self, key: &str) -> Result<usize> {
+        usize::try_from(self.u64(key)?)
+            .map_err(|_| AgentError::Validation(format!("'{}' is out of range", key)))
+    }
+
+    pub fn f64(&self, key: &str) -> Result<f64> {
+        self.required(key)?
+            .as_f64()
+            .ok_or_else(|| AgentError::Validation(format!("'{}' must be a number", key)))
+    }
+
+    pub fn opt_f64(&self, key: &str) -> Result<Option<f64>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| AgentError::Validation(format!("'{}' must be a number", key))),
+        }
+    }
+
+    pub fn array(&self, key: &str) -> Result<&'a [Json]> {
+        self.required(key)?
+            .as_array()
+            .ok_or_else(|| AgentError::Validation(format!("'{}' must be an array", key)))
+    }
+
+    pub fn opt_array(&self, key: &str) -> Result<Option<&'a [Json]>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_array()
+                .map(Some)
+                .ok_or_else(|| AgentError::Validation(format!("'{}' must be an array", key))),
+        }
+    }
+
+    pub fn object(&self, key: &str) -> Result<&'a [(String, Json)]> {
+        self.required(key)?
+            .as_object()
+            .ok_or_else(|| AgentError::Validation(format!("'{}' must be an object", key)))
+    }
+
+    pub fn opt_object(&self, key: &str) -> Result<Option<&'a [(String, Json)]>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_object()
+                .map(Some)
+                .ok_or_else(|| AgentError::Validation(format!("'{}' must be an object", key))),
+        }
+    }
+
+    /// Array of strings; any non-string element is a validation error.
+    pub fn str_list(&self, key: &str) -> Result<Vec<&'a str>> {
+        let items = self.array(key)?;
+        let mut out = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let s = item.as_str().ok_or_else(|| {
+                AgentError::Validation(format!("'{}'[{}] must be a string", key, i))
+            })?;
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    pub fn opt_str_list(&self, key: &str) -> Result<Option<Vec<&'a str>>> {
+        match self.optional(key) {
+            None => Ok(None),
+            Some(_) => self.str_list(key).map(Some),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,14 +1513,23 @@ struct RegistryEntry {
     policy: ToolPolicy,
 }
 
+/// Per-run call budgets and run correlation id, guarded by a single mutex so
+/// checking a budget and consuming a call happen atomically even when tool
+/// calls run concurrently.
+#[derive(Default)]
+struct BudgetState {
+    run: u64,
+    call_counts: HashMap<String, usize>,
+    total_calls: usize,
+}
+
 pub struct ToolRegistry {
     entries: Vec<RegistryEntry>,
     approval: Option<ApprovalHandler>,
     audit: Mutex<AuditLog>,
     events: Mutex<Option<Arc<dyn Fn(&ToolEvent) + Send + Sync>>>,
     default_timeout_ms: Option<u64>,
-    call_counts: Mutex<HashMap<String, usize>>,
-    total_calls: Mutex<usize>,
+    budgets: Mutex<BudgetState>,
     run_call_limit: Option<usize>,
 }
 
@@ -1316,8 +1547,7 @@ impl ToolRegistry {
             audit: Mutex::new(AuditLog::default()),
             events: Mutex::new(None),
             default_timeout_ms: None,
-            call_counts: Mutex::new(HashMap::new()),
-            total_calls: Mutex::new(0),
+            budgets: Mutex::new(BudgetState::default()),
             run_call_limit: None,
         }
     }
@@ -1438,15 +1668,67 @@ impl ToolRegistry {
         self.run_call_limit = limit;
     }
 
-    /// Reset per-run call counters.  Call at the start of every agent run;
-    /// the audit log is kept across runs.
+    /// Reset per-run call counters and start a new audit run id.  Call at the
+    /// start of every agent run; the audit log is kept across runs.
     pub fn begin_run(&self) {
-        if let Ok(mut c) = self.call_counts.lock() {
-            c.clear();
+        if let Ok(mut b) = self.budgets.lock() {
+            b.run += 1;
+            b.call_counts.clear();
+            b.total_calls = 0;
         }
-        if let Ok(mut t) = self.total_calls.lock() {
-            *t = 0;
+    }
+
+    /// Current run id (0 before the first [`ToolRegistry::begin_run`]).
+    pub fn run_id(&self) -> u64 {
+        self.budgets.lock().map(|b| b.run).unwrap_or(0)
+    }
+
+    fn budget_check_locked(
+        b: &BudgetState,
+        name: &str,
+        max_calls: Option<usize>,
+        run_limit: Option<usize>,
+    ) -> Result<()> {
+        if let Some(max) = max_calls {
+            let count = b.call_counts.get(name).copied().unwrap_or(0);
+            if count >= max {
+                return Err(AgentError::BudgetExceeded(format!(
+                    "tool '{}' call budget exhausted ({} of {})",
+                    name, count, max
+                )));
+            }
         }
+        if let Some(limit) = run_limit {
+            if b.total_calls >= limit {
+                return Err(AgentError::BudgetExceeded(format!(
+                    "tool call budget exhausted ({} of {})",
+                    b.total_calls, limit
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check both budgets without consuming anything (used before asking for
+    /// approval so a doomed call never prompts the user).
+    fn check_budget(&self, name: &str, max_calls: Option<usize>) -> Result<()> {
+        let b = self
+            .budgets
+            .lock()
+            .map_err(|_| AgentError::Invalid("tool budget lock poisoned".to_string()))?;
+        Self::budget_check_locked(&b, name, max_calls, self.run_call_limit)
+    }
+
+    /// Atomically re-check both budgets and consume one call for `name`.
+    fn reserve_budget(&self, name: &str, max_calls: Option<usize>) -> Result<()> {
+        let mut b = self
+            .budgets
+            .lock()
+            .map_err(|_| AgentError::Invalid("tool budget lock poisoned".to_string()))?;
+        Self::budget_check_locked(&b, name, max_calls, self.run_call_limit)?;
+        *b.call_counts.entry(name.to_string()).or_insert(0) += 1;
+        b.total_calls += 1;
+        Ok(())
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -1496,17 +1778,20 @@ impl ToolRegistry {
         }
     }
 
-    fn record(
+    #[allow(clippy::too_many_arguments)]
+    fn record_event(
         &self,
+        run: u64,
         tool: &str,
         args: &Json,
         outcome: AuditOutcome,
         attempts: usize,
         duration_ms: f64,
         error: Option<String>,
-    ) {
+    ) -> ToolEvent {
         let entry = AuditEntry {
             seq: 0,
+            run,
             tool: tool.to_string(),
             arguments: redact_arguments_string(args),
             outcome,
@@ -1520,6 +1805,7 @@ impl ToolRegistry {
             .map(|mut a| a.push(entry))
             .unwrap_or_else(|_| AuditEntry {
                 seq: 0,
+                run,
                 tool: tool.to_string(),
                 arguments: String::new(),
                 outcome,
@@ -1527,26 +1813,56 @@ impl ToolRegistry {
                 duration_ms,
                 error: error.clone(),
             });
-        let sink = self.events.lock().ok().and_then(|g| g.clone());
-        if let Some(sink) = sink {
-            sink(&ToolEvent {
-                tool: stored.tool.clone(),
-                ok: outcome == AuditOutcome::Ok,
-                outcome,
-                attempts,
-                duration_ms,
-                error,
-            });
+        ToolEvent {
+            run,
+            tool: stored.tool,
+            ok: outcome == AuditOutcome::Ok,
+            outcome,
+            attempts,
+            duration_ms,
+            error,
         }
     }
 
-    /// Execute a tool by name under its policy.  All failures are audited.
+    pub(crate) fn emit_event(&self, event: &ToolEvent) {
+        let sink = self.events.lock().ok().and_then(|g| g.clone());
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Execute a tool by name under its policy.  All failures are audited and
+    /// the registry event sink (if any) is invoked before returning.
     pub fn execute(&self, name: &str, args: &Json, ctx: &CallContext) -> Result<Json> {
+        let (result, event) = self.execute_deferred(name, args, ctx);
+        if let Some(ev) = &event {
+            self.emit_event(ev);
+        }
+        result
+    }
+
+    /// Like [`ToolRegistry::execute`], but returns the telemetry event
+    /// instead of invoking the registry event sink.  The agent's parallel
+    /// tool scheduler uses this so the sink is called on the caller's thread
+    /// in deterministic input order.
+    pub fn execute_deferred(
+        &self,
+        name: &str,
+        args: &Json,
+        ctx: &CallContext,
+    ) -> (Result<Json>, Option<ToolEvent>) {
         let started = Instant::now();
-        let fail = |outcome: AuditOutcome, attempts: usize, err: AgentError| -> Result<Json> {
+        // Capture the run id at call start so the audit entry and event are
+        // attributed to the run that started this call even if another
+        // `begin_run` happens while a tool is executing.
+        let run = self.run_id();
+        let fail = |outcome: AuditOutcome,
+                    attempts: usize,
+                    err: AgentError|
+         -> (Result<Json>, Option<ToolEvent>) {
             let ms = started.elapsed().as_secs_f64() * 1000.0;
-            self.record(name, args, outcome, attempts, ms, Some(err.to_string()));
-            Err(err)
+            let ev = self.record_event(run, name, args, outcome, attempts, ms, Some(err.to_string()));
+            (Err(err), Some(ev))
         };
 
         if ctx.cancel.is_cancelled() {
@@ -1614,36 +1930,10 @@ impl ToolRegistry {
         if let Err(e) = schema::validate_arguments(&entry.spec.parameters, args) {
             return fail(AuditOutcome::InvalidArgs, 0, e);
         }
-        if let Some(max) = policy.max_calls {
-            let count = self
-                .call_counts
-                .lock()
-                .ok()
-                .and_then(|c| c.get(name).copied())
-                .unwrap_or(0);
-            if count >= max {
-                return fail(
-                    AuditOutcome::Denied,
-                    0,
-                    AgentError::BudgetExceeded(format!(
-                        "tool '{}' call budget exhausted ({} of {})",
-                        name, count, max
-                    )),
-                );
-            }
-        }
-        if let Some(limit) = self.run_call_limit {
-            let total = self.total_calls.lock().map(|t| *t).unwrap_or(0);
-            if total >= limit {
-                return fail(
-                    AuditOutcome::Denied,
-                    0,
-                    AgentError::BudgetExceeded(format!(
-                        "tool call budget exhausted ({} of {})",
-                        total, limit
-                    )),
-                );
-            }
+        // Pre-check so a call whose budget is already exhausted never prompts
+        // for approval.
+        if let Err(e) = self.check_budget(name, policy.max_calls) {
+            return fail(AuditOutcome::Denied, 0, e);
         }
         if policy.requires_approval {
             let request = ApprovalRequest {
@@ -1666,11 +1956,10 @@ impl ToolRegistry {
                 );
             }
         }
-        if let Ok(mut c) = self.call_counts.lock() {
-            *c.entry(name.to_string()).or_insert(0) += 1;
-        }
-        if let Ok(mut t) = self.total_calls.lock() {
-            *t += 1;
+        // Atomic re-check + consume after approval: concurrent calls can never
+        // overshoot max_calls or the run limit.
+        if let Err(e) = self.reserve_budget(name, policy.max_calls) {
+            return fail(AuditOutcome::Denied, 0, e);
         }
 
         let timeout_ms = policy.timeout_ms.or(self.default_timeout_ms);
@@ -1690,8 +1979,8 @@ impl ToolRegistry {
             match entry.tool.call(args, &sub_ctx) {
                 Ok(value) => {
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    self.record(name, args, AuditOutcome::Ok, attempts, ms, None);
-                    return Ok(value);
+                    let ev = self.record_event(run, name, args, AuditOutcome::Ok, attempts, ms, None);
+                    return (Ok(value), Some(ev));
                 }
                 Err(e) => {
                     let retryable = e.is_transient()
