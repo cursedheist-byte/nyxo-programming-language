@@ -1123,6 +1123,22 @@ impl Tensor {
         (0..n).map(|i| c.storage.get_f64(i)).collect()
     }
 
+    /// Borrow the contiguous f32 values of this tensor (respecting a view
+    /// offset) without copying.  Returns `None` for non-f32 or non-contiguous
+    /// tensors.  Callers that need a contiguous layout should call
+    /// [`Tensor::contiguous`] first and keep the returned tensor alive.
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        if !self.is_contiguous() {
+            return None;
+        }
+        let n = self.numel();
+        let src = self.storage.as_f32_slice()?;
+        if self.offset > src.len() || self.offset + n > src.len() {
+            return None;
+        }
+        Some(&src[self.offset..self.offset + n])
+    }
+
     pub fn to_vec_f32(&self) -> Vec<f32> {
         if let Some(src) = self.storage.as_f32_slice() {
             let n = self.numel();

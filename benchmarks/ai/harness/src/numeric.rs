@@ -127,7 +127,7 @@ fn quant_matmul_row(name: &str, cfg: QuantConfig) -> Result<BenchRow, String> {
         "ops/s",
         memory_bytes,
         extra,
-        "fused weight-only quantized matmul directly from packed weights (scales applied per group in the accumulator); no f32 weight copy is materialised",
+        "hybrid weight-only quantized matmul: batches of >=8 rows dequantise W into panel-major 16-column scratch panels and reuse the AVX1 4x16 GEMM microkernels, smaller batches accumulate directly from packed weights; no row-major f32 weight copy is materialised",
         || quantized_matmul(&x, &q, Some(&bias)).map_err(|e| e.to_string()),
     )
 }

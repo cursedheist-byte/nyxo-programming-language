@@ -151,7 +151,7 @@ impl Json {
     }
 
     pub fn stringify(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(256);
         self.write(&mut out);
         out
     }
@@ -161,12 +161,16 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
-            Json::Int(n) => out.push_str(&n.to_string()),
+            Json::Int(n) => push_i64(out, *n),
             Json::Float(x) => {
                 if x.is_finite() {
-                    let s = format!("{}", x);
-                    out.push_str(&s);
-                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    use std::fmt::Write as _;
+                    let start = out.len();
+                    // Display for f64 is infallible for String and matches
+                    // `format!("{}", x)` used before.
+                    let _ = write!(out, "{}", x);
+                    let s = &out.as_bytes()[start..];
+                    if !s.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
                         out.push_str(".0");
                     }
                 } else {
@@ -206,20 +210,75 @@ impl fmt::Display for Json {
     }
 }
 
+#[inline]
+fn push_i64(out: &mut String, n: i64) {
+    let mut buf = [0u8; 20];
+    let neg = n < 0;
+    let mut v = if neg { n.wrapping_neg() as u64 } else { n as u64 };
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if neg {
+        out.push('-');
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+/// Copy a run of unescaped bytes.  Every call site opens the run at a quote,
+/// backslash, control byte or string start, so the slice always begins and
+/// ends on UTF-8 scalar boundaries (all special bytes are ASCII).
+#[inline]
+fn push_json_utf8(out: &mut String, bytes: &[u8]) {
+    // SAFETY: the input to the parser is a `&str` and runs are split only at
+    // ASCII bytes, which can never occur inside a multi-byte sequence.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+}
+
 fn write_escaped(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        // Fast scan over printable non-quote, non-backslash ASCII and all
+        // bytes >= 0x80 (valid UTF-8 continuation/lead bytes are copied raw).
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
         }
+        if start < i {
+            push_json_utf8(out, &bytes[start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            other => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0f) as usize] as char);
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < n {
+        push_json_utf8(out, &bytes[start..]);
     }
     out.push('"');
 }
@@ -245,13 +304,15 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
-                self.pos += 1;
-            } else {
-                break;
+        let bytes = self.bytes;
+        let mut i = self.pos;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\n' | b'\r' | b'\t' => i += 1,
+                _ => break,
             }
         }
+        self.pos = i;
     }
 
     fn value(&mut self) -> Result<Json, JsonError> {
@@ -364,22 +425,36 @@ impl<'a> Parser<'a> {
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
-        self.pos += 1; // opening quote
+        let bytes = self.bytes;
+        let mut i = self.pos + 1; // skip opening quote
         let mut out = String::new();
         loop {
-            let Some(b) = self.peek() else {
+            let run_start = i;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                i += 1;
+            }
+            if i > run_start {
+                push_json_utf8(&mut out, &bytes[run_start..i]);
+            }
+            if i >= bytes.len() {
+                self.pos = i;
                 return Err(self.err("unterminated string"));
-            };
-            match b {
+            }
+            match bytes[i] {
                 b'"' => {
-                    self.pos += 1;
+                    self.pos = i + 1;
                     return Ok(out);
                 }
                 b'\\' => {
-                    self.pos += 1;
-                    let Some(esc) = self.peek() else {
+                    self.pos = i + 1;
+                    if self.pos >= bytes.len() {
                         return Err(self.err("unterminated escape"));
-                    };
+                    }
+                    let esc = bytes[self.pos];
                     self.pos += 1;
                     match esc {
                         b'"' => out.push('"'),
@@ -419,18 +494,11 @@ impl<'a> Parser<'a> {
                         }
                         _ => return Err(self.err("unknown escape sequence")),
                     }
+                    i = self.pos;
                 }
-                0x00..=0x1f => return Err(self.err("unescaped control character in string")),
                 _ => {
-                    // Copy one UTF-8 scalar from the source (input is valid UTF-8).
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| self.err("invalid UTF-8 in string"))?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.err("unterminated string"))?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    self.pos = i;
+                    return Err(self.err("unescaped control character in string"));
                 }
             }
         }
@@ -456,52 +524,91 @@ impl<'a> Parser<'a> {
     }
 
     fn number(&mut self) -> Result<Json, JsonError> {
+        let bytes = self.bytes;
+        let n = bytes.len();
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
+        let mut i = self.pos;
+        let neg = i < n && bytes[i] == b'-';
+        if neg {
+            i += 1;
         }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
+        if i >= n {
+            self.pos = i;
+            return Err(self.err("invalid number"));
+        }
+        let first = bytes[i];
+        let mut mag: u64 = 0;
+        let mut overflow = false;
+        match first {
+            b'0' => {
+                i += 1;
             }
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
+            b'1'..=b'9' => {
+                mag = (first - b'0') as u64;
+                i += 1;
+                while i < n && bytes[i].is_ascii_digit() {
+                    let d = (bytes[i] - b'0') as u64;
+                    match mag.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                        Some(v) => mag = v,
+                        None => overflow = true,
+                    }
+                    i += 1;
                 }
             }
-            _ => return Err(self.err("invalid number")),
+            _ => {
+                self.pos = i;
+                return Err(self.err("invalid number"));
+            }
         }
         let mut is_float = false;
-        if self.peek() == Some(b'.') {
+        if i < n && bytes[i] == b'.' {
             is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            i += 1;
+            if i >= n || !bytes[i].is_ascii_digit() {
+                self.pos = i;
                 return Err(self.err("expected digit after decimal point"));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
             }
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
+        if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
             is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
+            i += 1;
+            if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
             }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if i >= n || !bytes[i].is_ascii_digit() {
+                self.pos = i;
                 return Err(self.err("expected digit in exponent"));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| self.err("bad number"))?;
-        if !is_float {
-            if let Ok(n) = text.parse::<i64>() {
-                return Ok(Json::Int(n));
+        self.pos = i;
+        if !is_float && !overflow {
+            // Negative magnitude fits i64 iff <= 2^63; positive iff <= 2^63-1.
+            let limit = if neg {
+                (i64::MAX as u64) + 1
+            } else {
+                i64::MAX as u64
+            };
+            if mag <= limit {
+                let v = if neg {
+                    if mag == limit {
+                        i64::MIN
+                    } else {
+                        -(mag as i64)
+                    }
+                } else {
+                    mag as i64
+                };
+                return Ok(Json::Int(v));
             }
         }
+        // SAFETY: the scanner above only advances over ASCII number bytes.
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) };
         match text.parse::<f64>() {
             Ok(x) if x.is_finite() => Ok(Json::Float(x)),
             Ok(_) => Err(self.err("number out of range")),

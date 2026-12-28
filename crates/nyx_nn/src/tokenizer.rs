@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use nyx_json::Json;
 
@@ -44,13 +45,31 @@ pub fn bytes_to_unicode_table() -> [char; 256] {
     table
 }
 
-fn reverse_table() -> HashMap<char, u8> {
-    let table = bytes_to_unicode_table();
-    let mut m = HashMap::with_capacity(256);
-    for (b, &c) in table.iter().enumerate() {
-        m.insert(c, b as u8);
+fn cached_unicode_table() -> &'static [char; 256] {
+    static TABLE: OnceLock<[char; 256]> = OnceLock::new();
+    TABLE.get_or_init(bytes_to_unicode_table)
+}
+
+/// Inverse of the GPT-2 byte-to-unicode map, computed in O(1) without a
+/// HashMap.  Byte codes 0..=32, 127..=160 and 173 are mapped to U+0100..U+0143
+/// in that order; the remaining bytes map to the same code point.
+#[inline]
+pub fn unicode_to_byte(c: char) -> Option<u8> {
+    let v = c as u32;
+    match v {
+        0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff => Some(v as u8),
+        0x100..=0x143 => {
+            let n = (v - 0x100) as u8;
+            if n < 33 {
+                Some(n)
+            } else if n < 67 {
+                Some(127 + (n - 33))
+            } else {
+                Some(173)
+            }
+        }
+        _ => None,
     }
-    m
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +96,27 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     fn table() -> [char; 256] {
-        bytes_to_unicode_table()
+        *cached_unicode_table()
+    }
+
+    fn table_ref() -> &'static [char; 256] {
+        cached_unicode_table()
+    }
+
+    /// Base byte token id for every byte value 0..=255, or `None` when the
+    /// vocabulary does not contain all 256 single-character byte tokens.
+    fn byte_token_ids(&self) -> Option<[u32; 256]> {
+        let table = Self::table_ref();
+        let mut ids = [0u32; 256];
+        let mut buf = [0u8; 4];
+        for b in 0..256 {
+            let s: &str = table[b].encode_utf8(&mut buf);
+            match self.token_to_id.get(s) {
+                Some(&id) => ids[b] = id,
+                None => return None,
+            }
+        }
+        Some(ids)
     }
 
     /// Byte-level tokenizer with the 256 base byte symbols and no merges.
@@ -301,7 +340,7 @@ impl Tokenizer {
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) -> Result<()> {
-        let table = Self::table();
+        let table = Self::table_ref();
         let mut syms: Vec<String> = piece
             .as_bytes()
             .iter()
@@ -334,11 +373,11 @@ impl Tokenizer {
                 Some(&id) => out.push(id),
                 None => {
                     // Fall back to byte tokens for each unicode char.
-                    let rev = reverse_table();
+                    let mut buf = [0u8; 4];
                     for c in s.chars() {
-                        if let Some(&b) = rev.get(&c) {
-                            let byte_tok = table[b as usize].to_string();
-                            let id = *self.token_to_id.get(&byte_tok).ok_or_else(|| {
+                        if let Some(b) = unicode_to_byte(c) {
+                            let byte_tok: &str = table[b as usize].encode_utf8(&mut buf);
+                            let id = *self.token_to_id.get(byte_tok).ok_or_else(|| {
                                 NnError::Tokenizer(format!(
                                     "base byte token for 0x{:02x} missing from vocabulary",
                                     b
@@ -356,6 +395,18 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        // With no BPE merges every byte is its own base token, so
+        // pre-tokenisation is an identity on the concatenated token stream.
+        // Skipping it avoids per-piece `String` allocation and char decoding.
+        if self.merges.is_empty() {
+            if let Some(byte_ids) = self.byte_token_ids() {
+                out.reserve(text.len());
+                for &b in text.as_bytes() {
+                    out.push(byte_ids[b as usize]);
+                }
+                return Ok(());
+            }
+        }
         for piece in Self::pretokenize(text) {
             self.encode_piece(&piece, out)?;
         }
@@ -439,38 +490,54 @@ impl Tokenizer {
     /// multi-byte token at the end of a truncated generation) are replaced with
     /// U+FFFD, matching standard byte-level decoders.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        let rev = reverse_table();
-        let mut out = String::new();
-        let mut pending: Vec<u8> = Vec::new();
-        let flush = |pending: &mut Vec<u8>, out: &mut String| {
+        fn flush(pending: &mut Vec<u8>, out: &mut String) {
             if !pending.is_empty() {
-                out.push_str(&String::from_utf8_lossy(pending));
+                match std::str::from_utf8(pending) {
+                    Ok(s) => out.push_str(s),
+                    Err(_) => out.push_str(&String::from_utf8_lossy(pending)),
+                }
                 pending.clear();
             }
-        };
+        }
+        let has_added = !self.added_tokens.is_empty();
+        let mut out = String::with_capacity(ids.len());
+        let mut pending: Vec<u8> = Vec::with_capacity(ids.len());
         for &id in ids {
             let tok = self
                 .id_to_token(id)
                 .ok_or_else(|| NnError::Tokenizer(format!("token id {} is out of range", id)))?;
-            if self.is_special_id(id) {
+            if has_added && self.is_special_id(id) {
                 flush(&mut pending, &mut out);
                 out.push_str(tok);
                 continue;
             }
+            let start = pending.len();
             let mut all_mapped = true;
-            let mut bytes = Vec::with_capacity(tok.len());
-            for c in tok.chars() {
-                match rev.get(&c) {
-                    Some(&b) => bytes.push(b),
-                    None => {
-                        all_mapped = false;
-                        break;
+            if tok.is_ascii() {
+                for &b in tok.as_bytes() {
+                    match unicode_to_byte(b as char) {
+                        Some(v) => pending.push(v),
+                        None => {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for c in tok.chars() {
+                    match unicode_to_byte(c) {
+                        Some(v) => pending.push(v),
+                        None => {
+                            all_mapped = false;
+                            break;
+                        }
                     }
                 }
             }
-            if all_mapped {
-                pending.extend_from_slice(&bytes);
-            } else {
+            if !all_mapped {
+                // A token that is not fully byte-covered (e.g. a literal
+                // special token) is emitted verbatim; discard partial bytes.
+                pending.truncate(start);
                 flush(&mut pending, &mut out);
                 out.push_str(tok);
             }

@@ -14,9 +14,16 @@
 //!
 //! Quantized values are stored packed (`u8` for INT8 two's complement, two
 //! signed nibbles per byte for INT4) together with f32 scales and zero points.
-//! [`quantized_matmul`] computes `x @ W^T (+ bias)` directly from the packed
-//! representation without materialising an f32 copy of `W` (weight-only
-//! quantized inference), applying scales per group in the accumulator.
+//! [`quantized_matmul`] computes `x @ W^T (+ bias)` in two ways:
+//!
+//! * Small batches (fewer than 8 rows, or an output width below one 16-column
+//!   panel) accumulate directly from the packed weight, applying scales per
+//!   group in the accumulator and never materialising an f32 weight copy.
+//! * Larger batches dequantise the weight once into panel-major 16-column
+//!   scratch panels and reuse the native AVX1 4x16 GEMM microkernels.  The
+//!   scratch buffer is `ceil(N/16)*16 * K` f32 values (comparable in size to a
+//!   row-major f32 weight) and is freed at the end of the call; no row-major
+//!   f32 weight copy is built.
 //!
 //! The error of dequantisation is bounded by half a quantisation step
 //! (`scale / 2`) per element, which the tests check empirically and
@@ -537,17 +544,214 @@ fn dot_i4(x: &[f32], q: &[u8], start: usize, want_sumx: bool) -> (f32, f32) {
     (sq, sx)
 }
 
-/// Compute `y = x @ W^T + bias` directly from a quantized 2-D weight `W`
-/// (`[N, K]`), without materialising an f32 copy of `W`.
+#[inline]
+fn q4_at(q: &[u8], idx: usize) -> f32 {
+    let byte = q[idx >> 1];
+    let nib = if idx & 1 == 0 { byte & 0x0f } else { byte >> 4 };
+    (((nib as i8) << 4) >> 4) as f32
+}
+
+/// Dequantise one weight row `nn` into the 16-column panel-major layout used
+/// by [`nyx_tensor::cpu::gemm_f32_packed_panels`] (only columns `< n_full`,
+/// where `n_full = panels * 16`, are packed).
+fn pack_weight_panels_full(w: &QuantizedTensor, panels: usize) -> Vec<f32> {
+    let k = w.shape[1];
+    let n_full = panels * 16;
+    let mut packed = vec![0.0f32; n_full * k];
+    let q = &w.q;
+    let scales = &w.scales;
+    let zps = &w.zero_points;
+    let sym = w.symmetric;
+    let gpr = w.groups_per_row;
+    let gsize = w.group_size;
+    for jp in 0..panels {
+        let panel = &mut packed[jp * k * 16..(jp + 1) * k * 16];
+        for lane in 0..16 {
+            let nn = jp * 16 + lane;
+            macro_rules! put {
+                ($p:expr, $v:expr) => {
+                    // SAFETY: `$p < k`, `lane < 16`, and `panel` is `k * 16`.
+                    unsafe {
+                        *panel.get_unchecked_mut($p * 16 + lane) = $v;
+                    }
+                };
+            }
+            match w.bits {
+                QuantBits::Int8 => {
+                    let qrow = &q[nn * k..(nn + 1) * k];
+                    if sym {
+                        match w.granularity {
+                            QuantGranularity::PerTensor => {
+                                let s = scales[0];
+                                for p in 0..k {
+                                    put!(p, (qrow[p] as i8 as f32) * s);
+                                }
+                            }
+                            _ => {
+                                for g in 0..gpr {
+                                    let s = scales[nn * gpr + g];
+                                    let k0 = g * gsize;
+                                    for p in k0..k0 + gsize {
+                                        put!(p, (qrow[p] as i8 as f32) * s);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match w.granularity {
+                            QuantGranularity::PerTensor => {
+                                let s = scales[0];
+                                let zp = zps[0];
+                                for p in 0..k {
+                                    put!(p, ((qrow[p] as i8 as f32) - zp) * s);
+                                }
+                            }
+                            _ => {
+                                for g in 0..gpr {
+                                    let gi = nn * gpr + g;
+                                    let s = scales[gi];
+                                    let zp = zps[gi];
+                                    let k0 = g * gsize;
+                                    for p in k0..k0 + gsize {
+                                        put!(p, ((qrow[p] as i8 as f32) - zp) * s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                QuantBits::Int4 => {
+                    let row_base = nn * k;
+                    if sym {
+                        match w.granularity {
+                            QuantGranularity::PerTensor => {
+                                let s = scales[0];
+                                for p in 0..k {
+                                    put!(p, q4_at(q, row_base + p) * s);
+                                }
+                            }
+                            _ => {
+                                for g in 0..gpr {
+                                    let s = scales[nn * gpr + g];
+                                    let k0 = g * gsize;
+                                    for p in k0..k0 + gsize {
+                                        put!(p, q4_at(q, row_base + p) * s);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match w.granularity {
+                            QuantGranularity::PerTensor => {
+                                let s = scales[0];
+                                let zp = zps[0];
+                                for p in 0..k {
+                                    put!(p, (q4_at(q, row_base + p) - zp) * s);
+                                }
+                            }
+                            _ => {
+                                for g in 0..gpr {
+                                    let gi = nn * gpr + g;
+                                    let s = scales[gi];
+                                    let zp = zps[gi];
+                                    let k0 = g * gsize;
+                                    for p in k0..k0 + gsize {
+                                        put!(p, (q4_at(q, row_base + p) - zp) * s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    packed
+}
+
+/// Direct dot product of one f32 input row with quantized weight row `nn`.
+/// Uses the same group order and dequantisation arithmetic as `dequantize()`
+/// and the original scalar accumulator (used for decode batches and column
+/// tails).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn dot_quant_row(
+    xrow: &[f32],
+    wq: &[u8],
+    scales: &[f32],
+    zps: &[f32],
+    bits: QuantBits,
+    gran: QuantGranularity,
+    sym: bool,
+    gsize: usize,
+    gpr: usize,
+    k: usize,
+    nn: usize,
+) -> f32 {
+    let mut acc = 0.0f32;
+    match (bits, gran) {
+        (QuantBits::Int8, QuantGranularity::PerTensor) => {
+            let qrow = &wq[nn * k..(nn + 1) * k];
+            if sym {
+                acc = dot_i8_sym(xrow, qrow) * scales[0];
+            } else {
+                let (sq, sx) = dot_i8_affine(xrow, qrow);
+                acc = (sq - zps[0] * sx) * scales[0];
+            }
+        }
+        (QuantBits::Int8, _) => {
+            let qrow = &wq[nn * k..(nn + 1) * k];
+            for g in 0..gpr {
+                let k0 = g * gsize;
+                let xs = &xrow[k0..k0 + gsize];
+                let qs = &qrow[k0..k0 + gsize];
+                let gi = nn * gpr + g;
+                if sym {
+                    acc += dot_i8_sym(xs, qs) * scales[gi];
+                } else {
+                    let (sq, sx) = dot_i8_affine(xs, qs);
+                    acc += (sq - zps[gi] * sx) * scales[gi];
+                }
+            }
+        }
+        (QuantBits::Int4, QuantGranularity::PerTensor) => {
+            let start = nn * k;
+            let (sq, sx) = dot_i4(xrow, wq, start, !sym);
+            acc = if sym {
+                sq * scales[0]
+            } else {
+                (sq - zps[0] * sx) * scales[0]
+            };
+        }
+        (QuantBits::Int4, _) => {
+            let row_base = nn * k;
+            for g in 0..gpr {
+                let k0 = g * gsize;
+                let xs = &xrow[k0..k0 + gsize];
+                let gi = nn * gpr + g;
+                let (sq, sx) = dot_i4(xs, wq, row_base + k0, !sym);
+                acc += if sym {
+                    sq * scales[gi]
+                } else {
+                    (sq - zps[gi] * sx) * scales[gi]
+                };
+            }
+        }
+    }
+    acc
+}
+
+/// Compute `y = x @ W^T + bias` from a quantized 2-D weight `W` (`[N, K]`).
 ///
 /// `x` must be f32 with last dimension `K` (any leading dimensions, e.g.
 /// `[M, K]` or `[B, T, K]`).  `bias` is optional f32 `[N]`.
 ///
-/// The scale is applied per group inside the accumulator:
-/// symmetric: `acc += scale * sum(x * q)`;
-/// affine: `acc += scale * (sum(x * q) - zp * sum(x))`.
-/// Each output element is summed in group order, so results are deterministic
-/// and match a dequantize-then-matmul reference up to f32 rounding.
+/// Small batches (e.g. single-token decode) use a direct packed-weight
+/// accumulator that applies scales per group.  Batches of at least 8 rows
+/// dequantise the weight once into panel-major 16-column panels and reuse the
+/// native AVX1 4x16 GEMM microkernels; no unpacked row-major f32 weight copy
+/// is built.  Both paths are deterministic and match a
+/// dequantize-then-matmul reference up to f32 rounding.
 pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) -> Result<Tensor> {
     if w.ndim() != 2 {
         return Err(NnError::Shape(format!(
@@ -597,24 +801,17 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
         ));
     }
     let xc = x.contiguous();
-    let xv = xc.to_vec_f32();
+    let xv: &[f32] = xc.as_f32_slice().ok_or_else(|| {
+        NnError::Invalid(
+            "quantized_matmul input could not be materialised as contiguous f32".to_string(),
+        )
+    })?;
     let bv: Option<Vec<f32>> = bias.map(|b| b.contiguous().to_vec_f32());
     let mut out = vec![0.0f32; m * n];
-    let threads = configured_threads();
-    // Task layout: rows when there are enough of them, otherwise output-column
-    // blocks so single-token decode (M=1) still uses the thread pool.
-    let use_blocks = m < threads && n >= 16;
-    let block_n = if use_blocks { 8usize } else { n };
-    let nblocks = n.div_ceil(block_n).max(1);
-    let tasks = m * nblocks;
-
-    let x_ptr = SendConstF32(xv.as_ptr());
-    let o_ptr = SendMutF32(out.as_mut_ptr());
     let wq: &[u8] = &w.q;
     let scales: &[f32] = &w.scales;
     let zps: &[f32] = &w.zero_points;
-    let bias_slice: Option<&[f32]> = bv.as_deref();
-    let quant = (
+    let (bits, gran, sym, gsize, gpr) = (
         w.bits,
         w.granularity,
         w.symmetric,
@@ -622,81 +819,66 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
         w.groups_per_row,
     );
 
-    let job = move |task: usize| {
-        let (x_ptr, o_ptr) = (x_ptr, o_ptr);
-        let row = task / nblocks;
-        let nb = task % nblocks;
-        let n0 = nb * block_n;
-        let n1 = (n0 + block_n).min(n);
-        // SAFETY: `xv` and `out` outlive this synchronous call; each task
-        // writes a disjoint range out[row*n + n0 .. row*n + n1].
-        let xrow = unsafe { std::slice::from_raw_parts(x_ptr.0.add(row * k), k) };
-        let orow = unsafe { std::slice::from_raw_parts_mut(o_ptr.0.add(row * n + n0), n1 - n0) };
-        let (bits, gran, sym, gsize, gpr) = quant;
-        for ni in 0..(n1 - n0) {
-            let nn = n0 + ni;
-            let mut acc = 0.0f32;
-            match (bits, gran) {
-                (QuantBits::Int8, QuantGranularity::PerTensor) => {
-                    let qrow = &wq[nn * k..(nn + 1) * k];
-                    if sym {
-                        acc = dot_i8_sym(xrow, qrow) * scales[0];
-                    } else {
-                        let (sq, sx) = dot_i8_affine(xrow, qrow);
-                        acc = (sq - zps[0] * sx) * scales[0];
-                    }
-                }
-                (QuantBits::Int8, _) => {
-                    let qrow = &wq[nn * k..(nn + 1) * k];
-                    for g in 0..gpr {
-                        let k0 = g * gsize;
-                        let xs = &xrow[k0..k0 + gsize];
-                        let qs = &qrow[k0..k0 + gsize];
-                        let gi = nn * gpr + g;
-                        if sym {
-                            acc += dot_i8_sym(xs, qs) * scales[gi];
-                        } else {
-                            let (sq, sx) = dot_i8_affine(xs, qs);
-                            acc += (sq - zps[gi] * sx) * scales[gi];
-                        }
-                    }
-                }
-                (QuantBits::Int4, QuantGranularity::PerTensor) => {
-                    let start = nn * k;
-                    let (sq, sx) = dot_i4(xrow, wq, start, !sym);
-                    acc = if sym {
-                        sq * scales[0]
-                    } else {
-                        (sq - zps[0] * sx) * scales[0]
-                    };
-                }
-                (QuantBits::Int4, _) => {
-                    let row_base = nn * k;
-                    for g in 0..gpr {
-                        let k0 = g * gsize;
-                        let xs = &xrow[k0..k0 + gsize];
-                        let gi = nn * gpr + g;
-                        let (sq, sx) = dot_i4(xs, wq, row_base + k0, !sym);
-                        acc += if sym {
-                            sq * scales[gi]
-                        } else {
-                            (sq - zps[gi] * sx) * scales[gi]
-                        };
-                    }
+    let n_full = (n / 16) * 16;
+    let use_packed = m >= 8 && n_full >= 16 && k >= 16;
+    if use_packed {
+        // Pack only the full 16-column panels; any column tail is handled
+        // directly below so the GEMM kernel never writes out of bounds.
+        let packed = pack_weight_panels_full(w, n_full / 16);
+        cpu::gemm_f32_packed_panels(xv, &packed, &mut out, m, k, n_full, n);
+        if n_full < n {
+            for row in 0..m {
+                let xrow = &xv[row * k..(row + 1) * k];
+                for nn in n_full..n {
+                    out[row * n + nn] = dot_quant_row(
+                        xrow, wq, scales, zps, bits, gran, sym, gsize, gpr, k, nn,
+                    );
                 }
             }
-            if let Some(b) = bias_slice {
-                acc += b[nn];
-            }
-            orow[ni] = acc;
-        }
-    };
-    if threads <= 1 || tasks <= 1 || m * n * k < 4096 {
-        for t in 0..tasks {
-            job(t);
         }
     } else {
-        cpu::parallel_for(tasks, threads, job);
+        let threads = configured_threads();
+        // Task layout: rows when there are enough of them, otherwise output-column
+        // blocks so single-token decode (M=1) still uses the thread pool.
+        let use_blocks = m < threads && n >= 16;
+        let block_n = if use_blocks { 8usize } else { n };
+        let nblocks = n.div_ceil(block_n).max(1);
+        let tasks = m * nblocks;
+
+        let x_ptr = SendConstF32(xv.as_ptr());
+        let o_ptr = SendMutF32(out.as_mut_ptr());
+        let job = move |task: usize| {
+            let (x_ptr, o_ptr) = (x_ptr, o_ptr);
+            let row = task / nblocks;
+            let nb = task % nblocks;
+            let n0 = nb * block_n;
+            let n1 = (n0 + block_n).min(n);
+            // SAFETY: `xv` and `out` outlive this synchronous call; each task
+            // writes a disjoint range out[row*n + n0 .. row*n + n1].
+            let xrow = unsafe { std::slice::from_raw_parts(x_ptr.0.add(row * k), k) };
+            let orow =
+                unsafe { std::slice::from_raw_parts_mut(o_ptr.0.add(row * n + n0), n1 - n0) };
+            for ni in 0..(n1 - n0) {
+                let nn = n0 + ni;
+                orow[ni] =
+                    dot_quant_row(xrow, wq, scales, zps, bits, gran, sym, gsize, gpr, k, nn);
+            }
+        };
+        if threads <= 1 || tasks <= 1 || m * n * k < 4096 {
+            for t in 0..tasks {
+                job(t);
+            }
+        } else {
+            cpu::parallel_for(tasks, threads, job);
+        }
+    }
+    if let Some(b) = bv.as_deref() {
+        for row in 0..m {
+            let orow = &mut out[row * n..(row + 1) * n];
+            for j in 0..n {
+                orow[j] += b[j];
+            }
+        }
     }
     let mut yshape = xshape;
     let last = yshape.len() - 1;
@@ -720,6 +902,15 @@ mod tests {
             v.push(u * 2.0 - 1.0);
         }
         Tensor::from_slice_f32(shape, &v).unwrap()
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        let (av, bv) = (a.to_vec_f32(), b.to_vec_f32());
+        assert_eq!(av.len(), bv.len());
+        av.iter()
+            .zip(bv.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
     }
 
     #[test]
@@ -935,5 +1126,139 @@ mod tests {
         let v = det(&[8], 5);
         let qv = quantize(&v, QuantConfig::int8_per_channel()).unwrap();
         assert!(quantized_matmul(&ok_x, &qv, None).is_err());
+    }
+
+    #[test]
+    fn packed_panel_gemm_matches_scalar_quant_path_for_odd_shapes() {
+        let schemes = [
+            QuantConfig::int8_per_tensor(),
+            QuantConfig::int8_per_channel(),
+            QuantConfig::int8_affine_per_channel(),
+            QuantConfig::new(QuantBits::Int8, QuantGranularity::PerTensor, false),
+            QuantConfig::int4_group(16),
+            QuantConfig::int4_group(32),
+            QuantConfig::int4_affine_group(16),
+            QuantConfig::int4_affine_group(32),
+            QuantConfig::new(QuantBits::Int4, QuantGranularity::PerTensor, true),
+            QuantConfig::new(QuantBits::Int4, QuantGranularity::PerChannel, false),
+        ];
+        // N covers full panels plus column tails (37 = 2*16+5, 17 = 16+1),
+        // exact panels (16) and sub-panel widths (15, 5); M covers the packed
+        // threshold (8) and odd row counts; K is not always a multiple of 16
+        // and always divisible by the configured group size.
+        for cfg in schemes {
+            let ks: &[usize] = match cfg.granularity {
+                QuantGranularity::Group(g) if g == 32 => &[96, 64],
+                QuantGranularity::Group(_) => &[48, 64],
+                _ => &[68, 64],
+            };
+            for &k in ks {
+                for n in [37usize, 17, 16, 15, 5] {
+                    let w = det(&[n, k], 101 + (n * 7 + k) as u64);
+                    let qt = quantize(&w, cfg).unwrap();
+                    let dq = qt.dequantize().unwrap();
+                    let dq_t = dq.t().unwrap().contiguous();
+                    for &m in &[8usize, 9, 17] {
+                        let x = det(&[m, k], 202 + (m * 13 + n) as u64);
+                        let bias = det(&[n], 303 + n as u64);
+                        let reference = nyx_tensor::ops::matmul(&x, &dq_t).unwrap();
+                        let y = quantized_matmul(&x, &qt, None).unwrap();
+                        assert_eq!(y.shape(), &[m, n]);
+                        let md = max_diff(&reference, &y);
+                        assert!(
+                            md < 5e-3,
+                            "{:?} n={} k={} m={}: dequant ref max diff {}",
+                            cfg,
+                            n,
+                            k,
+                            m,
+                            md
+                        );
+                        // Compare against the scalar quantized accumulator
+                        // used for decode and column tails.
+                        let xv = x.to_vec_f32();
+                        let yv = y.to_vec_f32();
+                        let mut against_scalar = 0.0f32;
+                        for r in 0..m {
+                            let xrow = &xv[r * k..(r + 1) * k];
+                            for nn in 0..n {
+                                let want = dot_quant_row(
+                                    xrow,
+                                    &qt.q,
+                                    &qt.scales,
+                                    &qt.zero_points,
+                                    qt.bits,
+                                    qt.granularity,
+                                    qt.symmetric,
+                                    qt.group_size,
+                                    qt.groups_per_row,
+                                    k,
+                                    nn,
+                                );
+                                against_scalar =
+                                    against_scalar.max((yv[r * n + nn] - want).abs());
+                            }
+                        }
+                        assert!(
+                            against_scalar < 5e-3,
+                            "{:?} n={} k={} m={}: scalar quant path max diff {}",
+                            cfg,
+                            n,
+                            k,
+                            m,
+                            against_scalar
+                        );
+                        // Bias is added identically after either path.
+                        let yb = quantized_matmul(&x, &qt, Some(&bias)).unwrap();
+                        let ybv = yb.to_vec_f32();
+                        let bv = bias.to_vec_f32();
+                        for r in 0..m {
+                            for nn in 0..n {
+                                let want = yv[r * n + nn] + bv[nn];
+                                assert!(
+                                    (ybv[r * n + nn] - want).abs() < 1e-4,
+                                    "{:?}: bias mismatch at {},{}",
+                                    cfg,
+                                    r,
+                                    nn
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_panel_path_handles_three_dimensional_and_permuted_inputs() {
+        // 3-D [B, T, K] with B*T >= 8 uses the packed panel GEMM across all
+        // leading rows; a transposed (non-contiguous) input is materialised
+        // first and gives the same result as its contiguous copy.
+        let k = 64usize;
+        let n = 35usize;
+        let w = det(&[n, k], 411);
+        let qt = quantize(&w, QuantConfig::int4_affine_group(32)).unwrap();
+        let x = det(&[3, 5, k], 412);
+        let y = quantized_matmul(&x, &qt, None).unwrap();
+        assert_eq!(y.shape(), &[3, 5, n]);
+        let flat = x.reshape(&[15, k]).unwrap();
+        let y2 = quantized_matmul(&flat, &qt, None).unwrap();
+        let d = max_diff(
+            &y.reshape(&[15, n]).unwrap().contiguous(),
+            &y2,
+        );
+        assert!(d < 1e-5, "3-D vs 2-D diff {}", d);
+        // Wrong input width is still rejected.
+        let xt = x.reshape(&[15, k]).unwrap().t().unwrap(); // [K, 15]
+        assert!(quantized_matmul(&xt, &qt, None).is_err());
+        // A non-contiguous transposed view [15, k] is materialised by
+        // quantized_matmul and matches the contiguous copy.
+        let xt_view = det(&[k, 15], 413).t().unwrap();
+        assert_eq!(xt_view.shape(), &[15, k]);
+        assert!(!xt_view.is_contiguous());
+        let yv = quantized_matmul(&xt_view, &qt, None).unwrap();
+        let yc = quantized_matmul(&xt_view.contiguous(), &qt, None).unwrap();
+        assert!(max_diff(&yv, &yc) < 1e-6);
     }
 }

@@ -1063,3 +1063,190 @@ fn memory_store_eviction_and_recall() {
     assert!(custom.is_empty());
     assert!(custom.recall("x", 3).unwrap().is_empty());
 }
+
+#[test]
+fn vector_index_heap_search_matches_bruteforce_reference() {
+    fn lcg(seed: u64) -> impl FnMut() -> f32 {
+        let mut s = seed;
+        move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((s >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        }
+    }
+    // dim 37 exercises the scalar tail of the AVX f64 dot kernel.
+    let dim = 37usize;
+    let n = 137usize;
+    for (mi, metric) in [Metric::Cosine, Metric::Dot, Metric::Euclidean]
+        .into_iter()
+        .enumerate()
+    {
+        let mut idx = VectorIndex::new(dim, metric).unwrap();
+        let mut rng = lcg(0x1234_5678 + mi as u64);
+        let mut entries: Vec<(String, Vec<f32>, Json)> = Vec::new();
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| rng()).collect();
+            let id = format!("doc-{:04}", (i * 53) % n);
+            let tag = if i % 3 == 0 { "keep" } else { "drop" };
+            let meta = j(&format!("{{\"bucket\":{},\"tag\":\"{}\"}}", i % 5, tag));
+            idx.add(id.clone(), &v, meta.clone()).unwrap();
+            entries.push((id, v, meta));
+        }
+        let q: Vec<f32> = (0..dim).map(|_| rng()).collect();
+        let qn: f64 = q.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let mut reference: Vec<(String, f32, Json)> = Vec::new();
+        for (id, v, meta) in &entries {
+            let dot: f64 = q
+                .iter()
+                .zip(v.iter())
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+            let vn: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            let score = match metric {
+                Metric::Dot => dot as f32,
+                Metric::Cosine => {
+                    if qn == 0.0 || vn == 0.0 {
+                        0.0
+                    } else {
+                        (dot / (qn * vn).sqrt()).clamp(-1.0, 1.0) as f32
+                    }
+                }
+                Metric::Euclidean => (-((qn + vn - 2.0 * dot).max(0.0)).sqrt()) as f32,
+            };
+            reference.push((id.clone(), score, meta.clone()));
+        }
+        reference.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let filter = Filter::parse(&j(r#"{"tag":"keep"}"#)).unwrap();
+        for (k, use_filter) in [
+            (0usize, false),
+            (1, false),
+            (5, false),
+            (10, false),
+            (7, true),
+            (60, true),
+            (200, false),
+            (1000, true),
+        ] {
+            let f = if use_filter { Some(&filter) } else { None };
+            let hits = idx.search(&q, k, f).unwrap();
+            let expected: Vec<&(String, f32, Json)> = reference
+                .iter()
+                .filter(|(_, _, meta)| {
+                    !use_filter || meta.get("tag").and_then(|t| t.as_str()) == Some("keep")
+                })
+                .take(k)
+                .collect();
+            assert_eq!(
+                hits.len(),
+                expected.len(),
+                "metric {:?} k {} filtered {}",
+                metric,
+                k,
+                use_filter
+            );
+            for (h, e) in hits.iter().zip(expected.iter()) {
+                assert_eq!(
+                    h.id, e.0,
+                    "metric {:?} k {} filtered {}",
+                    metric, k, use_filter
+                );
+                let tol = 2e-5 * e.1.abs().max(1.0);
+                assert!(
+                    (h.score - e.1).abs() <= tol,
+                    "score {} vs {} metric {:?} k {}",
+                    h.score,
+                    e.1,
+                    metric,
+                    k
+                );
+                assert_eq!(h.metadata, e.2);
+            }
+        }
+        // Batch search agrees with individual searches.
+        let q2: Vec<f32> = (0..dim).map(|_| rng()).collect();
+        let batch = idx
+            .search_batch(&[q.clone(), q2.clone()], 4, Some(&filter))
+            .unwrap();
+        assert_eq!(batch[0], idx.search(&q, 4, Some(&filter)).unwrap());
+        assert_eq!(batch[1], idx.search(&q2, 4, Some(&filter)).unwrap());
+    }
+}
+
+#[test]
+fn vector_index_topk_ties_zero_query_and_filter_exhaustion() {
+    let mut idx = VectorIndex::new(4, Metric::Cosine).unwrap();
+    // Scrambled insertion order so heap replacement handles equal scores with
+    // both smaller and larger ids than the current worst item.
+    for name in ["m", "c", "z", "a", "k", "b", "y", "d"] {
+        idx.add(name, &[1.0, 0.0, 0.0, 0.0], j(r#"{"keep":false}"#))
+            .unwrap();
+    }
+    idx.add("keep1", &[0.0, 1.0, 0.0, 0.0], j(r#"{"keep":true}"#))
+        .unwrap();
+    idx.add("keep2", &[0.0, 1.0, 0.0, 0.0], j(r#"{"keep":true}"#))
+        .unwrap();
+    let hits = idx.search(&[1.0, 0.0, 0.0, 0.0], 3, None).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
+    assert!(hits.iter().all(|h| h.score == 1.0));
+    // Zero query vector: all cosine scores are 0.0, so tie-break by id.
+    let hits = idx.search(&[0.0; 4], 4, None).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b", "c", "d"]
+    );
+    assert!(hits.iter().all(|h| h.score == 0.0));
+    // Filter with fewer matches than k, and with zero matches.
+    let keep = Filter::parse(&j(r#"{"keep":true}"#)).unwrap();
+    let hits = idx.search(&[0.0, 1.0, 0.0, 0.0], 5, Some(&keep)).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        vec!["keep1", "keep2"]
+    );
+    assert!(hits.iter().all(|h| h.score == 1.0));
+    let none = Filter::parse(&j(r#"{"keep":"missing"}"#)).unwrap();
+    assert!(idx
+        .search(&[1.0, 0.0, 0.0, 0.0], 5, Some(&none))
+        .unwrap()
+        .is_empty());
+    // k larger than the number of entries returns all matches sorted.
+    let all = idx.search(&[1.0, 0.0, 0.0, 0.0], 100, None).unwrap();
+    assert_eq!(all.len(), 10);
+    // Lexicographic id order for the 8 unit-score entries, then keep1/keep2
+    // (zero score) in id order.
+    let order: Vec<&str> = all.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(
+        order,
+        vec!["a", "b", "c", "d", "k", "m", "y", "z", "keep1", "keep2"]
+    );
+    assert_eq!(all[6].score, 1.0);
+    assert_eq!(all[8].score, 0.0);
+    // A dimension-128 index (AVX f64 dot fast path) ranks an exact copy first.
+    let dim = 128usize;
+    let mut big = VectorIndex::new(dim, Metric::Cosine).unwrap();
+    let mut target = vec![0.0f32; dim];
+    let mut s = 99u64;
+    for x in target.iter_mut() {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *x = (((s >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+    }
+    for i in 0..64 {
+        let mut v = vec![0.0f32; dim];
+        for (j, x) in v.iter_mut().enumerate() {
+            *x = target[j] + 0.05 * (((i * 31 + j * 17) % 11) as f32 - 5.0) / 5.0;
+        }
+        big.add(format!("v{:02}", i), &v, Json::obj()).unwrap();
+    }
+    big.add("exact", &target, Json::obj()).unwrap();
+    let hits = big.search(&target, 3, None).unwrap();
+    assert_eq!(hits[0].id, "exact");
+    assert!((hits[0].score - 1.0).abs() < 1e-6);
+    assert!(hits[0].score <= 1.0);
+    assert!(hits[1].score <= hits[0].score);
+    assert!(hits[2].score <= hits[1].score);
+}

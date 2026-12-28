@@ -308,8 +308,8 @@ struct Entry {
 }
 
 #[inline]
-pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
-    let n = a.len();
+fn dot_f64_scalar(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
     let chunks = n / 4;
     let mut s0 = 0.0f64;
     let mut s1 = 0.0f64;
@@ -327,6 +327,70 @@ pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
         s += a[i] as f64 * b[i] as f64;
     }
     s
+}
+
+/// AVX1 f32->f64 dot product: widens four f32 inputs per `vcvtps2pd` and
+/// accumulates in four independent f64 lanes.  The reference baseline scores
+/// vectors in f64, so accumulation stays f64 while loads/skips are 8-wide.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn dot_f64_avx(a: &[f32], b: &[f32]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut acc2 = _mm256_setzero_pd();
+    let mut acc3 = _mm256_setzero_pd();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+        let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+        acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(a0, b0));
+        let a1 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4)));
+        let b1 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4)));
+        acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(a1, b1));
+        let a2 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 8)));
+        let b2 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 8)));
+        acc2 = _mm256_add_pd(acc2, _mm256_mul_pd(a2, b2));
+        let a3 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 12)));
+        let b3 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 12)));
+        acc3 = _mm256_add_pd(acc3, _mm256_mul_pd(a3, b3));
+        i += 16;
+    }
+    while i + 4 <= n {
+        let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+        let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+        acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(a0, b0));
+        i += 4;
+    }
+    let s01 = _mm256_add_pd(acc0, acc1);
+    let s23 = _mm256_add_pd(acc2, acc3);
+    let s = _mm256_add_pd(s01, s23);
+    let lo = _mm256_castpd256_pd128(s);
+    let hi = _mm256_extractf128_pd(s, 1);
+    let v = _mm_add_pd(lo, hi);
+    let hi64 = _mm_unpackhi_pd(v, v);
+    let mut total = _mm_cvtsd_f64(_mm_add_sd(v, hi64));
+    while i < n {
+        total += *pa.add(i) as f64 * *pb.add(i) as f64;
+        i += 1;
+    }
+    total
+}
+
+#[inline]
+pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if a.len() >= 16 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX availability checked above; lengths are bounded by
+            // the scalar helpers and all loads stay in range of 16/4 steps.
+            return unsafe { dot_f64_avx(a, b) };
+        }
+    }
+    dot_f64_scalar(a, b)
 }
 
 pub(crate) fn norm_sq_f64(a: &[f32]) -> f64 {
@@ -596,6 +660,9 @@ impl VectorIndex {
 
     /// Return the `k` highest-scoring entries (ties broken by id) that satisfy
     /// the optional metadata filter.
+    ///
+    /// Uses a bounded worst-first heap so only `k` hits are materialised (no
+    /// `id`/`metadata` clones or full sort for rejected entries).
     pub fn search(
         &self,
         query: &[f32],
@@ -606,23 +673,80 @@ impl VectorIndex {
         if k == 0 || self.entries.is_empty() {
             return Ok(Vec::new());
         }
+        struct HeapItem<'a> {
+            score: f32,
+            entry: &'a Entry,
+        }
+        impl Ord for HeapItem<'_> {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Worst item is the greatest: lower score, then larger id.
+                other
+                    .score
+                    .total_cmp(&self.score)
+                    .then_with(|| self.entry.id.cmp(&other.entry.id))
+            }
+        }
+        impl PartialOrd for HeapItem<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl PartialEq for HeapItem<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other) == std::cmp::Ordering::Equal
+            }
+        }
+        impl Eq for HeapItem<'_> {}
+
         let q_norm_sq = norm_sq_f64(query);
-        let mut hits: Vec<SearchHit> = Vec::new();
-        for e in &self.entries {
-            if let Some(f) = filter {
+        let mut heap: std::collections::BinaryHeap<HeapItem<'_>> =
+            std::collections::BinaryHeap::with_capacity(k + 1);
+        if let Some(f) = filter {
+            for e in &self.entries {
                 if !f.matches(&e.metadata) {
                     continue;
                 }
+                let score = self.score(query, q_norm_sq, e);
+                if heap.len() < k {
+                    heap.push(HeapItem { score, entry: e });
+                } else if let Some(worst) = heap.peek() {
+                    if score > worst.score
+                        || (score == worst.score && e.id.as_str() < worst.entry.id.as_str())
+                    {
+                        heap.pop();
+                        heap.push(HeapItem { score, entry: e });
+                    }
+                }
             }
-            hits.push(SearchHit {
-                id: e.id.clone(),
-                score: self.score(query, q_norm_sq, e),
-                metadata: e.metadata.clone(),
-            });
+        } else {
+            for e in &self.entries {
+                let score = self.score(query, q_norm_sq, e);
+                if heap.len() < k {
+                    heap.push(HeapItem { score, entry: e });
+                } else if let Some(worst) = heap.peek() {
+                    if score > worst.score
+                        || (score == worst.score && e.id.as_str() < worst.entry.id.as_str())
+                    {
+                        heap.pop();
+                        heap.push(HeapItem { score, entry: e });
+                    }
+                }
+            }
         }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        hits.truncate(k);
-        Ok(hits)
+        let mut top: Vec<HeapItem<'_>> = heap.into_vec();
+        top.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.entry.id.cmp(&b.entry.id))
+        });
+        Ok(top
+            .into_iter()
+            .map(|h| SearchHit {
+                id: h.entry.id.clone(),
+                score: h.score,
+                metadata: h.entry.metadata.clone(),
+            })
+            .collect())
     }
 
     /// Convenience wrapper for multiple queries.

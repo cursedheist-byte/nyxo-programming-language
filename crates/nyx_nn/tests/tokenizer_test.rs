@@ -283,3 +283,142 @@ fn malformed_or_unsupported_tokenizer_json_is_rejected() {
         expect_err(root.stringify(), "byte_fallback");
     }
 }
+
+#[test]
+fn byte_table_inverse_and_fast_byte_paths() {
+    use nyx_nn::tokenizer::{bytes_to_unicode_table, unicode_to_byte};
+    let table = bytes_to_unicode_table();
+    for (b, &c) in table.iter().enumerate() {
+        assert_eq!(unicode_to_byte(c), Some(b as u8), "byte {}", b);
+    }
+    // Characters outside the GPT-2 byte alphabet (including literal spaces,
+    // DEL and the multi-byte block above U+0143) are not byte symbols.
+    for c in [
+        ' ', '\u{7f}', '\u{80}', '\u{a0}', '\u{ad}', '\u{144}', '€', '日', '🚀',
+    ] {
+        assert_eq!(unicode_to_byte(c), None, "char {:?}", c);
+    }
+    // The inverse maps exactly the 256 table code points over the full range.
+    let mut mapped = 0;
+    for v in 0u32..=0x3000 {
+        if let Some(ch) = char::from_u32(v) {
+            if let Some(b) = unicode_to_byte(ch) {
+                assert_eq!(table[b as usize], ch);
+                mapped += 1;
+            }
+        }
+    }
+    assert_eq!(mapped, 256);
+
+    let tok = Tokenizer::byte_level();
+    // Without merges the fast path maps the UTF-8 bytes of the input directly
+    // to ids 0..=255, even for the long multi-byte GPT-2 symbol string.
+    let mut all_symbols = String::new();
+    for &c in table.iter() {
+        all_symbols.push(c);
+    }
+    let want_ids: Vec<u32> = all_symbols.as_bytes().iter().map(|&b| b as u32).collect();
+    assert_eq!(tok.encode(&all_symbols).unwrap(), want_ids);
+    // Decoding every byte id in order runs the byte accumulator through UTF-8
+    // validation and matches lossy decoding of the raw byte sequence.
+    let ids: Vec<u32> = (0u32..256).collect();
+    let raw: Vec<u8> = (0..=255u8).collect();
+    assert_eq!(
+        tok.decode(&ids).unwrap(),
+        String::from_utf8_lossy(&raw).into_owned()
+    );
+
+    // Multi-byte UTF-8 sequences split across byte tokens decode correctly,
+    // while malformed prefixes become U+FFFD without panicking.
+    assert_eq!(tok.decode(&[0xC3, 0xA9]).unwrap(), "é");
+    assert_eq!(tok.decode(&[0xE2, 0x82, 0xAC]).unwrap(), "€");
+    assert_eq!(tok.decode(&[0xF0, 0x9F, 0x9A, 0x80]).unwrap(), "🚀");
+    assert_eq!(tok.decode(&[0xC3]).unwrap(), "\u{FFFD}");
+    assert_eq!(tok.decode(&[0xC3, b'A' as u32]).unwrap(), "\u{FFFD}A");
+    assert_eq!(
+        tok.decode(&[b'A' as u32, 0xE2, 0x82]).unwrap(),
+        "A\u{FFFD}"
+    );
+    assert_eq!(
+        tok.decode(&[0xE2, 0x82, b'B' as u32]).unwrap(),
+        String::from_utf8_lossy(&[0xE2, 0x82, b'B'])
+    );
+
+    // Byte tokens are mapped through the vocabulary, not assumed to equal the
+    // byte value: a permuted vocabulary still encodes and decodes correctly.
+    let mut perm = tok.clone();
+    perm.vocab.reverse();
+    perm.token_to_id.clear();
+    for (id, t) in perm.vocab.iter().enumerate() {
+        perm.token_to_id.insert(t.clone(), id as u32);
+    }
+    let text = "Aé🚀z";
+    let ids = perm.encode(text).unwrap();
+    let want: Vec<u32> = text.as_bytes().iter().map(|&b| 255 - b as u32).collect();
+    assert_eq!(ids, want);
+    assert_eq!(perm.decode(&ids).unwrap(), text);
+
+    // A vocabulary missing a base byte token falls back to the slow path and
+    // reports an explicit error instead of emitting a wrong id.
+    let mut broken = tok.clone();
+    broken.token_to_id.remove("A");
+    assert!(matches!(broken.encode("A"), Err(NnError::Tokenizer(_))));
+    assert_eq!(broken.encode("B").unwrap(), vec![66]);
+    assert_eq!(broken.decode(&[66]).unwrap(), "B");
+}
+
+#[test]
+fn specials_and_bpe_mix_with_byte_fast_paths() {
+    // Special tokens are split out before the byte fast path, including at the
+    // start/end and when adjacent to multi-byte UTF-8.
+    let tok = Tokenizer::byte_level_with_special(&["<|endoftext|>"], Some("<|endoftext|>"))
+        .unwrap();
+    assert_eq!(
+        tok.encode("a<|endoftext|>b").unwrap(),
+        vec![97, 256, 98]
+    );
+    for text in [
+        "",
+        "<|endoftext|>",
+        "<|endoftext|>x",
+        "x<|endoftext|>",
+        "<|endoftext|><|endoftext|>",
+        "é<|endoftext|>🚀<|endoftext|>end",
+        "no specials here",
+    ] {
+        let ids = tok.encode(text).unwrap();
+        assert_eq!(tok.decode(&ids).unwrap(), text, "text {:?}", text);
+    }
+
+    // Trained BPE merges take the general path; unknown text still falls back
+    // to byte tokens and round-trips through decode.
+    let mut corpus = Vec::new();
+    for _ in 0..2 {
+        corpus.extend([
+            "the quick brown fox jumps over the lazy dog. the quick brown fox.".to_string(),
+            "the lazy dog sleeps while the quick brown fox runs.".to_string(),
+            "tokens tensors layers models weights graphs.".to_string(),
+        ]);
+    }
+    let bpe = Tokenizer::train_bpe(&corpus, 300, &["<|endoftext|>"]).unwrap();
+    assert!(!bpe.merges.is_empty());
+    for text in [
+        "the quick brown fox",
+        "the quick brown fox<|endoftext|>",
+        "café 日本語 🚀",
+        "",
+        "  \n\t ",
+        "<|endoftext|>x",
+        "entirely unknown words zebra quintuplet",
+        "don't stop; punctuation!?",
+    ] {
+        let ids = bpe.encode(text).unwrap();
+        assert_eq!(bpe.decode(&ids).unwrap(), text, "text {:?}", text);
+    }
+    // Special ids are atomic even inside the BPE tokenizer.
+    let ids = bpe.encode("the<|endoftext|>quick").unwrap();
+    assert!(ids.contains(&256));
+    assert_eq!(ids.iter().filter(|&&i| i == 256).count(), 1);
+    // Out-of-range token ids are still rejected.
+    assert!(bpe.decode(&[bpe.vocab_size() as u32]).is_err());
+}

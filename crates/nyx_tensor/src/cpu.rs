@@ -962,6 +962,116 @@ pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usiz
     });
 }
 
+/// Multiply `a[m, k]` by a pre-packed, panel-major B matrix covering the first
+/// `n_pad` (a multiple of 16) output columns and write those columns into
+/// `c[m, n_out]` row-major.  Columns `n_pad..n_out` are left untouched.
+///
+/// `packed` holds `n_pad / 16` panels; panel `jp` stores `k` rows of 16
+/// contiguous f32 columns (`packed[jp*k*16 + p*16 + lane] = B[p, jp*16+lane]`).
+/// This is the same layout produced internally by [`gemm_f32`]; exposing it
+/// lets quantized and other generated-weight kernels fuse dequantisation with
+/// packing and reuse the AVX1 4x16 microkernels without an unpacked copy.
+pub fn gemm_f32_packed_panels(
+    a: &[f32],
+    packed: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n_pad: usize,
+    n_out: usize,
+) {
+    debug_assert!(a.len() >= m * k);
+    debug_assert!(n_pad % 16 == 0);
+    debug_assert!(n_pad <= n_out);
+    debug_assert!(packed.len() >= n_pad * k);
+    debug_assert!(c.len() >= m * n_out);
+    if m == 0 || n_pad == 0 {
+        return;
+    }
+    if k == 0 {
+        for i in 0..m {
+            for j in 0..n_pad {
+                c[i * n_out + j] = 0.0;
+            }
+        }
+        return;
+    }
+    let work = m * n_pad * k;
+    let threads = if work >= 100_000 {
+        configured_threads().min((m + 3) / 4).max(1)
+    } else {
+        1
+    };
+    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let n_tasks = (m + task_rows - 1) / task_rows;
+    let a_ptr = SendConstF32(a.as_ptr());
+    let pb_ptr = SendConstF32(packed.as_ptr());
+    let c_ptr = SendMutF32(c.as_mut_ptr());
+    parallel_for(n_tasks, threads, move |t: usize| {
+        let r0 = t * task_rows;
+        let r1 = (r0 + task_rows).min(m);
+        if r0 < r1 {
+            // SAFETY: `a` and `packed` are immutable inputs alive for the
+            // whole call; output row bands of distinct tasks are disjoint.
+            unsafe {
+                gemm_f32_packed_task(
+                    a_ptr.get(),
+                    pb_ptr.get(),
+                    c_ptr.get(),
+                    k,
+                    n_out,
+                    n_pad,
+                    r0,
+                    r1,
+                );
+            }
+        }
+    });
+}
+
+unsafe fn gemm_f32_packed_task(
+    a: *const f32,
+    packed_b: *const f32,
+    c: *mut f32,
+    k: usize,
+    n_out: usize,
+    n_pad: usize,
+    row_start: usize,
+    row_end: usize,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let use_avx = is_x86_feature_detected!("avx");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let use_avx = false;
+    let panels = n_pad / 16;
+    for jp in 0..panels {
+        let bp = packed_b.add(jp * k * 16);
+        let j0 = jp * 16;
+        let mut i = row_start;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx {
+            while i + 4 <= row_end {
+                micro_4x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out);
+                i += 4;
+            }
+            while i < row_end {
+                micro_1x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16);
+                i += 1;
+            }
+        }
+        if !use_avx || cfg!(not(any(target_arch = "x86", target_arch = "x86_64"))) {
+            while i + 4 <= row_end {
+                micro_4x16_scalar(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out);
+                i += 4;
+            }
+            while i < row_end {
+                micro_1x16_scalar(a.add(i * k), bp, c.add(i * n_out + j0), k, 16);
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Batched f32 matrix multiply: for each `bi`, `c[bi] = a[a_off[bi]] *
 /// b[b_off[bi]]`.  Batch-parallel when each matrix is small enough that one
 /// matrix per worker balances well; a single large matrix falls back to
