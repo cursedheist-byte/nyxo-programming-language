@@ -25,6 +25,7 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0017](0017-training-engine-hardening.md) | Training engine hardening: public finite-difference `nyx_autograd::gradcheck` with explicit dtype tolerances, partial-group gradient-accumulation fix, exact dropout checkpoint/resume state, explicit F32-only training (mixed precision unavailable), protocol 2.2 Domain-B rows | Accepted (implementation record) |
 | [0018](0018-agent-transport-streaming-ann-hardening.md) | Agent/RAG hardening: built-in WinHTTP HTTPS with OS certificate validation and worker-thread deadline/cancel, provider retry/`Retry-After`/rate limiting/SSE streaming, typed tool arguments with run-correlated audit and atomic budgets, bounded parallel tool batches, `VectorIndex` persistence and HNSW `AnnIndex`, protocol 2.3 rows | Accepted (implementation record) |
 | [0019](0019-omniversal-fast-paths-and-multimodal.md) | Omniversal P7/P8: JSON/tokenizer/vector top-k fast paths, hybrid packed-panel quantized matmul, dependency-free `nyx_media` crate (PNG/BMP/PPM, WAV, resize/crop/grayscale/tensor/patchify, FFT/STFT/log-mel/MFCC), protocol 2.4 rows | Accepted (implementation record) |
+| [0020](0020-nyx-data-columnar-engine.md) | Omniversal P9: dependency-light columnar data engine `nyx_data` (typed nullable columns with string arena, RFC 4180 CSV/JSONL, filters, stable multi-key sort, hash group-by, hash join, seeded split), protocol 2.5 Domain F rows vs pandas 3.0.5 | Accepted (implementation record) |
 
 ## Adding an ADR
 

@@ -5,19 +5,20 @@ Measured numbers for the reference host are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
 preserved in `benchmarks/ai/results/raw/`. This page documents the rules the
 suite follows so results can be interpreted and reproduced honestly. The
-current static protocol is version 2.4 (`benchmark_protocol.json`, 70 rows:
-58 CPU rows + 12 real OpenCL GPU rows = 33 matched reference rows + 25 CPU
-NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
+current static protocol is version 2.5 (`benchmark_protocol.json`, 75 rows:
+63 CPU rows + 12 real OpenCL GPU rows = 38 matched reference rows + 25 CPU
+NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.5).
 
 ## Rules
 
 1. **Measured on the real implementation.** The Rust harness
    (`nyx_ai_bench`, package `benchmarks/ai/harness`) links the workspace crates
    directly (`nyx_tensor`, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_json`,
-   `nyx_aig`, `nyx_media`) in release mode (`thin` LTO, one codegen unit). It is
-   not a simulation. External references are NumPy/OpenBLAS, Python stdlib,
-   Pillow 12.3.0 + zlib (media rows) and ONNX Runtime 1.30.0
-   (CPUExecutionProvider) for the hand-encoded ONNX model graph.
+   `nyx_aig`, `nyx_media`, `nyx_data`) in release mode (`thin` LTO, one codegen
+   unit). It is not a simulation. External references are NumPy/OpenBLAS,
+   Python stdlib, Pillow 12.3.0 + zlib (media rows), ONNX Runtime 1.30.0
+   (CPUExecutionProvider) for the hand-encoded ONNX model graph, and pandas
+   3.0.5 (data-engineering rows).
 2. **Identical inputs and workloads.** Both harnesses use the same
    deterministic generator so f32 inputs and weights are bit-identical; shapes,
    dtypes (matched rows use float32 compute; float64 is used only for the
@@ -26,7 +27,9 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
    Safetensors checkpoint (`results/model_export/`, 295,552 parameters, seed 7),
    the same token id inputs and the same greedy loop.
 3. **Three independent runs, median reported.** Each run is a fresh process.
-   `compare_results.py` pools every raw per-rep timing and writes
+   For protocol 2.5 the NYXO and Python runs were interleaved within the same
+   window (NYXO run i, then Python run i) to reduce drift bias on this noisy
+   shared host. `compare_results.py` pools every raw per-rep timing and writes
    `results/nyxo_ai_bench.json`, `results/python_numpy_bench.json`,
    `results/comparison.md/.json` and `AI_BENCHMARK_MANIFEST.json`. Per-benchmark
    drift across runs is checked and printed.
@@ -48,6 +51,14 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
      FFT vs NumPy f64 rfft) and PNG encode uses `rel=1e-3, abs_floor=0` over
      emitted bytes (stored-block split boundaries may differ; both encoders
      emit valid PNGs of identical length on the fixture);
+   - data engineering rows (protocol 2.5, `data.*`): table fingerprint
+     `(numel, first, sum, abs_sum)` of row-major per-cell contributions (null=0,
+     int/float=value, bool=1/0, string=sum of UTF-8 bytes) at
+     `rel=1e-9 + abs_floor=1e-5` for read/filter/sort/join and
+     `rel=1e-7 + abs_floor=1e-6` for group-by (float64 summation order differs);
+     on top of that `rows`, `cols`, `out_rows`, `out_cols`, `column_types`,
+     `csv_bytes`, `csv_fnv1a` and order-sensitive `head_ids`/`tail_ids` must
+     match exactly on both sides;
    - NYXO-only rows use protocol-declared `self_check` entries validated by
      `compare_results.py` (metric bound plus `self_verified == true`; a failed
      self-check fails the run):
@@ -71,7 +82,7 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
      - P6 SSE row: `sse_decode_mismatches == 0` with `self_verified == true`;
      - P6 tool-batch rows: `tool_batch_mismatches == 0` with
        `self_verified == true` for both sequential and 4-worker batches.
-     Protocol 2.4 has the same 14 pre-registered self-check rows (4 P5
+     Protocol 2.5 has the same 14 pre-registered self-check rows (4 P5
      training, 2 quantized model, 8 P6); all 14 PASS in the reference window.
    A row that fails verification makes the script exit non-zero. Rows are
    labelled PASS/FAIL in `results/comparison.md`.
@@ -96,8 +107,18 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
      of NYXO's documented bilinear formula (same arithmetic, not Pillow's own
      filter), NumPy float64 rfft/HTK mel vs NYXO f32 radix-2 FFT/accumulation,
      and NumPy + zlib stored-block PNG encoding vs NYXO's stored-block encoder;
-     losses (decode 0.301, log-mel 0.309, encode 0.387 against wins resize
-     3.699) are reported honestly;
+     losses (decode 0.321, log-mel 0.307, encode 0.388 against win resize
+     3.751 in protocol 2.5) are reported honestly;
+   - data engineering rows: both harnesses generate the identical 200,000-row
+     CSV string in memory (8,176,974 bytes; exact `csv_bytes` and FNV-1a 64
+     hash checked) and the identical 20,000-row in-memory lookup table, so no
+     large fixture is committed. Parse/build of the input table is excluded
+     from the filter/group/sort/join timings on both sides. NYXO `nyx_data` is
+     dependency-free, single-threaded Rust; pandas 3.0.5 uses its C CSV
+     tokenizer, Cython group-by and NumPy sort/merge. Losses (filter 0.732,
+     sort 0.984 close with p = 0.5201, join 0.306) and wins (read 2.731,
+     group-by 1.864; domain F geomean S = 1.023, 2/5) are reported as
+     measured;
    - fused attention row: NYXO runs a single-pass CPU online-softmax GQA kernel
      (explicitly **not FlashAttention**) while the reference materialises the
      `S x S` score matrix and runs batched OpenBLAS GEMMs; the timing gap
@@ -199,12 +220,29 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
   exact vector top-10 (2,048x128, with/without filter) and the three hybrid
   packed-panel quantized matmul rows; all matched against their Python
   references.
+- **Data engineering (protocol 2.5, Domain F, 5 matched rows vs pandas 3.0.5):**
+  both harnesses generate the identical 200,000-row, 7-column CSV in memory
+  (`id,cat,region,amount,qty,active,note`, 8,176,974 bytes, FNV-1a 64
+  `19393221b43a1c3b`) and the identical 20,000-row lookup table (`id,bucket,weight`).
+  Rows: `data.csv.read_200k_rows` (RFC 4180 typed parse; 1 warmup/5 reps),
+  `data.filter_200k_rows` (`amount > 500.0 AND active == true`, 66,673 rows;
+  2/15), `data.group_sum_200k_rows` (group by `cat` (8 groups), `sum(amount)`,
+  `sum(qty)`, `count(note)`; 2/15), `data.sort_200k_rows` (`amount DESC, id
+  ASC`, 200,000 rows; 2/10) and `data.join_inner_200k_20k` (inner join on `id`,
+  20,000 rows x 9 columns; 2/10). NYXO uses `nyx_data::read_csv`, `filter_all`,
+  `group_by`, `sort_by` and `join`; the Python side uses `pd.read_csv`,
+  boolean masks, `groupby(...).agg`, `sort_values(..., kind="mergesort")` and
+  `merge(...)`. Parse/build is excluded from the four derived-operation rows on
+  both sides. Full table shape, column types, CSV byte length/hash and
+  order-sensitive `head_ids`/`tail_ids` are verified exactly, in addition to
+  the table fingerprint.
 - **Real GPU rows (OpenCL 1.1, NYXO-only):** 12 rows (startup cold/warm, H2D/D2H
   4 MiB, add/SiLU 1M, GEMV, GEMM, sum, softmax, LayerNorm, fused attention).
 
   Addendum: `benchmarks/ai/README.md` lists the exact commands; the harness
-  accepts `--only media` as well as the earlier section filters, and
-  `python_baseline.py --only media` runs the matching references.
+  accepts `--only media` and `--only data` as well as the earlier section
+  filters, and `python_baseline.py --only media` / `--only data` run the
+  matching references.
 
 ## What is not measured
 
@@ -220,6 +258,12 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
 - Hosted LLM API latency/throughput: no API key is available and no hosted
   request was executed; provider HTTP/SSE behaviour is tested against local
   servers and in-memory streams, not live inference services.
+- Data engineering beyond the five `data.*` rows: Polars, PyArrow and DuckDB
+  are not installed offline, so pandas 3.0.5 is the only external data
+  reference; there are no Parquet/ORC/Arrow, streaming/out-of-core, multi-key
+  group-by, multi-threaded or SQL rows, and the NYXO data operations are
+  single-threaded. The CSV is generated in memory rather than read from disk,
+  and filter/group/sort/join rows exclude input parsing on both sides.
 - Quantized activations, integer-arithmetic GEMM kernels or quantized training.
 - FlashAttention or other GPU attention kernels at model level (the OpenCL
   attention row is a separate NYXO-only kernel row, not a model integration).
@@ -234,58 +278,65 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
 `T_NYXO` and `T_ref` are pooled medians of all raw per-rep timings across the
 three runs; `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
 `R_throughput = P_NYXO / P_ref`. Per-domain summaries are never combined into
-one score. In protocol 2.4 on the reference host (70 rows; 12 wins / 21 losses
-out of 33 matched rows):
+one score. In protocol 2.5 on the reference host (75 rows; 13 wins / 25 losses
+out of 38 matched rows):
 
-- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 1.025.
-  Tensor rows: 5/8 wins (bmm 1.553, softmax 1.401, LayerNorm 1.545, embedding
-  1.031 flagged close, attention 1.060; loses matmul 0.884, MLP 0.650,
-  transformer block 0.683). Quantized matmul: 0/3 wins, S = 0.634 (INT8
-  per-channel, 0.9644 vs 0.6116 ms), 0.675 (INT8 affine, 0.9183 vs 0.6199 ms),
-  0.600 (INT4 group-32, 1.0192 vs 0.6119 ms) - the hybrid packed-panel kernel
-  recovers 4-10x over protocol 2.3 but still loses to pre-dequantized OpenBLAS
-  SGEMM. Fused attention: 1/1 win, S = 3.614 (3.4386 vs 12.4283 ms), against
-  the materialised reference only (not a FlashAttention claim).
+- **Domain A (12 matched):** NYXO wins 4/12, geometric mean S = 0.954.
+  Tensor rows: 3/8 wins (bmm 1.416, softmax 1.093, LayerNorm 1.101; losses:
+  matmul 0.852, embedding 0.882, attention 0.937, MLP 0.686, transformer block
+  0.667; tensor geomean S = 0.928). Quantized matmul: 0/3 wins, S = 0.584 (INT8
+  per-channel, 1.0944 vs 0.6396 ms), 0.894 (INT8 affine, 1.0355 vs 0.9255 ms),
+  0.723 (INT4 group-32, 1.2815 vs 0.9260 ms): the hybrid packed-panel kernel
+  remains an honest loss against pre-dequantized OpenBLAS SGEMM. Fused
+  attention: 1/1 win, S = 2.727 (5.0330 vs 13.7248 ms), against the
+  materialised reference only (not a FlashAttention claim).
 - **Domain B (ML training):** 9 NYXO-only rows (4 training steps + 5 P5
   gradcheck/LoRA/grad-accum/checkpoint rows), no external reference.
-- **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 1/13, geometric
-  mean S = 0.277. Module `CausalLM` rows lose (S = 0.136..0.357). Plain-tensor
-  engine: forward S = 0.425 (loss), decode-step ctx32 S = 1.064 (win), greedy
-  generate S = 0.989 (close, p = 0.0665, statistically indistinguishable).
-  Three NYXO-only rows in Domain C: two quantized model rows (self-checked)
-  and the SSE decode row.
+- **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 2/13, geometric
+  mean S = 0.485. Module `CausalLM` rows lose 0/10 (S = 0.240..0.500).
+  Plain-tensor engine: forward S = 0.855 (loss, 1.6135 vs 1.3795 ms),
+  decode-step ctx32 S = 2.124 (win, 0.3560 vs 0.7562 ms), greedy generate
+  S = 2.043 (win, 9.3077 vs 19.0201 ms). Three NYXO-only rows in Domain C: two
+  quantized model rows (self-checked) and the SSE decode row.
 - **Domain D (8 matched vs Python/Pillow/NumPy/zlib):** 5/8 wins, geometric
-  mean S = 0.932 (wins: tokenizer 1.214, JSON 1.648, vector 1.931, filtered
-  vector 1.107, media resize 3.699; losses: media PNG decode 0.301, media
-  log-mel 0.309, media PNG encode 0.387); plus 7 NYXO-only rows (5 ANN + 2
+  mean S = 0.984 (wins: tokenizer 1.244, JSON 2.324, vector 1.921, filtered
+  vector 1.100, media resize 3.751; losses: media PNG decode 0.321, media
+  log-mel 0.307, media PNG encode 0.388); plus 7 NYXO-only rows (5 ANN + 2
   retriever).
 - **Domain E (agents):** 6 NYXO-only rows (4 prior + 2 P6 tool-batch rows),
   no reference.
+- **Domain F (5 matched vs pandas 3.0.5):** 2/5 wins, geometric mean
+  S = 1.023. Wins: CSV read 2.731 (72.25 vs 197.32 ms), group-by 1.864
+  (21.51 vs 40.09 ms). Losses: filter 0.732 (8.42 vs 6.16 ms), sort 0.984
+  (74.44 vs 73.28 ms, flagged close, p = 0.5201), inner join 0.306 (10.57 vs
+  3.24 ms).
 - **GPU (12 rows):** NYXO-only, reported separately with `gpu_vs_cpu_nyxo`
-  informational comparison (from this run: softmax 6.881x kernel, LayerNorm
-  1.415x, GEMM 0.248x, attention 0.133x).
+  informational comparison (from this run: softmax 9.894x kernel, LayerNorm
+  1.970x, GEMM 0.296x, attention 0.150x).
 
-P6/P7 NYXO-only highlights (never counted as wins/losses; protocol 2.4 pooled
-values): ANN unfiltered top-10 0.0473 ms (21,142 q/s), filtered 0.0569 ms,
-batch32 1.8331 ms (17,457 q/s), persistence roundtrip 5.4813 ms (0
-mismatches), incremental 48 mutations 6.3098 ms (7,607 mutations/s);
-SSE decode 0.5344 ms (239,499 deltas/s, 0 mismatches); tool batch sequential
-18.9172 ms vs 4 workers 6.0001 ms (0 mismatches). ANN recall@10 is 1.000 on
-all three recall self-checks and build time (239.431 ms median) is untimed.
+P6 NYXO-only highlights (never counted as wins/losses; protocol 2.5 pooled
+values): ANN unfiltered top-10 0.0549 ms (18,215 q/s), filtered
+0.0582 ms, batch32 1.8250 ms (17,534 q/s), persistence roundtrip 5.8701 ms
+(0 mismatches), incremental 48 mutations 6.5014 ms (7,383 mutations/s);
+SSE decode 0.4909 ms (260,719 deltas/s, 0 mismatches); tool batch sequential
+22.0528 ms vs 4 workers 5.9482 ms (0 mismatches). ANN recall@10 is 1.000 on
+all three recall self-checks and build time (287.439 ms median) is untimed.
 
-These outcomes are reported as measured; host load during the window is noted
-in `RESULTS.md` and CIs/statistical tests are provided per row. All 33 matched
-rows are verified (fingerprint or semantic checks PASS); 32 have Mann-Whitney
-U p < 0.05, and `tensor.embedding` (S = 1.031, p = 0.0001) and
-`model.engine.generate.greedy_24tok_f32` (S = 0.989, p = 0.0665) are flagged
-close because 0.95 <= S <= 1.05.
+These outcomes are reported as measured; the host is a noisy shared desktop
+(three interleaved fresh-process runs per harness in one window) and
+CIs/statistical tests are provided per row. All 38 matched rows are verified
+(fingerprint or semantic checks PASS); 37 have Mann-Whitney U p < 0.05, and
+`data.sort_200k_rows` (S = 0.984, p = 0.5201) is flagged close because
+0.95 <= S <= 1.05 and is not statistically distinguishable from the pandas
+reference.
 
 ## Reproducing
 
 See [`benchmarks/ai/README.md`](../../benchmarks/ai/README.md) for exact
 PowerShell commands (release build, 3 runs per harness, `compare_results.py`).
-The harness accepts `--only numeric|gpu|models|train|agents|media`, `--out
+The harness accepts `--only numeric|gpu|models|train|agents|media|data`, `--out
 <path>`, `--export-model <dir>` and `--export-onnx <dir>`. Python needs NumPy,
-ONNX Runtime and Pillow (media rows) (`--only numeric,quant,attention,tokenizer,json,vector,models,media`,
+ONNX Runtime (models rows), Pillow (media rows) and pandas (data rows)
+(`--only numeric,quant,attention,tokenizer,json,vector,models,media,data`,
 default all); `onnx_graph.py` + `results/model_export/` provide the ORT
 reference graph.

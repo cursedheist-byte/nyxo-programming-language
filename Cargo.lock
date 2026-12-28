@@ -51,6 +51,7 @@ dependencies = [
  "nyx_agents",
  "nyx_aig",
  "nyx_autograd",
+ "nyx_data",
  "nyx_json",
  "nyx_media",
  "nyx_nn",
@@ -70,6 +71,13 @@ name = "nyx_autograd"
 version = "0.1.0"
 dependencies = [
  "nyx_tensor",
+]
+
+[[package]]
+name = "nyx_data"
+version = "0.1.0"
+dependencies = [
+ "nyx_json",
 ]
 
 [[package]]

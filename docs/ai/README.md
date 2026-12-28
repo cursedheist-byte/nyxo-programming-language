@@ -12,7 +12,7 @@ source through the `nyx_ai` package and is exercised by the executable examples
 in [`examples/ai/`](../../examples/ai/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU (protocol 2.4: 70 benchmark rows, 33 matched reference rows verified;
+CPU (protocol 2.5: 75 benchmark rows, 38 matched reference rows verified;
 training includes a public finite-difference gradcheck API, fixed partial-group
 gradient accumulation and exact dropout checkpoint resume, with F32-only
 training and mixed precision explicitly rejected; agents/RAG add built-in
@@ -23,10 +23,14 @@ HNSW ANN index; P7 fast paths accelerate JSON, tokenizer, exact vector top-k
 and hybrid packed-panel quantized matmul; P8 adds the dependency-free
 `nyx_media` crate for PNG/BMP/PPM image decode/encode/resize/crop/tensor and
 WAV/STFT/log-mel/MFCC audio preprocessing, benchmarked against
-Pillow/NumPy/zlib); CUDA is an explicit, compiled-out boundary that fails
-loudly and is never substituted with CPU; NYXO loses most kernel/model rows to
-OpenBLAS and ONNX Runtime and wins a minority honestly reported; the fused CPU
-attention kernel is not FlashAttention; HF/ONNX support is a validated subset.
+Pillow/NumPy/zlib; P9 adds the dependency-free `nyx_data` columnar data
+engine - RFC 4180 CSV/JSONL, typed columns with validity bits and a string
+arena, filters, stable multi-key sort, hash group-by, hash join and
+deterministic split - benchmarked against pandas 3.0.5); CUDA is an explicit,
+compiled-out boundary that fails loudly and is never substituted with CPU;
+NYXO loses most kernel/model rows to OpenBLAS and ONNX Runtime and wins a
+minority honestly reported; the fused CPU attention kernel is not
+FlashAttention; HF/ONNX support is a validated subset.
 See [STATUS.md](STATUS.md) for the component-by-component matrix and
 [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the protocol-2.3
 ecosystem report.
@@ -83,6 +87,9 @@ quantization and interop), [ADR-0017](../adr/0017-training-engine-hardening.md)
 (training hardening, gradcheck, accumulation, dropout resume, F32-only),
 [ADR-0018](../adr/0018-agent-transport-streaming-ann-hardening.md) (agent
 transport, streaming, tool execution, vector persistence and ANN hardening),
+[ADR-0019](../adr/0019-omniversal-fast-paths-and-multimodal.md) (P7/P8 fast
+paths and `nyx_media`), [ADR-0020](../adr/0020-nyx-data-columnar-engine.md)
+(P9 `nyx_data` columnar engine and data-engineering benchmark domain),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
 results for the reference host).
@@ -161,22 +168,33 @@ that do not import `nyx_ai` do not enter that code path.
   `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`).
-- Protocol 2.4 pooled results on the reference host (see
-  `benchmarks/ai/RESULTS.md`; 70 rows, 14 protocol self-checks PASS, 12/33
-  matched rows won): domain A 6/12 wins, geomean S = 1.025 (tensor 5/8;
-  quantized matmul 0/3 with S = 0.634/0.675/0.600 after the P7 hybrid kernel,
-  up from 0.117/0.082/0.054; fused attention 1/1 S = 3.614 vs a materialised
-  reference); domain B 9 NYXO-only rows (including gradcheck, LoRA,
-  accumulation and checkpoint rows); domain C 1/13 wins, geomean S = 0.277 vs
-  ONNX Runtime 1.30.0 (`engine.decode_step` S = 1.064 win, `engine.generate`
-  S = 0.989 close; module rows and `engine.forward` lose, plus 3 NYXO-only
-  rows: 2 quantized models and SSE); domain D 5/8 wins, geomean S = 0.932
-  (tokenizer 1.214, JSON 1.648, vector 1.931, filtered vector 1.107, media
-  resize 3.699; losses: media PNG decode 0.301, media log-mel 0.309, media PNG
-  encode 0.387; plus 7 NYXO-only rows: 2 retriever + 5 ANN); domain E 6
-  NYXO-only rows (4 prior + 2 tool-batch); 12 GPU rows NYXO-only. No
-  PyTorch/transformers, FAISS/hnswlib, external SSE/agent framework or hosted
-  LLM provider comparison exists.
+- Protocol 2.5 pooled results on the reference host (see
+  `benchmarks/ai/results/comparison.md` and `benchmarks/ai/RESULTS.md`; 75
+  rows, 14 protocol self-checks PASS, 13/38 matched rows won): domain A 4/12
+  wins, geomean S = 0.954 (tensor 3/8: bmm 1.416, softmax 1.093, LayerNorm
+  1.101; quantized matmul 0/3 with S = 0.584/0.894/0.723 against pre-dequantized
+  OpenBLAS SGEMM; fused attention 1/1 S = 2.727 vs a materialised reference);
+  domain B 9 NYXO-only rows (including gradcheck, LoRA, accumulation and
+  checkpoint rows); domain C 2/13 wins, geomean S = 0.485 vs ONNX Runtime
+  1.30.0 (`engine.decode_step` S = 2.124 win, `engine.generate` S = 2.043 win;
+  module rows and `engine.forward` 0.855 lose, plus 3 NYXO-only rows: 2
+  quantized models and SSE); domain D 5/8 wins, geomean S = 0.984 (tokenizer
+  1.244, JSON 2.324, vector 1.921, filtered vector 1.100, media resize 3.751;
+  losses: media PNG decode 0.321, media log-mel 0.307, media PNG encode 0.388;
+  plus 7 NYXO-only rows: 2 retriever + 5 ANN); domain E 6 NYXO-only rows (4
+  prior + 2 tool-batch); domain F 2/5 wins vs pandas 3.0.5, geomean S = 1.023
+  (CSV read 2.731, group-by 1.864 wins; filter 0.732, sort 0.984 close,
+  inner join 0.306 losses); 12 GPU rows NYXO-only. No
+  PyTorch/transformers, FAISS/hnswlib, Polars/DuckDB/PyArrow, external
+  SSE/agent framework or hosted LLM provider comparison exists.
+- `nyx_data` is a Rust API and benchmark harness (no `nyx_ai` runtime binding
+  yet): flat scalar columnar tables only (Int/Float/Bool/Str + nulls), CSV
+  (RFC 4180, type inference, quoted numerics), flat JSONL, filters, stable
+  sort, single-key hash group-by with Sum/Mean/Min/Max/Count/CountAll, hash
+  inner/left join on identical key types, seeded split. No Parquet/ORC/Arrow,
+  streaming/out-of-core, SQL, multi-threaded operators, datetime/decimal/list
+  types, or secondary index. The five benchmark rows cover only the
+  documented workloads; filter/sort/join lose to pandas in protocol 2.5.
 - Training is F32-only and `Trainer::new` rejects non-F32 models; mixed
   precision/AMP and loss scaling are not implemented. `nyx_autograd::gradcheck`
   is a public Rust API (not wrapped in the `nyx_ai` runtime bridge).

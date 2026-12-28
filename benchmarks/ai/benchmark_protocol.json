@@ -1,5 +1,5 @@
 {
-  "protocol_version": "2.4",
+  "protocol_version": "2.5",
   "suite": "nyxo_ai_bench",
   "domains": {
     "A_numerical_computing": {
@@ -16,11 +16,14 @@
     },
     "E_agents_orchestration": {
       "code": "E"
+    },
+    "F_data_engineering": {
+      "code": "F"
     }
   },
   "notes": [
     "Static protocol for every benchmark row; measured raw timings, statistics, memory and compiler/hardware details are merged into AI_BENCHMARK_MANIFEST.json by compare_results.py.",
-    "Five domains are scored separately; no combined score is produced.",
+    "Six domains are scored separately; no combined score is produced.",
     "Reference rows exist only where a reference implementation runs on this host; NYXO-only rows carry reference_available=false and must not be reported as wins.",
     "GPU rows (ids starting with 'gpu.', execution_backend='opencl', requires_gpu=true) are emitted only when an OpenCL GPU device is discovered AND GpuContext::verify_execution() passes on real device execution; they are NYXO-only because no reference GPU framework is installed on this host. Host wall time, OpenCL device event time (kernel/transfer) and host end-to-end time are recorded separately.",
     "Rows with cpu_counterpart link a GPU row to the identical workload measured by the NYXO CPU engine; that comparison is reported separately as NYXO-GPU vs NYXO-CPU and is not an external win/loss.",
@@ -31,7 +34,8 @@
     "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and are verified by pre-registered self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 for INT8 per-channel, <= 0.5 for INT4 group-32); they are never counted as wins or losses. Embeddings, tied LM head and norms stay f32; only linear-layer weights are quantized.",
     "P5 training rows (gradcheck.*, causal_lm.lora_train_step.*, trainer.grad_accum.*, trainer.checkpoint_roundtrip.*) are NYXO-only on this host (PyTorch/PEFT unavailable) and are verified by protocol-declared self-checks: finite-difference gradient verification with explicit f64 tolerances, trainer partial-group accumulation equivalence to a manual full-batch-mean reference, and exact checkpoint roundtrip including dropout seed/counter state. They never count as wins or losses.",
     "P6 AI-engine rows (agent.ann.*, agent.sse.*, agent.tool_batch.*) are NYXO-only on this host (FAISS/hnswlib, external streaming decoders and external agent frameworks are not installed) and are verified by protocol-declared self-checks: HNSW recall@10 over 32 held-out queries against NYXO's exact VectorIndex (>= 0.95, error <= 0.05), exact ANN persistence roundtrip (to_json() identity, 0 mismatches), incremental mutation state accounting (0 errors), exact SSE stream decode (0 mismatches over 130 events / 128 content deltas) and exact agent tool-batch results in input order (0 mismatches). They never count as wins or losses. The ANN graph is built once (untimed, build time reported as ann_build_ms median); HNSW search is single-threaded. The persistence row uses a 128-vector index because nyx_json save+load dominates at 2,048 vectors; the 2,048-vector rows use the full index.",
-    "Protocol 2.4 (P7+P8, Omniversal): quantized matmul rows describe the hybrid packed-weight kernel (M>=8 full 16-column panels are dequantised once per panel into 16-column-major f32 scratch and multiplied by the AVX1 4x16 GEMM microkernels; small batches and column tails accumulate directly from packed weights), superseding the protocol-2.3 all-scalar description. Four multimodal preprocessing rows (media.*, domain D) were added: PNG decode vs Pillow/libpng (exact bytes), bilinear resize vs a NumPy mirror of the same documented formula (exact bytes), log-mel spectrogram vs NumPy float64 rfft/HTK mel (f32-vs-f64 tolerance 1e-3 rel + 1e-2 abs), and PNG encode vs NumPy + zlib stored blocks (byte fingerprint compared at 1e-3 rel because stored-block boundaries may differ; both outputs are valid decodable PNGs of identical length on the fixture)."
+    "Protocol 2.4 (P7+P8, Omniversal): quantized matmul rows describe the hybrid packed-weight kernel (M>=8 full 16-column panels are dequantised once per panel into 16-column-major f32 scratch and multiplied by the AVX1 4x16 GEMM microkernels; small batches and column tails accumulate directly from packed weights), superseding the protocol-2.3 all-scalar description. Four multimodal preprocessing rows (media.*, domain D) were added: PNG decode vs Pillow/libpng (exact bytes), bilinear resize vs a NumPy mirror of the same documented formula (exact bytes), log-mel spectrogram vs NumPy float64 rfft/HTK mel (f32-vs-f64 tolerance 1e-3 rel + 1e-2 abs), and PNG encode vs NumPy + zlib stored blocks (byte fingerprint compared at 1e-3 rel because stored-block boundaries may differ; both outputs are valid decodable PNGs of identical length on the fixture).",
+    "Protocol 2.5 (P9, Omniversal): adds domain F_data_engineering with five matched data-processing rows (data.*) comparing the dependency-free nyx_data columnar engine (RFC 4180 CSV parser with type inference and byte-arena strings, typed mask filters, hash group-by, multi-key sort, hash join) against pandas 3.0.5 on this host. Both harnesses generate the identical 200,000-row CSV in memory (8,176,974 bytes; exact csv_bytes and FNV-1a 64 hash checked on both sides) and the identical 20,000-row in-memory lookup table, so no large fixture is committed. Parse/build of the input table is excluded from the filter/group/sort/join timings on both sides. Table fingerprints (numel, first, sum, abs_sum of per-cell contributions) are verified at rel=1e-9 + abs_floor=1e-5 for read/filter/sort/join and rel=1e-7 + abs_floor=1e-6 for group-by (float64 summation order differs); row/column counts, column_types, csv_bytes, csv_fnv1a and order-sensitive head_ids/tail_ids are checked for exact equality. NYXO rows are single-threaded; losses are reported honestly."
   ],
   "benchmarks": [
     {
@@ -2664,6 +2668,167 @@
         "abs_floor": 0.0
       },
       "memory_bytes_estimate": 297456,
+      "reference_available": true
+    },
+    {
+      "id": "data.csv.read_200k_rows",
+      "domain": "F_data_engineering",
+      "workload": "Parse an 8,176,974-byte RFC 4180 CSV (200,000 rows x 7 columns, header, int/str/float/bool fields) into a typed columnar table",
+      "framework_nyxo": "nyx_data::read_csv",
+      "framework_reference": "pandas.read_csv(io.StringIO(text))",
+      "backend_reference": "CPU / CPython 3.14.7 + pandas 3.0.5 C parser + NumPy 2.5.2",
+      "framework_reference_note": "Both harnesses generate the identical 8,176,974-byte CSV string in memory (exact csv_bytes and FNV-1a 64 hex hash checked) and parse it from memory, so filesystem cache effects are excluded. pandas uses its C tokenizer with NumPy-backed/str columns; nyx_data uses a two-pass RFC 4180 parser and one byte arena per string column.",
+      "dims": {
+        "rows": 200000,
+        "cols": 7,
+        "csv_bytes": 8176974
+      },
+      "dtype": "CSV text -> int,str,str,float,int,bool,str",
+      "precision": "exact typed values; table fingerprint within rel=1e-9",
+      "batch": 200000,
+      "algorithm": "two-pass RFC 4180 parser: pass 1 scans records and fields (BOM strip, quoted fields, doubled-quote escapes, embedded commas/newlines, CRLF/LF/CR), infers each column type (int -> float -> bool -> str on promotion, unquoted empty = null), validates a non-empty unique header; pass 2 builds typed columns (int/float/bool arrays + validity bitset, string arena with offsets)",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded CPython/pandas C parser",
+      "warmup": 1,
+      "reps": 5,
+      "expected_output": "200,000 x 7 table (1,400,000 cells); fingerprint (numel, first, sum, abs_sum); rows, cols, out_rows, out_cols, column_types, csv_bytes, csv_fnv1a and order-sensitive head_ids/tail_ids verified exactly",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rel": 1e-09,
+        "abs_floor": 1e-05,
+        "rule": "table fingerprint (numel, first, sum, abs_sum) within rel=1e-9 + abs_floor=1e-5 (numel exact); csv_bytes, csv_fnv1a, rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids exact"
+      },
+      "memory_bytes_estimate": 19500000,
+      "reference_available": true
+    },
+    {
+      "id": "data.filter_200k_rows",
+      "domain": "F_data_engineering",
+      "workload": "Filter 200,000 rows by amount > 500.0 AND active == true (66,673 matching rows), preserving input row order",
+      "framework_nyxo": "nyx_data::Table::filter_all (two predicates)",
+      "framework_reference": "pandas boolean mask df[(df['amount'] > 500.0) & df['active']]",
+      "backend_reference": "CPU / CPython 3.14.7 + pandas 3.0.5 + NumPy 2.5.2",
+      "framework_reference_note": "The 200,000-row table is parsed once before timing on both sides (parse excluded). pandas evaluates two NumPy comparisons and gathers a new DataFrame; nyx_data evaluates typed column masks (nulls never match) and copies matching cells of every column in input order.",
+      "dims": {
+        "rows": 200000,
+        "cols": 7,
+        "predicates": 2,
+        "expected_out_rows": 66673
+      },
+      "dtype": "int,str,str,float,int,bool,str",
+      "precision": "exact predicate result; table fingerprint within rel=1e-9",
+      "batch": 200000,
+      "algorithm": "compute a boolean mask per predicate column (amount > 500.0 on f64, active == true on bool; nulls compare false), AND masks, then gather matching cells of all 7 columns into a new columnar table in input row order",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded NumPy mask + pandas gather",
+      "warmup": 2,
+      "reps": 15,
+      "expected_output": "66,673 x 7 table (466,711 cells); fingerprint (numel, first, sum, abs_sum); rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids verified exactly",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rel": 1e-09,
+        "abs_floor": 1e-05,
+        "rule": "table fingerprint (numel, first, sum, abs_sum) within rel=1e-9 + abs_floor=1e-5 (numel exact); rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids exact"
+      },
+      "memory_bytes_estimate": 15000000,
+      "reference_available": true
+    },
+    {
+      "id": "data.group_sum_200k_rows",
+      "domain": "F_data_engineering",
+      "workload": "Group 200,000 rows by cat (8 groups) and compute sum(amount), sum(qty), count(note)",
+      "framework_nyxo": "nyx_data::Table::group_by",
+      "framework_reference": "pandas groupby('cat', sort=True).agg(sum/count).reset_index()",
+      "backend_reference": "CPU / CPython 3.14.7 + pandas 3.0.5 Cython groupby + NumPy 2.5.2",
+      "framework_reference_note": "Groups are emitted sorted ascending by key on both sides (cat_0..cat_7). The 200,000-row table is parsed once before timing on both sides (parse excluded). nyx_data hashes key cells from the string arena and updates typed accumulators; pandas uses its Cython hash groupby.",
+      "dims": {
+        "rows": 200000,
+        "group_key": "cat",
+        "groups": 8,
+        "aggs": 3
+      },
+      "dtype": "str,float,int,int",
+      "precision": "sum_qty and count_note exact int64; sum_amount float64 accumulation within rel=1e-7",
+      "batch": 200000,
+      "algorithm": "hash group-by: splitmix64-mixed hash over the key cell, arena string equality within buckets, per-group accumulators sum(amount) f64, sum(qty) i64, non-null count(note) i64; emit 8 groups sorted ascending by key",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded pandas Cython groupby",
+      "warmup": 2,
+      "reps": 15,
+      "expected_output": "8 x 4 table: cat, sum_amount, sum_qty, count_note (count_note = 25,000 per group); numel exact, float sums within rel=1e-7 + abs_floor=1e-6; rows, cols, out_rows, out_cols, column_types exact",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rel": 1e-07,
+        "abs_floor": 1e-06,
+        "rule": "table fingerprint (numel, first, sum, abs_sum) within rel=1e-7 + abs_floor=1e-6 (float64 sum accumulation order differs; numel exact); rows, cols, out_rows, out_cols, column_types exact"
+      },
+      "memory_bytes_estimate": 11200000,
+      "reference_available": true
+    },
+    {
+      "id": "data.sort_200k_rows",
+      "domain": "F_data_engineering",
+      "workload": "Sort 200,000 rows by amount descending, then id ascending (amount ties broken by id)",
+      "framework_nyxo": "nyx_data::Table::sort_by",
+      "framework_reference": "pandas sort_values(['amount', 'id'], ascending=[False, True], kind='mergesort')",
+      "backend_reference": "CPU / CPython 3.14.7 + pandas 3.0.5 + NumPy 2.5.2",
+      "framework_reference_note": "Both sides sort the 200,000-row table by two keys and gather all columns into a new table; parse is excluded on both sides. Each amount value k/100 occurs exactly twice (rows i and i+100000), so the id tie-break is exercised on every amount. Full output order is self-checked in the NYXO harness against a reference id order; head_ids/tail_ids verify the first/last 8 ids on both sides.",
+      "dims": {
+        "rows": 200000,
+        "cols": 7,
+        "keys": 2,
+        "head_k": 8,
+        "tail_k": 8
+      },
+      "dtype": "int,str,str,float,int,bool,str",
+      "precision": "exact order (no nulls, finite floats); table fingerprint within rel=1e-9",
+      "batch": 200000,
+      "algorithm": "sort row indices by key order (amount DESC, id ASC) with nulls last; pandas uses NumPy stable argsort on key arrays, nyx_data precomputes per-row key order and sorts row indices with a stable comparison, then one gather into columnar output",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded NumPy argsort + pandas gather",
+      "warmup": 2,
+      "reps": 10,
+      "expected_output": "200,000 x 7 table in (amount DESC, id ASC) order (first id 82321, last id 100000); fingerprint (numel, first, sum, abs_sum); rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids verified exactly",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rel": 1e-09,
+        "abs_floor": 1e-05,
+        "rule": "table fingerprint (numel, first, sum, abs_sum) within rel=1e-9 + abs_floor=1e-5 (numel exact); rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids exact"
+      },
+      "memory_bytes_estimate": 24000000,
+      "reference_available": true
+    },
+    {
+      "id": "data.join_inner_200k_20k",
+      "domain": "F_data_engineering",
+      "workload": "Inner hash join of the 200,000-row table with a 20,000-row lookup table (id, bucket, weight) on id",
+      "framework_nyxo": "nyx_data::Table::join(Inner)",
+      "framework_reference": "pandas merge(right, on='id', how='inner')",
+      "backend_reference": "CPU / CPython 3.14.7 + pandas 3.0.5 + NumPy 2.5.2",
+      "framework_reference_note": "The 20,000-row right table (id 0..19999, bucket b_{id%10}, weight ((id*37)%1000)/10.0) is built in memory identically on both sides (left and right parses/builds excluded from timing). Output is left columns then right non-key columns (9 columns); right ids are unique, so inner-join output preserves left row order (ids 0..19999).",
+      "dims": {
+        "left_rows": 200000,
+        "right_rows": 20000,
+        "out_rows": 20000,
+        "out_cols": 9,
+        "on": "id"
+      },
+      "dtype": "int,str,str,float,int,bool,str,str,float",
+      "precision": "exact matches/values; table fingerprint within rel=1e-9",
+      "batch": 200000,
+      "algorithm": "build a hash table over the 20,000 right rows keyed by int64 id, probe all 200,000 left rows in order, and for matches gather left columns plus right non-key columns (bucket, weight) into a new columnar table",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded pandas hash merge",
+      "warmup": 2,
+      "reps": 10,
+      "expected_output": "20,000 x 9 table (180,000 cells; columns id,cat,region,amount,qty,active,note,bucket,weight) in left id order 0..19999; fingerprint (numel, first, sum, abs_sum); rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids verified exactly",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rel": 1e-09,
+        "abs_floor": 1e-05,
+        "rule": "table fingerprint (numel, first, sum, abs_sum) within rel=1e-9 + abs_floor=1e-5 (numel exact); rows, cols, out_rows, out_cols, column_types, head_ids, tail_ids exact"
+      },
+      "memory_bytes_estimate": 13500000,
       "reference_available": true
     }
   ]

@@ -384,7 +384,7 @@ class Runner:
             row["flops_per_iter"] = flops
             row["gflops"] = flops / (per_iter_ms / 1000.0) / 1e9
         if fp and out is not None:
-            row["fingerprint"] = fingerprint(out)
+            row["fingerprint"] = fingerprint(out) if not callable(fp) else fp(out)
         if extras:
             row["extras"] = extras
         mem = process_memory()
@@ -615,11 +615,101 @@ def run_models_section(r, env, model_dir):
                    fp=False, rate_scale=24.0, extras=engine_gen_extras)
 
 
+# --- Data engineering section helpers (shared with harness/src/data.rs) -----
+
+DATA_CSV_ROWS = 200000
+DATA_JOIN_ROWS = 20000
+DATA_CSV_HEADER = "id,cat,region,amount,qty,active,note"
+DATA_REGIONS = ("north", "south", "east", "west")
+
+
+def build_data_csv() -> str:
+    """Byte-identical to harness/src/data.rs build_csv()."""
+    out = [DATA_CSV_HEADER]
+    for i in range(DATA_CSV_ROWS):
+        k = (i * 7919) % 100000
+        out.append("%d,cat_%d,%s,%d.%02d,%d,%s,item-%d" % (
+            i, i % 8, DATA_REGIONS[(i * 7) % 4], k // 100, k % 100,
+            (i * 13) % 50 + 1, "true" if i % 3 != 0 else "false", i % 97))
+    return "\n".join(out) + "\n"
+
+
+def fnv1a64_hex(text: str) -> str:
+    h = 0xcbf29ce484222325
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return "%016x" % h
+
+
+def schema_of_df(df) -> str:
+    """Column type list ('int,str,...') derived from the DataFrame dtypes."""
+    import pandas as pd
+    parts = []
+    for c in range(df.shape[1]):
+        dt = df.dtypes.iloc[c]
+        if pd.api.types.is_bool_dtype(dt):
+            parts.append("bool")
+        elif pd.api.types.is_integer_dtype(dt):
+            parts.append("int")
+        elif pd.api.types.is_float_dtype(dt):
+            parts.append("float")
+        else:
+            parts.append("str")
+    return ",".join(parts)
+
+
+def _cell_contrib(v) -> float:
+    import pandas as pd
+    if v is None:
+        return 0.0
+    if isinstance(v, (bool, np.bool_)):
+        return 1.0 if bool(v) else 0.0
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        fv = float(v)
+        return 0.0 if math.isnan(fv) else fv
+    try:
+        if pd.isna(v):
+            return 0.0
+    except (TypeError, ValueError):
+        pass
+    return float(sum(str(v).encode("utf-8")))
+
+
+def table_fingerprint(df) -> dict:
+    """Order-insensitive table fingerprint matching harness/src/data.rs:
+    per-cell contribution (null=0, int/float=numeric value, bool=1/0, string=sum
+    of UTF-8 bytes), numel = rows * cols, first = row 0 col 0 contribution."""
+    import pandas as pd
+    rows, cols = int(df.shape[0]), int(df.shape[1])
+    if rows == 0 or cols == 0:
+        return {"numel": rows * cols, "first": 0.0, "sum": 0.0, "abs_sum": 0.0}
+    first = _cell_contrib(df.iat[0, 0])
+    total = 0.0
+    abs_total = 0.0
+    for c in range(cols):
+        dt = df.dtypes.iloc[c]
+        col = df.iloc[:, c]
+        if (pd.api.types.is_bool_dtype(dt) or pd.api.types.is_integer_dtype(dt)
+                or pd.api.types.is_float_dtype(dt)):
+            vals = col.to_numpy(dtype=np.float64, na_value=0.0)
+            vals = np.where(np.isnan(vals), 0.0, vals)
+            total += float(vals.sum())
+            abs_total += float(np.abs(vals).sum())
+        else:
+            text = "".join("" if v is None else str(v) for v in col.tolist())
+            b = np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.float64)
+            if b.size:
+                total += float(b.sum())
+                abs_total += float(b.sum())
+    return {"numel": rows * cols, "first": first, "sum": total, "abs_sum": abs_total}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="benchmarks/ai/results/python_numpy_bench.json")
     ap.add_argument("--only", default=None,
-                    help="comma list: numeric,quant,attention,tokenizer,json,vector,models,media")
+                    help="comma list: numeric,quant,attention,tokenizer,json,vector,models,media,data")
     ap.add_argument("--model-dir", default=str(Path(__file__).resolve().parent / "results" / "model_export"))
     args = ap.parse_args()
     only = set(args.only.split(",")) if args.only else None
@@ -1010,6 +1100,115 @@ def main():
               "output verified decodable by Pillow", fp=True,
               extras={"bytes": int(enc_out.size), "encoded_bytes": int(enc_out.size),
                       "roundtrip_verified": True})
+
+    if want("data"):
+        import io
+        import pandas as pd
+
+        env["pandas_version"] = pd.__version__
+        csv_text = build_data_csv()
+        csv_bytes = len(csv_text.encode("utf-8"))
+        csv_fnv1a = fnv1a64_hex(csv_text)
+        print("data fixture: %d rows x 7 cols, %d CSV bytes, fnv1a=%s"
+              % (DATA_CSV_ROWS, csv_bytes, csv_fnv1a), flush=True)
+
+        def data_shape_extras(out):
+            return {"rows": DATA_CSV_ROWS, "cols": 7,
+                    "out_rows": int(out.shape[0]), "out_cols": int(out.shape[1]),
+                    "column_types": schema_of_df(out)}
+
+        def id_head_tail(out):
+            ex = data_shape_extras(out)
+            ex.update({"head_ids": [int(v) for v in out["id"].head(8).tolist()],
+                       "tail_ids": [int(v) for v in out["id"].tail(8).tolist()]})
+            return ex
+
+        def read_extras(out):
+            ex = id_head_tail(out)
+            ex.update({"csv_bytes": csv_bytes, "csv_fnv1a": csv_fnv1a})
+            return ex
+
+        def do_read():
+            return pd.read_csv(io.StringIO(csv_text))
+
+        left = do_read()
+        assert left.shape == (DATA_CSV_ROWS, 7), left.shape
+        assert schema_of_df(left) == "int,str,str,float,int,bool,str", schema_of_df(left)
+
+        r.run("data.csv.read_200k_rows", "data_processing",
+              "200,000 rows x 7 cols CSV -> typed DataFrame",
+              "int,str,str,float,int,bool,str", 1, 5, do_read, "rows/s",
+              "pandas %s pd.read_csv(io.StringIO(text)) on the identical 200,000-row CSV string "
+              "(C tokenizer + type inference)" % pd.__version__,
+              fp=table_fingerprint, extras=read_extras, rate_scale=DATA_CSV_ROWS)
+
+        def do_filter():
+            return left[(left["amount"] > 500.0) & left["active"]]
+
+        filtered = do_filter()
+        exp_count = sum(1 for i in range(DATA_CSV_ROWS)
+                        if ((i * 7919) % 100000) / 100.0 > 500.0 and i % 3 != 0)
+        assert filtered.shape[0] == exp_count, (filtered.shape[0], exp_count)
+        assert [int(v) for v in filtered["id"].head(1).tolist()] == [
+            next(i for i in range(DATA_CSV_ROWS)
+                 if ((i * 7919) % 100000) / 100.0 > 500.0 and i % 3 != 0)]
+        r.run("data.filter_200k_rows", "data_processing",
+              "200,000 rows -> amount > 500.0 AND active == true (preserves row order)",
+              "int,str,str,float,int,bool,str", 2, 15, do_filter, "rows/s",
+              "pandas boolean mask ((amount > 500.0) & active) creating a new DataFrame in row order",
+              fp=table_fingerprint, extras=id_head_tail, rate_scale=DATA_CSV_ROWS)
+
+        def do_group():
+            return (left.groupby("cat", sort=True)
+                        .agg(sum_amount=("amount", "sum"),
+                             sum_qty=("qty", "sum"),
+                             count_note=("note", "count"))
+                        .reset_index())
+
+        grouped = do_group()
+        assert grouped.shape == (8, 4), grouped.shape
+        assert schema_of_df(grouped) == "str,float,int,int", schema_of_df(grouped)
+        assert [str(v) for v in grouped["cat"].tolist()] == ["cat_%d" % k for k in range(8)]
+        r.run("data.group_sum_200k_rows", "data_processing",
+              "200,000 rows, 8 groups by cat -> sum(amount), sum(qty), count(note)",
+              "str,float,int,int", 2, 15, do_group, "rows/s",
+              "pandas groupby('cat', sort=True).agg(sum/count).reset_index() (hash groupby, groups sorted by key)",
+              fp=table_fingerprint, extras=data_shape_extras, rate_scale=DATA_CSV_ROWS)
+
+        def do_sort():
+            return left.sort_values(["amount", "id"], ascending=[False, True],
+                                    kind="mergesort")
+
+        sorted_df = do_sort()
+        assert sorted_df.shape == (DATA_CSV_ROWS, 7), sorted_df.shape
+        r.run("data.sort_200k_rows", "data_processing",
+              "200,000 rows sorted by amount DESC, id ASC (ties broken by id)",
+              "int,str,str,float,int,bool,str", 2, 10, do_sort, "rows/s",
+              "pandas sort_values(['amount', 'id'], ascending=[False, True], kind='mergesort') "
+              "(multi-key stable sort + gather)",
+              fp=table_fingerprint, extras=id_head_tail, rate_scale=DATA_CSV_ROWS)
+
+        rid = np.arange(DATA_JOIN_ROWS, dtype=np.int64)
+        right = pd.DataFrame({
+            "id": rid,
+            "bucket": ["b_%d" % (int(v) % 10) for v in rid],
+            "weight": ((rid * 37) % 1000).astype(np.float64) / 10.0,
+        })
+
+        def do_join():
+            return left.merge(right, on="id", how="inner")
+
+        joined = do_join()
+        assert joined.shape == (DATA_JOIN_ROWS, 9), joined.shape
+        assert list(joined.columns) == ["id", "cat", "region", "amount", "qty",
+                                        "active", "note", "bucket", "weight"]
+        assert schema_of_df(joined) == "int,str,str,float,int,bool,str,str,float", schema_of_df(joined)
+        r.run("data.join_inner_200k_20k", "data_processing",
+              "200,000-row left table INNER JOIN 20,000-row lookup on id -> 20,000 rows x 9 cols",
+              "int,str,str,float,int,bool,str,str,float", 2, 10, do_join, "rows/s",
+              "pandas merge(right, on='id', how='inner') hash join; output = left columns + "
+              "right non-key columns, left row order preserved",
+              fp=table_fingerprint, extras=id_head_tail, rate_scale=DATA_CSV_ROWS)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

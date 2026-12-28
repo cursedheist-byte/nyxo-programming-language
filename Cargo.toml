@@ -11,6 +11,7 @@ members = [
     "crates/nyx_agents",
     "crates/nyx_aig",
     "crates/nyx_media",
+    "crates/nyx_data",
     "benchmarks/ai/harness",
 ]
 

@@ -32,6 +32,8 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | `nyx_json` | `crates/nyx_json/src/lib.rs` | Dependency-free JSON value/parser/serializer shared by NN formats, agents and benchmarks |
 | `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer (HF BPE subset JSON), datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, weight-only quantization (`quant.rs`), attention kernels (`attention.rs`), plain-tensor inference engine (`infer.rs`), Hugging Face config/state-dict/checkpoint interop (`hf.rs`), formats |
 | `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers with retry/rate-limit/SSE streaming, built-in HTTP transport (WinHTTP HTTPS on Windows, plain TCP HTTP fallback), tools/policies/sandbox/audit/budgets/typed args, agent loop with bounded parallel tool batches, workflows/checkpoints, memory store, documents/chunking/embedding/vector index with persistence, HNSW ANN index, retriever/RAG |
+| `nyx_media` | `crates/nyx_media/src/` | Dependency-free image/audio preprocessing: PNG/BMP/PPM decode, PNG/PPM encode, resize/crop/grayscale/tensor/patchify, WAV decode/encode, FFT/STFT/log-mel/MFCC |
+| `nyx_data` | `crates/nyx_data/src/{value,column,csv,jsonl,table}.rs` | Dependency-free columnar data engine: typed columns with validity bits and a string arena, RFC 4180 CSV reader/writer with type inference, flat JSONL reader, filter, stable multi-key sort, hash group-by, hash join, deterministic split |
 | `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation |
 | `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs` | `nyx_ai` package bridge: native class objects, attribute/method/operator dispatch for the interpreter |
 | `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` |
@@ -244,6 +246,71 @@ hardening (ADR-0018) adds:
   getter. `AnnIndex`/vector persistence are not exposed to NYXO source yet
   (Rust API and benchmark harness only).
 
+## Multimodal preprocessing (`nyx_media`, ADR-0019)
+
+- **Images:** `decode_image` sniffs PNG/BMP/PPM by magic and delegates to
+  `png::decode` (8-bit truecolour/greyscale/alpha and 1/2/4/8-bit
+  greyscale/palette with tRNS; per-chunk CRC-32, Adler-32, full scanline
+  unfiltering, own stored/fixed/dynamic-Huffman DEFLATE decoder), `bmp::decode`
+  (24/32-bit BI_RGB) or `ppm::decode` (maxval 255). `png::encode` emits
+  filter-0 scanlines with stored-block zlib and CRC-32 chunks; `ppm::encode`
+  writes P6/P5. Ops: `resize_nearest`, `resize_bilinear` (half-pixel centres,
+  clamp-to-edge, round half away from zero), `center_crop`, `to_rgb`,
+  `to_grayscale` (Rec.601 fixed point), `to_tensor` `[C,H,W]` in `[0,1]`,
+  `to_tensor_normalized`, `patchify`, `images_to_tensor`.
+- **Audio:** `wav::decode` for PCM 8/16/24/32-bit, IEEE float32/64 and
+  `WAVE_FORMAT_EXTENSIBLE` (PCM/float subformats); `wav::encode_pcm16`,
+  `to_mono`, `resample_linear`; `fft`/`stft_magnitude` (radix-2, symmetric
+  Hann window, power spectrum), `mel_filterbank` (HTK), `log_mel_spectrogram`
+  (`ln(max(E,1e-10))`), `dct_ii` (orthonormal) for MFCCs.
+- Unsupported codecs/formats (JPEG/WebP/GIF, 16-bit or interlaced PNG, ADPCM,
+  MP3/FLAC/Opus) return explicit `MediaError::Unsupported`. CPU-only,
+  single-threaded; Rust API only (no `nyx_ai` binding yet).
+
+## Columnar data engine (`nyx_data`, ADR-0020)
+
+Dependency-free crate whose only dependency is `nyx_json`; all operations are
+CPU-only, single-threaded and return `Result` with explicit `DataError`s.
+
+- **Values and columns (`value.rs`, `column.rs`):** `Value { Null, Int(i64),
+  Float(f64), Bool(bool), Str(String) }`, `DataType`, `CmpOp`. `Column` is
+  `Int/Float/Bool { values, valid: Vec<bool> }` or `Str { data: Vec<u8>,
+  offsets: Vec<u32>, valid: Vec<bool> }` (one byte arena per string column).
+  Constructors `from_ints/from_opt_ints/from_floats/from_opt_floats/
+  from_bools/from_opt_bools/from_strs/from_opt_strs`; `Table::get(row, col)`
+  returns a `Value`, `column_at`, `schema_string`, `fingerprint_value`.
+- **Filtering and sorting (`table.rs`):** `filter`/`filter_all` evaluate typed
+  comparisons (`Eq/Ne/Lt/Le/Gt/Ge/IsNull/IsNotNull`); nulls compare false and
+  passing rows keep input order. `sort_by` is stable, supports ascending and
+  descending keys, always places nulls last, orders NaN after finite values
+  and canonicalises `-0.0`/NaN key bits, then gathers all columns once into a
+  new table.
+- **Group-by:** hash aggregation on key cells (splitmix64 mixing, arena-string
+  equality within buckets), emitted sorted ascending by key with nulls last.
+  Output is key columns followed by `sum_*`/`mean_*`/`min_*`/`max_*`/`count_*`/
+  `count_all`. Sum accepts Int/Float (empty/all-null group sum = 0), Mean
+  returns Float, Min/Max keep the input numeric type, Count/CountAll return
+  Int; all-null Mean/Min/Max are null.
+- **Join:** `JoinType::Inner` and `JoinType::Left` hash joins on columns with
+  identical data types; null keys match null keys. Output is the left columns
+  plus the right non-key columns (duplicate names are an error); left order
+  is preserved and multiple matches per left row follow right-row order.
+- **CSV (`csv.rs`):** two-pass RFC 4180 parser: quoted fields, `""` escapes,
+  embedded commas/newlines, CRLF/LF/CR, UTF-8 BOM strip, blank-line skip,
+  unquoted empty = null, quoted empty = `""`, quoted numerics/booleans parsed
+  by value, required non-empty unique header. Type inference per column is
+  Int -> Float -> Bool -> Str with promotion (Int+Float = Float, otherwise
+  Str) and special floats NaN/inf/-inf. Errors carry line numbers. `to_csv`
+  quotes fields containing commas, quotes, newlines or edge spaces.
+- **JSONL (`jsonl.rs`):** flat objects with scalar values only (nested
+  objects/arrays rejected); missing keys become null; Int+Float coerces to
+  Float, mixed types to Str; column order is the first-seen union of keys.
+- **Split:** seeded Fisher-Yates (splitmix64) with fraction in (0,1) and
+  `round(n * fraction)` train rows.
+- **Not implemented:** Parquet/ORC/Avro/Arrow, out-of-core/streaming
+  operators, multi-threaded execution, SQL, datetime/decimal/list dtypes,
+  secondary indexes. Not exposed through the `nyx_ai` runtime bridge yet.
+
 ## AI graph optimiser (`nyx_aig`)
 
 - **IR:** `Graph` of `Node`s with typed inputs/outputs (`infer_node` computes
@@ -338,4 +405,8 @@ plain HTTP only), no proxy authentication, client certificates, HTTP/2,
 redirect following or chunked trailers, no hosted-LLM API test, no ANN SIMD
 kernel/GPU/compaction/rebuild or external vector-database adapter, and no
 runtime-bridge exposure of `AnnIndex` or `VectorIndex` persistence yet.
-See [STATUS.md](STATUS.md), ADR-0016 and ADR-0018.
+For multimodal (ADR-0019) and data engineering (ADR-0020): no JPEG/WebP/GIF,
+16-bit/interlaced PNG, MP3/FLAC/Opus, inverse STFT or windowed-sinc resampler;
+no Parquet/ORC/Arrow, streaming/out-of-core or multi-threaded data operators,
+SQL layer or runtime-bridge exposure of `nyx_media`/`nyx_data`.
+See [STATUS.md](STATUS.md), ADR-0016, ADR-0018, ADR-0019 and ADR-0020.

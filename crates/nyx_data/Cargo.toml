@@ -1,0 +1,10 @@
+[package]
+name = "nyx_data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Dependency-light columnar data engine (CSV/JSONL, filter, sort, group-by, join, split) for NYXO"
+
+[dependencies]
+nyx_json = { path = "../nyx_json" }

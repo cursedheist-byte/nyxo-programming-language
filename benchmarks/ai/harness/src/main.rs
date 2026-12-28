@@ -6,11 +6,14 @@
 //! Sections: `numeric` (CPU tensor kernels, transformer block, tokenizer),
 //! `gpu` (real OpenCL GPU startup/compilation, transfers and kernels, only
 //! when a GPU executes the self-test), `models` (small CausalLM
-//! forward/decode/generation), `train` (MLP/CausalLM steps, AdamW) and
-//! `agents` (JSON, tool dispatch, workflows, streaming, vector search, RAG).
+//! forward/decode/generation), `train` (MLP/CausalLM steps, AdamW),
+//! `agents` (JSON, tool dispatch, workflows, streaming, vector search, RAG),
+//! `media` (PNG/WAV preprocessing) and `data` (columnar CSV parse, filter,
+//! group-by, sort and join).
 
 mod agents;
 mod common;
+mod data;
 mod export;
 mod gpu;
 mod media;
@@ -336,6 +339,11 @@ fn main() {
         println!();
         println!("-- media (PNG decode/encode, bilinear resize, log-mel spectrogram) --");
         sections.push(("media", media::run_media()));
+    }
+    if want("data") {
+        println!();
+        println!("-- data (columnar CSV parse, filter, group-by, sort, inner join) --");
+        sections.push(("data", data::run_data()));
     }
 
     let mut failed = false;
