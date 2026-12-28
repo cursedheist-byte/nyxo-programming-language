@@ -2,8 +2,9 @@
 
 Status is per component as of this change set on the reference host (Windows
 x86_64, 8 logical CPUs, AVX1, no CUDA toolkit, offline; real OpenCL 1.1 GPU
-execution through the NVIDIA driver on a GeForce GT 730). "Tested" means
-automated tests exist and pass; "benchmarked" means measured results are in
+execution through the NVIDIA driver on a GeForce GT 730; ONNX Runtime 1.30.0
+CPUExecutionProvider available on the Python side). "Tested" means automated
+tests exist and pass; "benchmarked" means measured results are in
 `benchmarks/ai/RESULTS.md`; "externally validated" means checked against an
 independent implementation/tool, which is called out where it did not happen.
 
@@ -15,9 +16,9 @@ compiled, never silently substituted.
 
 | Component | Status | Tests / evidence | Notes |
 |---|---|---|---|
-| Tensor storage, dtypes (F16/BF16/F32/F64/I8/I16/I32/I64/U8/U32/Bool) | Implemented | `nyx_tensor/tests/tensor_tests.rs` (15 tests), examples 01/08 | F16/BF16 are storage formats computed in f32; no hardware half kernels |
+| Tensor storage, dtypes (F16/BF16/F32/F64/I8/I16/I32/I64/U8/U32/Bool) | Implemented | `nyx_tensor/tests/tensor_tests.rs` (15 tests), examples 01/08 | F16/BF16 are storage formats computed in f32; no hardware half kernels. `f16_to_f32` subnormal exponent bug fixed with tests |
 | Shapes, strides, views (transpose/permute/slice/select/broadcast), contiguous materialisation | Implemented | tensor tests, benchmark fingerprints | Reshape of non-contiguous copies |
-| Broadcasting binary ops, matmul, batched matmul, reductions, activations, softmax/log-softmax, norms, embedding, conv2d/pool2d | Implemented | tensor tests, benchmarks (8 matched kernel rows PASS) | Native f32 paths for matmul/bmm/binary/scalar/softmax/log-softmax/LayerNorm/RMSNorm/activations/embedding/contiguous; reductions still f64; conv2d/pool2d still f64; pooled run: wins 4/8 vs OpenBLAS on domain A (bmm, softmax, LayerNorm, attention; loses matmul, embedding, MLP, transformer block) |
+| Broadcasting binary ops, matmul, batched matmul, reductions, activations, softmax/log-softmax, norms, embedding, conv2d/pool2d | Implemented | tensor tests, benchmarks (12 matched domain-A rows PASS) | Native f32 paths for matmul/bmm/binary/scalar/softmax/log-softmax/LayerNorm/RMSNorm/activations/embedding/contiguous; reductions still f64; conv2d/pool2d still f64; pooled protocol 2.1 run: domain A 6/12 wins (tensor 5/8, quantized matmul 0/3, fused attention 1/1), geomean S = 0.657 |
 | CPU detection, AVX1 runtime dispatch, scalar fallback, aligned buffers, scratch pooling, persistent spin-then-park thread pool, packed-B tiled 4x16 GEMM microkernel, batch-parallel BMM | Implemented | `cpu.rs` tests, `detect_cpu()`/`configured_threads()` exposed | Only AVX1 path exists (no AVX2/AVX-512/NEON kernels); non-x86 uses scalar |
 | GPU backend (OpenCL 1.1, `nyx_tensor::gpu`) | Implemented | `gpu_tests.rs` (10 tests), `examples/gpu_probe.rs`, 12 GPU benchmark rows verified vs CPU | Dynamically loaded OpenCL runtime (zero deps), runtime-compiled OpenCL C 1.1 kernels; GPU-only discovery (`CL_DEVICE_TYPE_GPU`; Intel CPU OpenCL device excluded); H2D/D2H, buffer pool, streams, events/profiling, typed errors, RAII cleanup, `verify_execution()` self-test; ops: add/sub/mul/scalars/ReLU/sigmoid/tanh/SiLU/GELU, GEMM, GEMV, sum/mean/max, softmax/log-softmax, LayerNorm, fused online-softmax attention (not FlashAttention). f32 contiguous buffers only; separate `GpuTensor` API, not a `Device` variant; not integrated into autograd/`nyx_nn`/`nyx_aig` yet; on GT 730 GEMM/attention are slower than NYXO CPU, softmax/LayerNorm faster at kernel level (ADR-0014) |
 | CUDA backend | **Unavailable** | `probe_cuda()` reports driver 9.1 + 1 device (GT 730, cc 2.1) but `available=false`; runtime tests assert explicit error | No CUDA kernels compiled; ADR-0011 boundary unchanged |
@@ -25,7 +26,7 @@ compiled, never silently substituted.
 | Gradients for arithmetic, powers, activations, reductions, softmax, reshape/transpose/views, norms, embedding, conv/pool | Implemented | autograd tests + finite differences (max diff ~8e-9 in example 02) | |
 | Mixed precision (AMP autocast, fp16/bf16 compute, loss scaling) | **Unavailable** | — | Explicit `cast` only; training is f32 |
 
-## Neural networks and transformers
+## Neural networks, inference and transformers
 
 | Component | Status | Tests / evidence | Notes |
 |---|---|---|---|
@@ -33,21 +34,28 @@ compiled, never silently substituted.
 | LoRA adapters on Linear | Partial | unit tests in `layers_test.rs` | Inference/training-time low-rank factors only; no PEFT/QLoRA tooling |
 | Optimisers SGD (momentum/Nesterov/weight decay), Adam, AdamW, grad clipping, LR schedules | Implemented | `optim_losses_test.rs`, examples 03/04 | No fused optimiser kernels |
 | Losses MSE, cross-entropy, NLL, BCE, BCE-with-logits | Implemented | `optim_losses_test.rs` | |
-| Tokenizer: byte-level, BPE training, encode/decode, special tokens, JSON save/load | Partial | `tokenizer_test.rs`, example 04 | `to_json()`/`save()` omit dynamically added special tokens; not Hugging Face tokenizer.json compatible (own schema) |
+| Tokenizer: byte-level, BPE training, encode/decode, special tokens, JSON save/load | Partial | `tokenizer_test.rs`, `p4_interop_test.rs`, example 04/08 | Reads/writes the Hugging Face `tokenizer.json` ByteLevel BPE subset (`model.vocab`, `model.merges`, `added_tokens`, `pre_tokenizer: ByteLevel`); dynamically added special tokens are persisted in `added_tokens`. Rejects non-null normalizer/post-processor, non-ByteLevel pre-tokenizer, `byte_fallback=true`, non-contiguous ids. No SentencePiece/tiktoken/full HF tokenizer features |
 | Datasets (`CausalLmDataset`), collation, shuffling, DataLoader, train/val split | Implemented | `train_test.rs` | In-memory slices; no streaming map-style datasets |
 | Trainer: gradient accumulation, clipping, validation, metrics, checkpoints, resume, schedules, deterministic seeded shuffle | Implemented | `train_test.rs`, example 04 | Checkpoint = JSON state + Safetensors weights; f32 only |
 | Transformer: RoPE, MHA/GQA, causal mask, FFN (GELU/SiLU/SwiGLU), pre/post-norm, KV cache, `CausalLM` | Implemented | `transformer_test.rs`, generation test, benchmarks | CPU-only; no FlashAttention, no paged attention, max_seq_len bounded by config |
 | Generation: greedy, temperature, top-k, top-p, repetition penalty, stop sequences, EOS, streaming callback | Implemented | `generation_test.rs`, example 04 | Greedy/streaming over an in-process model; no beam search |
-| Model-level baseline vs PyTorch/transformers | **Unavailable** | — | No PyTorch/transformers installed offline; model rows are NYXO-only |
+| Attention kernels: `reference_attention` and `fused_attention` | Implemented | `p4_test.rs` (parity across shapes/GQA/causal/non-causal/start_pos, online-softmax semantics, invalid-input rejection), `10_inference_quantization.nyx`, benchmark row | `fused_attention` is a real single-pass online-softmax CPU kernel with GQA and causal bound (row-parallel); **explicitly NOT FlashAttention** (no GPU, tiling, vectorised exp or backward). f32 only |
+| Weight-only quantization: INT8/INT4, per-tensor/per-channel/group-32, symmetric/affine, packed storage, fused `quantized_matmul` | Implemented | `p4_test.rs` (round-trip bounds and memory accounting for all 5 recipes, exact packed representations, matmul vs dequantized reference, bad inputs, constant/zero groups), `08_inference_quant.nyx`, 3 benchmark rows | Weight-only, f32 activations/accumulation; no activation quantization, no integer GEMM, no quantized training. Packed INT8 = 1 byte/weight + f32 scales (+ zero point); INT4 = 2 nibbles/byte + f32 group scales. Scalar fused kernel; loses to pre-dequantized OpenBLAS (S = 0.114/0.080/0.055) |
+| Plain-tensor inference engine `CausalLMEngine` / `QuantizedCausalLM` (`nyx_nn::infer`) | Implemented | `p4_test.rs` (f32 engine matches autograd `forward_tokens` across architecture variants, quantized engine accuracy/memory, cached decode, greedy generation vs manual loop, bad-input rejection), `08_inference_quant.nyx`, 5 benchmark rows | No autograd tape; f32 or weight-only quantized linear layers; `forward_tokens`, `prefill`/`forward_cached` with `InferKvCache`, `generate_greedy`, `from_pretrained`, `from_hf_pretrained`. Embeddings, tied LM head and norms stay f32 |
+| Model-level baseline vs ONNX Runtime | Implemented (external) | 13 matched `model.*` / `model.engine.*` rows vs ONNX Runtime 1.30.0 CPUExecutionProvider on a hand-encoded ONNX graph (IR 7, opset 17) built from the exported Safetensors checkpoint | Logits fingerprints match at 2e-4 relative + 1e-5 floor (NYXO GELU uses A&S 7.1.26 erf approximation vs ORT exact erf); 24 greedy token ids and `finish_reason=length` identical. Module `CausalLM` rows lose (S = 0.17..0.30); engine rows: forward S = 0.64, decode ctx32 S = 1.18, generate S = 1.20. Tiny random seed-7 model (295,552 params) for numerical/timing checks only |
+| Quantized model accuracy/memory self-checks | Implemented (NYXO-only) | 2 `model.quant.*` rows, protocol self-checks PASS | INT8 per-channel: weight bytes 762,368 (1.895x vs f32 linear weights), max abs logit diff 0.00964 <= 0.05; INT4 group-32: 670,208 bytes (2.155x), max abs diff 0.14421 <= 0.5. No external quantized runtime executed; never counted as win/loss |
+| PyTorch / transformers model baseline | **Unavailable** | — | Packages not installed offline; ONNX Runtime is the external model reference |
 
 ## Interoperability
 
 | Component | Status | Tests / evidence | Notes |
 |---|---|---|---|
-| Safetensors read/write | Implemented (own round trip) | `formats_test.rs`, example 08 | Supports NYXO dtypes; not cross-checked with the `safetensors` Python package (not installed) |
-| GGUF v3 read/write | Partial | `formats_test.rs`, example 08 | F32/F16/BF16 and Q8_0 read; F32/F16/BF16 write + Q8_0 quantizer; rejects other quant types explicitly; not cross-checked with llama.cpp/gguf Python |
-| ONNX model read/write/execute | Partial | `formats_test.rs`, example 08 | Validated operator subset: MatMul, Gemm, Add, Sub, Mul, Div, Relu, Sigmoid, Tanh, Softmax, Reshape, Transpose, Constant; F32/F64/I32/I64/Bool; not cross-checked with onnxruntime |
-| Hugging Face-compatible assets | **Unavailable** | — | No HF tokenizer/config loader; format sub-elements only |
+| Safetensors read/write | Implemented + independent fixtures | `formats_test.rs`, `p4_interop_test.rs`, example 08 | Own round trip plus an independent valid fixture (F32/I64/F16/BOOL, metadata header) and 12 malformed fixtures produced by `benchmarks/ai/interop_fixtures.py` (stdlib + NumPy only). The exported benchmark checkpoint was consumed by an independent Python Safetensors reader / ONNX encoder; Python `safetensors` package not installed |
+| GGUF v3 read/write | Partial | `formats_test.rs`, `p4_interop_test.rs`, example 08 | F32/F16/BF16 and Q8_0 read; F32/F16/BF16 write + Q8_0 quantizer; rejects other quant types explicitly. Independently produced valid fixtures cover metadata KV types, 64-byte alignment padding, F16/Q8_0 payloads; a v2 file is explicitly rejected, plus 14 malformed files; not cross-checked with llama.cpp/gguf Python |
+| ONNX model read/write/execute | Partial (own executor) / externally validated graph | `formats_test.rs`, `p4_interop_test.rs`, `onnx_crosscheck.py`, `onnx_graph.py`, example 08 | Own executor supports `MatMul, Gemm, Add, Sub, Mul, Div, Relu, Sigmoid, Tanh, Softmax, Reshape, Transpose, Constant` (F32/F64/I32/I64/Bool) and executes an independently encoded Gemm+Relu+Gemm+Sigmoid fixture plus 11 malformed files from raw protobuf wire encoding; the valid model is also executed by ONNX Runtime as a sanity check of the independent encoder. Separately, `onnx_graph.py` hand-encodes a CausalLM graph from the Safetensors checkpoint and ONNX Runtime 1.30.0 executes it for all 13 matched model rows; NYXO does NOT load that CausalLM ONNX graph (no dynamic shapes / Gather / Expand / trig ops in NYXO's ONNX reader) |
+| Hugging Face-compatible assets (`nyx_nn::hf`) | Partial | `p4_test.rs`, `p4_interop_test.rs`, `10_inference_quantization.nyx` | Llama/Mistral-style `config.json`, strict state-dict name mapping, `save_hf`/`load_hf` (`config.json` + `model.safetensors`). Independent fixtures: valid Llama dir, F16 upcast dir, tied no-lm_head dir, tied-mismatch/missing/unexpected/non-float/sharded/malformed dirs + 18 malformed configs, expected logits/greedy ids from an independent NumPy forward pass. Rejects MoE, sliding window, RoPE scaling, QK-norm, other activations, sharded checkpoints; no tokenizer-in-checkpoint loading, no full HF architecture coverage |
+| Tokenizer JSON | Partial (HF BPE subset) | `tokenizer_test.rs`, `p4_interop_test.rs`, example 08 | ByteLevel BPE subset with independent valid fixture (GPT-2 byte alphabet + 9 merges, expected encodings from an independent BPE implementation) and 15 malformed fixtures. Not full HF `tokenizer.json` |
+| State-dict and checkpoint formats | Implemented | `formats_test.rs`, `train_test.rs` | `Parameter`/module `state_dict()`; `CausalLM.save/load` (NYXO names), `save_hf/load_hf` (HF Llama names), `Trainer` checkpoints add `trainer.json` |
 
 ## Agents, workflows and RAG
 
@@ -60,7 +68,7 @@ compiled, never silently substituted.
 | Workflows: tool/set/template/conditional/parallel/retry/approval/checkpoint steps, output validation, resume from checkpoint | Implemented | agent_workflow_test.rs, example 05 | Parallel steps run on scoped threads; no distributed execution |
 | Memory store with keyword/embedding recall | Implemented | `memory.rs` tests, example 05 | In-process, no persistence layer built in |
 | Data: JSON/JSONL/CSV loading, streaming records, batching, preprocessing | Implemented | `rag_test.rs` | No network/database loaders |
-| Chunking, `HashingEmbedder`, `VectorIndex` (cosine/dot/euclidean, metadata filters, top-k) | Implemented | `rag_test.rs`, benchmark (2 matched rows) | Brute-force exact search; no ANN index |
+| Chunking, `HashingEmbedder`, `VectorIndex` (cosine/dot/euclidean, metadata filters, top-k) | Implemented | `rag_test.rs`, benchmark (2 matched rows) | Brute-force exact search; no ANN index yet |
 | Retriever / context construction with char budget and source list | Implemented | `rag_test.rs`, benchmark | |
 | External vector DB adapters | **Unavailable** | — | Only the in-crate `VectorIndex`; the `Embedder` trait is the extension point |
 | Real LLM-backed agent runs | **Untested** | — | No hosted provider/network test was executed in this environment |
@@ -80,11 +88,11 @@ compiled, never silently substituted.
 
 | Component | Status | Evidence | Notes |
 |---|---|---|---|
-| Permanent CPU benchmark harness (kernels, transformer block, CausalLM inference, training steps, agents/RAG/vector) | Implemented | `benchmarks/ai/harness`, 32 CPU rows + 12 GPU rows, 3 runs pooled, per-rep raw timings | Release build, offline; `AI_BENCHMARK_MANIFEST.json` + `benchmark_protocol.json` |
-| Python/NumPy/OpenBLAS baseline with identical inputs and output verification | Implemented | `benchmarks/ai/python_baseline.py`, 12 matched rows PASS | NumPy 2.5.2 + OpenBLAS 0.3.34; 30+ reps per run; median + order-statistic 95% CI + Mann-Whitney U/Welch |
+| Permanent CPU benchmark harness (kernels, quantized matmul, fused attention, transformer block, model inference + engine, training steps, agents/RAG/vector) | Implemented | `benchmarks/ai/harness`, 41 CPU rows + 12 GPU rows, 3 runs pooled, per-rep raw timings | Release build, offline; `AI_BENCHMARK_MANIFEST.json` (manifest 2.1, 53 entries) + `benchmark_protocol.json` (protocol 2.1, 53 rows) |
+| Python/NumPy/OpenBLAS + ONNX Runtime reference harness with identical inputs/output verification | Implemented | `benchmarks/ai/python_baseline.py`, `onnx_graph.py`, 29 matched rows PASS | NumPy 2.5.2 + OpenBLAS 0.3.34; ONNX Runtime 1.30.0 CPUExecutionProvider on hand-encoded ONNX graph; 30+ reps per run; median + order-statistic 95% CI + Mann-Whitney U/Welch |
 | GPU benchmarks (OpenCL) | Implemented (real device execution) | `harness/src/gpu.rs`, 12 rows, 3 runs pooled; every row verified vs native CPU | Cold/warm context + program build, 4 MiB H2D/D2H, add/SiLU 1M, GEMV, GEMM 512x512, sum 1M, softmax, LayerNorm, fused attention; headline = OpenCL event profiling time, host e2e separate; device self-test required before any row; NYXO-only (no GPU reference framework), GPU-vs-CPU information table in `gpu_vs_cpu_nyxo` |
-| PyTorch/transformers model baseline | **Unavailable** | — | Not installed offline |
-| NYXO vs NumPy/OpenBLAS/CPython on the reference host (5 separate domains, no combined score) | 4/12 matched rows won | `results/comparison.md` | Domain A 4/8 wins (geomean S=1.108, R_t=0.902; wins bmm, softmax, LayerNorm, attention; loses matmul, embedding, MLP, transformer block); domain D 0/4 wins (geomean S=0.077); domains B/C/E NYXO-only; 12 GPU rows NYXO-only |
+| NYXO vs NumPy/OpenBLAS/CPython/ONNX Runtime on the reference host (5 separate domains, no combined score) | 8/29 matched rows won | `results/comparison.md` | A: 6/12 wins (geomean S = 0.657): tensor 5/8, quant 0/3 losses (S = 0.114/0.080/0.055), fused attention 1/1 win (S = 3.76, not FlashAttention). C: 2/13 wins (geomean S = 0.312): module rows 0/10, engine decode ctx32 S = 1.18 and engine generate S = 1.20; quantized model rows self-checked 2/2 PASS (NYXO-only). D: 0/4 wins (geomean S = 0.084). B/E NYXO-only; 12 GPU rows NYXO-only |
+| Pre-registered NYXO-only self-checks (`self_check` in protocol) | Implemented | `compare_results.py` validates metric bound and `self_verified=true`, fails the run otherwise | Applied to `model.quant.int8_per_channel.forward.b1x32` (<= 0.05) and `model.quant.int4_group32.forward.b1x32` (<= 0.5); recorded per entry in the manifest |
 
 ## Test inventory (AI additions)
 
@@ -92,15 +100,15 @@ compiled, never silently substituted.
 |---|---|
 | `nyx_tensor` integration tests | 15 CPU + 10 GPU (`gpu_tests.rs`) `#[test]` functions |
 | `nyx_autograd` integration tests | 13 |
-| `nyx_nn` integration tests | 50 |
+| `nyx_nn` integration tests | 73 (50 existing + 18 `p4_test.rs` + 5 `p4_interop_test.rs`) |
 | `nyx_agents` integration tests | 47 |
 | `nyx_aig` integration tests | 27 |
-| `nyx_runtime` AI cases (`.nyx`, byte-exact expected output) | 7 programs + harness test |
+| `nyx_runtime` AI cases (`.nyx`, byte-exact expected output) | 8 programs + harness test |
 | `nyx_runtime` AI runtime unit tests in `src/ai/*` | included in crate test total |
 | Native AI integration tests (`native_passes.rs`) | 7 (3 CSE/planning + 4 AOT tensor compiler) |
-| Executable `.nyx` examples (`examples/ai/`) | 9 (09 runs under interpreter and AOT) |
-| Benchmark harness rows (NYXO CPU + GPU) / matched Python rows | 32 + 12 / 12 |
+| Executable `.nyx` examples (`examples/ai/`) | 10 (09 runs under interpreter and AOT) |
+| Benchmark harness rows (NYXO CPU + GPU) / matched reference rows | 41 + 12 / 29 |
+| Independent interop fixtures (`crates/nyx_nn/tests/fixtures/p4/`) | 101 files generated by `benchmarks/ai/interop_fixtures.py` |
 
-The exact total workspace test count is reported in the final report after
-`cargo test --offline --workspace`; existing non-AI tests remain in place and
-unchanged.
+Total workspace tests after P4: **283 passed, 0 failed** (`cargo test --offline
+--workspace`, 2026-12-28); existing non-AI tests remain in place and unchanged.

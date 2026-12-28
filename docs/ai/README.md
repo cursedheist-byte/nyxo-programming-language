@@ -3,18 +3,23 @@
 NYXO ships a native, CPU-first AI stack written in Rust with no new external
 dependencies: tensor storage and kernels, reverse-mode autograd, neural
 network layers and optimisers, a small transformer language model with KV cache
-and sampling, an agent/tool/workflow framework, a RAG and vector-search
+and sampling, a plain-tensor inference engine with weight-only INT8/INT4
+quantization, fused CPU attention, Hugging Face Llama-subset / ONNX-adjacent
+model interop, an agent/tool/workflow framework, a RAG and vector-search
 toolkit, validated model-format readers/writers, and a graph optimiser that is
 also wired into the native compiler pipeline. Everything is reachable from NYXO
 source through the `nyx_ai` package and is exercised by the executable examples
 in [`examples/ai/`](../../examples/ai/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU; CUDA is an explicit, compiled-out boundary that fails loudly and is never
-substituted with CPU; the tensor kernels are correct but slower than
-NumPy/OpenBLAS on the reference host; model formats are validated subsets.
-See [STATUS.md](STATUS.md) for the component-by-component matrix and
-[NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the full report.
+CPU (protocol 2.1: 53 benchmark rows, 29 matched reference rows verified);
+CUDA is an explicit, compiled-out boundary that fails loudly and is never
+substituted with CPU; NYXO loses most kernel/model/quantized-matmul rows to
+OpenBLAS and ONNX Runtime and only wins a minority honestly reported; the
+fused CPU attention kernel is not FlashAttention; HF/ONNX support is a
+validated subset. See [STATUS.md](STATUS.md) for the component-by-component
+matrix and [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the
+full report.
 
 ## Quick start
 
@@ -26,11 +31,11 @@ cargo build --offline -p nyxo_cli
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_basics.nyx
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\04_transformer_lm.nyx
 
-# run the AI test corpus (7 .nyx cases compared byte-for-byte)
+# run the AI test corpus (8 .nyx cases compared byte-for-byte)
 cargo test --offline -p nyx_runtime --test ai_runtime
 ```
 
-Eight examples live in [`examples/ai/`](../../examples/ai/README.md):
+Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
 
 | Example | Shows |
 |---|---|
@@ -42,6 +47,8 @@ Eight examples live in [`examples/ai/`](../../examples/ai/README.md):
 | `06_rag_vector_search.nyx` | documents, chunking, hashing embeddings, vector search, metadata filters, retrieval context |
 | `07_compiled_graph.nyx` | `nyx_aig` graph optimisation, kernel selection, memory plan, compiled execution, CUDA error boundary |
 | `08_interop_formats.nyx` | Safetensors, GGUF (Q8_0), ONNX MLP subset, tokenizer JSON round trips |
+| `09_aot_tensors.nyx` | CPU-only `nyx_ai` subset that runs under the interpreter and `nyxo build --aot` (static validation, device folding, f32 fusion) |
+| `10_inference_quantization.nyx` | INT8/INT4 weight-only quantization, reference vs fused attention, HF config/state-dict/checkpoint interop, `InferenceEngine` cached decode and greedy generation |
 
 ## Documents
 
@@ -51,7 +58,7 @@ Eight examples live in [`examples/ai/`](../../examples/ai/README.md):
 | [STATUS.md](STATUS.md) | Honest implemented / partial / untested / unavailable matrix per component |
 | [TRAINING.md](TRAINING.md) | Datasets, training loop, optimisers, losses, schedules, checkpoints, LoRA/quantisation status |
 | [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) | Agent loop, providers, tools and security policies, workflows, memory, RAG pipeline, vector search |
-| [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX, tokenizer JSON: supported subsets, validation, and what was not externally validated |
+| [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX (own executor + ONNX Runtime reference), tokenizer JSON, Hugging Face Llama subset: supported subsets, independent fixtures, and remaining gaps |
 | [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers |
 | [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Final 16-item ecosystem report with measured results and limitations |
 
@@ -59,6 +66,10 @@ Related: [ADR-0011](../adr/0011-ai-hardware-backend.md) (hardware strategy),
 [ADR-0012](../adr/0012-native-ai-stack.md) (native AI stack and runtime
 bridge), [ADR-0013](../adr/0013-ai-graph-optimization-and-benchmarks.md)
 (graph optimisation boundary and benchmark policy),
+[ADR-0014](../adr/0014-nyxo-gpu-backend.md) (OpenCL GPU backend),
+[ADR-0015](../adr/0015-aot-tensor-compiler.md) (AOT tensor compiler),
+[ADR-0016](../adr/0016-inference-quantization-interop.md) (inference,
+quantization and interop),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
 results for the reference host).
@@ -85,8 +96,17 @@ from nyx_ai import agents, generate, generate_greedy, train_bpe, split_tokens
   `Sigmoid`, `Tanh`, `SiLU`, `GELU`, `Softmax`, `Dropout`, `Flatten`,
   `Conv2d`, `MaxPool2d`, `AvgPool2d`, `Pool2d`, `RNN`, `LSTM`, `Sequential`,
   `Parameter`, `CausalLM`, `KvCache`, `ModelConfig`, `Tokenizer`, `Dataset`,
-  `DataLoader`, `GenerationConfig`, `TrainConfig`, `Trainer` (plus
-  `TransformerBlock`/`MultiHeadAttention`/`FeedForward` in the Rust crate).
+  `DataLoader`, `GenerationConfig`, `TrainConfig`, `Trainer`,
+  `QuantConfig`, `QuantizedTensor`, `InferenceEngine`, `QuantizedCausalLM`
+  (plus `TransformerBlock`/`MultiHeadAttention`/`FeedForward` in the Rust
+  crate). `ModelConfig.from_hf_json`/`to_hf_json`, `CausalLM.save_hf`/
+  `load_hf`/`hf_state_dict`, `nn.hf_to_nyxo_state_dict`/
+  `nn.nyxo_to_hf_state_dict`; `nn.quantize`/`dequantize`/
+  `quantized_matmul`, `nn.reference_attention`/`fused_attention`;
+  `InferenceEngine.from_model`/`from_pretrained`/`from_hf_pretrained`/
+  `forward_tokens`/`prefill`/`forward_cached`/`generate_greedy`/`create_cache`.
+  Quantization is weight-only (linear layers) for inference; `fused_attention`
+  is a CPU online-softmax kernel, not FlashAttention.
 - `nyx_ai.optim`: `SGD`, `Adam`, `AdamW`, `clip_grad_norm`, `clip_grad_value`;
   `nyx_ai.losses`: `mse_loss`, `l1_loss`, `cross_entropy_loss` (logits),
   `nll_loss`, `bce_with_logits_loss`, `binary_cross_entropy_loss`,
@@ -128,13 +148,21 @@ that do not import `nyx_ai` do not enter that code path.
   `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`).
-- Tensor kernels lose to NumPy/OpenBLAS on 8/8 kernel rows on the reference
-  host (see `benchmarks/ai/RESULTS.md`); no GPU or PyTorch comparison exists.
-- Model formats are validated subsets (see [INTEROP.md](INTEROP.md)) and were
-  not cross-validated with external PyTorch/ONNX/GGUF readers offline.
-- `Tokenizer.to_json()` does not persist dynamically added special tokens;
-  call `add_special_tokens` after loading. `Embedding(padding_idx=i)` accepts
-  the argument but does not zero row `i` at construction.
+- Protocol 2.1 pooled results on the reference host (see
+  `benchmarks/ai/RESULTS.md`): domain A 6/12 wins (tensor 5/8, quantized
+  matmul 0/3, fused attention 1/1 vs a materialised reference); domain C 2/13
+  wins vs ONNX Runtime 1.30.0 (`engine.decode_step` and `engine.generate`;
+  module rows and `engine.forward` lose); domain D 0/4; domains B/E and 12 GPU
+  rows are NYXO-only. No PyTorch/transformers comparison exists.
+- Quantization is weight-only inference (INT8/INT4, per-tensor/per-channel/
+  group, symmetric/affine) with a scalar fused kernel; no activation
+  quantization, integer GEMM or quantized training. Externally quantized model
+  rows are self-checked against the NYXO f32 engine, not an external runtime.
+- Model formats are validated subsets (see [INTEROP.md](INTEROP.md)): the
+  independent fixtures and ONNX Runtime model reference are real external
+  checks, but no real production HF/GGUF/ONNX checkpoint was loaded offline.
+- `Embedding(padding_idx=i)` accepts the argument but does not zero row `i` at
+  construction.
 - No live-provider test was run against a hosted API: the built-in HTTP
   transport is plain `http://` only (no TLS in the standard library) and HTTPS
   requires injecting a TLS-capable `HttpTransport`.

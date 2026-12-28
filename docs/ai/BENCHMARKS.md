@@ -4,7 +4,9 @@ The permanent suite is [`benchmarks/ai/`](../../benchmarks/ai/README.md).
 Measured numbers for the reference host are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
 preserved in `benchmarks/ai/results/raw/`. This page documents the rules the
-suite follows so results can be interpreted and reproduced honestly.
+suite follows so results can be interpreted and reproduced honestly. The
+current static protocol is version 2.1 (`benchmark_protocol.json`, 53 rows:
+41 CPU/NYXO + 12 real OpenCL GPU rows; manifest 2.1).
 
 ## Rules
 
@@ -12,67 +14,103 @@ suite follows so results can be interpreted and reproduced honestly.
    (`nyx_ai_bench`, package `benchmarks/ai/harness`) links the workspace crates
    directly (`nyx_tensor`, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_json`,
    `nyx_aig`) in release mode (`thin` LTO, one codegen unit). It is not a
-   simulation. The Python baseline uses NumPy/OpenBLAS and the standard
-   library.
+   simulation. External references are NumPy/OpenBLAS, Python stdlib and ONNX
+   Runtime 1.30.0 (CPUExecutionProvider) for the hand-encoded ONNX model graph.
 2. **Identical inputs and workloads.** Both harnesses use the same
-   deterministic integer-only generator so f32 inputs and weights are
-   bit-identical; shapes, dtypes (float32 compute), warmup steps and measured
-   iteration counts match row by row.
+   deterministic generator so f32 inputs and weights are bit-identical; shapes,
+   dtypes (float32 compute), warmup steps and measured iteration counts match
+   row by row. The ONNX Runtime model reference executes the same exported
+   Safetensors checkpoint (`results/model_export/`, 295,552 parameters, seed 7),
+   the same token id inputs and the same greedy loop.
 3. **Three independent runs, median reported.** Each run is a fresh process.
-   `compare_results.py` aggregates medians into
-   `results/nyxo_ai_bench.json` and `results/python_numpy_bench.json` and keeps
-   the raw runs. Per-benchmark drift across runs is computed and printed.
+   `compare_results.py` pools every raw per-rep timing and writes
+   `results/nyxo_ai_bench.json`, `results/python_numpy_bench.json`,
+   `results/comparison.md/.json` and `AI_BENCHMARK_MANIFEST.json`. Per-benchmark
+   drift across runs is checked and printed.
 4. **Outputs are verified, not assumed.** Every row carries a fingerprint
-   (`numel`, first element, float64 sum, float64 abs-sum) and extra semantic
-   fields (serialized byte counts, round-trip text equality, top-1 ids/scores,
-   token counts). `compare_results.py` requires iteration counts to match and
-   compares fingerprints with tolerance
-   `2e-4 * max(1, |a|, |b|) + 1e-5`. A timing row that fails verification makes
-   the script exit non-zero. Rows are labelled PASS/FAIL in
-   `results/comparison.md`.
-5. **Fair comparison, clearly split.** The Python side sets
+   (`numel`, first element, float64 sum, float64 abs-sum) and/or semantic
+   fields (generated token ids and `finish_reason`, top-1 ids/scores,
+   byte counts, round-trip equality, weight bytes, compression ratio,
+   `self_verified`). `compare_results.py` reads the pre-registered tolerance
+   from each protocol row:
+   - default f32 fingerprint tolerance: `2e-4 * max(1, |a|, |b|) + 1e-5`;
+   - model logits vs ONNX Runtime: same `2e-4` relative + `1e-5` absolute floor
+     (`numeric_fingerprint_vs_reference`), because NYXO's GELU uses the A&S
+     7.1.26 erf approximation while ORT uses exact erf;
+   - greedy generation rows: exact equality of the 24 `generated_token_ids` and
+     of `finish_reason` (`exact_token_ids`);
+   - NYXO-only quantized model rows: pre-registered `self_check` against the
+     NYXO f32 engine on identical inputs (`max_abs_diff_vs_f32_engine <= 0.05`
+     for INT8 per-channel and `<= 0.5` for INT4 group-32) plus
+     `self_verified == true`; a failed self-check fails the run.
+   A row that fails verification makes the script exit non-zero. Rows are
+   labelled PASS/FAIL in `results/comparison.md`.
+5. **Fair comparison, clearly split.** The Python/NumPy side sets
    `OPENBLAS_NUM_THREADS=8` and `OMP_NUM_THREADS=8` on an 8-logical-CPU host;
-   the NYXO side uses `available_parallelism()` = 8 threads for large matmuls
-   and runtime-selected AVX1 kernels. This compares NYXO's tensor engine to an
-   established optimized CPU backend (OpenBLAS), not to "pure Python loops".
-   For tokenization the Python side is a pure-Python UTF-8 byte round trip
-   (no tokenizer library is installed); for JSON it is CPython's stdlib `json`
-   (C-accelerated); for vector search it is NumPy float64 cosine/dot over
-   prebuilt arrays. These asymmetries are stated in RESULTS.md and are
-   unfavourable to NYXO where NYXO loses, and noted where Python does less work
-   (e.g., metadata filtering).
-6. **No GPU claims without a GPU run.** `cuda_available` is recorded in every
-   results file. On the reference host it is `false` with the probe reason
-   "CUDA backend is not compiled into this build (no CUDA runtime linked)".
+   the NYXO side uses `available_parallelism()` = 8 threads on its persistent
+   pool and runtime-selected AVX1 kernels. Asymmetries are disclosed:
+   - Python tokenizer row is a pure-Python UTF-8 byte round trip because no
+     external tokenizer library is installed;
+   - Python JSON uses CPython's C-accelerated stdlib `json`;
+   - Python vector search uses NumPy float64 cosine/dot over prebuilt arrays
+     without metadata filtering while NYXO clones JSON metadata per hit;
+   - quantized matmul rows: NYXO's fused packed-weight kernel dequantizes
+     inside every timed call, while the NumPy reference mirrors the exact
+     quantization rules once before timing and then runs OpenBLAS SGEMM on the
+     pre-dequantized f32 weight — this is **not** equal work and NYXO's losses
+     are reported as measured;
+   - fused attention row: NYXO runs a single-pass CPU online-softmax GQA kernel
+     (explicitly **not FlashAttention**) while the reference materialises the
+     `S x S` score matrix and runs batched OpenBLAS GEMMs; the timing gap
+     includes that algorithmic difference.
+6. **No GPU claims without a GPU run.** `cuda_available` is `false` on this
+   host (no CUDA kernels compiled); OpenCL GPU rows are emitted only when a
+   real GPU device is discovered and `GpuContext::verify_execution()` passes.
    CPU rows are never labelled as GPU rows.
-7. **No model-level Python baseline is invented.** PyTorch/transformers are not
-   installed offline, so `model.*` rows are NYXO-only measurements of
-   `nyx_nn::CausalLM` under `no_grad`. They are not compared to PyTorch numbers
-   from other machines or sessions.
+7. **External model reference only where it actually ran.** PyTorch and
+   `transformers` are not installed offline, so ONNX Runtime 1.30.0 CPU is the
+   external model reference. `benchmarks/ai/onnx_graph.py` hand-encodes the
+   CausalLM ONNX graph (IR 7, opset 17) from the NYXO-exported Safetensors
+   checkpoint because the `onnx` Python package is not installed. ORT's
+   environment, providers and model SHA-256 are recorded in every results file
+   and the manifest. No PyTorch numbers are invented or imported.
 8. **Separate prompt processing from generation.** Model benchmarks report
    full forward at B=1/S=32 and B=4/S=32, prefill-only latency at T=8/32/64,
    a single decode step at cached context 8/32/60, a 4-token-prefill + 24-step
    KV-cache decode loop (decode time only), and greedy end-to-end generation
    with first-token latency, decode tokens/s and end-to-end tokens/s reported
-   separately.
+   separately. `model.engine.*` rows measure the plain-tensor inference engine
+   on the same workloads; `model.quant.*` rows measure INT8/INT4 weight-only
+   engines (NYXO-only, self-checked).
 9. **Frozen 0.1.0 language benchmarks stay separate.** The canonical 18-suite
    language benchmark and its report (`benchmarks/NYXO_PERFORMANCE_REPORT.md`)
    are not modified by the AI suite. AI benchmark scripts do not feed into,
-   alter, or overwrite those baselines.
+   alter, or overwrite those baselines; the frozen 0.1.0 `release/nyxo.exe`
+   is untouched.
 
 ## What is measured
 
 - **Tensor kernels (f32 CPU):** matmul 512x512, batched matmul 8x128x128,
   softmax 256x1024, LayerNorm 256x512, embedding gather 8192x256 with
   128x64 indices, attention core B=4/H=4/S=128/D=64, MLP 128x512->2048->512
-  with ReLU, full pre-norm transformer block B=2/S=128/D=256/H=4/FF=1024,
-  byte-level tokenizer encode+decode over 240,000 bytes.
+  with ReLU, full pre-norm transformer block B=2/S=128/D=256/H=4/FF=1024.
+- **Quantized matmul (f32 activations, weight-only):** 256x512 @ 512x256 +
+  bias with INT8 per-channel symmetric, INT8 per-tensor affine, and INT4
+  group-32 symmetric packed weights (weight bytes 132,096 / 131,080 / 81,920
+  vs 524,288 f32 bytes; 3.97x / 4.00x / 6.40x).
+- **Fused causal GQA attention:** B=4, Hq=4, Hkv=2, S=128, D=64, causal,
+  `start_pos=0`, compared against a materialised causal NumPy GQA reference.
 - **Model inference:** `CausalLM` with 295,552 parameters (2 layers, hidden
   128, FF 256, 4 query heads, 2 KV heads, head dim 32, vocab 512, max seq 64,
   RoPE, RMSNorm, GELU, tied embeddings, f32, seed 7). Forward B=1x32 and
   B=4x32, prefill T=8/32/64, decode step at context 8/32/60, 24-step KV-cache
   decode, greedy generation of 24 tokens from the 19-byte prompt
-  `the quick brown fox`.
+  `the quick brown fox`; all 10 matched against ONNX Runtime 1.30.0.
+  `model.engine.*` repeats forward, decode-step ctx32 and greedy generation on
+  the plain-tensor `CausalLMEngine` (also matched vs ORT). `model.quant.*`
+  runs INT8 per-channel and INT4 group-32 weight-only engines (NYXO-only,
+  self-checked; weight bytes 762,368 = 1.895x and 670,208 = 2.155x vs
+  1,444,352 f32 linear bytes; max abs logit diff 0.00964 and 0.14421).
 - **Agent/RAG workloads (in-process, no network):** JSON stringify+parse of 512
   nested objects (71,967 bytes), tool dispatch sequential and 8-thread
   concurrent with prebuilt arguments, streaming through `MockProvider`
@@ -80,35 +118,59 @@ suite follows so results can be interpreted and reproduced honestly.
   sequential tool steps, `VectorIndex` cosine top-10 over 2048x128 with and
   without a metadata filter, `Retriever` search over 480 chunks and
   `build_context` with a 900-char budget.
+- **Training rows (NYXO-only):** MLP train step/forward+backward/AdamW, tiny
+  CausalLM train step (domain B).
+- **Real GPU rows (OpenCL 1.1, NYXO-only):** 12 rows (startup cold/warm, H2D/D2H
+  4 MiB, add/SiLU 1M, GEMV, GEMM, sum, softmax, LayerNorm, fused attention).
 
 ## What is not measured
 
-- GPU kernels (unavailable/uncompiled).
-- PyTorch/transformers or other framework model latency.
-- Process RSS / peak memory (only KV-cache bytes reported by the library and
-  parameter counts are recorded); no allocator profiling.
-- Long-context (>64 tokens) or large-vocabulary models.
-- Mixed precision, quantised inference, sparse kernels, training throughput
-  (training convergence is tested in unit tests/examples, not benchmarked as a
-  permanent row), or multi-process contention.
-- Cold-start/process-level latency of the `nyxo` CLI (the harness measures
-  library-level operations).
+- PyTorch/transformers model latency (not installed); ONNX Runtime is CPU-only
+  on this host. No external quantized runtime (ORT quantized ops, llama.cpp,
+  PyTorch) was executed, so quantized model rows are NYXO-only self-checks.
+- Quantized activations, integer-arithmetic GEMM kernels or quantized training.
+- FlashAttention or other GPU attention kernels at model level (the OpenCL
+  attention row is a separate NYXO-only kernel row, not a model integration).
+- Real production models / long context (>64 tokens) / large vocabularies.
+- Process RSS / peak memory (only KV-cache bytes, weight bytes and parameter
+  counts are recorded); no allocator profiling.
+- Mixed precision, sparse kernels, multi-process contention, or cold-start
+  CLI latency (the harness measures library-level operations).
 
 ## Reading the results
 
-`NumPy/NYXO time` in `comparison.md` is `python_median_ms / nyxo_median_ms`;
-values below 1.0 mean NumPy/OpenBLAS is faster. On the reference host NYXO wins
-0 of 12 matched rows: the tensor-engine geomean is 0.136 and the
-tokenizer/JSON/vector geomean is 0.076. The closest rows are LayerNorm (0.404)
-and filtered vector search (0.456; Python filters outside the timed region and
-does not clone metadata). These losses are reported as losses. They reflect
-that `nyx_tensor` is dependency-free with AVX1-only runtime kernels and
-per-element f64 conversion in several paths, while NumPy uses OpenBLAS
-Haswell-tuned multithreaded assembly routines.
+`T_NYXO` and `T_ref` are pooled medians of all raw per-rep timings across the
+three runs; `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
+`R_throughput = P_NYXO / P_ref`. Per-domain summaries are never combined into
+one score. In protocol 2.1 on the reference host:
+
+- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 0.657.
+  Tensor rows: 5/8 wins (bmm, softmax, LayerNorm, embedding, attention; loses
+  matmul, MLP, transformer block). Quantized matmul: 0/3 wins, S = 0.114
+  (INT8 per-channel), 0.080 (INT8 affine per-tensor), 0.055 (INT4 group-32) —
+  the scalar fused kernel loses heavily to pre-dequantized OpenBLAS SGEMM.
+  Fused attention: 1/1 win, S = 3.76, against the materialised reference only
+  (not a FlashAttention claim).
+- **Domain B (ML training):** 4 NYXO-only rows, no reference.
+- **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 2/13, geometric
+  mean S = 0.312. Module `CausalLM` rows lose (S = 0.17..0.30). Plain-tensor
+  engine: forward S = 0.64 (loss), decode-step ctx32 S = 1.18 (win), greedy
+  generate S = 1.20 (win). Two NYXO-only quantized model rows pass their
+  pre-registered self-checks and are not counted as wins/losses.
+- **Domain D (4 matched vs Python):** 0/4 wins, geometric mean S = 0.084.
+- **Domain E (agents):** 4 NYXO-only rows, no reference.
+- **GPU (12 rows):** NYXO-only, reported separately with `gpu_vs_cpu_nyxo`
+  informational comparison.
+
+These outcomes are reported as measured; host load during the window is noted
+in `RESULTS.md` and CIs/statistical tests are provided per row.
 
 ## Reproducing
 
 See [`benchmarks/ai/README.md`](../../benchmarks/ai/README.md) for exact
 PowerShell commands (release build, 3 runs per harness, `compare_results.py`).
-The harness accepts `--only numeric|models|agents` and `--out <path>`.
-`python_baseline.py` requires NumPy; no other Python package is needed.
+The harness accepts `--only numeric|gpu|models|train|agents`, `--out <path>`,
+`--export-model <dir>` and `--export-onnx <dir>`. Python needs NumPy and
+ONNX Runtime for the model rows (`--only numeric,quant,attention,tokenizer,json,vector,models`,
+default all); `onnx_graph.py` + `results/model_export/` provide the ORT
+reference graph.

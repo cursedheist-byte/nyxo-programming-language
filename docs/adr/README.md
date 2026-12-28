@@ -21,6 +21,7 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0013](0013-ai-graph-optimization-and-benchmarks.md) | AI graph optimisation boundary (explicit `nyx_aig` graphs; analysis-only compiler hooks) and AI benchmark policy | Accepted (implementation record) |
 | [0014](0014-nyxo-gpu-backend.md) | Real GPU backend via dynamically loaded OpenCL 1.1 runtime (runtime-compiled kernels, GPU-only discovery, explicit errors/transfers/streams/events, verified execution); amends ADR-0011 hardware findings | Accepted (implementation record; CUDA still not compiled) |
 | [0015](0015-aot-tensor-compiler.md) | AOT tensor compiler integration: `import nyx_ai` in `nyxo build --aot` with static analysis, device specialisation, constant-branch elimination, static validation and f32 elementwise fusion; supersedes ADR-0012 §4 | Accepted (implementation record; ordinary 18/18 AOT checksums preserved) |
+| [0016](0016-inference-quantization-interop.md) | Weight-only INT8/INT4 quantization, fused online-softmax CPU attention (not FlashAttention), plain-tensor inference engine with KV cache, Hugging Face Llama-subset config/checkpoint interop, independent format fixtures and ONNX Runtime model benchmark reference (protocol 2.1) | Accepted (implementation record) |
 
 ## Adding an ADR
 

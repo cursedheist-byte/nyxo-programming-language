@@ -17,8 +17,10 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
    with native AI class markers, and the native compiler only *analyses* float
    regions for planning without altering emitted code.
 4. **Everything claimed is tested.** Each crate has its own integration tests;
-   the runtime has 7 byte-for-byte `.nyx` AI cases; `benchmarks/ai/compare_results.py`
-   verifies numerical equivalence against an independent NumPy baseline.
+   the runtime has 8 byte-for-byte `.nyx` AI cases; `benchmarks/ai/compare_results.py`
+   verifies numerical equivalence against independent NumPy/OpenBLAS and
+   ONNX Runtime references, and independently produced format fixtures
+   (`crates/nyx_nn/tests/fixtures/p4/`) validate the format readers.
 
 ## Crate map
 
@@ -27,7 +29,7 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | `nyx_tensor` | `crates/nyx_tensor/src/{lib,cpu,ops,nn_ops}.rs` | Dtype/device/storage/views, runtime CPU detection, aligned buffers and pooling, AVX1/scalar kernels, elementwise/broadcast/matmul/reduction ops, NN primitives |
 | `nyx_autograd` | `crates/nyx_autograd/src/{lib,ops}.rs` | `Var` (tensor + graph node), tape construction, reverse-mode backward, no-grad, grad check helpers |
 | `nyx_json` | `crates/nyx_json/src/lib.rs` | Dependency-free JSON value/parser/serializer shared by NN formats, agents and benchmarks |
-| `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer, datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, formats |
+| `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer (HF BPE subset JSON), datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, weight-only quantization (`quant.rs`), attention kernels (`attention.rs`), plain-tensor inference engine (`infer.rs`), Hugging Face config/state-dict/checkpoint interop (`hf.rs`), formats |
 | `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers, tools/policies/sandbox/audit, agent loop, workflows/checkpoints, memory store, documents/chunking/embedding/vector index/retriever/RAG |
 | `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation |
 | `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs` | `nyx_ai` package bridge: native class objects, attribute/method/operator dispatch for the interpreter |
@@ -116,6 +118,33 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
   `stop_sequences`, `eos_token_id`, `min_new_tokens`; `FinishReason`
   (`Length`, `Eos`, `StopSequence`); callback-based streaming and
   `generate_greedy`. See [TRAINING.md](TRAINING.md) for the trainer.
+- **Attention kernels (`attention.rs`):** `reference_attention` materialises
+  the score matrix (GQA head mapping `h / (Hq/Hkv)`, scale `1/sqrt(D)`, causal
+  bound `key_pos <= start_pos + query_pos`, softmax, `P @ V`);
+  `fused_attention` is a single-pass CPU online-softmax kernel (row-parallel
+  over the persistent pool, f32 only) computing the same result without
+  materialising the `S x S` matrix. It is explicitly **not FlashAttention**
+  (no GPU, tiling, vectorised exp or backward). See ADR-0016.
+- **Weight-only quantization (`quant.rs`):** `QuantConfig { bits, granularity,
+  symmetric }` with INT8/INT4, per-tensor/per-channel/group-N, symmetric or
+  affine; packed storage (INT8 = 1 byte/weight + f32 scale(s)/zero point(s);
+  INT4 = 2 nibbles/byte + one f32 scale per group); `Quantize`/`dequantize`
+  with half-away-from-zero rounding and `quantized_matmul` (fused packed-weight
+  dequantization + f32 accumulation). Weight-only: activations, biases, norms
+  and KV cache stay f32; no integer-arithmetic GEMM.
+- **Inference engine (`infer.rs`):** `CausalLMEngine` (alias
+  `QuantizedCausalLM`) runs plain-tensor f32 or weight-quantized linear layers
+  without autograd tape, with `fused_attention`, `InferKvCache`,
+  `forward_tokens`, `prefill`/`forward_cached`, `generate_greedy`,
+  `from_causal_lm`, `from_pretrained` and `from_hf_pretrained`. Embeddings,
+  tied LM head and norms remain f32; weight accounting reports linear-only and
+  f32-equivalent bytes.
+- **Hugging Face interop (`hf.rs`):** `ModelConfig::from_hf_json/to_hf_json`
+  and strict `hf_to_nyxo_state_dict`/`nyxo_to_hf_state_dict` plus
+  `CausalLM::save_hf/load_hf` cover the Llama/Mistral subset (RMSNorm, RoPE,
+  MHA/GQA, SwiGLU, tied/untied LM head); unsupported configs, sharded indexes
+  and inconsistent tensor sets are explicit errors. See
+  [INTEROP.md](INTEROP.md).
 
 ## Agents, workflows and RAG (`nyx_agents`)
 
@@ -202,7 +231,11 @@ benchmarks keep their pre-P3 checksums.
 
 ## What is not in this architecture
 
-No CUDA/CuBLAS/cuDNN, no external BLAS/LAPACK, no ONNX Runtime, no PyTorch
-interop, no distributed training, no FlashAttention kernel, no quantisation
-training, no mixed-precision autocast/AMP. CUDA is designed for in ADR-0011
-and deliberately not claimed. See [STATUS.md](STATUS.md).
+No CUDA/CuBLAS/cuDNN, no external BLAS/LAPACK, no embedded ONNX Runtime (ONNX
+Runtime is used only as an external benchmark reference on the Python side),
+no PyTorch interop, no distributed training, no FlashAttention kernel (only the
+CPU online-softmax fused kernel), no integer-arithmetic quantized GEMM or
+activation quantization, no quantisation-aware/quantized training, no
+mixed-precision autocast/AMP, no paged attention and no sharded checkpoints.
+CUDA is designed for in ADR-0011 and deliberately not claimed. See
+[STATUS.md](STATUS.md) and ADR-0016.
