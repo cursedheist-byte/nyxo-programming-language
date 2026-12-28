@@ -70,10 +70,16 @@ zero external crate dependencies (it depends only on `nyx_json` and
     IPv6, default ports and path+query; rejects whitespace/control
     characters, userinfo (`@`), bad schemes/ports. Loopback bypasses proxies;
     other hosts use automatic proxy configuration with a default-proxy
-    fallback. Cookies are disabled, headers with CR/LF/NUL are rejected
-    before any network I/O, session/connect handles are cached for connection
-    reuse, the body is capped (16 MiB default) and decoded incrementally as
-    UTF-8 across chunk boundaries. Each exchange runs on a `nyxo-winhttp`
+    fallback. Cookies are disabled, session/connect handles are cached for
+    connection reuse, the body is capped (16 MiB default) and decoded
+    incrementally as UTF-8 across chunk boundaries. P13 (ADR-0024): header
+    validation is shared with the TCP transport and rejects empty/non-token
+    header names (including `:` and bytes `<= 0x20` / `>= 0x7f`) and CR/LF/NUL
+    in values before any network I/O; URL validation rejects whitespace and
+    control characters, userinfo, unbracketed IPv6, invalid ports and
+    hostnames outside `[A-Za-z0-9._-]` (IPv6 literals allow hex, `:`, `.`,
+    `%`), strips fragments, normalises `?`-only queries to `/?...` and always
+    derives `Host` from the parsed URL. Each exchange runs on a `nyxo-winhttp`
     worker thread while the calling thread enforces the total deadline and
     `CancellationToken`; abort/cancel closes the request handle from the
     caller (unblocking synchronous WinHTTP) and the handle is closed exactly
@@ -86,7 +92,17 @@ zero external crate dependencies (it depends only on `nyx_json` and
     explicitly):** plain `http://` only, rejects `https://` with an explicit
     error (the Rust standard library has no TLS). It still implements
     incremental streaming and response headers; HTTPS on non-Windows requires
-    injecting a TLS-capable `HttpTransport`.
+    injecting a TLS-capable `HttpTransport`. P13 (ADR-0024): caller headers
+    are validated with the shared validator, but transport-owned framing
+    headers (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`)
+    are never forwarded from caller input - the transport sends its own
+    `Host` and `Content-Length` derived from the parsed URL/body.
+  - **Shared response parsing (P13, ADR-0024):** `parse_http_response`
+    requires a three-digit status code in `100..=999`; chunked decoding
+    (`decode_chunked`) checks the chunk size against remaining bytes without
+    `size + 2` overflow and requires CRLF after chunk data. Seeded byte
+    mutations of valid responses never panic and any accepted body is bounded
+    by the input length.
   - `HttpResponse` carries status, lower-cased headers and the decoded body;
     timeouts are applied to connect/read/write when supplied.
 
@@ -121,7 +137,15 @@ claimed.
 - `ToolPolicy` per tool: `enabled`, `allowed_capabilities` (Compute,
   ReadFiles, WriteFiles, Network), `requires_approval`, `timeout_ms`,
   `max_calls`, `RetryPolicy` (max attempts, backoff), `SandboxPolicy`
-  (root directory, writable flag).
+  (root directory, writable flag, `allow_network`).
+  **Network policy (P13, ADR-0024):** `allow_network` defaults to `false`.
+  Whenever a tool has the `Network` capability and a sandbox is attached,
+  `ToolRegistry::register`/`set_policy` reject a sandbox with
+  `allow_network=false` (`AgentError::Invalid`), and `execute_deferred`
+  re-checks at runtime (denying with `PermissionDenied`). Without a sandbox,
+  the explicit `Network` capability allow-list remains the only network
+  constraint. There is no implicit network access and no OS-level network
+  isolation.
 - **Budgets and runs:** run id, per-tool call counts and total calls live in
   one `Mutex<BudgetState>`; budget check-and-reserve is atomic, so concurrent
   calls can never exceed `max_calls` or `set_run_call_limit`. `begin_run()`
@@ -154,7 +178,11 @@ claimed.
 - **Audit log:** every call appends an `AuditEntry` (run, tool, redacted and
   truncated arguments, outcome, duration, error, attempts).
   `redact_json`/`redact_arguments_string` mask keys such as `api_key`,
-  `password`, `secret`, `token`, `authorization` and `key`.
+  `password`, `secret`, `token`, `authorization` and `key`. P13 (ADR-0024)
+  normalises `-`, `.` and spaces to `_` and lowercases before matching, so
+  `api-key`, `X-API-Key`, `api.key`, `set-cookie` and hyphenated header
+  names are redacted, and adds `passwd`, `cookie`, `pwd`/`_pwd` markers;
+  benign names (`query`, `computer`, `keyboard`, `monkey`) are preserved.
 
 ### Agent loop
 
@@ -318,24 +346,36 @@ example persists state around it with JSON).
   option, header-injection rejection, size caps and hard
   deadline/cancellation via worker-thread handle close.
 - Per-tool capability allow-lists, enable/disable, atomic call budgets,
-  approvals, timeouts, retries, sandbox root/writable confinement for built-in
-  file tools.
+  approvals, timeouts, retries, sandbox root/writable/network confinement for
+  built-in file tools (`allow_network=false` blocks Network-capability tools
+  when a sandbox is attached, both at registration and execution).
+- Shared header/URL validation across WinHTTP and TCP transports (token header
+  names, CR/LF/NUL rejection, reserved framing headers never forwarded from
+  caller input), overflow-safe chunked parsing, three-digit response status
+  checks, and seeded response mutation tests (P13, ADR-0024).
 - Argument schema validation before tool execution; typed argument accessors;
-  run-correlated audit and tool events with redacted arguments.
+  run-correlated audit and tool events with redacted arguments (normalised
+  secret-key matching including hyphens/dots/spaces, `passwd`, `cookie`,
+  `pwd`).
 - Agent/workflow/model-generated output is data: NYXO does not evaluate model
   text as code. Tools are explicitly registered by the host program.
-- Limits: cooperative tool cancellation; no process/VM isolation for tools; no
-  built-in TLS on non-Windows (plain-HTTP fallback only); no proxy
+- Limits: cooperative tool cancellation; no process/VM isolation for tools;
+  no built-in TLS on non-Windows (plain-HTTP fallback only); no proxy
   authentication/client certificates/HTTP/2; no distributed workflow
-  execution; no ANN compaction.
+  execution; no ANN compaction; fuzz-style tests are bounded deterministic
+  seeds, not exhaustive proofs; `verify_bundle` checks integrity, not
+  authenticity (no signing/key trust).
 
 ## Tests
 
-`nyx_agents` has 95 tests: 12 in-crate unit tests (2 ANN, 2 provider,
-6 SSE, 2 WinHTTP) and 83 integration tests in
-`provider_tools_test.rs` (18), `rag_test.rs` (10), `agent_workflow_test.rs`
-(19), `p6_transport_test.rs` (21), `p6_ann_test.rs` (5) and
-`p6_agents_test.rs` (10). The runtime cases are
+`nyx_agents` has 107 tests: 12 in-crate unit tests (2 ANN, 2 provider,
+6 SSE, 2 WinHTTP) and 95 integration tests in
+`provider_tools_test.rs` (18), `rag_test.rs` (12), `agent_workflow_test.rs`
+(19), `p6_transport_test.rs` (21), `p6_ann_test.rs` (5),
+`p6_agents_test.rs` (10) and `security_hardening_test.rs` (10, P13: sandbox
+network policy, redaction, path/symlink confinement, header injection,
+reserved headers, URL/chunked/status validation, response mutations, JSON
+Pointer, SSE chunking/stream decoding). The runtime cases are
 `crates/nyx_runtime/tests/ai_cases/05_agents_rag.nyx` and
 `09_p6_agents.nyx`; examples 05 and 06 exercise the NYXO-level APIs.
 Benchmarks for JSON, tool dispatch, streaming, workflows, vector search,

@@ -332,12 +332,12 @@ fn parse_http_url_any(url: &str) -> Result<HttpUrl> {
                 }
             }
         };
+    let host_is_ipv6 = authority.starts_with('[');
     if host.is_empty()
-        || host.contains('/')
-        || host.contains('\\')
-        || host.contains('@')
-        || host.contains('?')
-        || host.contains('#')
+        || (!host_is_ipv6
+            && !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
     {
         return Err(AgentError::Transport(format!(
             "invalid host in URL '{}'",
@@ -708,29 +708,10 @@ impl WinHttpTransport {
     ) -> Result<HttpResponse> {
         let parsed = parse_http_url_any(url)?;
         // Validate headers before touching the network (header injection).
+        crate::provider::validate_http_headers(headers)?;
         let mut header_block = String::new();
         for (name, value) in headers {
-            if name.is_empty()
-                || name.bytes().any(|b| {
-                    b <= 0x20 || b >= 0x7f || b == b':' || b == b'\r' || b == b'\n'
-                })
-            {
-                return Err(AgentError::Transport(format!(
-                    "invalid HTTP header name '{}'",
-                    name
-                )));
-            }
-            if value.contains('\r') || value.contains('\n') || value.contains('\0') {
-                return Err(AgentError::Transport(format!(
-                    "invalid HTTP header value for '{}'",
-                    name
-                )));
-            }
-            let lower = name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "host" | "content-length" | "transfer-encoding" | "connection"
-            ) {
+            if crate::provider::is_reserved_request_header(name) {
                 continue;
             }
             header_block.push_str(name);

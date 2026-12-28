@@ -11,6 +11,10 @@
 use crate::{MediaError, Result};
 use nyx_tensor::Tensor;
 
+/// Upper bound on frames produced by [`Wav::resample_linear`] so that a tiny
+/// WAV with an extreme sample rate cannot force an enormous allocation.
+pub const MAX_RESAMPLE_FRAMES: usize = 100_000_000;
+
 /// Interleaved float32 PCM waveform.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wav {
@@ -64,9 +68,14 @@ impl Wav {
         out.extend_from_slice(&1u16.to_le_bytes()); // PCM
         out.extend_from_slice(&channels.to_le_bytes());
         out.extend_from_slice(&self.sample_rate.to_le_bytes());
-        let byte_rate = self.sample_rate * channels as u32 * bytes_per_sample as u32;
+        // Header fields are 32/16-bit: saturate rather than overflow on
+        // unusual sample rates or channel counts decoded from untrusted input.
+        let byte_rate = self
+            .sample_rate
+            .saturating_mul(channels as u32)
+            .saturating_mul(bytes_per_sample as u32);
         out.extend_from_slice(&byte_rate.to_le_bytes());
-        out.extend_from_slice(&(channels * bytes_per_sample).to_le_bytes());
+        out.extend_from_slice(&channels.saturating_mul(bytes_per_sample).to_le_bytes());
         out.extend_from_slice(&16u16.to_le_bytes());
         out.extend_from_slice(b"data");
         out.extend_from_slice(&(data_len as u32).to_le_bytes());
@@ -119,10 +128,30 @@ impl Wav {
                 samples: Vec::new(),
             });
         }
-        let out_frames =
-            ((frames as f64) * target_rate as f64 / self.sample_rate as f64).round() as usize;
-        let out_frames = out_frames.max(1);
-        let mut out = vec![0f32; out_frames * c];
+        let out_frames_f = (frames as f64) * target_rate as f64 / self.sample_rate as f64;
+        if !out_frames_f.is_finite() || out_frames_f >= usize::MAX as f64 {
+            return Err(MediaError::Format(
+                "resampled output length is out of range".to_string(),
+            ));
+        }
+        let out_frames = (out_frames_f.round() as usize).max(1);
+        if out_frames > MAX_RESAMPLE_FRAMES {
+            return Err(MediaError::Format(format!(
+                "resampled output of {} frames exceeds the limit of {}",
+                out_frames, MAX_RESAMPLE_FRAMES
+            )));
+        }
+        let total = out_frames.checked_mul(c).ok_or_else(|| {
+            MediaError::Format("resampled output size overflows address space".to_string())
+        })?;
+        let mut out: Vec<f32> = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| {
+            MediaError::Format(format!(
+                "resampled output of {} frames is too large",
+                out_frames
+            ))
+        })?;
+        out.resize(total, 0f32);
         let ratio = self.sample_rate as f64 / target_rate as f64;
         for i in 0..out_frames {
             let pos = i as f64 * ratio;

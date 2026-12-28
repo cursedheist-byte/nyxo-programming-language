@@ -421,3 +421,397 @@ fn doctor_reports_environment_and_path_errors() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn try_symlink_file(src: &Path, dst: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(src, dst).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+fn try_symlink_dir(src: &Path, dst: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(src, dst).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+#[test]
+fn verify_rejects_malformed_manifest_paths_hashes_and_executables() {
+    let dir = temp_dir("verify_manifest_edges");
+    let src = repo_example("hello.nyx");
+    let out = run_in(&dir, &["deploy", &src.to_string_lossy()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let bundle = dir.join("dist").join("hello");
+    let manifest_path = bundle.join("nyxo-deploy.json");
+    let good = std::fs::read_to_string(&manifest_path).unwrap();
+    let files_key = "\"files\":[";
+    let fstart = good.find(files_key).expect("manifest files array") + files_key.len();
+    let fend = fstart + good[fstart..].find(']').expect("manifest files end");
+    let file_obj = good[fstart..fend].to_string();
+    assert!(file_obj.starts_with("{\"path\":\"hello.nyx\""), "{}", file_obj);
+    let sha_key = "\"sha256\":\"";
+    let sha_start = file_obj.find(sha_key).expect("sha key") + sha_key.len();
+    let sha = file_obj[sha_start..sha_start + 64].to_string();
+    assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{}", sha);
+    let bytes_text = file_obj
+        .split("\"bytes\":")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .expect("bytes field");
+    let bytes_num: i64 = bytes_text.parse().expect("numeric bytes");
+
+    let check_bad = |label: &str, manifest: &str, needle: &str| {
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let v = run_in(&dir, &["verify", "dist/hello"]);
+        assert_eq!(
+            v.status.code(),
+            Some(1),
+            "{}: stdout={} stderr={}",
+            label,
+            stdout(&v),
+            stderr(&v)
+        );
+        let err = stderr(&v);
+        assert!(
+            err.contains(needle),
+            "{}: expected `{}` in stderr: {}",
+            label,
+            needle,
+            err
+        );
+    };
+
+    // Path traversal, Windows separators, drive prefixes and empty/dot
+    // components are all rejected before any file is opened.
+    let path_cases: &[(&str, &str)] = &[
+        ("../evil.nyx", "unsafe path `../evil.nyx`"),
+        ("a/../../evil.nyx", "unsafe path `a/../../evil.nyx`"),
+        ("/hello.nyx", "unsafe path `/hello.nyx`"),
+        ("./hello.nyx", "unsafe path `./hello.nyx`"),
+        ("a//b.nyx", "unsafe path `a//b.nyx`"),
+        ("hello.nyx/", "unsafe path `hello.nyx/`"),
+        ("..", "unsafe path `..`"),
+        ("C:hello.nyx", "unsafe path `C:hello.nyx`"),
+        ("sub\\hello.nyx", "unsafe path"),
+        ("..\\evil.nyx", "unsafe path"),
+    ];
+    for (raw, needle) in path_cases {
+        let escaped = raw.replace('\\', "\\\\");
+        let manifest = good.replace(
+            "\"path\":\"hello.nyx\"",
+            &format!("\"path\":\"{}\"", escaped),
+        );
+        assert_ne!(manifest, good, "replacement failed for {:?}", raw);
+        check_bad(raw, &manifest, needle);
+    }
+
+    // Duplicate entries, even with identical metadata, are refused.
+    check_bad(
+        "duplicate path",
+        &good.replace(&file_obj, &format!("{},{}", file_obj, file_obj)),
+        "duplicate path `hello.nyx`",
+    );
+
+    // Invalid SHA-256 spellings (non-hex / wrong length).
+    check_bad(
+        "non-hex sha",
+        &good.replace(&format!("\"sha256\":\"{}\"", sha), &format!("\"sha256\":\"z{}\"", &sha[1..])),
+        "invalid sha256",
+    );
+    check_bad(
+        "short sha",
+        &good.replace(&format!("\"sha256\":\"{}\"", sha), &format!("\"sha256\":\"{}\"", &sha[..63])),
+        "invalid sha256",
+    );
+    // A valid-length SHA-256 that does not match the payload fails the digest.
+    let other_sha = if sha == "0".repeat(64) {
+        "1".repeat(64)
+    } else {
+        "0".repeat(64)
+    };
+    check_bad(
+        "sha mismatch",
+        &good.replace(&format!("\"sha256\":\"{}\"", sha), &format!("\"sha256\":\"{}\"", other_sha)),
+        "SHA-256 mismatch",
+    );
+
+    // Invalid / missing `bytes`.
+    check_bad(
+        "negative bytes",
+        &good.replace(&format!("\"bytes\":{}", bytes_num), "\"bytes\":-1"),
+        "no valid `bytes`",
+    );
+    check_bad(
+        "missing bytes",
+        &good.replace(&format!("\"bytes\":{},", bytes_num), ""),
+        "no valid `bytes`",
+    );
+    check_bad(
+        "float bytes",
+        &good.replace(&format!("\"bytes\":{}", bytes_num), "\"bytes\":1.5"),
+        "no valid `bytes`",
+    );
+
+    // Entry must be safe (already checked) and listed among files.
+    check_bad(
+        "entry unlisted",
+        &good.replace("\"entry\":\"hello.nyx\"", "\"entry\":\"other.nyx\""),
+        "entry `other.nyx` is not listed",
+    );
+    check_bad(
+        "entry traversal",
+        &good.replace("\"entry\":\"hello.nyx\"", "\"entry\":\"../hello.nyx\""),
+        "unsafe entry path",
+    );
+
+    // Intermediate path component that is a regular file, not a directory.
+    check_bad(
+        "non-directory parent",
+        &good.replace(
+            "\"path\":\"hello.nyx\"",
+            "\"path\":\"hello.nyx/sub.nyx\"",
+        ),
+        "non-directory parent component",
+    );
+
+    // AOT/executable consistency.
+    let zero_sha = "0".repeat(64);
+    check_bad(
+        "aot without executable",
+        &good.replace("\"aot\":false", "\"aot\":true"),
+        "aot=true but no executable entry",
+    );
+    let with_exe = |path: &str, bytes: i64, sha: &str| {
+        good.replace("\"aot\":false", "\"aot\":true").replace(
+            "\"executable\":null",
+            &format!(
+                "\"executable\":{{\"path\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}",
+                path, bytes, sha
+            ),
+        )
+    };
+    check_bad(
+        "executable with aot=false",
+        &good.replace(
+            "\"executable\":null",
+            &format!(
+                "\"executable\":{{\"path\":\"app/hello.exe\",\"bytes\":0,\"sha256\":\"{}\"}}",
+                zero_sha
+            ),
+        ),
+        "executable entry but aot=false",
+    );
+    check_bad(
+        "executable wrong type",
+        &good.replace("\"executable\":null", "\"executable\":\"app/hello.exe\""),
+        "must be an object or null",
+    );
+    check_bad(
+        "executable traversal",
+        &with_exe("../evil.exe", 0, &zero_sha),
+        "unsafe path `../evil.exe`",
+    );
+    check_bad(
+        "executable missing sha",
+        &with_exe("app/hello.exe", 0, &zero_sha)
+            .replace(&format!("\"sha256\":\"{}\"}}", zero_sha), "\"bytes\":0}"),
+        "missing `sha256`",
+    );
+    check_bad(
+        "executable missing file",
+        &with_exe("app/missing.exe", 0, &zero_sha),
+        "bundle file `app/missing.exe` is missing or unreadable",
+    );
+    // Executable pointing at a directory is not a regular file.
+    std::fs::create_dir_all(bundle.join("app").join("dir.exe")).unwrap();
+    check_bad(
+        "executable is directory",
+        &with_exe("app/dir.exe", 0, &zero_sha),
+        "must be a regular file",
+    );
+    std::fs::remove_dir(bundle.join("app").join("dir.exe")).unwrap();
+
+    // Restore the valid manifest before checking on-disk bundle structure.
+    std::fs::write(&manifest_path, &good).unwrap();
+    let ok = run_in(&dir, &["verify", "dist/hello"]);
+    assert!(ok.status.success(), "stderr: {}", stderr(&ok));
+
+    // `app` must be a real directory.
+    let app = bundle.join("app");
+    let app_saved = bundle.join("app_saved");
+    std::fs::rename(&app, &app_saved).unwrap();
+    let missing = run_in(&dir, &["verify", "dist/hello"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("is missing or unreadable"), "{}", stderr(&missing));
+    std::fs::write(&app, "not a directory").unwrap();
+    let not_dir = run_in(&dir, &["verify", "dist/hello"]);
+    assert_eq!(not_dir.status.code(), Some(1));
+    assert!(stderr(&not_dir).contains("is not a directory"), "{}", stderr(&not_dir));
+    std::fs::remove_file(&app).unwrap();
+    std::fs::rename(&app_saved, &app).unwrap();
+
+    // A listed file that has become a directory is not a regular file.
+    let payload = app.join("hello.nyx");
+    let saved = std::fs::read(&payload).unwrap();
+    std::fs::remove_file(&payload).unwrap();
+    std::fs::create_dir(&payload).unwrap();
+    let v = run_in(&dir, &["verify", "dist/hello"]);
+    assert_eq!(v.status.code(), Some(1));
+    assert!(stderr(&v).contains("must be a regular file"), "{}", stderr(&v));
+    std::fs::remove_dir(&payload).unwrap();
+    std::fs::write(&payload, &saved).unwrap();
+
+    let ok = run_in(&dir, &["verify", "dist/hello"]);
+    assert!(ok.status.success(), "stderr: {}", stderr(&ok));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_rejects_symlinked_bundle_components_when_supported() {
+    let dir = temp_dir("verify_symlinks");
+    let src = repo_example("hello.nyx");
+    let out = run_in(&dir, &["deploy", &src.to_string_lossy()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let bundle = dir.join("dist").join("hello");
+    let manifest_path = bundle.join("nyxo-deploy.json");
+    let good = std::fs::read_to_string(&manifest_path).unwrap();
+    let payload = bundle.join("app").join("hello.nyx");
+    let original = std::fs::read(&payload).unwrap();
+    let outside_file = dir.join("outside_hello.nyx");
+    std::fs::write(&outside_file, &original).unwrap();
+
+    // 1. Listed payload replaced by a symlink to identical outside content.
+    std::fs::remove_file(&payload).unwrap();
+    if try_symlink_file(&outside_file, &payload) {
+        let v = run_in(&dir, &["verify", "dist/hello"]);
+        assert_eq!(v.status.code(), Some(1), "stdout={}", stdout(&v));
+        assert!(
+            stderr(&v).contains("bundle file `hello.nyx` must not be a symlink"),
+            "{}",
+            stderr(&v)
+        );
+        std::fs::remove_file(&payload).unwrap();
+        std::fs::write(&payload, &original).unwrap();
+    } else {
+        std::fs::write(&payload, &original).unwrap();
+        eprintln!("skipping file symlink case: creating symlinks is not permitted on this host");
+    }
+    let ok = run_in(&dir, &["verify", "dist/hello"]);
+    assert!(ok.status.success(), "stderr: {}", stderr(&ok));
+
+    // 2. Unlisted symlink anywhere under `app/` is rejected by the walker.
+    let extra_link = bundle.join("app").join("extra_link.txt");
+    if try_symlink_file(&outside_file, &extra_link) {
+        let v = run_in(&dir, &["verify", "dist/hello"]);
+        assert_eq!(v.status.code(), Some(1), "stdout={}", stdout(&v));
+        assert!(
+            stderr(&v).contains("unexpected symlink in bundle"),
+            "{}",
+            stderr(&v)
+        );
+        std::fs::remove_file(&extra_link).unwrap();
+    } else {
+        eprintln!("skipping unlisted symlink case: symlinks are not permitted on this host");
+    }
+
+    // 3. `app` itself replaced by a directory symlink.
+    let app = bundle.join("app");
+    let real_app = dir.join("real_app");
+    std::fs::rename(&app, &real_app).unwrap();
+    if try_symlink_dir(&real_app, &app) {
+        let v = run_in(&dir, &["verify", "dist/hello"]);
+        assert_eq!(v.status.code(), Some(1), "stdout={}", stdout(&v));
+        assert!(
+            stderr(&v).contains("must not be a symlink"),
+            "{}",
+            stderr(&v)
+        );
+        assert!(stderr(&v).contains("bundle directory"), "{}", stderr(&v));
+        let _ = std::fs::remove_dir(&app).or_else(|_| std::fs::remove_file(&app));
+        std::fs::rename(&real_app, &app).unwrap();
+    } else {
+        std::fs::rename(&real_app, &app).unwrap();
+        eprintln!("skipping app directory symlink case: symlinks are not permitted on this host");
+    }
+
+    // 4. Symlinked executable listed at bundle root (`app/hello.exe`).
+    let outside_exe = dir.join("outside_hello.exe");
+    std::fs::write(&outside_exe, b"fake-exe").unwrap();
+    let exe_link = bundle.join("app").join("hello.exe");
+    if try_symlink_file(&outside_exe, &exe_link) {
+        let zero_sha = "0".repeat(64);
+        let manifest = good
+            .replace("\"aot\":false", "\"aot\":true")
+            .replace(
+                "\"executable\":null",
+                &format!(
+                    "\"executable\":{{\"path\":\"app/hello.exe\",\"bytes\":0,\"sha256\":\"{}\"}}",
+                    zero_sha
+                ),
+            );
+        std::fs::write(&manifest_path, &manifest).unwrap();
+        let v = run_in(&dir, &["verify", "dist/hello"]);
+        assert_eq!(v.status.code(), Some(1), "stdout={}", stdout(&v));
+        assert!(
+            stderr(&v).contains("bundle file `app/hello.exe` must not be a symlink"),
+            "{}",
+            stderr(&v)
+        );
+        std::fs::write(&manifest_path, &good).unwrap();
+        std::fs::remove_file(&exe_link).unwrap();
+    } else {
+        eprintln!("skipping executable symlink case: symlinks are not permitted on this host");
+    }
+
+    // 5. Symlinked intermediate directory containing a listed nested file.
+    let project = dir.join("proj");
+    let created = run_in(&dir, &["new", "proj"]);
+    assert!(created.status.success(), "stderr: {}", stderr(&created));
+    std::fs::create_dir_all(project.join("lib")).unwrap();
+    std::fs::write(project.join("lib/helper.nyx"), "def two():\n    return 2\n").unwrap();
+    let out2 = run_in(&project, &["deploy", ".", "-o", "dist"]);
+    assert!(out2.status.success(), "stderr: {}", stderr(&out2));
+    let bundle2 = project.join("dist");
+    let lib = bundle2.join("app").join("lib");
+    let outside_lib = dir.join("outside_lib");
+    std::fs::rename(&lib, &outside_lib).unwrap();
+    if try_symlink_dir(&outside_lib, &lib) {
+        let v = run_in(&dir, &["verify", &bundle2.to_string_lossy()]);
+        assert_eq!(v.status.code(), Some(1), "stdout={}", stdout(&v));
+        assert!(
+            stderr(&v).contains("bundle file `lib/helper.nyx` must not be a symlink"),
+            "{}",
+            stderr(&v)
+        );
+        let _ = std::fs::remove_dir(&lib).or_else(|_| std::fs::remove_file(&lib));
+        std::fs::rename(&outside_lib, &lib).unwrap();
+    } else {
+        std::fs::rename(&outside_lib, &lib).unwrap();
+        eprintln!(
+            "skipping intermediate directory symlink case: symlinks are not permitted on this host"
+        );
+    }
+    let ok = run_in(&dir, &["verify", &bundle2.to_string_lossy()]);
+    assert!(ok.status.success(), "stderr: {}", stderr(&ok));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

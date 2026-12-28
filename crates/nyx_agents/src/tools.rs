@@ -546,21 +546,33 @@ impl AuditEntry {
 }
 
 fn sensitive_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    // Normalise case and separators so `api-key`, `X-API-Key` and `api.key`
+    // are treated like `api_key`.
+    let k: String = key
+        .chars()
+        .map(|c| match c {
+            '-' | '.' | ' ' => '_',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
     [
         "api_key",
         "apikey",
         "token",
         "secret",
         "password",
+        "passwd",
         "authorization",
         "credential",
+        "cookie",
         "auth",
     ]
     .iter()
     .any(|needle| k.contains(needle))
         || k == "key"
         || k.ends_with("_key")
+        || k == "pwd"
+        || k.ends_with("_pwd")
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1638,6 +1650,20 @@ impl ToolRegistry {
                 )));
             }
         }
+        // A sandbox attached to a network-enabled tool must itself permit
+        // network access; `SandboxPolicy::new`/`workspace` default to false.
+        if spec.capabilities.contains(&Capability::Network)
+            && policy.allowed_capabilities.contains(&Capability::Network)
+        {
+            if let Some(sandbox) = &policy.sandbox {
+                if !sandbox.allow_network {
+                    return Err(AgentError::Invalid(format!(
+                        "tool '{}' allows Network but its sandbox policy has allow_network=false",
+                        name
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1910,6 +1936,22 @@ impl ToolRegistry {
                     )),
                 );
             }
+        }
+        if entry.spec.capabilities.contains(&Capability::Network)
+            && policy
+                .sandbox
+                .as_ref()
+                .map(|s| !s.allow_network)
+                .unwrap_or(false)
+        {
+            return fail(
+                AuditOutcome::Denied,
+                0,
+                AgentError::PermissionDenied(format!(
+                    "tool '{}' requires network access but its sandbox policy denies network (allow_network=false)",
+                    name
+                )),
+            );
         }
         if entry
             .spec

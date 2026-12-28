@@ -35,7 +35,11 @@ unsupported op and no CPU fallback); P11 adds CLI deployment tooling
 manifest, verified SHA-256 bundles, optional native AOT, environment
 diagnostics; ADR-0022); P12 extends the VS Code extension with CLI-backed
 format/profile/test/deploy/doctor commands, GPU-graph hovers and a headless
-smoke harness (ADR-0023); CUDA is an explicit,
+smoke harness (ADR-0023); P13 hardens HTTP header/URL/framing validation
+across both transports, enforces sandbox `allow_network` for Network tools,
+normalises secret-key audit redaction, makes bundle verification
+symlink-safe, guards WAV metadata/resampling against overflow, and adds 31
+deterministic fuzz-style regression tests (ADR-0024); CUDA is an explicit,
 compiled-out boundary that fails loudly and is never substituted with CPU;
 NYXO loses most kernel/model rows to OpenBLAS and ONNX Runtime and wins a
 minority honestly reported; the fused CPU attention kernel is not
@@ -105,6 +109,8 @@ execution of the f32 `nyx_aig` graph subset),
 scaffold, doctor, verified deploy bundles),
 [ADR-0023](../adr/0023-vscode-extension-cli-integration.md) (P12 VS Code
 extension CLI integration and headless smoke harness),
+[ADR-0024](../adr/0024-security-hardening-and-fuzz-regressions.md) (P13
+security hardening and deterministic fuzz-style regression tests),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
 results for the reference host).

@@ -712,6 +712,36 @@ fn check_bundle_file(
             label
         ));
     }
+    // Walk the manifest path without following links: every intermediate
+    // component must be a real directory and the final component a regular
+    // file. This rejects symlinked payloads even when they point at content
+    // whose SHA-256 matches the manifest.
+    let component_count = path.components().count();
+    let mut cur = base.to_path_buf();
+    for (i, comp) in path.components().enumerate() {
+        cur.push(comp.as_os_str());
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("bundle file `{}` is missing or unreadable: {}", label, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "bundle file `{}` must not be a symlink",
+                label
+            ));
+        }
+        if i + 1 == component_count {
+            if !meta.is_file() {
+                return Err(format!(
+                    "bundle file `{}` must be a regular file",
+                    label
+                ));
+            }
+        } else if !meta.is_dir() {
+            return Err(format!(
+                "bundle file `{}` has a non-directory parent component",
+                label
+            ));
+        }
+    }
     let abs = base.join(&path);
     let data = fs::read(&abs)
         .map_err(|e| format!("bundle file `{}` is missing or unreadable: {}", label, e))?;
@@ -780,6 +810,28 @@ pub fn verify_bundle(dir: &Path) -> Result<VerifyReport, String> {
         return Err("deploy manifest lists no files".to_string());
     }
     let app = dir.join("app");
+    match fs::symlink_metadata(&app) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "bundle directory `{}` must not be a symlink",
+                app.display()
+            ))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "bundle directory `{}` is not a directory",
+                app.display()
+            ))
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(format!(
+                "bundle directory `{}` is missing or unreadable: {}",
+                app.display(),
+                e
+            ))
+        }
+    }
     let mut listed = BTreeSet::new();
     let mut bytes_total = 0u64;
     for f in files {

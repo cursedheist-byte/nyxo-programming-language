@@ -264,38 +264,159 @@ struct ParsedUrl {
     path: String,
 }
 
+/// Validate request header names/values before they are placed on the wire.
+/// Names must be non-empty ASCII tokens and values must not contain CR, LF or
+/// NUL, so caller-supplied headers cannot inject additional header lines.
+pub(crate) fn validate_http_headers(headers: &[(String, String)]) -> Result<()> {
+    for (name, value) in headers {
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7f || b == b':')
+        {
+            return Err(AgentError::Transport(format!(
+                "invalid HTTP header name '{}'",
+                name
+            )));
+        }
+        if value.contains('\r') || value.contains('\n') || value.contains('\0') {
+            return Err(AgentError::Transport(format!(
+                "invalid HTTP header value for '{}'",
+                name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Headers owned by the transport itself; caller copies are validated but not
+/// forwarded.
+pub(crate) fn is_reserved_request_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection"
+    )
+}
+
 fn parse_http_url(url: &str) -> Result<ParsedUrl> {
-    let rest = if let Some(r) = url.strip_prefix("http://") {
-        r
-    } else if url.starts_with("https://") {
+    if url.is_empty() {
+        return Err(AgentError::Transport("URL must not be empty".to_string()));
+    }
+    if url.chars().any(|c| c.is_control() || c == ' ' || c == '\t') {
+        return Err(AgentError::Transport(
+            "URL contains whitespace or control characters".to_string(),
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
         return Err(AgentError::Transport(
             "https:// requires a TLS-capable HttpTransport; the built-in TcpHttpTransport only supports http://"
                 .to_string(),
         ));
+    } else if lower.starts_with("http://") {
+        &url["http://".len()..]
     } else {
         return Err(AgentError::Transport(format!(
             "unsupported URL '{}': expected http:// or https://",
             url
         )));
     };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
-        None => (rest, "/".to_string()),
+    // Fragments are never sent over HTTP.
+    let rest = match rest.find('#') {
+        Some(i) => &rest[..i],
+        None => rest,
     };
+    let authority_end = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
     if authority.is_empty() || authority.contains('@') {
         return Err(AgentError::Transport(format!(
-            "invalid URL authority in '{}'",
+            "invalid URL authority in '{}' (userinfo is not allowed)",
             url
         )));
     }
-    let host_port = if authority.contains(':') {
-        authority.to_string()
+    let (host, port_text): (String, Option<&str>) =
+        if let Some(after_bracket) = authority.strip_prefix('[') {
+            let close = after_bracket.find(']').ok_or_else(|| {
+                AgentError::Transport(format!("unterminated IPv6 literal in '{}'", url))
+            })?;
+            let host = after_bracket[..close].to_string();
+            let remainder = &after_bracket[close + 1..];
+            let port = if remainder.is_empty() {
+                None
+            } else if let Some(p) = remainder.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err(AgentError::Transport(format!(
+                    "invalid URL authority in '{}'",
+                    url
+                )));
+            };
+            if host.is_empty()
+                || host
+                    .chars()
+                    .any(|c| !(c.is_ascii_hexdigit() || c == ':' || c == '.' || c == '%'))
+            {
+                return Err(AgentError::Transport(format!(
+                    "invalid IPv6 literal in '{}'",
+                    url
+                )));
+            }
+            (host, port)
+        } else {
+            match authority.matches(':').count() {
+                0 => (authority.to_string(), None),
+                1 => {
+                    let (h, p) = authority.split_once(':').unwrap();
+                    (h.to_string(), Some(p))
+                }
+                _ => {
+                    return Err(AgentError::Transport(format!(
+                        "invalid URL authority in '{}' (IPv6 literals need brackets)",
+                        url
+                    )))
+                }
+            }
+        };
+    let host_is_ipv6 = authority.starts_with('[');
+    if host.is_empty()
+        || (!host_is_ipv6
+            && !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
+        return Err(AgentError::Transport(format!(
+            "invalid host in URL '{}'",
+            url
+        )));
+    }
+    let port: u16 = match port_text {
+        None | Some("") => 80,
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
+            AgentError::Transport(format!("invalid port '{}' in URL '{}'", p, url))
+        })?,
+    };
+    let path = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('?') {
+        format!("/{}", tail)
     } else {
-        format!("{}:80", authority)
+        tail.to_string()
+    };
+    let host_display = if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.clone()
+    };
+    let host_port = format!("{}:{}", host_display, port);
+    let host_header = if port == 80 {
+        host_display
+    } else {
+        host_port.clone()
     };
     Ok(ParsedUrl {
         host_port,
-        host_header: authority.to_string(),
+        host_header,
         path,
     })
 }
@@ -316,9 +437,15 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        // Compare without `size + 2`, which can overflow for hostile sizes.
+        if data.len() < 2 || size > data.len() - 2 {
             return Err(AgentError::Transport(
                 "truncated chunked response".to_string(),
+            ));
+        }
+        if &data[size..size + 2] != b"\r\n" {
+            return Err(AgentError::Transport(
+                "malformed chunked response (missing CRLF after chunk data)".to_string(),
             ));
         }
         out.extend_from_slice(&data[..size]);
@@ -347,10 +474,18 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Ve
             status_line
         )));
     }
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| AgentError::Transport(format!("malformed HTTP status '{}'", status_line)))?;
+    let status_text = parts.next().unwrap_or("");
+    let status: u16 = status_text.parse().map_err(|_| {
+        AgentError::Transport(format!("malformed HTTP status '{}'", status_line))
+    })?;
+    // HTTP status codes are three digits; reject out-of-range status lines so
+    // mutated/hostile responses cannot smuggle e.g. `HTTP/1.1 0`.
+    if !(100..=999).contains(&status) || status_text.len() != 3 {
+        return Err(AgentError::Transport(format!(
+            "malformed HTTP status '{}'",
+            status_line
+        )));
+    }
     let mut headers = Vec::new();
     let mut chunked = false;
     for line in lines {
@@ -381,6 +516,9 @@ impl HttpTransport for TcpHttpTransport {
         timeout: Option<Duration>,
     ) -> Result<HttpResponse> {
         let parsed = parse_http_url(url)?;
+        // Validate caller headers before any network I/O and never let a
+        // caller override transport-owned framing headers.
+        validate_http_headers(headers)?;
         let addr = parsed
             .host_port
             .parse()
@@ -430,7 +568,7 @@ impl HttpTransport for TcpHttpTransport {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         req.push_str("Connection: close\r\n");
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
+            if is_reserved_request_header(k) {
                 continue;
             }
             req.push_str(&format!("{}: {}\r\n", k, v));
