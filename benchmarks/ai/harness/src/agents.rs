@@ -363,9 +363,15 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
         let (warmup, iters) = (5usize, 80usize);
         let deltas = std::cell::Cell::new(0usize);
         let run_once = || {
-            let provider = MockProvider::new("mock-bench").with_delta_chars(12);
+            let provider = MockProvider::new("mock-bench")
+                .with_delta_chars(12)
+                .without_request_log();
             provider.push_text(&text);
-            let mut agent = Agent::new("bench-agent", Box::new(provider));
+            let mut agent = Agent::new_with_tools(
+                "bench-agent",
+                Box::new(provider),
+                Arc::new(ToolRegistry::new()),
+            );
             deltas.set(0);
             let out = agent
                 .run_streaming("hello", |ev| {
@@ -417,7 +423,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
                 ("events_per_sec".to_string(), Json::float(event_count as f64 * 1000.0 / per_iter_ms)),
                 ("output_verified".to_string(), Json::Bool(true)),
             ],
-            notes: "Agent::run_streaming with MockProvider (in-process, no network); includes agent loop and event accounting"
+            notes: "Agent::run_streaming with MockProvider (in-process, no network); includes agent loop and event accounting; empty tool registry and mock request log disabled on both sides (matches Python reference Agent with no tools and no request log)"
                 .to_string(),
         };
         println!(
@@ -1045,7 +1051,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             "nyxo_ann_bench_{}_persist.json",
             std::process::id()
         ));
-        let (warmup, iters) = (1usize, 10usize);
+        let (warmup, iters) = (1usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             persist_idx.save(&ann_path).expect("ann save");
             let loaded = AnnIndex::load(&ann_path).expect("ann load");
@@ -1383,7 +1389,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
         let reg = Arc::new(reg);
         let calls = 8usize;
         let run_batch = |workers: usize| -> Result<usize, String> {
-            let mock = Arc::new(MockProvider::new("mock-bench"));
+            let mock = Arc::new(MockProvider::new("mock-bench").without_request_log());
             let tool_calls: Vec<ToolCall> = (0..calls)
                 .map(|i| {
                     let mut args = Json::obj();
@@ -1426,7 +1432,7 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             (1usize, "agent.tool_batch.mock8_sleep2ms_sequential", "sequential (max_parallel_tools=1)"),
             (4usize, "agent.tool_batch.mock8_sleep2ms_workers4", "bounded parallel (max_parallel_tools=4)"),
         ] {
-            let (warmup, iters) = (2usize, 15usize);
+            let (warmup, iters) = (2usize, 30usize);
             let timing = time_reps(warmup, iters, || {
                 let n = run_batch(workers).expect("tool batch run");
                 std::hint::black_box(n);

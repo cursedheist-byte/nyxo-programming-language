@@ -1,0 +1,1350 @@
+{
+  "audit_version": "3.0",
+  "protocol_version": "3.0",
+  "suite": "nyxo_ai_bench",
+  "generated_by": "benchmarks/ai/compare_results_m3.py",
+  "generated_utc": "2026-12-28T21:00:58+00:00",
+  "audit_ok": true,
+  "protocol": {
+    "path": "benchmarks/ai/benchmark_protocol_m3.json",
+    "sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+    "protocol_version": "3.0",
+    "row_count": 75
+  },
+  "historical_protocol": {
+    "path": "benchmarks/ai/benchmark_protocol.json",
+    "actual_sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+    "expected_sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+    "immutable": true,
+    "declared": {
+      "path": "benchmarks/ai/benchmark_protocol.json",
+      "sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+      "immutable": true,
+      "note": "Protocol 2.5 file, manifest, raw results and reports are preserved unchanged; protocol 3.0 writes to separate *_m3 files."
+    }
+  },
+  "raw_campaign": {
+    "raw_dir": "benchmarks/ai/results/raw_m3",
+    "raw_files": [
+      {
+        "block": 1,
+        "side": "nyxo",
+        "path": "benchmarks/ai/results/raw_m3/block1_nyxo.json",
+        "sha256": "1268911e6b9aa5cc95525bc4e66644aeee0982d428333acaf3603e5be1d5a752"
+      },
+      {
+        "block": 1,
+        "side": "python",
+        "path": "benchmarks/ai/results/raw_m3/block1_python.json",
+        "sha256": "f1959e774de88d8d9b5a024cf3a0a800ff485da375118131593213ce11a93230"
+      },
+      {
+        "block": 1,
+        "side": "python_m3",
+        "path": "benchmarks/ai/results/raw_m3/block1_python_m3.json",
+        "sha256": "e9aabda55636d2890e5d2f04905e08ac427499cf755c2cfc32145bb1367dd366"
+      },
+      {
+        "block": 2,
+        "side": "nyxo",
+        "path": "benchmarks/ai/results/raw_m3/block2_nyxo.json",
+        "sha256": "6332d769ffe681d53adc68a3c72b4a9a56641158af0218ae6d55d8643ca62558"
+      },
+      {
+        "block": 2,
+        "side": "python",
+        "path": "benchmarks/ai/results/raw_m3/block2_python.json",
+        "sha256": "71052647b4730ad68533a0623f1bfcf258e9fa4a9ce8bf8015ce357abd7cf2af"
+      },
+      {
+        "block": 2,
+        "side": "python_m3",
+        "path": "benchmarks/ai/results/raw_m3/block2_python_m3.json",
+        "sha256": "1f1cc5ef5d4fcddd6c57855712064587f1b5b2d99e3c7dc6d82f61484444911c"
+      },
+      {
+        "block": 3,
+        "side": "nyxo",
+        "path": "benchmarks/ai/results/raw_m3/block3_nyxo.json",
+        "sha256": "f96860ae76fa1e944bc1e5beb109f263093fd2c0c8c4834c7e908962456c009f"
+      },
+      {
+        "block": 3,
+        "side": "python",
+        "path": "benchmarks/ai/results/raw_m3/block3_python.json",
+        "sha256": "b9a08d71c222f91ad9e04e2752bd4abc3c103feff0c863887c2c5f96470b158c"
+      },
+      {
+        "block": 3,
+        "side": "python_m3",
+        "path": "benchmarks/ai/results/raw_m3/block3_python_m3.json",
+        "sha256": "f3f177e624786f47fd01d16f2595e494a4100a4b8fbd8c9ddd656aaf4bbdbe3f"
+      },
+      {
+        "block": 4,
+        "side": "nyxo",
+        "path": "benchmarks/ai/results/raw_m3/block4_nyxo.json",
+        "sha256": "458f74be9d0cdfe1886b4147300239914b61d1017e59623bcb4543cc29691592"
+      },
+      {
+        "block": 4,
+        "side": "python",
+        "path": "benchmarks/ai/results/raw_m3/block4_python.json",
+        "sha256": "d49eef1ddcc2118f244b7a76a7a647afc640a5e9c3be99b0a9699649063f309a"
+      },
+      {
+        "block": 4,
+        "side": "python_m3",
+        "path": "benchmarks/ai/results/raw_m3/block4_python_m3.json",
+        "sha256": "9d87f22f5663d4a037c76e95e2dfaad8dc245be8898bc0bbf21495421fc10cb1"
+      }
+    ],
+    "campaign_run": {
+      "path": "benchmarks/ai/results/raw_m3/campaign_run.json",
+      "exists": true,
+      "sha256": "ba0cc584c79e6dd824823c253182146e64d109d127802e0cf1bddcdc246b1e34",
+      "ok": true,
+      "protocol_version": "3.0",
+      "started_utc": "2026-12-28T20:51:20.315900+00:00",
+      "finished_utc": "2026-12-28T21:00:48.765800+00:00",
+      "harness": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+      "harness_sha256": "0cf2f55b56bb2aaf2206390e0e5975cc2c3a25dc2937ac5a1fde87cd98851843",
+      "recorded_steps": 12,
+      "step_errors": [],
+      "runner_environment_note": "NYXO child: PYTHONUTF8=1, OPENBLAS/OMP/NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed; Python children: PYTHONUTF8=1, OPENBLAS_NUM_THREADS=8, OMP_NUM_THREADS=8, NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed"
+    }
+  },
+  "reference_sources": [
+    {
+      "path": "benchmarks/ai/python_baseline.py",
+      "sha256": "36f8dba4a357c19688d21b3aca27f8c2273024cd5390c6a65510b0a73326883b",
+      "bytes": 54649
+    },
+    {
+      "path": "benchmarks/ai/python_baseline_m3.py",
+      "sha256": "10c27ca80bc887f738a6b715910a38a2f690e7c04cacf44a6504ea1200f136f2",
+      "bytes": 4119
+    },
+    {
+      "path": "benchmarks/ai/python_m3_training.py",
+      "sha256": "79e3122f4a48f8870a514da0b02ab8c60cc0a450fe09c7e088bdf64cf051e7ba",
+      "bytes": 82593
+    },
+    {
+      "path": "benchmarks/ai/python_m3_agents.py",
+      "sha256": "f6f033a2c7d6d57a939c638f07e48bd4c3c3a7a40dfd32792ec2659102b94550",
+      "bytes": 57821
+    },
+    {
+      "path": "benchmarks/ai/compare_results.py",
+      "sha256": "50299fadb8d92455e736c1a48d0f2ff456c801e4fe5139e0a102661c9834976d",
+      "bytes": 91905
+    },
+    {
+      "path": "benchmarks/ai/run_campaign_m3.py",
+      "sha256": "89d1e3df9f856a4afcb8ef6acbb2a80b749866a04012ed7705f129c0c98e2715",
+      "bytes": 7443
+    },
+    {
+      "path": "benchmarks/ai/benchmark_protocol_m3.json",
+      "sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+      "bytes": 247367
+    }
+  ],
+  "missing_reference_sources": [],
+  "protocol_audit_checks": [
+    {
+      "index": 0,
+      "requirement": "raw block files parse as UTF-8 JSON and declare expected suite/protocol",
+      "passed": true,
+      "detail": "12/12 raw block files parsed as UTF-8 JSON; declared suites/versions verified (nyxo_ai_bench 0.1.0, python_numpy_baseline, python_m3_baseline 3.0); environment matches expected hardware/software/threads and is identical across blocks per side (env consistency=True)."
+    },
+    {
+      "index": 1,
+      "requirement": "each side has exactly 4 blocks; row sets identical across blocks; 75 NYXO rows, 38 original Python rows, 25 Python M3 rows",
+      "passed": true,
+      "detail": "Each side has exactly 4 blocks; row sets/order identical across blocks; NYXO 75 rows x4, Python original 38 rows x4, Python M3 25 rows x4; protocol partition 38 old + 25 new + 12 GPU = 75 verified=True."
+    },
+    {
+      "index": 2,
+      "requirement": "per-row raw sample count equals declared iters; matched rows have equal warmup/iters across sides and >=30 iters/run (pooled >=120); only gpu.startup.open_context_cold is 1/run",
+      "passed": true,
+      "detail": "Per-row raw sample count equals declared iters; matched rows have equal warmup/iters across sides; matched pooled minimum nyxo=120, reference=120 (>=120 required); 63 matched rows; only gpu.startup.open_context_cold is 1/run, pooled n=4; violations=0."
+    },
+    {
+      "index": 3,
+      "requirement": "raw samples are finite positive numbers; pooled median equals recomputed median within JSON rounding (1e-6 ms)",
+      "passed": true,
+      "detail": "All raw samples are finite positive numbers; pooled medians recomputed from pooled raw samples match reported within 1e-6 ms; violations=0."
+    },
+    {
+      "index": 4,
+      "requirement": "stats.median_ms/mean_ms/std_ms/min_ms/max_ms/ci95 within rounding tolerance of recomputed describe_samples; total_ms equals sum of samples within rounding; rate equals work_per_iter / time within rounding",
+      "passed": true,
+      "detail": "Reported statistics median/mean/std/min/max/ci95 match describe_samples within 2e-6 ms; total_ms matches sum of raw samples (rounding guard); per_iter_ms matches median; rate equals work_per_iter/time within rounding; violations=0."
+    },
+    {
+      "index": 5,
+      "requirement": "work_per_iter constant across blocks and sides; R_throughput consistent with 1/R_t within 1e-3 relative",
+      "passed": true,
+      "detail": "work_per_iter constant across blocks and sides; R_throughput consistent with 1/R_t within 1e-3 relative for 63/63 matched rows; violations=0."
+    },
+    {
+      "index": 6,
+      "requirement": "fingerprints deterministic across blocks; deterministic extras/extras constants identical across blocks and sides (excluding declared timing-derived keys such as phase_*, samples_per_sec and model_load_*); supplementary model_load_* and phase_* extras present on the declared rows and internally well-formed (median within raw range, finite positive)",
+      "passed": true,
+      "detail": "Fingerprints deterministic across 4 blocks; deterministic extras constant across blocks; shared cross-side deterministic extras equal on legacy rows; all non-timing extras declared/validated on new rows; environment consistent; historical protocol immutable; violations=0."
+    },
+    {
+      "index": 7,
+      "requirement": "supplementary model_load_* extras on model.forward.b1x32_f32 and phase_*/samples_per_sec extras on rows 12, 13, 15, 18 verified present and consistent on both sides (median of raw samples equals reported median within 1e-5 ms; samples_per_sec equals batch * 1000 / headline median within 1e-5 relative)",
+      "passed": true,
+      "detail": "training phase_* raw/median and samples_per_sec verified on rows 12/13/15/18 on both sides; model_load_cold_ms + model_load_warm_samples_ms/median verified on row 21 (model.forward.b1x32_f32) on both sides; supplementary checks present and well-formed (median equals median(raw) within 1e-5 ms; samples_per_sec equals batch*1000/per_iter_ms within 1e-5 relative); violations=0."
+    },
+    {
+      "index": 8,
+      "requirement": "protocol correctness checks for all 75 rows (fingerprint tolerance, exact tokens, structural fields, data fields, self-check bounds, new-row validation objects, GPU verification flags)",
+      "passed": true,
+      "detail": "75/75 rows passed every validation check (785 checks total, 0 failed checks)."
+    },
+    {
+      "index": 9,
+      "requirement": "classification rules applied strictly; counts cross-checked against per-row classifications; manifest and scorecard regenerated from the same in-memory data",
+      "passed": true,
+      "detail": "Classification rules re-evaluated per row (WIN requires S>1, bootstrap CI low>1 and MW p<0.01; LOSS requires S<1, bootstrap CI high<1 and MW p<0.01; ties otherwise; GPU rows NYXO-ONLY); counts cross-checked (overall=75, matched=63, old=38, new=25, GPU=12; domain/category sums match); comparison JSON, manifest and scorecard (75 rows each) generated from the same in-memory data."
+    },
+    {
+      "index": 10,
+      "requirement": "SHA-256 hashes of protocol, raw block files, python reference sources and outputs recorded in methodology_audit_m3.json",
+      "passed": true,
+      "detail": "SHA-256 recorded for protocol (572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c), 12 raw block files, 7 reference/script sources, historical protocol, and 4 output artifacts (comparison JSON/MD, manifest, scorecard). Output hashes: comparison_m3.json=35f9aeb6ed61a07b…, comparison_m3.md=df6fa306b4b20eb9…, mission3_manifest.json=e97c220e9705ee89…, MISSION_3_SCORECARD.md=16dfa46043ae148e…."
+    }
+  ],
+  "global_checks": [
+    {
+      "id": "protocol_partition",
+      "passed": true,
+      "detail": "75 rows = 38 old matched + 25 new matched + 12 GPU NYXO-only"
+    },
+    {
+      "id": "historical_protocol_immutable",
+      "passed": true,
+      "detail": "actual=ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e expected=ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e"
+    },
+    {
+      "id": "raw_files_parse",
+      "passed": true,
+      "detail": "12/12 raw block files parsed as UTF-8 JSON"
+    },
+    {
+      "id": "schema_and_row_sets",
+      "passed": true,
+      "detail": "12 block files verified: 4x75 NYXO, 4x38 Python original, 4x25 Python M3"
+    },
+    {
+      "id": "environment_consistency",
+      "passed": true,
+      "detail": "all 4 blocks per side report identical hardware/software/thread environment"
+    },
+    {
+      "id": "campaign_run_manifest",
+      "passed": true,
+      "detail": "campaign_run.json ok=true, 12/12 steps exit 0, written, SHA-256 match raw block files"
+    }
+  ],
+  "row_checks_summary": {
+    "total_rows": 75,
+    "rows_all_checks_passed": 75,
+    "total_checks": 785,
+    "failed_check_count": 0,
+    "failed_checks": [],
+    "per_row": [
+      {
+        "id": "tensor.matmul.512x512_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "tensor.bmm.8x128x128_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "tensor.softmax.256x1024_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "tensor.layernorm.256x512_f32",
+        "classification": "STATISTICAL TIE",
+        "verified": true,
+        "n_checks": 8,
+        "failed": []
+      },
+      {
+        "id": "tensor.embedding.8192x256_idx128x64_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "tensor.attention.4x4x128x64_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "tensor.mlp.128x512_2048_relu_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "tensor.transformer_block.2x128x256_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "quant.matmul.int8_per_channel.256x512x256",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "quant.matmul.int8_affine_per_tensor.256x512x256",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "quant.matmul.int4_group32.256x512x256",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "attention.fused.causal_gqa.4x4x128x64_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "mlp.train_step.b128_512_512_10_adamw_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "mlp.forward_backward.b128_512_512_10_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 10,
+        "failed": []
+      },
+      {
+        "id": "mlp.optimizer_step.adamw_512x512_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 10,
+        "failed": []
+      },
+      {
+        "id": "causal_lm.train_step.b1x32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "gradcheck.mlp.b4x8_8_12_4_f64",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 24,
+        "failed": []
+      },
+      {
+        "id": "gradcheck.causal_lm.b1x5_f64_sampled",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 26,
+        "failed": []
+      },
+      {
+        "id": "causal_lm.lora_train_step.b1x32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 19,
+        "failed": []
+      },
+      {
+        "id": "trainer.grad_accum.b7x8_accum3_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 18,
+        "failed": []
+      },
+      {
+        "id": "trainer.checkpoint_roundtrip.b1x8_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 22,
+        "failed": []
+      },
+      {
+        "id": "model.forward.b1x32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 8,
+        "failed": []
+      },
+      {
+        "id": "model.forward.b4x32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.prefill.t8_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.prefill.t32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.prefill.t64_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.decode_step.ctx8_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.decode_step.ctx32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.decode_step.ctx60_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.kv_cache_decode.24steps_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.generate.greedy_24tok_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 9,
+        "failed": []
+      },
+      {
+        "id": "model.engine.forward.b1x32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.engine.decode_step.ctx32_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "model.engine.generate.greedy_24tok_f32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 9,
+        "failed": []
+      },
+      {
+        "id": "model.quant.int8_per_channel.forward.b1x32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 29,
+        "failed": []
+      },
+      {
+        "id": "model.quant.int4_group32.forward.b1x32",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 29,
+        "failed": []
+      },
+      {
+        "id": "tokenizer.byte_level_encode_decode_240k",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 9,
+        "failed": []
+      },
+      {
+        "id": "agent.json.stringify_parse_512records",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 8,
+        "failed": []
+      },
+      {
+        "id": "agent.vector_index.cosine_2048x128_top10",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 8,
+        "failed": []
+      },
+      {
+        "id": "agent.vector_index.cosine_2048x128_top10_filtered",
+        "classification": "STATISTICAL TIE",
+        "verified": true,
+        "n_checks": 9,
+        "failed": []
+      },
+      {
+        "id": "agent.retriever.hashing256_search_top5",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 11,
+        "failed": []
+      },
+      {
+        "id": "agent.retriever.build_context_900chars",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 9,
+        "failed": []
+      },
+      {
+        "id": "agent.tool_dispatch.add_sequential",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 10,
+        "failed": []
+      },
+      {
+        "id": "agent.tool_dispatch.add_concurrent_8threads",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 10,
+        "failed": []
+      },
+      {
+        "id": "agent.streaming.mock_text_315bytes",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "agent.workflow.parallel8_plus1",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 8,
+        "failed": []
+      },
+      {
+        "id": "agent.ann.cosine_2048x128_top10",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 26,
+        "failed": []
+      },
+      {
+        "id": "agent.ann.cosine_2048x128_top10_filtered",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 23,
+        "failed": []
+      },
+      {
+        "id": "agent.ann.cosine_2048x128_batch32_top10",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 15,
+        "failed": []
+      },
+      {
+        "id": "agent.ann.persistence_save_load_128x128",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 17,
+        "failed": []
+      },
+      {
+        "id": "agent.ann.incremental_update_2048x128",
+        "classification": "NYXO LOSS",
+        "verified": true,
+        "n_checks": 21,
+        "failed": []
+      },
+      {
+        "id": "agent.sse.decode_openai_stream_128deltas",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 21,
+        "failed": []
+      },
+      {
+        "id": "agent.tool_batch.mock8_sleep2ms_sequential",
+        "classification": "STATISTICAL TIE",
+        "verified": true,
+        "n_checks": 20,
+        "failed": []
+      },
+      {
+        "id": "agent.tool_batch.mock8_sleep2ms_workers4",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 19,
+        "failed": []
+      },
+      {
+        "id": "gpu.startup.open_context_cold",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.startup.open_context_warm",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.transfer.h2d_4MB_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.transfer.d2h_4MB_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.elementwise.add_1M_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.elementwise.silu_1M_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.gemv.1024x1024_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.gemm.512x512_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.reduction.sum_1M_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.softmax.256x1024_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.layernorm.256x512_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "gpu.attention.4x4x128x64_f32",
+        "classification": "NYXO-ONLY",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "media.image.decode_png_1024x768",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "media.image.resize_1024x768_to_256x192",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 6,
+        "failed": []
+      },
+      {
+        "id": "media.audio.logmel_10s_16k_80mel",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "media.image.encode_png_256x192",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "data.csv.read_200k_rows",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "data.filter_200k_rows",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "data.group_sum_200k_rows",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "data.sort_200k_rows",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      },
+      {
+        "id": "data.join_inner_200k_20k",
+        "classification": "NYXO WIN",
+        "verified": true,
+        "n_checks": 7,
+        "failed": []
+      }
+    ]
+  },
+  "classification_counts": {
+    "total_rows": 75,
+    "old_matched_rows": 38,
+    "new_matched_rows": 25,
+    "gpu_nyxo_only_rows": 12,
+    "overall": {
+      "NYXO WIN": 59,
+      "NYXO LOSS": 1,
+      "STATISTICAL TIE": 3,
+      "NYXO-ONLY": 12,
+      "INVALID": 0,
+      "NOT YET TESTED": 0
+    },
+    "matched_63": {
+      "NYXO WIN": 59,
+      "NYXO LOSS": 1,
+      "STATISTICAL TIE": 3,
+      "NYXO-ONLY": 0,
+      "INVALID": 0,
+      "NOT YET TESTED": 0
+    },
+    "old_38": {
+      "NYXO WIN": 36,
+      "NYXO LOSS": 0,
+      "STATISTICAL TIE": 2,
+      "NYXO-ONLY": 0,
+      "INVALID": 0,
+      "NOT YET TESTED": 0
+    },
+    "new_25": {
+      "NYXO WIN": 23,
+      "NYXO LOSS": 1,
+      "STATISTICAL TIE": 1,
+      "NYXO-ONLY": 0,
+      "INVALID": 0,
+      "NOT YET TESTED": 0
+    },
+    "gpu_12": {
+      "NYXO WIN": 0,
+      "NYXO LOSS": 0,
+      "STATISTICAL TIE": 0,
+      "NYXO-ONLY": 12,
+      "INVALID": 0,
+      "NOT YET TESTED": 0
+    },
+    "by_domain": {
+      "A_numerical_computing": {
+        "counts": {
+          "NYXO WIN": 11,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 12,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.576527,
+        "geomean_S_n_matched": 12,
+        "matched_rows": [
+          "tensor.matmul.512x512_f32",
+          "tensor.bmm.8x128x128_f32",
+          "tensor.softmax.256x1024_f32",
+          "tensor.layernorm.256x512_f32",
+          "tensor.embedding.8192x256_idx128x64_f32",
+          "tensor.attention.4x4x128x64_f32",
+          "tensor.mlp.128x512_2048_relu_f32",
+          "tensor.transformer_block.2x128x256_f32",
+          "quant.matmul.int8_per_channel.256x512x256",
+          "quant.matmul.int8_affine_per_tensor.256x512x256",
+          "quant.matmul.int4_group32.256x512x256",
+          "attention.fused.causal_gqa.4x4x128x64_f32"
+        ]
+      },
+      "B_machine_learning_training": {
+        "counts": {
+          "NYXO WIN": 9,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 3.440921,
+        "geomean_S_n_matched": 9,
+        "matched_rows": [
+          "mlp.train_step.b128_512_512_10_adamw_f32",
+          "mlp.forward_backward.b128_512_512_10_f32",
+          "mlp.optimizer_step.adamw_512x512_f32",
+          "causal_lm.train_step.b1x32_f32",
+          "gradcheck.mlp.b4x8_8_12_4_f64",
+          "gradcheck.causal_lm.b1x5_f64_sampled",
+          "causal_lm.lora_train_step.b1x32_f32",
+          "trainer.grad_accum.b7x8_accum3_f32",
+          "trainer.checkpoint_roundtrip.b1x8_f32"
+        ]
+      },
+      "C_model_inference": {
+        "counts": {
+          "NYXO WIN": 16,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 5.421213,
+        "geomean_S_n_matched": 16,
+        "matched_rows": [
+          "model.forward.b1x32_f32",
+          "model.forward.b4x32_f32",
+          "model.prefill.t8_f32",
+          "model.prefill.t32_f32",
+          "model.prefill.t64_f32",
+          "model.decode_step.ctx8_f32",
+          "model.decode_step.ctx32_f32",
+          "model.decode_step.ctx60_f32",
+          "model.kv_cache_decode.24steps_f32",
+          "model.generate.greedy_24tok_f32",
+          "model.engine.forward.b1x32_f32",
+          "model.engine.decode_step.ctx32_f32",
+          "model.engine.generate.greedy_24tok_f32",
+          "model.quant.int8_per_channel.forward.b1x32",
+          "model.quant.int4_group32.forward.b1x32",
+          "agent.sse.decode_openai_stream_128deltas"
+        ]
+      },
+      "D_ai_data_infrastructure": {
+        "counts": {
+          "NYXO WIN": 13,
+          "NYXO LOSS": 1,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.650891,
+        "geomean_S_n_matched": 15,
+        "matched_rows": [
+          "tokenizer.byte_level_encode_decode_240k",
+          "agent.json.stringify_parse_512records",
+          "agent.vector_index.cosine_2048x128_top10",
+          "agent.vector_index.cosine_2048x128_top10_filtered",
+          "agent.retriever.hashing256_search_top5",
+          "agent.retriever.build_context_900chars",
+          "agent.ann.cosine_2048x128_top10",
+          "agent.ann.cosine_2048x128_top10_filtered",
+          "agent.ann.cosine_2048x128_batch32_top10",
+          "agent.ann.persistence_save_load_128x128",
+          "agent.ann.incremental_update_2048x128",
+          "media.image.decode_png_1024x768",
+          "media.image.resize_1024x768_to_256x192",
+          "media.audio.logmel_10s_16k_80mel",
+          "media.image.encode_png_256x192"
+        ]
+      },
+      "E_agents_orchestration": {
+        "counts": {
+          "NYXO WIN": 5,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.029218,
+        "geomean_S_n_matched": 6,
+        "matched_rows": [
+          "agent.tool_dispatch.add_sequential",
+          "agent.tool_dispatch.add_concurrent_8threads",
+          "agent.streaming.mock_text_315bytes",
+          "agent.workflow.parallel8_plus1",
+          "agent.tool_batch.mock8_sleep2ms_sequential",
+          "agent.tool_batch.mock8_sleep2ms_workers4"
+        ]
+      },
+      "F_data_engineering": {
+        "counts": {
+          "NYXO WIN": 5,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.127915,
+        "geomean_S_n_matched": 5,
+        "matched_rows": [
+          "data.csv.read_200k_rows",
+          "data.filter_200k_rows",
+          "data.group_sum_200k_rows",
+          "data.sort_200k_rows",
+          "data.join_inner_200k_20k"
+        ]
+      }
+    },
+    "by_category": {
+      "agent_parallel": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.020684,
+        "geomean_S_n_matched": 2,
+        "matched_rows": [
+          "agent.tool_batch.mock8_sleep2ms_sequential",
+          "agent.tool_batch.mock8_sleep2ms_workers4"
+        ]
+      },
+      "agent_runtime": {
+        "counts": {
+          "NYXO WIN": 5,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.578911,
+        "geomean_S_n_matched": 5,
+        "matched_rows": [
+          "agent.json.stringify_parse_512records",
+          "agent.tool_dispatch.add_sequential",
+          "agent.tool_dispatch.add_concurrent_8threads",
+          "agent.streaming.mock_text_315bytes",
+          "agent.workflow.parallel8_plus1"
+        ]
+      },
+      "ann_mutation": {
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 1,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 0.018659,
+        "geomean_S_n_matched": 1,
+        "matched_rows": [
+          "agent.ann.incremental_update_2048x128"
+        ]
+      },
+      "ann_persistence": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 4.813773,
+        "geomean_S_n_matched": 1,
+        "matched_rows": [
+          "agent.ann.persistence_save_load_128x128"
+        ]
+      },
+      "ann_search": {
+        "counts": {
+          "NYXO WIN": 3,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.435036,
+        "geomean_S_n_matched": 3,
+        "matched_rows": [
+          "agent.ann.cosine_2048x128_top10",
+          "agent.ann.cosine_2048x128_top10_filtered",
+          "agent.ann.cosine_2048x128_batch32_top10"
+        ]
+      },
+      "attention_kernel": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.029215,
+        "geomean_S_n_matched": 1,
+        "matched_rows": [
+          "attention.fused.causal_gqa.4x4x128x64_f32"
+        ]
+      },
+      "data_processing": {
+        "counts": {
+          "NYXO WIN": 5,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.127915,
+        "geomean_S_n_matched": 5,
+        "matched_rows": [
+          "data.csv.read_200k_rows",
+          "data.filter_200k_rows",
+          "data.group_sum_200k_rows",
+          "data.sort_200k_rows",
+          "data.join_inner_200k_20k"
+        ]
+      },
+      "gpu_kernel": {
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 8,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": null,
+        "geomean_S_n_matched": 0,
+        "matched_rows": []
+      },
+      "gpu_startup": {
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 2,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": null,
+        "geomean_S_n_matched": 0,
+        "matched_rows": []
+      },
+      "gpu_transfer": {
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 2,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": null,
+        "geomean_S_n_matched": 0,
+        "matched_rows": []
+      },
+      "media_audio": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 3.486023,
+        "geomean_S_n_matched": 1,
+        "matched_rows": [
+          "media.audio.logmel_10s_16k_80mel"
+        ]
+      },
+      "media_image": {
+        "counts": {
+          "NYXO WIN": 3,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 2.061609,
+        "geomean_S_n_matched": 3,
+        "matched_rows": [
+          "media.image.decode_png_1024x768",
+          "media.image.resize_1024x768_to_256x192",
+          "media.image.encode_png_256x192"
+        ]
+      },
+      "ml_train": {
+        "counts": {
+          "NYXO WIN": 9,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 3.440921,
+        "geomean_S_n_matched": 9,
+        "matched_rows": [
+          "mlp.train_step.b128_512_512_10_adamw_f32",
+          "mlp.forward_backward.b128_512_512_10_f32",
+          "mlp.optimizer_step.adamw_512x512_f32",
+          "causal_lm.train_step.b1x32_f32",
+          "gradcheck.mlp.b4x8_8_12_4_f64",
+          "gradcheck.causal_lm.b1x5_f64_sampled",
+          "causal_lm.lora_train_step.b1x32_f32",
+          "trainer.grad_accum.b7x8_accum3_f32",
+          "trainer.checkpoint_roundtrip.b1x8_f32"
+        ]
+      },
+      "model_inference": {
+        "counts": {
+          "NYXO WIN": 15,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 5.59117,
+        "geomean_S_n_matched": 15,
+        "matched_rows": [
+          "model.forward.b1x32_f32",
+          "model.forward.b4x32_f32",
+          "model.prefill.t8_f32",
+          "model.prefill.t32_f32",
+          "model.prefill.t64_f32",
+          "model.decode_step.ctx8_f32",
+          "model.decode_step.ctx32_f32",
+          "model.decode_step.ctx60_f32",
+          "model.kv_cache_decode.24steps_f32",
+          "model.generate.greedy_24tok_f32",
+          "model.engine.forward.b1x32_f32",
+          "model.engine.decode_step.ctx32_f32",
+          "model.engine.generate.greedy_24tok_f32",
+          "model.quant.int8_per_channel.forward.b1x32",
+          "model.quant.int4_group32.forward.b1x32"
+        ]
+      },
+      "quantized_kernel": {
+        "counts": {
+          "NYXO WIN": 3,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.544206,
+        "geomean_S_n_matched": 3,
+        "matched_rows": [
+          "quant.matmul.int8_per_channel.256x512x256",
+          "quant.matmul.int8_affine_per_tensor.256x512x256",
+          "quant.matmul.int4_group32.256x512x256"
+        ]
+      },
+      "rag": {
+        "counts": {
+          "NYXO WIN": 2,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 4.19991,
+        "geomean_S_n_matched": 2,
+        "matched_rows": [
+          "agent.retriever.hashing256_search_top5",
+          "agent.retriever.build_context_900chars"
+        ]
+      },
+      "sse_stream": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 3.411952,
+        "geomean_S_n_matched": 1,
+        "matched_rows": [
+          "agent.sse.decode_openai_stream_128deltas"
+        ]
+      },
+      "tensor_cpu": {
+        "counts": {
+          "NYXO WIN": 7,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.539471,
+        "geomean_S_n_matched": 8,
+        "matched_rows": [
+          "tensor.matmul.512x512_f32",
+          "tensor.bmm.8x128x128_f32",
+          "tensor.softmax.256x1024_f32",
+          "tensor.layernorm.256x512_f32",
+          "tensor.embedding.8192x256_idx128x64_f32",
+          "tensor.attention.4x4x128x64_f32",
+          "tensor.mlp.128x512_2048_relu_f32",
+          "tensor.transformer_block.2x128x256_f32"
+        ]
+      },
+      "tokenization": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.204781,
+        "geomean_S_n_matched": 1,
+        "matched_rows": [
+          "tokenizer.byte_level_encode_decode_240k"
+        ]
+      },
+      "vector_search": {
+        "counts": {
+          "NYXO WIN": 1,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 1.134435,
+        "geomean_S_n_matched": 2,
+        "matched_rows": [
+          "agent.vector_index.cosine_2048x128_top10",
+          "agent.vector_index.cosine_2048x128_top10_filtered"
+        ]
+      }
+    }
+  },
+  "outputs": [
+    {
+      "path": "benchmarks/ai/results/comparison_m3.json",
+      "bytes": 563450,
+      "sha256": "35f9aeb6ed61a07bf2758fb416711a84e93a48f0822cd8d3b7916714b404f7e9"
+    },
+    {
+      "path": "benchmarks/ai/results/comparison_m3.md",
+      "bytes": 17690,
+      "sha256": "df6fa306b4b20eb9c50af22ea73b0a6af3769b607867c52b01b82af0042caf00"
+    },
+    {
+      "path": "benchmarks/ai/mission3_manifest.json",
+      "bytes": 5449287,
+      "sha256": "e97c220e9705ee8982cfac6b938606cf01436f9749960087f0a721862ad9e1ad"
+    },
+    {
+      "path": "benchmarks/ai/MISSION_3_SCORECARD.md",
+      "bytes": 14160,
+      "sha256": "16dfa46043ae148e225242c3e73159ed57f53496bf0ac11dd500a2f24f55735b"
+    }
+  ],
+  "output_note": "methodology_audit_m3.json cannot include its own SHA-256; the other four output artifacts' hashes were verified against on-disk UTF-8 bytes after writing.",
+  "on_disk_hash_mismatch": []
+}

@@ -1,0 +1,36 @@
+== Python/NumPy Protocol 3.0 baseline (25 previously NYXO-only CPU rows) ==
+  python_version: 3.14.7
+  numpy_version: 2.5.2
+  blas_name: scipy-openblas
+  blas_version: 0.3.34.0.0
+  openblas_num_threads_env: 8
+  omp_num_threads_env: 8
+  logical_cpus: 8
+
+mlp.train_step.b128_512_512_10_adamw_f32        63.357 ms         15.78 training steps/s
+mlp.forward_backward.b128_512_512_10_f32        14.689 ms         68.08 forward+backward steps/s
+mlp.optimizer_step.adamw_512x512_f32            12.774 ms         78.28 optimizer steps/s
+causal_lm.train_step.b1x32_f32                  64.274 ms         15.56 training steps/s
+gradcheck.mlp.b4x8_8_12_4_f64                   50.473 ms         19.81 gradcheck passes/s
+gradcheck.causal_lm.b1x5_f64_sampled            20.037 ms         49.91 sampled gradcheck passes/s
+causal_lm.lora_train_step.b1x32_f32             37.424 ms         26.72 training steps/s
+trainer.grad_accum.b7x8_accum3_f32              36.697 ms         27.25 trainer epochs/s
+trainer.checkpoint_roundtrip.b1x8_f32         1056.663 ms          0.95 save+load roundtrips/s
+model.quant.int8_per_channel.forward.b1x32       5.873 ms       5448.20 tokens/s (batch*seq per forward)
+model.quant.int4_group32.forward.b1x32           4.490 ms       7126.95 tokens/s (batch*seq per forward)
+agent.tool_dispatch.add_sequential               0.014 ms      72463.77 calls/s
+agent.tool_dispatch.add_concurrent_8threads    143.868 ms      55606.41 calls/s
+agent.streaming.mock_text_315bytes               0.030 ms      33003.30 runs/s
+agent.workflow.parallel8_plus1                   2.381 ms        420.04 workflows/s
+agent.retriever.hashing256_search_top5           0.444 ms       2251.49 queries/s
+agent.retriever.build_context_900chars           0.441 ms       2265.01 contexts/s
+agent.ann.cosine_2048x128_top10                  0.268 ms       3736.22 queries/s
+agent.ann.cosine_2048x128_top10_filtered         0.274 ms       3650.30 queries/s
+agent.ann.cosine_2048x128_batch32_top10          5.310 ms       6026.20 queries/s
+agent.ann.persistence_save_load_128x128         45.836 ms         21.82 roundtrips/s
+agent.ann.incremental_update_2048x128            0.174 ms     275545.35 mutations/s
+agent.sse.decode_openai_stream_128deltas         2.319 ms      55204.54 delta events/s
+agent.tool_batch.mock8_sleep2ms_sequential      20.604 ms        388.28 calls/s
+agent.tool_batch.mock8_sleep2ms_workers4         6.555 ms       1220.51 calls/s
+
+wrote 25 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m3\block1_python_m3.json

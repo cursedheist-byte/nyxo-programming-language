@@ -443,7 +443,20 @@ def run_models_section(r, env, model_dir):
 
     from onnx_graph import OnnxCausalLM, prompt_byte_ids
 
+    _load_t0 = time.perf_counter()
     model = OnnxCausalLM(model_dir)
+    load_cold_ms = (time.perf_counter() - _load_t0) * 1000.0
+    load_warm = []
+    for _ in range(5):
+        _load_t0 = time.perf_counter()
+        _extra_model = OnnxCausalLM(model_dir)
+        load_warm.append((time.perf_counter() - _load_t0) * 1000.0)
+        del _extra_model
+    load_extras = {
+        "model_load_cold_ms": round(load_cold_ms, 6),
+        "model_load_warm_median_ms": round(median_of(load_warm), 6),
+        "model_load_warm_samples_ms": [round(x, 6) for x in load_warm],
+    }
     env["onnxruntime_reference_provider"] = "CPUExecutionProvider"
     env["onnxruntime_session_providers"] = list(model.providers)
     env["onnxruntime_model_sha256"] = hashlib.sha256(model.model_bytes).hexdigest()
@@ -478,16 +491,19 @@ def run_models_section(r, env, model_dir):
     inp_b1x32 = token_batch(1, 32)
     inp_b4x32 = token_batch(4, 32)
 
-    def model_extras(tokens_per_iter, input_bytes):
-        return {"parameters": params, "tokens_per_iter": tokens_per_iter,
-                "input_bytes": input_bytes}
+    def model_extras(tokens_per_iter, input_bytes, extra=None):
+        out = {"parameters": params, "tokens_per_iter": tokens_per_iter,
+               "input_bytes": input_bytes}
+        if extra:
+            out.update(extra)
+        return out
 
     # 1-2. Full forward B=1x32 and B=4x32.
     r.run("model.forward.b1x32_f32", "model_inference", shape_b1x32, dtype_logits,
           2, 30, lambda: model.forward(inp_b1x32),
           "tokens/s (batch*seq per forward)",
-          ort_note + "; full forward -> logits [1,32,512]",
-          rate_scale=32.0, extras=model_extras(32, 256))
+          ort_note + "; full forward -> logits [1,32,512]; includes supplementary model_load_* extras measured once at section start",
+          rate_scale=32.0, extras=model_extras(32, 256, load_extras))
     r.run("model.forward.b4x32_f32", "model_inference",
           "B=4, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
           dtype_logits, 2, 30, lambda: model.forward(inp_b4x32),
@@ -979,7 +995,7 @@ def main():
         dec = decode_png_ref()
         assert dec.size == 1024 * 768 * 3
         r.run("media.image.decode_png_1024x768", "media_image",
-              "1024x768 RGB 8-bit PNG -> raw RGB bytes", "u8 RGB pixels", 2, 12,
+              "1024x768 RGB 8-bit PNG -> raw RGB bytes", "u8 RGB pixels", 2, 30,
               decode_png_ref, "MB/s (compressed input)",
               "Pillow (libpng-derived) Image.open(...).load() + convert('RGB').tobytes() on the same PNG fixture",
               fp=True,
@@ -1065,7 +1081,7 @@ def main():
         assert lm.shape == (NMELS, frames_n)
         r.run("media.audio.logmel_10s_16k_80mel", "media_audio",
               "160000 samples (10 s @ 16 kHz) -> [80, %d]" % frames_n,
-              "f32 samples -> f32 log-mel", 1, 10, logmel_ref, "STFT frames/s",
+              "f32 samples -> f32 log-mel", 1, 30, logmel_ref, "STFT frames/s",
               "NumPy float64 rfft on frames * symmetric Hann, power spectrum, HTK mel filterbank "
               "(80 filters) matrix product, ln(max(E,1e-10)), cast to float32", fp=True,
               extras={"frames": frames_n, "n_fft": NFFT, "hop": HOP, "n_mels": NMELS,
@@ -1094,7 +1110,7 @@ def main():
             assert im.size == (ew, eh) and im.mode == "RGB"
             assert np.array_equal(np.asarray(im), enc_src)
         r.run("media.image.encode_png_256x192", "media_image",
-              "256x192 RGB raw -> PNG bytes", "u8 RGB pixels -> PNG", 2, 20,
+              "256x192 RGB raw -> PNG bytes", "u8 RGB pixels -> PNG", 2, 30,
               png_encode_ref, "MB/s (output)",
               "NumPy scanline assembly + zlib.compress(raw, 0) stored blocks + zlib.crc32 chunks; "
               "output verified decodable by Pillow", fp=True,
@@ -1137,7 +1153,7 @@ def main():
 
         r.run("data.csv.read_200k_rows", "data_processing",
               "200,000 rows x 7 cols CSV -> typed DataFrame",
-              "int,str,str,float,int,bool,str", 1, 5, do_read, "rows/s",
+              "int,str,str,float,int,bool,str", 1, 30, do_read, "rows/s",
               "pandas %s pd.read_csv(io.StringIO(text)) on the identical 200,000-row CSV string "
               "(C tokenizer + type inference)" % pd.__version__,
               fp=table_fingerprint, extras=read_extras, rate_scale=DATA_CSV_ROWS)
@@ -1154,7 +1170,7 @@ def main():
                  if ((i * 7919) % 100000) / 100.0 > 500.0 and i % 3 != 0)]
         r.run("data.filter_200k_rows", "data_processing",
               "200,000 rows -> amount > 500.0 AND active == true (preserves row order)",
-              "int,str,str,float,int,bool,str", 2, 15, do_filter, "rows/s",
+              "int,str,str,float,int,bool,str", 2, 30, do_filter, "rows/s",
               "pandas boolean mask ((amount > 500.0) & active) creating a new DataFrame in row order",
               fp=table_fingerprint, extras=id_head_tail, rate_scale=DATA_CSV_ROWS)
 
@@ -1171,7 +1187,7 @@ def main():
         assert [str(v) for v in grouped["cat"].tolist()] == ["cat_%d" % k for k in range(8)]
         r.run("data.group_sum_200k_rows", "data_processing",
               "200,000 rows, 8 groups by cat -> sum(amount), sum(qty), count(note)",
-              "str,float,int,int", 2, 15, do_group, "rows/s",
+              "str,float,int,int", 2, 30, do_group, "rows/s",
               "pandas groupby('cat', sort=True).agg(sum/count).reset_index() (hash groupby, groups sorted by key)",
               fp=table_fingerprint, extras=data_shape_extras, rate_scale=DATA_CSV_ROWS)
 
@@ -1183,7 +1199,7 @@ def main():
         assert sorted_df.shape == (DATA_CSV_ROWS, 7), sorted_df.shape
         r.run("data.sort_200k_rows", "data_processing",
               "200,000 rows sorted by amount DESC, id ASC (ties broken by id)",
-              "int,str,str,float,int,bool,str", 2, 10, do_sort, "rows/s",
+              "int,str,str,float,int,bool,str", 2, 30, do_sort, "rows/s",
               "pandas sort_values(['amount', 'id'], ascending=[False, True], kind='mergesort') "
               "(multi-key stable sort + gather)",
               fp=table_fingerprint, extras=id_head_tail, rate_scale=DATA_CSV_ROWS)
@@ -1205,7 +1221,7 @@ def main():
         assert schema_of_df(joined) == "int,str,str,float,int,bool,str,str,float", schema_of_df(joined)
         r.run("data.join_inner_200k_20k", "data_processing",
               "200,000-row left table INNER JOIN 20,000-row lookup on id -> 20,000 rows x 9 cols",
-              "int,str,str,float,int,bool,str,str,float", 2, 10, do_join, "rows/s",
+              "int,str,str,float,int,bool,str,str,float", 2, 30, do_join, "rows/s",
               "pandas merge(right, on='id', how='inner') hash join; output = left columns + "
               "right non-key columns, left row order preserved",
               fp=table_fingerprint, extras=id_head_tail, rate_scale=DATA_CSV_ROWS)

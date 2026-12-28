@@ -72,7 +72,7 @@ pub fn run_media() -> Result<Vec<BenchRow>, String> {
             return Err("PNG decode is not deterministic".to_string());
         }
         let fp = fp_bytes(decoded.data());
-        let (warmup, iters) = (2usize, 12usize);
+        let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let img = Image::decode_png(std::hint::black_box(&png_bytes)).expect("decode");
             std::hint::black_box(img);
@@ -171,7 +171,7 @@ pub fn run_media() -> Result<Vec<BenchRow>, String> {
         }
         let frames = shape[1];
         let fp = fp_f32(&mel.to_vec_f32());
-        let (warmup, iters) = (1usize, 10usize);
+        let (warmup, iters) = (1usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let m = log_mel_spectrogram(
                 std::hint::black_box(&wav.samples),
@@ -234,7 +234,7 @@ pub fn run_media() -> Result<Vec<BenchRow>, String> {
         }
         let fp = fp_bytes(&encoded);
         let nbytes = encoded.len();
-        let (warmup, iters) = (2usize, 20usize);
+        let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let b = std::hint::black_box(&src).encode_png();
             std::hint::black_box(b);

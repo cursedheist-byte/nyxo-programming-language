@@ -452,7 +452,7 @@ pub fn run_gpu() -> Result<Vec<BenchRow>, String> {
     // Warm startup: subsequent context opens in the same process.
     {
         let warmup = 1usize;
-        let reps = 5usize;
+        let reps = 30usize;
         let mut raw = Vec::with_capacity(reps);
         let mut builds = Vec::with_capacity(reps);
         for i in 0..(warmup + reps) {
@@ -720,9 +720,10 @@ pub fn run_gpu() -> Result<Vec<BenchRow>, String> {
             "timing_source".to_string(),
             Json::str("host_wall_clock: enqueue of all stages -> completion of last kernel event (full op, 2 in-order kernel launches)"),
         ));
+        let last_stage_median = describe_samples(&last_stage).median_ms;
         extra.push((
             "last_stage_kernel_event_ms_median".to_string(),
-            Json::float(round6(median_sorted(&last_stage))),
+            Json::float(round6(last_stage_median)),
         ));
         extra.push((
             "last_stage_kernel_event_ms_raw".to_string(),
@@ -774,7 +775,7 @@ pub fn run_gpu() -> Result<Vec<BenchRow>, String> {
         );
         println!(
             "{:<40} full-op {:>9.4} ms  last-stage kernel {:>8.4} ms  {:>9.2} ops/s  verified={}",
-            row.name, row.per_iter_ms, median_sorted(&last_stage), row.rate, verified
+            row.name, row.per_iter_ms, last_stage_median, row.rate, verified
         );
         rows.push(row);
     }

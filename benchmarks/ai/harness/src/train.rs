@@ -20,6 +20,35 @@ use nyx_tensor::{DType, Tensor};
 
 use crate::common::*;
 
+/// Supplementary training phase breakdown (protocol 3.0): raw per-rep phase
+/// timings and their median plus samples/s. These describe the same measured
+/// steps as the headline total; they are timing-derived diagnostics and are
+/// excluded from cross-block/cross-side deterministic equality.
+fn push_phase_extras(
+    extra: &mut Vec<(String, Json)>,
+    phases: &[(&str, Vec<f64>)],
+    samples_per_sec: f64,
+) {
+    for (name, raw) in phases {
+        if raw.is_empty() {
+            continue;
+        }
+        let st = Timing::from_raw(raw.clone());
+        extra.push((
+            format!("phase_{}_median_ms", name),
+            Json::float(round6(st.median_ms)),
+        ));
+        extra.push((
+            format!("phase_{}_raw_ms", name),
+            Json::Array(raw.iter().map(|x| Json::float(round6(*x))).collect()),
+        ));
+    }
+    extra.push((
+        "samples_per_sec".to_string(),
+        Json::float(round6(samples_per_sec)),
+    ));
+}
+
 fn target_labels(n: usize, classes: usize) -> Tensor {
     let data: Vec<i64> = (0..n).map(|i| ((i * 7 + 3) % classes) as i64).collect();
     Tensor::from_slice_i64(&[n], &data).expect("labels")
@@ -222,9 +251,23 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         }
         let mut raw = Vec::with_capacity(reps);
         let mut losses = Vec::with_capacity(reps);
+        let mut phase_forward = Vec::with_capacity(reps);
+        let mut phase_backward = Vec::with_capacity(reps);
+        let mut phase_optimizer = Vec::with_capacity(reps);
         for _ in 0..reps {
             let t = Instant::now();
-            let value = step()?;
+            opt.zero_grad();
+            let tf = Instant::now();
+            let logits = mlp.forward(&x)?;
+            let loss = cross_entropy_loss(&logits, &target, None, "mean").map_err(e)?;
+            let value = loss.item_f64().map_err(|err| err.to_string())?;
+            phase_forward.push(tf.elapsed().as_secs_f64() * 1000.0);
+            let tb = Instant::now();
+            loss.backward().map_err(|err| err.to_string())?;
+            phase_backward.push(tb.elapsed().as_secs_f64() * 1000.0);
+            let to = Instant::now();
+            opt.step();
+            phase_optimizer.push(to.elapsed().as_secs_f64() * 1000.0);
             raw.push(t.elapsed().as_secs_f64() * 1000.0);
             losses.push(value);
         }
@@ -240,6 +283,26 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         let per_iter_ms = timing.median_ms;
         let timing_extra = timing.as_extra();
         let rate = 1000.0 / per_iter_ms;
+        let mut extra = vec![
+            timing_extra,
+            ("parameters".to_string(), Json::int(param_count as i64)),
+            ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+            ("loss_last_measured".to_string(), Json::float(round6(loss1))),
+            ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
+            (
+                "working_set_bytes_estimate".to_string(),
+                Json::int(((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64),
+            ),
+        ];
+        push_phase_extras(
+            &mut extra,
+            &[
+                ("forward_loss", phase_forward),
+                ("backward", phase_backward),
+                ("optimizer", phase_optimizer),
+            ],
+            batch as f64 * rate,
+        );
         let row = BenchRow {
             name: "mlp.train_step.b128_512_512_10_adamw_f32".to_string(),
             category: "ml_train".to_string(),
@@ -253,18 +316,8 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             rate_unit: "training steps/s".to_string(),
             flops_per_iter: Some(3.0 * mlp_flops()),
             fingerprint: None,
-            extra: vec![
-                timing_extra,
-                ("parameters".to_string(), Json::int(param_count as i64)),
-                ("loss_first_measured".to_string(), Json::float(round6(loss0))),
-                ("loss_last_measured".to_string(), Json::float(round6(loss1))),
-                ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
-                (
-                    "working_set_bytes_estimate".to_string(),
-                    Json::int(((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64),
-                ),
-            ],
-            notes: "full training step: optimizer.zero_grad, forward, cross_entropy_loss(mean), backward, AdamW.step; flops = 3x forward matmul FLOPs; loss decrease verified".to_string(),
+            extra,
+            notes: "full training step: optimizer.zero_grad, forward, cross_entropy_loss(mean), backward, AdamW.step; flops = 3x forward matmul FLOPs; loss decrease verified; supplementary phase_* timings and samples_per_sec reported".to_string(),
         };
         println!(
             "{:<46} {:>9.3} ms  {:>10.2} steps/s  loss {:.4} -> {:.4}",
@@ -296,15 +349,43 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         }
         let mut raw = Vec::with_capacity(reps);
         let mut loss_value = 0.0;
+        let mut phase_forward = Vec::with_capacity(reps);
+        let mut phase_backward = Vec::with_capacity(reps);
         for _ in 0..reps {
             let t = Instant::now();
-            loss_value = step()?;
+            for p in &opt_flags {
+                p.zero_grad();
+            }
+            let tf = Instant::now();
+            let logits = mlp.forward(&x)?;
+            let loss = cross_entropy_loss(&logits, &target, None, "mean").map_err(e)?;
+            loss_value = loss.item_f64().map_err(|err| err.to_string())?;
+            phase_forward.push(tf.elapsed().as_secs_f64() * 1000.0);
+            let tb = Instant::now();
+            loss.backward().map_err(|err| err.to_string())?;
+            phase_backward.push(tb.elapsed().as_secs_f64() * 1000.0);
             raw.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         let timing = Timing::from_raw(raw);
         let per_iter_ms = timing.median_ms;
         let timing_extra = timing.as_extra();
         let rate = 1000.0 / per_iter_ms;
+        let mut extra = vec![
+            timing_extra,
+            ("loss_value".to_string(), Json::float(round6(loss_value))),
+            (
+                "working_set_bytes_estimate".to_string(),
+                Json::int(((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64),
+            ),
+        ];
+        push_phase_extras(
+            &mut extra,
+            &[
+                ("forward_loss", phase_forward),
+                ("backward", phase_backward),
+            ],
+            batch as f64 * rate,
+        );
         let row = BenchRow {
             name: "mlp.forward_backward.b128_512_512_10_f32".to_string(),
             category: "ml_train".to_string(),
@@ -318,15 +399,8 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             rate_unit: "forward+backward steps/s".to_string(),
             flops_per_iter: Some(3.0 * mlp_flops()),
             fingerprint: None,
-            extra: vec![
-                timing_extra,
-                ("loss_value".to_string(), Json::float(round6(loss_value))),
-                (
-                    "working_set_bytes_estimate".to_string(),
-                    Json::int(((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64),
-                ),
-            ],
-            notes: "zero_grad, forward, cross_entropy_loss(mean), backward (no optimizer step); flops = 3x forward matmul FLOPs".to_string(),
+            extra,
+            notes: "zero_grad, forward, cross_entropy_loss(mean), backward (no optimizer step); flops = 3x forward matmul FLOPs; supplementary phase_* timings and samples_per_sec reported".to_string(),
         };
         println!(
             "{:<46} {:>9.3} ms  {:>10.2} steps/s  loss={:.4}",
@@ -361,6 +435,10 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             raw.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         for p in &params {
+            let finite = p.data().to_vec_f32().iter().all(|v| v.is_finite());
+            if !finite {
+                return Err("non-finite parameter after repeated AdamW steps".to_string());
+            }
             p.zero_grad();
         }
         let timing = Timing::from_raw(raw);
@@ -428,9 +506,26 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         }
         let mut raw = Vec::with_capacity(reps);
         let mut losses = Vec::with_capacity(reps);
+        let mut phase_forward = Vec::with_capacity(reps);
+        let mut phase_backward = Vec::with_capacity(reps);
+        let mut phase_optimizer = Vec::with_capacity(reps);
         for _ in 0..reps {
             let t = Instant::now();
-            let value = step()?;
+            opt.zero_grad();
+            let tf = Instant::now();
+            let logits = model.forward_tokens(&tokens).map_err(e)?;
+            let flat = logits
+                .reshape(&[32, cfg.vocab_size])
+                .map_err(|err| err.to_string())?;
+            let loss = cross_entropy_loss(&flat, &target, None, "mean").map_err(e)?;
+            let value = loss.item_f64().map_err(|err| err.to_string())?;
+            phase_forward.push(tf.elapsed().as_secs_f64() * 1000.0);
+            let tb = Instant::now();
+            loss.backward().map_err(|err| err.to_string())?;
+            phase_backward.push(tb.elapsed().as_secs_f64() * 1000.0);
+            let to = Instant::now();
+            opt.step();
+            phase_optimizer.push(to.elapsed().as_secs_f64() * 1000.0);
             raw.push(t.elapsed().as_secs_f64() * 1000.0);
             losses.push(value);
         }
@@ -446,6 +541,22 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         let per_iter_ms = timing.median_ms;
         let timing_extra = timing.as_extra();
         let rate = 1000.0 / per_iter_ms;
+        let mut extra = vec![
+            timing_extra,
+            ("parameters".to_string(), Json::int(param_count as i64)),
+            ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+            ("loss_last_measured".to_string(), Json::float(round6(loss1))),
+            ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
+        ];
+        push_phase_extras(
+            &mut extra,
+            &[
+                ("forward_loss", phase_forward),
+                ("backward", phase_backward),
+                ("optimizer", phase_optimizer),
+            ],
+            1.0 * rate,
+        );
         let row = BenchRow {
             name: "causal_lm.train_step.b1x32_f32".to_string(),
             category: "ml_train".to_string(),
@@ -459,14 +570,8 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             rate_unit: "training steps/s".to_string(),
             flops_per_iter: None,
             fingerprint: None,
-            extra: vec![
-                timing_extra,
-                ("parameters".to_string(), Json::int(param_count as i64)),
-                ("loss_first_measured".to_string(), Json::float(round6(loss0))),
-                ("loss_last_measured".to_string(), Json::float(round6(loss1))),
-                ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
-            ],
-            notes: "full CausalLM training step (optimizer.zero_grad, forward_tokens with grad, cross_entropy_loss(mean), backward, AdamW.step); loss decrease verified".to_string(),
+            extra,
+            notes: "full CausalLM training step (optimizer.zero_grad, forward_tokens with grad, cross_entropy_loss(mean), backward, AdamW.step); loss decrease verified; supplementary phase_* timings and samples_per_sec reported".to_string(),
         };
         println!(
             "{:<46} {:>9.3} ms  {:>10.2} steps/s  loss {:.4} -> {:.4}",
@@ -511,7 +616,7 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             Ok(r)
         };
         let warmup = 1usize;
-        let reps = 10usize;
+        let reps = 30usize;
         for _ in 0..warmup {
             let _ = run()?;
         }
@@ -629,7 +734,7 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             Ok(r)
         };
         let warmup = 1usize;
-        let reps = 10usize;
+        let reps = 30usize;
         for _ in 0..warmup {
             let _ = run()?;
         }
@@ -752,9 +857,26 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         }
         let mut raw = Vec::with_capacity(reps);
         let mut losses = Vec::with_capacity(reps);
+        let mut phase_forward = Vec::with_capacity(reps);
+        let mut phase_backward = Vec::with_capacity(reps);
+        let mut phase_optimizer = Vec::with_capacity(reps);
         for _ in 0..reps {
             let t = Instant::now();
-            let value = step()?;
+            opt.zero_grad();
+            let tf = Instant::now();
+            let logits = model.forward_tokens(&tokens).map_err(e)?;
+            let flat = logits
+                .reshape(&[32, cfg.vocab_size])
+                .map_err(|err| err.to_string())?;
+            let loss = cross_entropy_loss(&flat, &target, None, "mean").map_err(e)?;
+            let value = loss.item_f64().map_err(|err| err.to_string())?;
+            phase_forward.push(tf.elapsed().as_secs_f64() * 1000.0);
+            let tb = Instant::now();
+            loss.backward().map_err(|err| err.to_string())?;
+            phase_backward.push(tb.elapsed().as_secs_f64() * 1000.0);
+            let to = Instant::now();
+            opt.step();
+            phase_optimizer.push(to.elapsed().as_secs_f64() * 1000.0);
             raw.push(t.elapsed().as_secs_f64() * 1000.0);
             losses.push(value);
         }
@@ -770,6 +892,25 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         let per_iter_ms = timing.median_ms;
         let timing_extra = timing.as_extra();
         let rate = 1000.0 / per_iter_ms;
+        let mut extra = vec![
+            timing_extra,
+            ("parameters".to_string(), Json::int(total_params as i64)),
+            ("lora_parameters".to_string(), Json::int(lora_params as i64)),
+            ("lora_modules".to_string(), Json::int(lora_modules as i64)),
+            ("lora_rank".to_string(), Json::int(8)),
+            ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+            ("loss_last_measured".to_string(), Json::float(round6(loss1))),
+            ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
+        ];
+        push_phase_extras(
+            &mut extra,
+            &[
+                ("forward_loss", phase_forward),
+                ("backward", phase_backward),
+                ("optimizer", phase_optimizer),
+            ],
+            1.0 * rate,
+        );
         let row = BenchRow {
             name: "causal_lm.lora_train_step.b1x32_f32".to_string(),
             category: "ml_train".to_string(),
@@ -783,20 +924,8 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             rate_unit: "training steps/s".to_string(),
             flops_per_iter: None,
             fingerprint: None,
-            extra: vec![
-                timing_extra,
-                ("parameters".to_string(), Json::int(total_params as i64)),
-                (
-                    "lora_parameters".to_string(),
-                    Json::int(lora_params as i64),
-                ),
-                ("lora_modules".to_string(), Json::int(lora_modules as i64)),
-                ("lora_rank".to_string(), Json::int(8)),
-                ("loss_first_measured".to_string(), Json::float(round6(loss0))),
-                ("loss_last_measured".to_string(), Json::float(round6(loss1))),
-                ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
-            ],
-            notes: "full CausalLM LoRA training step (CausalLM::apply_lora(rank=8, alpha=16), optimizer over trainable adapter parameters only, forward_tokens with grad, cross_entropy_loss(mean), backward, AdamW.step); loss decrease verified".to_string(),
+            extra,
+            notes: "full CausalLM LoRA training step (CausalLM::apply_lora(rank=8, alpha=16), optimizer over trainable adapter parameters only, forward_tokens with grad, cross_entropy_loss(mean), backward, AdamW.step); loss decrease verified; supplementary phase_* timings and samples_per_sec reported".to_string(),
         };
         println!(
             "{:<46} {:>9.3} ms  {:>10.2} steps/s  loss {:.4} -> {:.4}  lora_params={}",
@@ -833,7 +962,7 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             .map_err(e)?
             .num_parameters();
         let warmup = 1usize;
-        let reps = 15usize;
+        let reps = 30usize;
         let mut raw = Vec::with_capacity(reps);
         let mut last: Option<(Trainer, nyx_nn::train::TrainSummary)> = None;
         for i in 0..(warmup + reps) {
@@ -983,7 +1112,7 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             ));
         }
         let warmup = 1usize;
-        let reps = 10usize;
+        let reps = 30usize;
         let mut raw = Vec::with_capacity(reps);
         let mut loaded_last: Option<Trainer> = None;
         for i in 0..(warmup + reps) {

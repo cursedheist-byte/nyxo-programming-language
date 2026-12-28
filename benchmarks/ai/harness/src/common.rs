@@ -202,15 +202,20 @@ pub fn describe_samples(samples: &[f64]) -> SampleStats {
     } else {
         0.0
     };
-    let (lo_idx, hi_idx, method) = match binom_lower_quantile(n) {
-        Some(k) if n >= 2 && k < n / 2 => (k, n - 1 - k, "order_statistic_binomial_exact_95pct"),
-        _ => {
-            // Normal approximation to the binomial for large n.
-            let k = ((n as f64) / 2.0 - 0.98 * (n as f64).sqrt())
-                .floor()
-                .max(0.0) as usize;
-            let k = k.min(n / 2 - 1);
-            (k, n - 1 - k, "order_statistic_normal_approx_95pct")
+    let (lo_idx, hi_idx, method) = if n < 2 {
+        // Same degenerate-interval label as compare_results.py describe_samples.
+        (0, 0, "none_n1")
+    } else {
+        match binom_lower_quantile(n) {
+            Some(k) if k < n / 2 => (k, n - 1 - k, "order_statistic_binomial_exact_95pct"),
+            _ => {
+                // Normal approximation to the binomial for large n.
+                let k = ((n as f64) / 2.0 - 0.98 * (n as f64).sqrt())
+                    .floor()
+                    .max(0.0) as usize;
+                let k = k.min(n / 2 - 1);
+                (k, n - 1 - k, "order_statistic_normal_approx_95pct")
+            }
         }
     };
     SampleStats {
@@ -265,6 +270,8 @@ impl Timing {
 /// Run `warmup` unmeasured iterations, then `reps` individually timed
 /// measured iterations.
 pub fn time_reps(warmup: usize, reps: usize, mut f: impl FnMut()) -> Timing {
+    // Protocol 3.0: no harness row reports fewer than 30 measured repetitions.
+    let reps = reps.max(30);
     for _ in 0..warmup {
         f();
     }

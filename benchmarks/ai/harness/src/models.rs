@@ -64,10 +64,68 @@ fn token_batch(batch: usize, seq: usize, vocab: usize) -> Tensor {
     Tensor::from_slice_i64(&[batch, seq], &data).expect("token batch")
 }
 
+/// Resolve the exported checkpoint directory used for the supplementary model
+/// load measurement.  The campaign runs from the repository root; the fallback
+/// resolves the same committed directory relative to the harness crate.
+fn model_export_dir() -> Result<std::path::PathBuf, String> {
+    if let Ok(p) = std::env::var("NYXO_MODEL_DIR") {
+        let path = std::path::PathBuf::from(p);
+        if path.join("config.json").exists() && path.join("model.safetensors").exists() {
+            return Ok(path);
+        }
+        return Err(format!("NYXO_MODEL_DIR={} has no config.json/model.safetensors", path.display()));
+    }
+    let candidates = [
+        std::path::PathBuf::from("benchmarks/ai/results/model_export"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../results/model_export"),
+    ];
+    for path in candidates {
+        if path.join("config.json").exists() && path.join("model.safetensors").exists() {
+            return Ok(path);
+        }
+    }
+    Err("model_export checkpoint not found (benchmarks/ai/results/model_export); run from the repository root".to_string())
+}
+
+/// Supplementary protocol-3.0 model loading measurement: one cold engine load
+/// via `CausalLMEngine::from_pretrained` followed by five warm loads from the
+/// same committed checkpoint.  Reported only as `model_load_*` extras; not part
+/// of any timed inference row.
+fn measure_model_load() -> Result<Vec<(String, Json)>, String> {
+    let dir = model_export_dir()?;
+    let t = Instant::now();
+    let cold = CausalLMEngine::from_pretrained(&dir, None).map_err(|e| e.to_string())?;
+    let cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+    drop(cold);
+    let mut warm = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = Instant::now();
+        let engine = CausalLMEngine::from_pretrained(&dir, None).map_err(|e| e.to_string())?;
+        warm.push(t.elapsed().as_secs_f64() * 1000.0);
+        drop(engine);
+    }
+    let st = Timing::from_raw(warm.clone());
+    Ok(vec![
+        (
+            "model_load_cold_ms".to_string(),
+            Json::float(round6(cold_ms)),
+        ),
+        (
+            "model_load_warm_median_ms".to_string(),
+            Json::float(round6(st.median_ms)),
+        ),
+        (
+            "model_load_warm_samples_ms".to_string(),
+            Json::Array(warm.iter().map(|x| Json::float(round6(*x))).collect()),
+        ),
+    ])
+}
+
 pub fn run_models() -> Result<Vec<BenchRow>, String> {
     let mut rows = Vec::new();
     let cfg = model_config();
     cfg.validate().map_err(|e| e.to_string())?;
+    let load_extras = measure_model_load()?;
     let model = CausalLM::new(cfg.clone(), 7).map_err(|e| e.to_string())?;
     let params = model.num_parameters();
     let input_bytes = |batch: usize, seq: usize| (batch * seq * 8) as i64;
@@ -87,6 +145,20 @@ pub fn run_models() -> Result<Vec<BenchRow>, String> {
         let per_iter_ms = timing.median_ms;
         let timing_extra = timing.as_extra();
         let tokens_per_iter = 32.0;
+        let mut extras = vec![
+            timing_extra,
+            ("parameters".to_string(), Json::int(params as i64)),
+            (
+                "tokens_per_iter".to_string(),
+                Json::int(tokens_per_iter as i64),
+            ),
+            (
+                "forwards_per_sec".to_string(),
+                Json::float(1000.0 / per_iter_ms),
+            ),
+            ("input_bytes".to_string(), Json::int(input_bytes(1, 32))),
+        ];
+        extras.extend(load_extras.clone());
         let row = BenchRow {
             name: "model.forward.b1x32_f32".to_string(),
             category: "model_inference".to_string(),
@@ -100,21 +172,9 @@ pub fn run_models() -> Result<Vec<BenchRow>, String> {
             rate_unit: "tokens/s (batch*seq per forward)".to_string(),
             flops_per_iter: None,
             fingerprint: Some(fingerprint(&out)),
-            extra: vec![
-                timing_extra,
-                ("parameters".to_string(), Json::int(params as i64)),
-                (
-                    "tokens_per_iter".to_string(),
-                    Json::int(tokens_per_iter as i64),
-                ),
-                (
-                    "forwards_per_sec".to_string(),
-                    Json::float(1000.0 / per_iter_ms),
-                ),
-                ("input_bytes".to_string(), Json::int(input_bytes(1, 32))),
-            ],
+            extra: extras,
             notes:
-                "nyx_nn::CausalLM::forward_tokens under no_grad; includes LM head logits [1,32,512]"
+                "nyx_nn::CausalLM::forward_tokens under no_grad; includes LM head logits [1,32,512]; includes supplementary model_load_* extras measured once at section start"
                     .to_string(),
         };
         println!(

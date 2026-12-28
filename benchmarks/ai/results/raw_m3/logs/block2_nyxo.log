@@ -1,0 +1,101 @@
+== NYXO AI benchmark harness ==
+host: windows x86_64 | cpu: 8 logical, backend avx1-runtime, avx=true avx2=false fma=false
+profile: release
+cuda: available=false reason=CUDA backend is not compiled into this build (no CUDA kernels); CUDA driver 9.1 reports 1 device(s): GeForce GT 730 (4096 MiB, compute capability 2.1). Use the OpenCL GPU backend (nyx_tensor::gpu) or CPU. devices=1
+opencl gpu: available=true reason=1 usable OpenCL GPU device(s) discovered (execution must still be verified per context); CPU OpenCL device(s) excluded: Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [platform Intel(R) OpenCL]
+  gpu[0]: GeForce GT 730 | platform NVIDIA CUDA | driver 391.35 | OpenCL 1.1 CUDA | 2 compute units | 4096 MiB global | 48 KiB local
+note: CUDA backend is not compiled into this build; CUDA requests fail explicitly.
+
+-- numeric (CPU tensor kernels) --
+tensor.matmul.512x512_f32                4.047 ms      247.08 ops/s  fp_sum=88.0000
+tensor.bmm.8x128x128_f32                 0.924 ms     1081.78 ops/s  fp_sum=-37.0000
+tensor.softmax.256x1024_f32              1.935 ms      516.82 ops/s  fp_sum=256.0000
+tensor.layernorm.256x512_f32             0.476 ms     2099.74 ops/s  fp_sum=1203.0690
+tensor.embedding.8192x256_idx128x64_f32     2.257 ms      443.13 ops/s  fp_sum=-1024.0000
+tensor.attention.4x4x128x64_f32          4.725 ms      211.66 ops/s  fp_sum=-33.0350
+tensor.mlp.128x512_2048_relu_f32        11.221 ms       89.12 ops/s  fp_sum=-662.4072
+tensor.transformer_block.2x128x256_f32    12.661 ms       78.98 ops/s  fp_sum=-808.4691
+quant.matmul.int8_per_channel.256x512x256     1.026 ms      974.18 ops/s  fp_sum=35512.0560
+quant.matmul.int8_affine_per_tensor.256x512x256     1.354 ms      738.74 ops/s  fp_sum=35518.1920
+quant.matmul.int4_group32.256x512x256     1.211 ms      826.10 ops/s  fp_sum=36195.3383
+attention.fused.causal_gqa.4x4x128x64_f32     7.412 ms      134.91 ops/s  fp_sum=-44.5145
+tokenizer.byte_level_encode_decode_240k     3.899 ms       61.56 MB/s  tokens/s=61555034
+
+-- gpu (real OpenCL GPU startup, transfers, kernels) --
+GPU probe: 1 usable OpenCL GPU device(s) discovered (execution must still be verified per context); CPU OpenCL device(s) excluded: Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [platform Intel(R) OpenCL]
+GPU verified: device=GeForce GT 730 build=4.646 ms self_test max_abs_error=0 sum_abs_error=0 e2e=2.098 ms
+gpu.startup.open_context_cold              52.8649 ms      18.92 opens/s  (build median 4.6462 ms)
+gpu.startup.open_context_warm              36.8377 ms      27.15 opens/s  (build median 1.4712 ms)
+gpu.transfer.h2d_4MB_f32                 device    1.4505 ms  e2e    1.7595 ms  (2.89 GB/s device)
+gpu.transfer.d2h_4MB_f32                 device    1.4358 ms  e2e    1.6499 ms  (2.92 GB/s device)
+gpu.elementwise.add_1M_f32               kernel    1.0041 ms  e2e    1.0646 ms     995.95 ops/s  verified=true
+gpu.elementwise.silu_1M_f32              kernel    0.7747 ms  e2e    0.8397 ms    1290.76 ops/s  verified=true
+gpu.gemv.1024x1024_f32                   kernel    0.4131 ms  e2e    0.4748 ms    2420.98 ops/s  verified=true
+gpu.gemm.512x512_f32                     kernel    9.2443 ms  e2e    9.4671 ms     108.17 ops/s  verified=true
+gpu.reduction.sum_1M_f32                 full-op    0.4575 ms  last-stage kernel   0.0060 ms    2186.03 ops/s  verified=true
+gpu.softmax.256x1024_f32                 kernel    0.2992 ms  e2e    0.3859 ms    3342.78 ops/s  verified=true
+gpu.layernorm.256x512_f32                kernel    0.2341 ms  e2e    0.3107 ms    4271.17 ops/s  verified=true
+gpu.attention.4x4x128x64_f32             kernel   41.8173 ms  e2e   43.1238 ms      23.91 ops/s  verified=true
+
+-- models (small CausalLM inference) --
+model.forward.b1x32_f32                  0.596 ms     53677.8 tokens/s (batch*seq per forward)
+model.forward.b4x32_f32                  2.950 ms     43393.5 tokens/s (batch*seq per forward)
+model.kv_cache_decode.24steps_f32        2.962 ms/24tok      8102.9 tokens/s (decode steps)  (0.123 ms/token)
+model.generate.greedy_24tok_f32          3.655 ms  e2e=6238.9 tok/s  decode=7225.5 tok/s  ttft=0.63 ms
+model.prefill.t8_f32                     0.282 ms     28328.6 tokens/s (prefill T=8)
+model.prefill.t32_f32                    0.617 ms     51855.5 tokens/s (prefill T=32)
+model.prefill.t64_f32                    1.205 ms     53101.0 tokens/s (prefill T=64)
+model.decode_step.ctx8_f32               0.112 ms      8968.6 steps/s  (0.112 ms/token, ctx=8)
+model.decode_step.ctx32_f32              0.140 ms      7165.9 steps/s  (0.140 ms/token, ctx=32)
+model.decode_step.ctx60_f32              0.231 ms      4334.6 steps/s  (0.231 ms/token, ctx=60)
+model.engine.forward.b1x32_f32           1.083 ms     29544.8 tokens/s (batch*seq per forward)
+model.engine.decode_step.ctx32_f32       0.211 ms      4740.5 steps/s  (0.211 ms/token, ctx=32)
+model.engine.generate.greedy_24tok_f32     5.825 ms  e2e=2597.3 tok/s  (engine greedy)
+model.quant.int8_per_channel.forward.b1x32     1.710 ms     18718.4 tokens/s (batch*seq per forward)  diff_vs_f32=0.00964 ratio=1.895
+model.quant.int4_group32.forward.b1x32     1.646 ms     19444.6 tokens/s (batch*seq per forward)  diff_vs_f32=0.14421 ratio=2.155
+
+-- train (MLP / CausalLM training steps, AdamW) --
+mlp.train_step.b128_512_512_10_adamw_f32           9.440 ms      105.93 steps/s  loss 1.9748 -> 1.6067
+mlp.forward_backward.b128_512_512_10_f32           6.289 ms      159.01 steps/s  loss=2.3025
+mlp.optimizer_step.adamw_512x512_f32               3.224 ms      310.15 steps/s
+causal_lm.train_step.b1x32_f32                    20.888 ms       47.87 steps/s  loss 5.5353 -> 1.0280
+gradcheck.mlp.b4x8_8_12_4_f64                     13.939 ms       71.74 passes/s  max_abs=3.395e-9 checked=192/192
+gradcheck.causal_lm.b1x5_f64_sampled               5.057 ms      197.76 passes/s  max_abs=3.108e-10 checked=8/1296
+causal_lm.lora_train_step.b1x32_f32               14.233 ms       70.26 steps/s  loss 6.0390 -> 4.3133  lora_params=26624
+trainer.grad_accum.b7x8_accum3_f32                 6.357 ms      157.32 epochs/s  w_diff=2.98e-8
+trainer.checkpoint_roundtrip.b1x8_f32             19.170 ms       52.17 roundtrips/s  bytes=3552384 dropout_restored=true
+
+-- agents (JSON, tools, workflows, RAG, vector search) --
+agent.json.stringify_parse_512records        1.505 ms      47.82 MB/s  bytes=71967
+agent.tool_dispatch.add_sequential           0.002 ms    588235.3 calls/s  (1.70 us/call)
+agent.tool_dispatch.add_concurrent_8threads    11.519 ms    694510.8 calls/s
+agent.streaming.mock_text_315bytes           0.009 ms    108695.7 runs/s  events=27
+agent.workflow.parallel8_plus1               1.148 ms       870.9 workflows/s
+agent.vector_index.cosine_2048x128_top10     0.127 ms      7861.6 queries/s  (127.2 us/query) top=doc-00001
+agent.vector_index.cosine_2048x128_top10_filtered     0.097 ms     10362.7 queries/s  (96.5 us/query)
+agent.retriever.hashing256_search_top5       0.050 ms     19880.7 queries/s  (50.3 us/query) chunks=480
+agent.retriever.build_context_900chars       0.055 ms     18083.2 contexts/s  chars=624
+agent.ann.cosine_2048x128_top10                   0.0541 ms     18484.3 queries/s  recall@10=1.000
+agent.ann.cosine_2048x128_top10_filtered          0.0587 ms     17035.8 queries/s  filtered recall@10=1.000
+agent.ann.cosine_2048x128_batch32_top10           1.8761 ms/batch     17056.2 queries/s  (58.6 us/query)
+agent.ann.persistence_save_load_128x128            5.857 ms      170.73 roundtrips/s  bytes=262587
+agent.ann.incremental_update_2048x128             7.5328 ms      6372.1 mutations/s  nodes=3088 tombstones=1024
+agent.sse.decode_openai_stream_128deltas          0.5223 ms    245046.4 events/s  (42.0 MB/s)
+agent.tool_batch.mock8_sleep2ms_sequential        20.685 ms       386.8 calls/s  workers=1
+agent.tool_batch.mock8_sleep2ms_workers4           6.057 ms      1320.7 calls/s  workers=4
+
+-- media (PNG decode/encode, bilinear resize, log-mel spectrogram) --
+media.image.decode_png_1024x768             17.670 ms      84.5 MB/s
+media.image.resize_1024x768_to_256x192       4.169 ms     11.79 Mpix/s
+media.audio.logmel_10s_16k_80mel             4.007 ms  248842.5 frames/s
+media.image.encode_png_256x192               0.126 ms    1169.6 MB/s  bytes=147726
+
+-- data (columnar CSV parse, filter, group-by, sort, inner join) --
+data fixture: 200000 rows x 7 cols, 8176974 CSV bytes, fnv1a=19393221b43a1c3b, parse=145.16 ms
+data.csv.read_200k_rows                     82.815 ms     2415015.6 rows/s
+data.filter_200k_rows                        2.693 ms    74267996.1 rows/s
+data.group_sum_200k_rows                    37.685 ms     5307165.5 rows/s
+data.sort_200k_rows                         82.972 ms     2410464.8 rows/s
+data.join_inner_200k_20k                     2.590 ms    77229022.7 rows/s
+
+wrote 75 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m3\block2_nyxo.json

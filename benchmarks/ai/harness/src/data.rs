@@ -200,7 +200,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
     {
         let parsed = read_csv(&csv).map_err(|e| e.to_string())?;
         let fp = table_fingerprint(&parsed);
-        let (warmup, iters) = (1usize, 5usize);
+        let (warmup, iters) = (1usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let t = read_csv(std::hint::black_box(&csv)).expect("read_csv");
             std::hint::black_box(t);
@@ -276,7 +276,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             }
         }
         let fp = table_fingerprint(&filtered);
-        let (warmup, iters) = (2usize, 15usize);
+        let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let f = base
                 .filter_all(std::hint::black_box(&preds))
@@ -357,7 +357,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             ));
         }
         let fp = table_fingerprint(&grouped);
-        let (warmup, iters) = (2usize, 15usize);
+        let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let g = base
                 .group_by(&["cat"], std::hint::black_box(&aggs))
@@ -408,7 +408,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             }
         }
         let fp = table_fingerprint(&sorted);
-        let (warmup, iters) = (2usize, 10usize);
+        let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let s = base
                 .sort_by(std::hint::black_box(&keys))
@@ -474,7 +474,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             }
         }
         let fp = table_fingerprint(&joined);
-        let (warmup, iters) = (2usize, 10usize);
+        let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
             let j = base
                 .join(std::hint::black_box(&right), &["id"], JoinType::Inner)

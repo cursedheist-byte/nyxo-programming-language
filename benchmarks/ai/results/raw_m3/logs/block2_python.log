@@ -1,0 +1,56 @@
+== Python/NumPy baseline ==
+  python_version: 3.14.7
+  numpy_version: 2.5.2
+  blas_name: scipy-openblas
+  blas_version: 0.3.34.0.0
+  blas_configuration: OpenBLAS 0.3.34.0.0  USE64BITINT DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+  openblas_num_threads_env: 8
+  logical_cpus: 8
+
+tensor.matmul.512x512_f32                        7.493 ms        133.45 ops/s
+tensor.bmm.8x128x128_f32                         2.990 ms        334.49 ops/s
+tensor.softmax.256x1024_f32                      4.548 ms        219.87 ops/s
+tensor.layernorm.256x512_f32                     0.639 ms       1565.93 ops/s
+tensor.embedding.8192x256_idx128x64_f32          2.633 ms        379.75 ops/s
+tensor.attention.4x4x128x64_f32                  5.877 ms        170.16 ops/s
+tensor.mlp.128x512_2048_relu_f32                15.438 ms         64.78 ops/s
+tensor.transformer_block.2x128x256_f32          25.225 ms         39.64 ops/s
+quant.matmul.int8_per_channel.256x512x256        2.663 ms        375.51 ops/s
+   quant ref fingerprint: {'numel': 65536, 'first': 17.931922912597656, 'sum': 35512.03503227234, 'abs_sum': 550082.9681415558}
+quant.matmul.int8_affine_per_tensor.256x512x256     2.544 ms        393.07 ops/s
+   quant ref fingerprint: {'numel': 65536, 'first': 17.926559448242188, 'sum': 35518.16735839844, 'abs_sum': 550018.4764404297}
+quant.matmul.int4_group32.256x512x256            2.661 ms        375.74 ops/s
+   quant ref fingerprint: {'numel': 65536, 'first': 17.96573257446289, 'sum': 36195.52565956116, 'abs_sum': 551789.571264267}
+attention.fused.causal_gqa.4x4x128x64_f32       18.031 ms         55.46 ops/s
+   attention ref fingerprint: {'numel': 131072, 'first': -0.2138671875, 'sum': -44.514507321757264, 'abs_sum': 7049.107379038702}
+== ONNX Runtime model reference ==
+  onnxruntime 1.30.0 providers=['CPUExecutionProvider'] model_bytes=1468511 sha256=a6e3fcf807cd0efa
+model.forward.b1x32_f32                          3.394 ms       9427.29 tokens/s (batch*seq per forward)
+model.forward.b4x32_f32                         10.472 ms      12222.78 tokens/s (batch*seq per forward)
+model.kv_cache_decode.24steps_f32               33.359 ms        719.45 tokens/s (decode steps)
+model.generate.greedy_24tok_f32                 36.085 ms        665.09 tokens/s (end-to-end incl. prompt)
+model.prefill.t8_f32                             1.755 ms       4558.27 tokens/s (prefill)
+model.prefill.t32_f32                            2.342 ms      13660.62 tokens/s (prefill)
+model.prefill.t64_f32                            4.125 ms      15515.53 tokens/s (prefill)
+model.decode_step.ctx8_f32                       1.506 ms        663.83 decode steps/s
+model.decode_step.ctx32_f32                      1.226 ms        815.33 decode steps/s
+model.decode_step.ctx60_f32                      1.087 ms        919.62 decode steps/s
+model.engine.forward.b1x32_f32                   2.884 ms      11097.05 tokens/s (batch*seq per forward)
+model.engine.decode_step.ctx32_f32               1.388 ms        720.25 decode steps/s
+model.engine.generate.greedy_24tok_f32          47.592 ms        504.29 tokens/s (end-to-end incl. prompt)
+tokenizer.byte_level_encode_decode_240k          7.456 ms         32.19 MB/s
+agent.json.stringify_parse_512records            4.899 ms         14.69 MB/s (round trip)
+agent.vector_index.cosine_2048x128_top10         0.276 ms       3617.29 queries/s
+agent.vector_index.cosine_2048x128_top10_filtered     0.161 ms       6222.78 queries/s
+media.image.decode_png_1024x768                 38.489 ms         38.79 MB/s (compressed input)
+media.image.resize_1024x768_to_256x192          33.980 ms          1.45 Mpixels/s
+media.audio.logmel_10s_16k_80mel                25.586 ms      38966.47 STFT frames/s
+media.image.encode_png_256x192                   0.362 ms        407.69 MB/s (output)
+data fixture: 200000 rows x 7 cols, 8176974 CSV bytes, fnv1a=19393221b43a1c3b
+data.csv.read_200k_rows                        261.591 ms     764551.86 rows/s
+data.filter_200k_rows                            8.645 ms   23135161.40 rows/s
+data.group_sum_200k_rows                        32.727 ms    6111124.69 rows/s
+data.sort_200k_rows                            158.980 ms    1258016.71 rows/s
+data.join_inner_200k_20k                         4.723 ms   42348208.14 rows/s
+
+wrote 38 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m3\block2_python.json
