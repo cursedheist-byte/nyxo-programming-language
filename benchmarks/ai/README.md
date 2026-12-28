@@ -1,12 +1,89 @@
 # benchmarks/ai
 
-Permanent AI benchmark suite for NYXO's native AI stack (Omniversal, protocol
-2.5: 75 protocol rows = 63 CPU/NYXO rows [38 matched + 25 NYXO-only] + 12 real
-OpenCL GPU rows NYXO-only). Protocol 2.4 added the P7 fast-path results (same
-workloads as 2.3, hybrid packed-panel quantized matmul description) and four
-`media.*` multimodal preprocessing rows; protocol 2.5 adds domain F
-(`F_data_engineering`) with five `data.*` rows comparing the dependency-free
-`nyx_data` columnar engine against pandas 3.0.5.
+Permanent AI benchmark suite for NYXO's native AI stack. **Current campaign:
+Protocol 3.0 (Mission 3 — Operation Dominance)** — 75 rows = **63 matched**
+against executable external/manual references (38 carried over from Protocol
+2.5 + 25 newly matched) + **12 real OpenCL GPU rows NYXO-only**. Official
+Protocol 3.0 scorecard (4 ABBA-interleaved blocks, independent
+comparator/auditor): **59 NYXO WIN / 1 NYXO LOSS / 3 STATISTICAL TIE /
+12 NYXO-ONLY / 0 INVALID / 0 NOT YET TESTED**; 75/75 rows validated, 785
+checks, 0 failed. Old 38 rows: 36 WIN / 0 LOSS / 2 TIE (all 24 original losses
+now wins). New 25 rows: 23 WIN / 1 LOSS / 1 TIE. GPU 12 remain NYXO-only and
+are never counted as wins.
+
+- Current protocol: `benchmark_protocol_m3.json` (SHA-256
+  `572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c`) and
+  `AI_BENCHMARK_PROTOCOL_3.md`. Current outputs:
+  `MISSION_3_SCORECARD.md`, `mission3_manifest.json`,
+  `results/comparison_m3.json`, `results/comparison_m3.md`,
+  `results/methodology_audit_m3.json`, `results/raw_m3/`.
+  Full narrative: `docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`.
+- Historical Protocol 2.5 artifacts (`benchmark_protocol.json`,
+  `AI_BENCHMARK_MANIFEST.json`, `results/raw/run*`,
+  `results/nyxo_ai_bench.json`, `results/python_numpy_bench.json`,
+  `results/comparison.json`, `results/comparison.md`, and
+  `docs/ai/NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md`) remain byte-for-byte
+  untouched; Protocol 2.5 measured results are preserved in the clearly
+  labelled historical section of `RESULTS.md`.
+
+Historical Protocol 2.5 summary (superseded for new measurements): 75
+protocol rows = 63 CPU/NYXO rows [38 matched + 25 NYXO-only] + 12 real OpenCL
+GPU rows NYXO-only; 13 wins / 25 losses over 38 matched rows. Protocol 2.4
+added the P7 fast-path results (same workloads as 2.3, hybrid packed-panel
+quantized matmul description) and four `media.*` multimodal preprocessing
+rows; protocol 2.5 added domain F (`F_data_engineering`) with five `data.*`
+rows comparing the dependency-free `nyx_data` columnar engine against pandas
+3.0.5.
+
+## Protocol 3.0 (Mission 3) summary
+
+| Domain | Rows | Matched | WIN | LOSS | TIE | NYXO-ONLY | Geomean S (matched) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A numerical computing (incl. 12 GPU rows) | 24 | 12 | 11 | 0 | 1 | 12 | 1.577 |
+| B ML training | 9 | 9 | 9 | 0 | 0 | 0 | 3.441 |
+| C model inference | 16 | 16 | 16 | 0 | 0 | 0 | 5.421 |
+| D AI data infrastructure | 15 | 15 | 13 | 1 | 1 | 0 | 1.651 |
+| E agents orchestration | 6 | 6 | 5 | 0 | 1 | 0 | 2.029 |
+| F data engineering | 5 | 5 | 5 | 0 | 0 | 0 | 2.128 |
+
+Non-wins: `agent.ann.incremental_update_2048x128` **LOSS** (S = 0.0187);
+statistical ties `tensor.layernorm.256x512_f32` (S = 1.041),
+`agent.vector_index.cosine_2048x128_top10_filtered` (S = 0.971) and
+`agent.tool_batch.mock8_sleep2ms_sequential` (S = 0.991). The 25 new matched
+rows use manual independent NumPy/stdlib references (not PyTorch,
+TensorFlow, JAX, PEFT, FAISS, hnswlib, LangGraph or LangChain, none of which
+are installed offline); the original 38 rows keep NumPy/OpenBLAS, ONNX
+Runtime 1.30.0, pandas 3.0.5, Pillow 12.3.0/zlib and CPython stdlib
+references. All NYXO rows are native Rust; the benchmark path links no
+external math or inference library.
+
+The `benchmarks/ai/harness` binary is built and run exactly as before; the
+Protocol 3.0 campaign additionally uses:
+- `python_baseline_m3.py` — protocol-compliant runner for the 38 original
+  Python/NumPy/ORT/pandas/Pillow reference rows (warmup/reps/phase fields).
+- `python_m3_training.py` — manual independent NumPy references for the 9
+  training rows and 2 quantized-model rows.
+- `python_m3_agents.py` — manual independent NumPy/stdlib references for the
+  14 retriever/agent/tool/ANN/SSE/tool-batch rows.
+- `run_campaign_m3.py` — executes 4 ABBA-interleaved blocks (`nyxo`,
+  `python`, `python_m3`), writes `results/raw_m3/block{1..4}_*.json` and
+  `campaign_run.json`, and sets thread environments per child.
+- `compare_results_m3.py` — independent comparator/auditor; validates all
+  75 rows, computes pooled medians, seeded bootstrap 95% CIs for S and
+  Mann-Whitney U / Welch diagnostics, applies the strict classification
+  rules, and writes `comparison_m3.{json,md}`, `methodology_audit_m3.json`,
+  `mission3_manifest.json` and `MISSION_3_SCORECARD.md`.
+
+Re-run from the repository root (with `$env:PYTHONUTF8='1'`):
+
+```powershell
+cargo build --release --offline -p nyx_ai_bench
+python benchmarks/ai/run_campaign_m3.py --raw-dir benchmarks/ai/results/raw_m3
+python benchmarks/ai/compare_results_m3.py
+```
+
+Never run the harness or Python baselines without `--out` when reproducing
+historical artifacts: Protocol 2.5 files must not be overwritten.
 
 ## Layout
 
@@ -85,9 +162,28 @@ workloads as 2.3, hybrid packed-panel quantized matmul description) and four
   `model_export/{config.json,model.safetensors}` (exported seed-7 checkpoint,
   17 tensors, 1,183,832 bytes) and `onnx_crosscheck/` (exported ONNX MLP,
   638 bytes + inputs/expected).
-- `RESULTS.md` - measured protocol-2.5 results, per-domain summaries (A-F,
-  never combined), wins/losses, NYXO-only rows, environment, methodology and
-  limitations. Generated from the pooled manifest/comparison artifacts.
+- `RESULTS.md` - Protocol 3.0 current results first (with per-domain summaries
+  A-F, never combined, wins/losses/ties, NYXO-only rows, environment,
+  methodology and limitations), followed by the preserved, clearly labelled
+  historical protocol-2.5 results.
+- `AI_BENCHMARK_PROTOCOL_3.md` and `benchmark_protocol_m3.json` - current
+  Protocol 3.0 specification and machine-readable 75-row protocol.
+- `compare_results_m3.py`, `run_campaign_m3.py`, `python_baseline_m3.py`,
+  `python_m3_training.py`, `python_m3_agents.py` - Protocol 3.0 campaign
+  runner, manual independent references and independent comparator/auditor.
+- `MISSION_3_SCORECARD.md` / `mission3_manifest.json` - official Protocol 3.0
+  scorecard and 75-row manifest (all required fields, raw timings, pooled
+  medians, CIs, p-values, classification).
+- `results/raw_m3/` - 4 ABBA blocks (`block{1..4}_{nyxo,python,python_m3}.json`),
+  `campaign_run.json` and per-step logs.
+- `results/comparison_m3.json` / `comparison_m3.md` /
+  `results/methodology_audit_m3.json` - protocol 3.0 comparison output and
+  independent methodology audit (75/75 rows, 785 checks, 0 failed).
+
+Items below describing which rows are matched or NYXO-only reflect the
+historical Protocol 2.5 campaign; Protocol 3.0 promotes the 25 CPU NYXO-only
+rows to matched external/manual comparisons and keeps only the 12 GPU rows
+NYXO-only.
 
 ## Metric definitions
 

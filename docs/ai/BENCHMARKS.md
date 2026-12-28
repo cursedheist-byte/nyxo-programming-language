@@ -3,13 +3,112 @@
 The permanent suite is [`benchmarks/ai/`](../../benchmarks/ai/README.md).
 Measured numbers for the reference host are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
-preserved in `benchmarks/ai/results/raw/`. This page documents the rules the
-suite follows so results can be interpreted and reproduced honestly. The
-current static protocol is version 2.5 (`benchmark_protocol.json`, 75 rows:
-63 CPU rows + 12 real OpenCL GPU rows = 38 matched reference rows + 25 CPU
-NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.5).
+preserved in `benchmarks/ai/results/raw_m3/` (Protocol 3.0) and
+`benchmarks/ai/results/raw/` (historical Protocol 2.5). This page documents the
+rules so results can be interpreted and reproduced honestly.
 
-## Rules
+**Current static protocol: version 3.0 (Mission 3 — Operation Dominance)**,
+`benchmark_protocol_m3.json` (SHA-256
+`572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c`) and
+`AI_BENCHMARK_PROTOCOL_3.md`. It defines 75 rows: **63 matched** against
+executable external/manual references (38 original Protocol 2.5 workloads +
+25 formerly NYXO-only CPU rows) + **12 real OpenCL GPU rows NYXO-ONLY**
+(indices 54–65). Historical Protocol 2.5 files (`benchmark_protocol.json`,
+`AI_BENCHMARK_MANIFEST.json`, `results/raw/run*`, `results/comparison.*`,
+`docs/ai/NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md`) are byte-for-byte untouched;
+the Protocol 2.5 rules below are preserved as a labelled historical section.
+
+## Protocol 3.0 (Mission 3) — current rules
+
+1. **Same real implementations, same inputs, same tolerances.** The Rust
+   harness (`nyx_ai_bench`) links the workspace crates directly and is built in
+   release mode (`opt-level=3`, `lto="thin"`, `codegen-units=1`). Workloads,
+   dims, dtypes, precision and tolerances for the 38 original matched rows are
+   carried over unchanged from Protocol 2.5; the 25 new rows add executable
+   references for training, quantized model inference, retriever, agents,
+   ANN, SSE and tool batches using the same deterministic inputs on both sides.
+   No workload is reduced, no tolerance loosened, no reference altered.
+2. **Attribution is explicit.** All NYXO rows execute native Rust code from this
+   repository (no external BLAS/CUDA/ONNX Runtime/Python library inside NYXO
+   rows). No integrated external libraries are used in the benchmark path.
+   Reference-side direct external execution is NumPy 2.5.2/OpenBLAS 0.3.34,
+   ONNX Runtime 1.30.0 CPUExecutionProvider, pandas 3.0.5, Pillow 12.3.0/zlib
+   and CPython 3.14.7 stdlib. The 25 new matched rows use **manual independent
+   NumPy/stdlib references** (`python_m3_training.py`, `python_m3_agents.py`),
+   not PyTorch, TensorFlow, JAX, PEFT, FAISS, hnswlib, LangChain, LangGraph or
+   llama.cpp (all absent offline; §11 of the protocol lists the missing
+   environments).
+3. **4-block ABBA campaign.** Four interleaved blocks run all three
+   implementations as separate fresh processes: block 1 NYXO → Python original
+   → Python M3; block 2 Python original → Python M3 → NYXO; block 3 and 4
+   repeat the same order alternation (ABBA). `run_campaign_m3.py` records the
+   harness SHA-256, every child exit code and every raw file SHA-256 in
+   `results/raw_m3/campaign_run.json`. All four blocks are pooled; nothing is
+   cherry-picked.
+4. **Repetition policy.** ≥30 measured repetitions per run for every row where
+   practical (rows with fewer in 2.5 were raised to 30 on both sides); pooled
+   ≥120 samples per side for every matched row, satisfying the ≥101
+   paired/interleaved requirement for close comparisons. The only exception is
+   `gpu.startup.open_context_cold` (1 cold open/run, 4 pooled). Warm-up
+   iterations are unmeasured per row and declared in the protocol.
+5. **Timing and phase separation.** Per-rep monotonic wall clock
+   (`Instant::now` / `perf_counter`, ns resolution, reported in ms). Every
+   raw sample is stored. Model load (cold/warm), prefill, first-token latency,
+   decode, end-to-end generation; training forward+loss, backward, optimizer
+   step, full step and samples/s; GPU kernel/transfer event time vs host e2e
+   and last-stage kernel event are collected and validated separately and are
+   never used for headline classification.
+6. **Statistics and strict classification.** Pooled median per side;
+   `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
+   `R_throughput = P_NYXO / P_ref` (checked consistent with `1/R_t`).
+   Two-thousand-resample seeded percentile bootstrap 95% CI for S (seed = first
+   64 bits of SHA-256(row id)); two-sided tie/continuity-corrected Mann-Whitney
+   U at α = 0.01 as primary test; Welch t-test diagnostic. **NYXO WIN** iff
+   S > 1 AND CI low(S) > 1 AND p < 0.01; **NYXO LOSS** iff S < 1 AND CI
+   high(S) < 1 AND p < 0.01; otherwise **STATISTICAL TIE**. `0.95 ≤ S ≤ 1.05`
+   sets the close flag. GPU rows without an executable external GPU reference
+   are **NYXO-ONLY** and are never counted as wins or losses. Every row's
+   classification is one of NYXO WIN / NYXO LOSS / STATISTICAL TIE /
+   NYXO-ONLY / INVALID / NOT YET TESTED.
+7. **Independent validation and audit.** Each protocol row carries a validation
+   object (output fingerprint tolerance and/or semantic checks, plus
+   `self_check` where declared). `compare_results_m3.py` independently
+   re-validates all raw files, cross-checks row sets, environment consistency,
+   historical Protocol 2.5 immutability, campaign SHA-256s, throughput
+   consistency, output equality and declared informational exclusions, and
+   exits non-zero if any check fails. Official campaign result: **75/75 rows,
+   785 checks, 0 failed**; outputs `results/comparison_m3.json`/`.md`,
+   `results/methodology_audit_m3.json`, `mission3_manifest.json` and
+   `MISSION_3_SCORECARD.md`. Output SHA-256s are recorded in the audit.
+8. **Shadow / safe handling of historical artifacts.** Protocol 3.0 writes only
+   new `*_m3` files. Protocol 2.5 scripts/artifacts are not rewritten; running
+   the current campaign never writes to `results/raw/` or the historical
+   manifest/protocol/report.
+9. **No GPU claims without a GPU run; no CUDA claims.** OpenCL rows run only
+   after `GpuContext::verify_execution()` passes and every result is verified
+   against the CPU kernel. CUDA is uncompiled/unavailable on this host and is
+   never claimed. No external GPU reference framework (CUDA, PyTorch, CuPy,
+   pyopencl) or OpenCL SDK is installed, so the 12 GPU rows remain NYXO-ONLY.
+10. **Reproduction (PowerShell, repo root).** `$env:PYTHONUTF8='1'`;
+    `cargo build --release --offline -p nyx_ai_bench`;
+    `python benchmarks/ai/run_campaign_m3.py --raw-dir benchmarks/ai/results/raw_m3`;
+    `python benchmarks/ai/compare_results_m3.py`. Thread environments are set
+    per child by the runner: NYXO gets 8 threads (`NYXO_NUM_THREADS` unset,
+    `OPENBLAS/OMP/RUSTFLAGS/RAYON_NUM_THREADS` removed); Python gets
+    `OPENBLAS_NUM_THREADS=8`, `OMP_NUM_THREADS=8` and the NYXO variables
+    removed.
+
+Official Protocol 3.0 outcome: **59 NYXO WIN / 1 NYXO LOSS / 3 STATISTICAL
+TIE / 12 NYXO-ONLY** across 75 rows (63 matched: 59/1/3; old 38 rows: 36/0/2;
+new 25 rows: 23/1/1). Domain geomeans (matched, verified): A 1.577 (12 rows
+incl. 12 GPU NYXO-only), B 3.441 (9), C 5.421 (16), D 1.651 (15), E 2.029 (6),
+F 2.128 (5). Non-wins: row 50 ANN incremental update LOSS (S = 0.0187);
+ties row 3 LayerNorm (1.041), row 39 filtered VectorIndex (0.971), row 52
+sequential tool batch (0.991). The shared-host block variance and missing
+frameworks/hardware are disclosed in `docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`,
+`benchmarks/ai/results/comparison_m3.md` and `AI_BENCHMARK_PROTOCOL_3.md`.
+
+## Rules (Protocol 2.5 historical, preserved)
 
 1. **Measured on the real implementation.** The Rust harness
    (`nyx_ai_bench`, package `benchmarks/ai/harness`) links the workspace crates

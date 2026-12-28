@@ -1,4 +1,400 @@
-# NYXO AI Benchmark Results (protocol 2.5, Omniversal P9)
+# NYXO AI Benchmark Results — Protocol 3.0 (Mission 3, Operation Dominance)
+
+Measured on 2026-12-28 (official campaign `2026-12-28T20:51:20Z` –
+`2026-12-28T21:00:48Z`) on the reference host under **Protocol 3.0**
+(`benchmark_protocol_m3.json`, SHA-256
+`572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c`;
+`AI_BENCHMARK_PROTOCOL_3.md`). Protocol 3.0 supersedes Protocol 2.5 for new
+measurements only: the frozen 0.1.0 language baseline (`release/nyxo.exe`),
+Protocol 2.5 files, raw runs, manifest and
+`docs/ai/NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md` are byte-for-byte untouched. The
+Protocol 2.5 results are preserved unchanged at the end of this file under
+"Historical Protocol 2.5 results".
+
+The official Protocol 3.0 campaign ran 4 ABBA-interleaved blocks, each with
+fresh processes for all three implementations (`nyx_ai_bench`, original Python
+reference, new M3 Python/stdlib reference), and pooled all raw per-rep samples
+(≥120 pooled samples per side for every matched row; 4 cold OpenCL opens for
+`gpu.startup.open_context_cold`). Independent comparator/auditor
+`compare_results_m3.py` validated **75/75 rows, 785 checks, 0 failed**
+(`audit_ok=true`, `missing_reference_sources=[]`).
+
+## Scorecard (official Protocol 3.0 campaign)
+
+| Subset | NYXO WIN | NYXO LOSS | STATISTICAL TIE | NYXO-ONLY | INVALID | NOT YET TESTED |
+|---|---:|---:|---:|---:|---:|---:|
+| All 75 rows | **59** | **1** | **3** | **12** | 0 | 0 |
+| Matched 63 (38 old + 25 new) | **59** | **1** | **3** | 0 | 0 | 0 |
+| Old 38 matched rows (Protocol 2.5 set) | **36** | **0** | **2** | 0 | 0 | 0 |
+| New 25 matched rows (Protocol 3.0 additions) | **23** | **1** | **1** | 0 | 0 | 0 |
+| GPU 12 NYXO-only rows | 0 | 0 | 0 | 12 | 0 | 0 |
+
+All 24 Protocol 2.5 losing rows are now classified NYXO WIN under the stricter
+Protocol 3.0 rule. Two Protocol 2.5 wins became statistical ties because the
+stricter rule requires S outside 1, a bootstrap 95% CI for S excluding 1 and
+Mann-Whitney U p < 0.01. Ties and the one new loss are never counted as wins;
+GPU rows are NYXO-ONLY and never counted as wins or losses.
+
+## Domain summary (never combined into one score)
+
+| Domain | Rows | Matched | WIN | LOSS | TIE | NYXO-ONLY | INVALID | Geomean S (verified matched) | n |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A Numerical computing | 24 | 12 | 11 | 0 | 1 | 12 | 0 | 1.577 | 12 |
+| B ML training | 9 | 9 | 9 | 0 | 0 | 0 | 0 | 3.441 | 9 |
+| C Model inference | 16 | 16 | 16 | 0 | 0 | 0 | 0 | 5.421 | 16 |
+| D AI data infrastructure | 15 | 15 | 13 | 1 | 1 | 0 | 0 | 1.651 | 15 |
+| E Agents orchestration | 6 | 6 | 5 | 0 | 1 | 0 | 0 | 2.029 | 6 |
+| F Data engineering | 5 | 5 | 5 | 0 | 0 | 0 | 0 | 2.128 | 5 |
+
+By protocol category: `tensor_cpu` 7 WIN / 1 TIE (geomean S = 1.539, n=8),
+`quantized_kernel` 3 WIN (1.544, n=3), `attention_kernel` 1 WIN (2.029, n=1),
+`ml_train` 9 WIN (3.441, n=9), `model_inference` 15 WIN (5.591, n=15),
+`sse_stream` 1 WIN (3.412, n=1), `tokenization` 1 WIN (1.205, n=1),
+`agent_runtime` 5 WIN (2.579, n=5), `vector_search` 1 WIN / 1 TIE (1.134, n=2),
+`rag` 2 WIN (4.200, n=2), `ann_search` 3 WIN (2.435, n=3), `ann_persistence`
+1 WIN (4.814, n=1), `ann_mutation` 1 LOSS (0.019, n=1), `agent_parallel`
+1 WIN / 1 TIE (1.021, n=2), `media_image` 3 WIN (2.062, n=3), `media_audio`
+1 WIN (3.486, n=1), `data_processing` 5 WIN (2.128, n=5), `gpu_kernel` 8,
+`gpu_startup` 2 and `gpu_transfer` 2 NYXO-ONLY.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Host OS / arch | Windows 10 Pro 10.0.19045, x86_64, 8 logical CPUs (4 cores), 17,133,076,480 bytes RAM; shared workstation, no pinning/isolation |
+| CPU | Intel Core i7-3770 @ 3.40 GHz; SSE2, SSE4.1, SSE4.2, AVX = true; **AVX2 = false, FMA = false, NEON = false** (runtime backend `avx1-runtime`) |
+| NYXO build | `cargo build --release --offline -p nyx_ai_bench`; workspace release profile `opt-level=3`, `lto="thin"`, `codegen-units=1`, `debug-assertions=false`, `overflow-checks=false`; `rustc 1.101.0 (4fe83d837, 2026-12-22)`, `cargo 1.101.0 (6b5fa4792, 2026-12-16)`, target `x86_64-pc-windows-gnu`; `RUSTFLAGS` unset |
+| NYXO harness | `nyx_ai_bench.exe`, SHA-256 `0cf2f55b56bb2aaf2206390e0e5975cc2c3a25dc2937ac5a1fde87cd98851843` |
+| NYXO CPU backend | native `nyx_tensor` kernels: runtime CPUID dispatch (AVX1 + scalar fallback), persistent work-sharing thread pool, no external BLAS/MKL/OpenBLAS linked |
+| NYXO GPU backend | native `nyx_tensor` OpenCL 1.1 backend: dynamically loaded OpenCL runtime, runtime-compiled OpenCL C 1.1 kernels (18 kernels), `GpuContext::verify_execution()` device self-test required before any GPU row |
+| Python | CPython 3.14.7 |
+| NumPy / BLAS | NumPy 2.5.2; `scipy-openblas 0.3.34.0.0` (`OpenBLAS 0.3.34.0.0 USE64BITINT DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24`) |
+| ONNX Runtime | 1.30.0, `CPUExecutionProvider` (providers available: AzureExecutionProvider, CPUExecutionProvider), ORT default session threads (0/0) |
+| pandas / Pillow | pandas 3.0.5; Pillow 12.3.0 + zlib |
+| Threads | NYXO: `NYXO_NUM_THREADS` unset → logical CPUs = 8 (small rows stay serial as declared); Python: `OPENBLAS_NUM_THREADS=8`, `OMP_NUM_THREADS=8`, pandas single-threaded, manual NumPy references vectorized / stdlib as declared per row |
+| GPU (OpenCL) | NVIDIA GeForce GT 730, 2 compute units, 4096 MiB global, 49,152 B local, max work-group 1024, max clock 1400 MHz; device `OpenCL 1.1 CUDA`, OpenCL C 1.1, driver 391.35, platform `NVIDIA CUDA (OpenCL 1.2 CUDA 9.1.84)`; Intel i7-3770 OpenCL CPU device explicitly excluded |
+| CUDA | **unavailable**: driver reports capability 2.1 but `available=false`; no CUDA kernels compiled and no CUDA claims |
+| Absent offline | torch, tensorflow, jax, peft, transformers, onnx, faiss-cpu/gpu, hnswlib, langgraph, langchain, llama.cpp, cupy, pyopencl, scipy; no C/C++ compiler, CUDA toolkit or OpenCL SDK |
+
+## Verification and statistics
+
+- Protocol 3.0 validation: **75/75 rows PASS, 785 checks, 0 failed**
+  (`results/methodology_audit_m3.json`, `audit_ok=true`). Checks include
+  protocol partition (75 = 38 old matched + 25 new matched + 12 GPU
+  NYXO-only), historical Protocol 2.5 SHA immutability, schema/row-set checks
+  on 12 raw block files (4×75 NYXO, 4×38 Python original, 4×25 Python M3),
+  environment consistency across blocks, campaign manifest/SHA agreement, and
+  per-row output fingerprints, semantic fields, throughput consistency and
+  tolerance checks.
+- Statistics: pooled median of concatenated raw samples; seeded percentile
+  bootstrap 95% CI for S (seed = first 64 bits of SHA-256(row id), 2000
+  resamples/side); two-sided Mann-Whitney U (tie/continuity corrected normal
+  approximation) at α = 0.01 as primary test; Welch t-test diagnostic; 4 raw
+  blocks give ≥120 pooled samples per side for every matched row (≥101
+  interleaved rule satisfied). Strict classification: **NYXO WIN** iff S > 1
+  AND CI low(S) > 1 AND p < 0.01; **NYXO LOSS** iff S < 1 AND CI high(S) < 1
+  AND p < 0.01; otherwise **STATISTICAL TIE**. `0.95 ≤ S ≤ 1.05` is flagged
+  close. GPU rows with no executable external GPU reference are **NYXO-ONLY**.
+- Ratios: `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
+  `R_throughput = P_NYXO / P_ref`; phase-separated timings (model load,
+  prefill, decode, generation; training forward/loss, backward, optimizer,
+  samples/s; GPU kernel vs host e2e and last-stage kernel event) are validated
+  and reported separately, never used for headline classification.
+- Attribution: all NYXO rows are native Rust from this repository
+  (`nyx_tensor` CPU/OpenCL, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_media`,
+  `nyx_data`); **no integrated external libraries** in the benchmark path;
+  reference-side direct external execution is NumPy/OpenBLAS, ONNX Runtime
+  1.30.0, pandas 3.0.5, Pillow 12.3.0/zlib and CPython stdlib. The 25 new
+  matched rows use **manual independent NumPy/stdlib references**
+  (`python_m3_training.py`, `python_m3_agents.py`), not PyTorch, TensorFlow,
+  JAX, PEFT, FAISS, hnswlib, LangGraph, LangChain or llama.cpp.
+
+## Domain A — matched NYXO CPU vs NumPy/OpenBLAS (12 rows)
+
+| Idx | Benchmark | NYXO ms | Reference ms | R_t | S | 95% CI of S | MW p | Verdict |
+|---:|---|---:|---:|---:|---:|---|---:|---|
+| 0 | `tensor.matmul.512x512_f32` | 6.158 | 9.190 | 0.6701 | 1.492 | [1.354, 1.698] | <0.0001 | NYXO WIN |
+| 1 | `tensor.bmm.8x128x128_f32` | 1.484 | 1.874 | 0.7919 | 1.263 | [1.151, 1.376] | <0.0001 | NYXO WIN |
+| 2 | `tensor.softmax.256x1024_f32` | 3.122 | 5.832 | 0.5353 | 1.868 | [1.687, 2.059] | <0.0001 | NYXO WIN |
+| 3 | `tensor.layernorm.256x512_f32` | 0.7975 | 0.8302 | 0.9607 | 1.041 | [0.7966, 1.103] | 0.99258 | STATISTICAL TIE |
+| 4 | `tensor.embedding.8192x256_idx128x64_f32` | 3.508 | 3.824 | 0.9173 | 1.090 | [1.013, 1.187] | 0.00500 | NYXO WIN |
+| 5 | `tensor.attention.4x4x128x64_f32` | 7.159 | 10.367 | 0.6905 | 1.448 | [1.341, 1.570] | <0.0001 | NYXO WIN |
+| 6 | `tensor.mlp.128x512_2048_relu_f32` | 16.846 | 63.011 | 0.2673 | 3.741 | [2.555, 5.310] | <0.0001 | NYXO WIN |
+| 7 | `tensor.transformer_block.2x128x256_f32` | 20.007 | 29.167 | 0.6859 | 1.458 | [1.276, 1.686] | <0.0001 | NYXO WIN |
+| 8 | `quant.matmul.int8_per_channel.256x512x256` | 1.664 | 2.676 | 0.6217 | 1.608 | [1.463, 1.713] | <0.0001 | NYXO WIN |
+| 9 | `quant.matmul.int8_affine_per_tensor.256x512x256` | 1.679 | 2.561 | 0.6559 | 1.525 | [1.440, 1.664] | <0.0001 | NYXO WIN |
+| 10 | `quant.matmul.int4_group32.256x512x256` | 1.650 | 2.477 | 0.6660 | 1.502 | [1.354, 1.628] | <0.0001 | NYXO WIN |
+| 11 | `attention.fused.causal_gqa.4x4x128x64_f32` | 10.972 | 22.265 | 0.4928 | 2.029 | [1.857, 2.325] | <0.0001 | NYXO WIN |
+
+Quantized matmul rows remain **not equal work**: NYXO dequantizes from a cached
+packed panel layout (`QuantPackedCache`) inside every timed call, while the
+NumPy reference mirrors the quantization rules once before timing and runs
+OpenBLAS SGEMM on the pre-dequantized f32 weight. Fused attention is a
+single-pass CPU online-softmax GQA kernel (not FlashAttention) against a
+materialised NumPy/OpenBLAS reference.
+
+## Domain B — ML training (9 matched rows vs manual independent NumPy reference)
+
+| Idx | Benchmark | NYXO ms | Reference ms | R_t | S | 95% CI of S | MW p | Verdict |
+|---:|---|---:|---:|---:|---:|---|---:|---|
+| 12 | `mlp.train_step.b128_512_512_10_adamw_f32` | 9.411 | 40.946 | 0.2298 | 4.351 | [3.534, 5.550] | <0.0001 | NYXO WIN |
+| 13 | `mlp.forward_backward.b128_512_512_10_f32` | 6.132 | 26.678 | 0.2299 | 4.350 | [3.742, 5.080] | <0.0001 | NYXO WIN |
+| 14 | `mlp.optimizer_step.adamw_512x512_f32` | 3.336 | 13.067 | 0.2553 | 3.917 | [3.679, 4.195] | <0.0001 | NYXO WIN |
+| 15 | `causal_lm.train_step.b1x32_f32` | 27.994 | 51.752 | 0.5409 | 1.849 | [1.493, 2.312] | 0.000004 | NYXO WIN |
+| 16 | `gradcheck.mlp.b4x8_8_12_4_f64` | 22.201 | 46.389 | 0.4786 | 2.089 | [1.885, 2.274] | <0.0001 | NYXO WIN |
+| 17 | `gradcheck.causal_lm.b1x5_f64_sampled` | 8.069 | 13.099 | 0.6160 | 1.623 | [1.339, 1.946] | <0.0001 | NYXO WIN |
+| 18 | `causal_lm.lora_train_step.b1x32_f32` | 26.326 | 39.514 | 0.6663 | 1.501 | [1.217, 1.839] | <0.0001 | NYXO WIN |
+| 19 | `trainer.grad_accum.b7x8_accum3_f32` | 8.530 | 18.147 | 0.4701 | 2.127 | [1.868, 2.457] | <0.0001 | NYXO WIN |
+| 20 | `trainer.checkpoint_roundtrip.b1x8_f32` | 25.600 | 1166.105 | 0.0220 | 45.552 | [40.635, 53.517] | <0.0001 | NYXO WIN |
+
+### Training phase breakdown (pooled medians, ms; phase timings never headline)
+
+| Idx | Benchmark | Side | Forward+loss | Backward | Optimizer | Headline T (ms) | samples/s |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 12 | `mlp.train_step.b128_512_512_10_adamw_f32` | nyxo | 2.909 | 2.871 | 3.381 | 9.411 | 13601.83 |
+| 12 | `mlp.train_step.b128_512_512_10_adamw_f32` | reference | 16.249 | 3.770 | 19.928 | 40.946 | 3126.09 |
+| 13 | `mlp.forward_backward.b128_512_512_10_f32` | nyxo | 2.491 | 3.386 | - | 6.132 | 20872.74 |
+| 13 | `mlp.forward_backward.b128_512_512_10_f32` | reference | 21.625 | 3.994 | - | 26.678 | 4797.88 |
+| 15 | `causal_lm.train_step.b1x32_f32` | nyxo | 7.937 | 17.617 | 2.333 | 27.994 | 35.72 |
+| 15 | `causal_lm.train_step.b1x32_f32` | reference | 9.217 | 22.334 | 9.694 | 51.752 | 19.32 |
+| 18 | `causal_lm.lora_train_step.b1x32_f32` | nyxo | 9.632 | 17.276 | 0.2157 | 26.326 | 37.98 |
+| 18 | `causal_lm.lora_train_step.b1x32_f32` | reference | 10.845 | 19.796 | 2.774 | 39.514 | 25.31 |
+
+Correctness: gradcheck max abs errors 3.39e-09 (MLP, 192/192 elements) and
+3.11e-10 (CausalLM, 8/1296 sampled elements) with zero failed elements;
+grad-accumulation self-check PASS (2224 params, weights diff within 2e-4);
+checkpoint roundtrip self-check PASS (weights and optimizer exact, dropout state
+restored). The Python reference is a manual NumPy forward/analytical backward/
+AdamW implementation, **not PyTorch/TensorFlow/JAX/PEFT**, none of which are
+installed offline. Mixed precision remains unimplemented/rejected.
+
+## Domain C — Model inference (16 matched rows)
+
+13 rows vs ONNX Runtime 1.30.0 CPUExecutionProvider on the hand-encoded ONNX
+graph from the same exported Safetensors checkpoint (IR 7, opset 17; model SHAs
+in the manifest); 2 quantized rows and 1 SSE row vs manual independent
+NumPy/stdlib references.
+
+| Idx | Benchmark | NYXO ms | Reference ms | R_t | S | 95% CI of S | MW p | Verdict |
+|---:|---|---:|---:|---:|---:|---|---:|---|
+| 21 | `model.forward.b1x32_f32` | 0.6694 | 3.0846 | 0.2170 | 4.608 | [3.699, 5.172] | <0.0001 | NYXO WIN |
+| 22 | `model.forward.b4x32_f32` | 3.5539 | 8.2606 | 0.4302 | 2.324 | [1.947, 2.711] | <0.0001 | NYXO WIN |
+| 23 | `model.prefill.t8_f32` | 0.2669 | 1.6769 | 0.1592 | 6.283 | [5.838, 6.959] | <0.0001 | NYXO WIN |
+| 24 | `model.prefill.t32_f32` | 0.6612 | 2.9377 | 0.2251 | 4.443 | [3.976, 4.842] | <0.0001 | NYXO WIN |
+| 25 | `model.prefill.t64_f32` | 2.1226 | 4.6834 | 0.4532 | 2.206 | [1.946, 2.649] | <0.0001 | NYXO WIN |
+| 26 | `model.decode_step.ctx8_f32` | 0.1468 | 1.4306 | 0.1026 | 9.748 | [8.053, 10.982] | <0.0001 | NYXO WIN |
+| 27 | `model.decode_step.ctx32_f32` | 0.1884 | 1.3369 | 0.1409 | 7.098 | [6.549, 8.089] | <0.0001 | NYXO WIN |
+| 28 | `model.decode_step.ctx60_f32` | 0.2457 | 1.5288 | 0.1607 | 6.222 | [5.298, 6.733] | <0.0001 | NYXO WIN |
+| 29 | `model.kv_cache_decode.24steps_f32` | 3.1406 | 35.9935 | 0.0873 | 11.461 | [10.563, 12.205] | <0.0001 | NYXO WIN |
+| 30 | `model.generate.greedy_24tok_f32` | 3.8138 | 36.5773 | 0.1043 | 9.591 | [9.049, 10.534] | <0.0001 | NYXO WIN |
+| 31 | `model.engine.forward.b1x32_f32` | 1.0442 | 2.6578 | 0.3929 | 2.545 | [2.404, 2.704] | <0.0001 | NYXO WIN |
+| 32 | `model.engine.decode_step.ctx32_f32` | 0.1895 | 1.4610 | 0.1297 | 7.710 | [7.189, 8.610] | <0.0001 | NYXO WIN |
+| 33 | `model.engine.generate.greedy_24tok_f32` | 3.9471 | 41.0770 | 0.0961 | 10.407 | [9.615, 10.947] | <0.0001 | NYXO WIN |
+| 34 | `model.quant.int8_per_channel.forward.b1x32` | 1.4300 | 9.1064 | 0.1570 | 6.368 | [4.694, 7.840] | <0.0001 | NYXO WIN |
+| 35 | `model.quant.int4_group32.forward.b1x32` | 1.5402 | 6.1880 | 0.2489 | 4.018 | [3.130, 5.407] | <0.0001 | NYXO WIN |
+| 51 | `agent.sse.decode_openai_stream_128deltas` | 0.7539 | 2.5721 | 0.2931 | 3.412 | [3.228, 3.576] | <0.0001 | NYXO WIN |
+
+Model load supplementary (row 21, ms; not part of the headline):
+
+| Side | Cold load median (n=4) | Cold range | Warm load median (n=20) | Warm range |
+|---|---:|---|---:|---|
+| nyxo | 16.629 | 11.047–20.001 | 15.461 | 12.000–22.951 |
+| reference | 225.111 | 163.445–350.644 | 204.424 | 135.230–487.168 |
+
+Quantized model rows use INT8 per-channel symmetric
+(`weight_bytes=762,368`, 1.895x vs f32 linear weights, max abs logit diff vs
+f32 engine 0.00964 ≤ 0.05) and INT4 group-32 symmetric (`weight_bytes=670,208`,
+2.155x, max abs logit diff 0.14421 ≤ 0.5); NYXO dequantizes from cached packed
+panels inside the timed forward while the NumPy reference pre-dequantizes once
+(unequal work disclosed). `agent.sse.*` is a C-model-inference-category row
+decoding a deterministic 128-delta stream in memory (no network/provider) vs a
+manual CPython stdlib decoder. All 24 greedy tokens and `finish_reason` match
+ONNX Runtime exactly; logits fingerprints match at 2e-4 relative + 1e-5 floor.
+
+## Domain D — AI data infrastructure (15 matched rows)
+
+| Idx | Benchmark | NYXO ms | Reference ms | R_t | S | 95% CI of S | MW p | Verdict |
+|---:|---|---:|---:|---:|---:|---|---:|---|
+| 36 | `tokenizer.byte_level_encode_decode_240k` | 4.8503 | 5.8436 | 0.8300 | 1.205 | [1.125, 1.308] | <0.0001 | NYXO WIN |
+| 37 | `agent.json.stringify_parse_512records` | 2.7754 | 4.7240 | 0.5875 | 1.702 | [1.634, 1.889] | <0.0001 | NYXO WIN |
+| 38 | `agent.vector_index.cosine_2048x128_top10` | 0.2301 | 0.3050 | 0.7546 | 1.325 | [1.264, 1.378] | <0.0001 | NYXO WIN |
+| 39 | `agent.vector_index.cosine_2048x128_top10_filtered` | 0.1486 | 0.1443 | 1.0298 | 0.971 | [0.932, 1.153] | 0.46047 | STATISTICAL TIE |
+| 40 | `agent.retriever.hashing256_search_top5` | 0.0891 | 0.3792 | 0.2348 | 4.258 | [3.899, 4.448] | <0.0001 | NYXO WIN |
+| 41 | `agent.retriever.build_context_900chars` | 0.0963 | 0.3987 | 0.2414 | 4.142 | [4.012, 5.334] | <0.0001 | NYXO WIN |
+| 46 | `agent.ann.cosine_2048x128_top10` | 0.0933 | 0.3012 | 0.3098 | 3.228 | [3.102, 3.304] | <0.0001 | NYXO WIN |
+| 47 | `agent.ann.cosine_2048x128_top10_filtered` | 0.1117 | 0.2803 | 0.3985 | 2.509 | [2.491, 2.543] | <0.0001 | NYXO WIN |
+| 48 | `agent.ann.cosine_2048x128_batch32_top10` | 3.5482 | 6.3248 | 0.5610 | 1.783 | [1.626, 1.984] | <0.0001 | NYXO WIN |
+| 49 | `agent.ann.persistence_save_load_128x128` | 8.7391 | 42.0678 | 0.2077 | 4.814 | [4.302, 5.578] | <0.0001 | NYXO WIN |
+| 50 | `agent.ann.incremental_update_2048x128` | 11.8308 | 0.2208 | 53.5937 | 0.0187 | [0.0152, 0.0219] | <0.0001 | **NYXO LOSS** |
+| 66 | `media.image.decode_png_1024x768` | 20.1280 | 28.3493 | 0.7100 | 1.408 | [1.287, 1.561] | <0.0001 | NYXO WIN |
+| 67 | `media.image.resize_1024x768_to_256x192` | 5.2047 | 22.7712 | 0.2286 | 4.375 | [3.800, 4.890] | <0.0001 | NYXO WIN |
+| 68 | `media.audio.logmel_10s_16k_80mel` | 6.2048 | 21.6299 | 0.2869 | 3.486 | [3.186, 3.942] | <0.0001 | NYXO WIN |
+| 69 | `media.image.encode_png_256x192` | 0.1736 | 0.2469 | 0.7033 | 1.422 | [1.363, 1.540] | <0.0001 | NYXO WIN |
+
+Rows 36–39: tokenizer vs pure-Python UTF-8 byte-list round trip (no tokenizer
+library installed); JSON vs CPython stdlib `json`; vector search vs NumPy
+float64 cosine over prebuilt arrays (NYXO clones JSON metadata per hit). Rows
+40–41 and 46–50: manual independent NumPy/stdlib references — `Retriever`
+against an independent Python retriever (`NumpyRetriever`/hashing embedding),
+`AnnIndex` (HNSW) against a manual exact flat NumPy index
+(`NumpyExactAnn`/`DynamicFlatAnn`) with recall@10 verified (NYXO recall 1.000
+on this dataset, errors 0). **Row 50 is a genuine loss**: 48 structural HNSW
+graph mutations (16 deletes + 16 inserts + 16 upserts, tombstoning) cost
+11.83 ms vs 0.2208 ms for O(1) updates on a flat array/dict — a workload
+asymmetry disclosed in the protocol; FAISS/hnswlib are absent offline. Rows
+66–69: media vs Pillow 12.3.0 / NumPy mirror / zlib / NumPy rfft; the resize
+reference is a NumPy mirror of NYXO's documented formula (same arithmetic).
+
+## Domain E — Agents orchestration (6 matched rows)
+
+| Idx | Benchmark | NYXO ms | Reference ms | R_t | S | 95% CI of S | MW p | Verdict |
+|---:|---|---:|---:|---:|---:|---|---:|---|
+| 42 | `agent.tool_dispatch.add_sequential` | 0.0031 | 0.0174 | 0.1782 | 5.613 | [5.581, 5.645] | <0.0001 | NYXO WIN |
+| 43 | `agent.tool_dispatch.add_concurrent_8threads` | 18.828 | 133.924 | 0.1406 | 7.113 | [6.596, 7.843] | <0.0001 | NYXO WIN |
+| 44 | `agent.streaming.mock_text_315bytes` | 0.0161 | 0.0204 | 0.7912 | 1.264 | [1.242, 2.137] | <0.0001 | NYXO WIN |
+| 45 | `agent.workflow.parallel8_plus1` | 1.664 | 2.210 | 0.7530 | 1.328 | [1.255, 1.415] | <0.0001 | NYXO WIN |
+| 52 | `agent.tool_batch.mock8_sleep2ms_sequential` | 21.256 | 21.055 | 1.0095 | 0.991 | [0.969, 1.019] | 0.79676 | STATISTICAL TIE |
+| 53 | `agent.tool_batch.mock8_sleep2ms_workers4` | 6.202 | 6.523 | 0.9508 | 1.052 | [1.023, 1.081] | 0.000029 | NYXO WIN |
+
+Rows 42–45 and 52–53 compare native Rust `ToolRegistry`/`Agent`/`Workflow`/
+`MockProvider` against manual independent CPython stdlib reference
+implementations (dict registry, `threading` for 8-thread dispatch and 4-worker
+tool batch, generator streaming, sequential tool batch). No LangGraph,
+LangChain or other agent framework is installed, so these are **not**
+framework-vs-framework comparisons. Row 52 is sleep-bound (8 calls × 2 ms,
+16 ms floor) and a tie, demonstrating that wrapper overhead is not the claim;
+row 53's parallel 4-worker batch reduces wall time to ~6.2 ms with verified
+output order.
+
+## Domain F — Data engineering (5 matched rows vs pandas 3.0.5)
+
+| Idx | Benchmark | NYXO ms | Reference ms | R_t | S | 95% CI of S | MW p | Verdict |
+|---:|---|---:|---:|---:|---:|---|---:|---|
+| 70 | `data.csv.read_200k_rows` | 121.227 | 370.080 | 0.3276 | 3.053 | [2.758, 3.566] | <0.0001 | NYXO WIN |
+| 71 | `data.filter_200k_rows` | 4.632 | 11.348 | 0.4082 | 2.450 | [2.241, 2.658] | <0.0001 | NYXO WIN |
+| 72 | `data.group_sum_200k_rows` | 29.790 | 65.604 | 0.4541 | 2.202 | [1.867, 2.582] | <0.0001 | NYXO WIN |
+| 73 | `data.sort_200k_rows` | 104.957 | 150.423 | 0.6977 | 1.433 | [1.229, 1.643] | <0.0001 | NYXO WIN |
+| 74 | `data.join_inner_200k_20k` | 2.981 | 5.510 | 0.5410 | 1.848 | [1.633, 2.059] | <0.0001 | NYXO WIN |
+
+Both sides generate the identical 200,000-row, 7-column CSV in memory
+(8,176,974 bytes, FNV-1a 64 `19393221b43a1c3b`) and the identical 20,000-row
+lookup table; parse/build is excluded from the four derived-operation rows on
+both sides. NYXO `nyx_data` uses typed column views, cached predicate masks,
+`take_u32` gathers, identity hashing for the integer join, typed sort views and
+a bounded persistent worker pool (`NYXO_NUM_THREADS`-respecting) for large
+deterministic gathers; results remain bit-identical to the serial paths. Only
+pandas is installed; Polars/PyArrow/DuckDB are absent offline.
+
+## Real GPU rows — OpenCL 1.1, NYXO-ONLY (12 rows)
+
+All GPU rows ran on the real OpenCL 1.1 device after
+`GpuContext::verify_execution()` passed; each result was downloaded and
+compared against the native CPU kernel. **No executable external GPU reference
+framework exists on this host** (no CUDA toolkit/nvcc, no PyTorch/CuPy, no
+pyopencl/OpenCL SDK), so these rows are classified **NYXO-ONLY** and are never
+counted as wins or losses. `gpu.startup.open_context_cold` has n=4 (1 cold open
+per block); all other rows have n=120 pooled samples.
+
+| Idx | Benchmark | n | Headline median (ms) | 95% CI of median | Rate | Unit | Supplementary |
+|---:|---|---:|---:|---|---:|---|---|
+| 54 | `gpu.startup.open_context_cold` | 4 | 87.9868 | [52.8649, 130.5432] | 11.365 | opens/s | program_build=5.9045 ms |
+| 55 | `gpu.startup.open_context_warm` | 120 | 67.9339 | [60.5144, 74.8648] | 14.720 | opens/s | program_build=3.1139 ms |
+| 56 | `gpu.transfer.h2d_4MB_f32` | 120 | 1.5477 | [1.5133, 1.5708] | 646.135 | ops/s | e2e=2.1122 ms |
+| 57 | `gpu.transfer.d2h_4MB_f32` | 120 | 1.5099 | [1.4980, 1.5266] | 662.301 | ops/s | e2e=1.8672 ms |
+| 58 | `gpu.elementwise.add_1M_f32` | 120 | 1.0043 | [1.0034, 1.0063] | 995.746 | ops/s | e2e=1.2216 ms |
+| 59 | `gpu.elementwise.silu_1M_f32` | 120 | 0.7762 | [0.7755, 0.7775] | 1288.261 | ops/s | e2e=0.9002 ms |
+| 60 | `gpu.gemv.1024x1024_f32` | 120 | 0.4154 | [0.4146, 0.4160] | 2407.457 | ops/s | e2e=0.5187 ms |
+| 61 | `gpu.gemm.512x512_f32` | 120 | 9.2386 | [9.2333, 9.2455] | 108.241 | ops/s | e2e=10.3958 ms |
+| 62 | `gpu.reduction.sum_1M_f32` | 120 | 1.1341 | [0.7868, 1.5645] | 881.795 | ops/s | e2e=1.1341 ms; last_stage_kernel_event=0.0061 ms |
+| 63 | `gpu.softmax.256x1024_f32` | 120 | 0.3005 | [0.2980, 0.3012] | 3327.831 | ops/s | e2e=0.4253 ms |
+| 64 | `gpu.layernorm.256x512_f32` | 120 | 0.2347 | [0.2341, 0.2352] | 4260.105 | ops/s | e2e=0.3247 ms |
+| 65 | `gpu.attention.4x4x128x64_f32` | 120 | 40.0012 | [39.9980, 40.1021] | 24.999 | ops/s | e2e=42.4472 ms |
+
+Headline is the OpenCL event profiling duration of the kernel or transfer;
+host e2e wall time is recorded separately. GPU-vs-CPU comparisons exist only as
+NYXO-internal informational data, never as external wins. CUDA is not compiled
+or executed; no CUDA claims are made.
+
+## Non-WIN rows (complete list)
+
+| Idx | Benchmark | Class | T_N (ms) | T_ref (ms) | S | 95% CI of S | MW p | Note |
+|---:|---|---|---:|---:|---:|---|---:|---|
+| 3 | `tensor.layernorm.256x512_f32` | STATISTICAL TIE | 0.7975 | 0.8302 | 1.041 | [0.7966, 1.103] | 0.99258 | 0.95–1.05 close flag; CI includes 1 |
+| 39 | `agent.vector_index.cosine_2048x128_top10_filtered` | STATISTICAL TIE | 0.1486 | 0.1443 | 0.971 | [0.932, 1.153] | 0.46047 | 0.95–1.05 close flag; CI includes 1 |
+| 50 | `agent.ann.incremental_update_2048x128` | **NYXO LOSS** | 11.8308 | 0.2208 | 0.0187 | [0.0152, 0.0219] | <0.0001 | HNSW 48 structural mutations vs O(1) flat updates |
+| 52 | `agent.tool_batch.mock8_sleep2ms_sequential` | STATISTICAL TIE | 21.2559 | 21.0554 | 0.991 | [0.969, 1.019] | 0.79676 | sleep-bound 16 ms floor; CI includes 1 |
+
+No matched row is INVALID or NOT YET TESTED. All 12 GPU rows are NYXO-ONLY.
+
+## Host-load disclosure and block stability
+
+The reference host is a shared Windows desktop with background workloads that
+were not killed (Unity, browser, chat/communication apps, audio service).
+Despite the clean official rerun (12/12 steps exit 0, all block SHA-256 values
+recorded in `campaign_run.json`), block-level variance is material. Across the
+4 blocks, the per-board median max/min ratio of block medians was: NYXO
+median 1.72x (p75 2.16x, max 4.11x; 6/75 rows >3x, 0 >5x), original Python
+median 1.79x (max 8.19x), M3 Python median 2.11x (max 5.69x). Per-block
+relative geomean versus the row's overall pooled value: NYXO b1 1.154, b2
+0.754, b3 1.044, b4 0.987; original Python b1 1.242, b2 0.932, b3 0.897,
+b4 0.965; M3 Python b1 0.972, b2 0.601, b3 1.105, b4 1.154. This is disclosed
+rather than hidden: all four blocks are pooled (never cherry-picked), and
+classification requires both the bootstrap CI and the α = 0.01 Mann-Whitney
+test. Absolute times are not comparable across campaigns/windows.
+
+## Files
+
+- `benchmarks/ai/benchmark_protocol_m3.json` — machine-readable Protocol 3.0
+  (75 rows; SHA-256 `572005a9…`).
+- `benchmarks/ai/AI_BENCHMARK_PROTOCOL_3.md` — Protocol 3.0 narrative.
+- `benchmarks/ai/MISSION_3_SCORECARD.md` — 75-row scorecard with per-row
+  provenance, timing, CI, p-value and classification.
+- `benchmarks/ai/mission3_manifest.json` — 75-row manifest (protocol metadata,
+  raw timings, pooled statistics, environment, SHA-256s).
+- `benchmarks/ai/results/raw_m3/` — `block{1..4}_{nyxo,python,python_m3}.json`,
+  `campaign_run.json`, per-step logs.
+- `benchmarks/ai/results/comparison_m3.json` / `.md` — comparison tables and
+  validation details; `results/methodology_audit_m3.json` — independent audit
+  (75/75, 785 checks).
+- `benchmarks/ai/run_campaign_m3.py`, `compare_results_m3.py`,
+  `python_baseline_m3.py`, `python_m3_training.py`, `python_m3_agents.py` —
+  campaign runner, comparator/auditor and reference modules.
+
+## Protocol 3.0 limitations
+
+- **Manual references, not PyTorch/TensorFlow/JAX/PEFT/FAISS/hnswlib/
+  LangChain/LangGraph/llama.cpp.** None are installed offline; the 25 new
+  matched rows compare against independently written NumPy/stdlib reference
+  code. They are fair executable Baselines, but they are not claims against
+  those frameworks.
+- **No GPU external baseline; no CUDA.** OpenCL 1.1 on a GT 730 only;
+  no CUDA toolkit/nvcc, no usable CUDA device, no external GPU framework.
+- **Unequal work disclosed** for quantized matmul (cached packed-panel
+  dequantize inside timed call vs pre-dequantized OpenBLAS SGEMM) and fused
+  attention (online-softmax vs materialised reference; not FlashAttention).
+- **Row 50 ANN incremental update** compares structural HNSW graph mutations
+  against O(1) flat-array updates; it remains a loss and is reported as such.
+- **Shared host / block variance** as disclosed above; pooled medians and
+  bootstrap CIs are reported per row; no single combined score exists.
+- **Tiny synthetic model** (295,552 parameters, seed 7) for inference and
+  training rows; no real production LLM, no long contexts (>64 tokens), no
+  hosted provider latency.
+- **Weight-only quantization** (no activation quantization, integer GEMM or
+  quantized training); mixed precision is rejected by `Trainer`.
+- **`cargo fmt --check` blocked** on this host: `rustfmt`/`cargo-fmt.exe` is not
+  installed for the `stable-x86_64-pc-windows-gnu` toolchain.
+
+---
+
+# Historical Protocol 2.5 results (Omniversal P9, superseded, preserved)
+
+The following section is the Protocol 2.5 report content, preserved unchanged
+apart from this heading. Its files (`benchmark_protocol.json`,
+`AI_BENCHMARK_MANIFEST.json`, `results/raw/run*`, `results/nyxo_ai_bench.json`,
+`results/python_numpy_bench.json`, `results/comparison.json`/`.md` and
+`docs/ai/NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md`) remain byte-for-byte untouched.
+
+## Original Protocol 2.5 report text (preserved)
 
 Measured on 2026-12-28 for the P9 milestone (benchmark protocol 2.5, manifest 2.5) on the
 reference host. The frozen 0.1.0 language baseline (`release/nyxo.exe`,

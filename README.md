@@ -98,45 +98,65 @@ nyxo verify dist\demo                    # re-check manifest, sizes, checksums a
 
 ## AI stack (native, CPU-first)
 
-A permanent, dependency-free AI stack lives in six new workspace crates and is
-exposed to NYXO programs through the native `nyx_ai` package:
+A permanent, dependency-free AI stack lives in eleven workspace crates (plus
+the benchmark-only `benchmarks/ai/harness` member) and is exposed to NYXO
+programs through the native `nyx_ai` package:
 
 | Area | What ships | Status |
 |---|---|---|
-| Tensors (`nyx_tensor`) | 11 dtypes, views/broadcasting, matmul/bmm, softmax/log-softmax, LayerNorm/RMSNorm/BatchNorm, embedding, conv2d/pool2d, aligned pooled storage, runtime AVX1 kernels with scalar fallback | Implemented, tested, benchmarked; slower than NumPy/OpenBLAS on all 8 kernel rows |
-| Autograd (`nyx_autograd`) | Reverse-mode `Var` graphs, `backward`/`grad`/`zero_grad`/`no_grad`, broadcasting gradients, finite-difference checked | Implemented, tested |
-| Neural networks (`nyx_nn`) | Linear/Embedding/LayerNorm/RmsNorm/activations/Dropout/Conv2d/Pool2d/RNN/LSTM/Sequential, SGD/Adam/AdamW, losses, LR schedules, datasets, trainer with checkpoint/resume, byte-level/BPE tokenizer | Implemented, tested; f32 only, LoRA adapters partial |
-| Transformers | RoPE, multi-head and grouped-query attention, causal mask, KV cache, `CausalLM`, temperature/top-k/top-p/repetition/stop/streaming generation | Implemented, tested; CPU-only, no FlashAttention |
-| Agents and RAG (`nyx_agents`) | Providers (`Mock`, `Echo`, OpenAI-compatible HTTP), tool registry with schemas/capabilities/approval/sandbox/audit/redaction, multi-step agent loop, workflows with parallel/conditional/retry/approval/checkpoint/resume, memory, documents/chunking/embeddings/vector index/retriever | Implemented, tested with mock/local transports; no live hosted-provider test, no external vector DB |
-| Formats (`nyx_nn::formats`) | Safetensors read/write, GGUF v3 subset (F32/F16/BF16, Q8_0), ONNX subset + executor, tokenizer JSON | Validated subsets; not cross-validated with external tools offline; no Hugging Face asset loader |
-| Graph optimiser (`nyx_aig`) | Constant folding, simplification, CSE, elementwise fusion, dead elimination, static specialisation, kernel selection/cache, memory planning, compiled execution; followed by analysis-only native compiler hooks | Implemented, tested; native AOT still cannot `import nyx_ai` |
-| Hardware | CPU backend with runtime feature detection; explicit CUDA probe that reports unavailable and fails requests | **CUDA unavailable**: not compiled, not tested, never substituted with CPU |
+| Tensors (`nyx_tensor`) | 11 dtypes, views/broadcasting, matmul/bmm, softmax/log-softmax, LayerNorm/RMSNorm/BatchNorm, embedding, conv2d/pool2d, aligned pooled storage, runtime AVX1 kernels with scalar fallback, packed-B cache and persistent work-sharing pool; OpenCL 1.1 backend (`GpuTensor`, separate API) with 12 verified GPU benchmark rows | Implemented, tested, benchmarked; Protocol 3.0: 11/12 wins + 1 tie vs NumPy/OpenBLAS (tensor 7/8 + tie, quantized matmul 3/3, fused attention 1/1); 12 OpenCL GPU rows NYXO-ONLY (no CUDA) |
+| Autograd (`nyx_autograd`) | Reverse-mode `Var` graphs, `backward`/`grad`/`zero_grad`/`no_grad`, broadcasting gradients, finite-difference checked, fused f32 backward kernels | Implemented, tested |
+| Neural networks (`nyx_nn`) | Linear/Embedding/LayerNorm/RmsNorm/activations/Dropout/Conv2d/Pool2d/RNN/LSTM/Sequential, SGD/Adam/AdamW, losses, LR schedules, datasets, trainer with checkpoint/resume, byte-level/BPE tokenizer, LoRA adapters, weight-only INT8/INT4 quantization with fused packed-cache kernel, plain-tensor `CausalLMEngine`/`QuantizedCausalLM` | Implemented, tested; f32-only training, LoRA partial; Protocol 3.0: all 13 model/engine rows win vs ONNX Runtime 1.30.0, 2 quantized-model rows win vs manual NumPy reference, 9 training rows win |
+| Transformers | RoPE, multi-head and grouped-query attention, causal mask, KV cache, `CausalLM`, temperature/top-k/top-p/repetition/stop/streaming generation, cached fast engine (`FastPathCache`/`FastF32Model`) | Implemented, tested; CPU-only, no FlashAttention |
+| Agents and RAG (`nyx_agents`) | Providers (`Mock`, `Echo`, OpenAI-compatible HTTP), tool registry with schemas/capabilities/approval/sandbox/audit/redaction, multi-step agent loop, workflows with parallel/conditional/retry/approval/checkpoint/resume, memory, documents/chunking/embeddings/vector index/retriever, from-scratch HNSW ANN index | Implemented, tested with mock/local transports; no live hosted-provider test, no external vector DB; Protocol 3.0 agent/vector/ANN rows matched vs manual stdlib/NumPy references (4 ANN wins / 1 loss, 5 WIN + 1 TIE agents) |
+| Multimodal (`nyx_media`) | Dependency-free PNG/BMP/PPM image decode/encode/resize/crop/tensor and WAV/STFT/log-mel/MFCC audio preprocessing | Implemented, tested; Protocol 3.0 media 4/4 wins vs Pillow/NumPy/zlib references |
+| Data (`nyx_data`) | Dependency-free columnar engine: RFC 4180 CSV/JSONL, typed columns, filter, stable multi-key sort, hash group-by/join, split, bounded worker pool for large deterministic gathers | Implemented, tested; Protocol 3.0 data 5/5 wins vs pandas 3.0.5 |
+| Formats (`nyx_nn::formats` / `nyx_nn::hf`) | Safetensors read/write, GGUF v3 subset (F32/F16/BF16, Q8_0), ONNX subset + executor, tokenizer JSON, Hugging Face Llama-subset config/state-dict loader | Validated subsets with independent fixtures; ONNX Runtime 1.30.0 used as reference; no real production checkpoint loaded offline |
+| Graph optimiser (`nyx_aig`) | Constant folding, simplification, CSE, elementwise fusion, dead elimination, static specialisation, kernel selection/cache, memory planning, compiled execution; analysis-only native compiler hooks; explicit OpenCL f32 graph subset (`GpuCompiledGraph`) | Implemented, tested; native AOT still cannot `import nyx_ai` (AOT accepts a CPU-only tensor subset directly) |
+| Hardware | CPU backend with runtime AVX1/scalar dispatch; OpenCL 1.1 GPU backend (GT 730, dynamically loaded runtime); explicit CUDA probe that reports unavailable and fails requests | **CUDA unavailable**: not compiled, not tested, never substituted with CPU |
 
-- **Examples:** [`examples/ai/`](examples/ai/README.md) contains 8 executable
+- **Examples:** [`examples/ai/`](examples/ai/README.md) contains 10 executable
   `.nyx` programs (tensors, autograd gradcheck, neural networks, transformer
-  LM, agents/tools, RAG/vector search, compiled graph, interop formats). Run
-  with `nyxo run examples/ai/01_tensor_basics.nyx`.
-- **Tests:** `cargo test --offline --workspace` runs 232 tests (0 failures),
-  including 152 new AI crate tests, 1 runtime harness running 7 byte-exact
-  `.nyx` AI cases and 3 native compiler AI regression tests.
-- **Benchmarks:** [`benchmarks/ai/RESULTS.md`](benchmarks/ai/RESULTS.md)
-  reports three-run medians for 28 NYXO rows and 12 matched rows against
-  NumPy/OpenBLAS/CPython. NYXO wins **0/12** matched rows: tensor-engine
-  geometric-mean time ratio 0.136 (NumPy/OpenBLAS faster), tokenizer/JSON/vector
-  ratio 0.076; all 12 pass output verification. Model-level results are
-  NYXO-only because PyTorch/transformers are not installed offline; no GPU
-  results exist.
+  LM, agents/tools, RAG/vector search, compiled graph, interop formats, AOT
+  tensors, inference/quantization). Run with
+  `nyxo run examples/ai/01_tensor_basics.nyx`.
+- **Tests:** `cargo test --offline --workspace` runs 432 tests (0 failures,
+  0 ignored) across 58 result suites, preserving the 432-test baseline,
+  including `tests/corpus.rs` (163 output + 17 error cases), 10 byte-exact
+  `.nyx` AI cases in `tests/ai_runtime.rs`, GPU graph tests and the AI crates'
+  unit/integration tests. `cargo fmt --check` could not run on the build host
+  because `rustfmt` is not installed for the GNU toolchain.
+- **Benchmarks:** [`benchmarks/ai/RESULTS.md`](benchmarks/ai/RESULTS.md) reports
+  Protocol 3.0 (Mission 3): 75 rows = 63 matched against executable
+  external/manual references + 12 real OpenCL GPU rows NYXO-ONLY. Official
+  scorecard (4 ABBA blocks, independent comparator/auditor, 75/75 rows, 785
+  checks, 0 failed): **59 NYXO WIN / 1 NYXO LOSS / 3 STATISTICAL TIE /
+  12 NYXO-ONLY**. Old 38 rows: 36 WIN / 0 LOSS / 2 TIE (all 24 former losses
+  now win); new 25 rows: 23 WIN / 1 LOSS / 1 TIE. Domain geomeans (matched):
+  A 1.577, B 3.441, C 5.421, D 1.651, E 2.029, F 2.128. NYXO rows are native
+  Rust with no external math/inference library linked. References: NumPy
+  2.5.2/OpenBLAS, ONNX Runtime 1.30.0, pandas 3.0.5, Pillow 12.3.0/zlib and
+  CPython stdlib for the original 38 rows; manual independent NumPy/stdlib
+  references for the new 25 rows (PyTorch/TensorFlow/JAX/PEFT/FAISS/hnswlib/
+  LangChain/LangGraph/llama.cpp are not installed offline). See
+  [`benchmarks/ai/MISSION_3_SCORECARD.md`](benchmarks/ai/MISSION_3_SCORECARD.md),
+  [`docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`](docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md)
+  and [`docs/adr/0025-ai-performance-mission-3-protocol-3.md`](docs/adr/0025-ai-performance-mission-3-protocol-3.md).
 - **Docs and decisions:** [`docs/ai/`](docs/ai/README.md) (architecture, status
-  matrix, training, agents/RAG, interoperability, benchmarks, final report),
+  matrix, training, agents/RAG, interoperability, benchmarks, reports),
   [ADR-0011](docs/adr/0011-ai-hardware-backend.md),
   [ADR-0012](docs/adr/0012-native-ai-stack.md),
-  [ADR-0013](docs/adr/0013-ai-graph-optimization-and-benchmarks.md).
-- **Honest limits:** tensor kernels are slower than OpenBLAS on the reference
-  host; CUDA is not built; the native AOT compiler cannot compile
-  `import nyx_ai` programs; formats are subsets and were not externally
-  validated; `Tokenizer.to_json()` omits dynamically added special tokens;
-  mixed precision, QLoRA/quantised training and real provider calls are not
-  implemented or not tested.
+  [ADR-0013](docs/adr/0013-ai-graph-optimization-and-benchmarks.md),
+  [ADR-0025](docs/adr/0025-ai-performance-mission-3-protocol-3.md).
+- **Honest limits:** the only Protocol 3.0 non-wins are the ANN
+  incremental-update loss (HNSW structural mutations vs O(1) flat updates,
+  S = 0.0187) and three statistical ties (LayerNorm S = 1.041, filtered
+  VectorIndex S = 0.971, sequential tool batch S = 0.991); 12 OpenCL GPU rows
+  are NYXO-ONLY on a GT 730; CUDA is not built; the native AOT compiler cannot
+  compile `import nyx_ai`; formats are validated subsets; mixed
+  precision/quantized training and real hosted-provider calls are not
+  implemented or not tested; shared-host block variance is disclosed in the
+  Mission 3 report.
 
 ## The contract in one paragraph
 
@@ -220,7 +240,7 @@ The diagram above is the long-term specification architecture (the Phase 0 desig
 | Execution | 0.1.0: Tier 0 tree-walking interpreter, Tier 1 bytecode VM, Tier 2 integer specialization, Tier 3 x86-64 JIT, typed-SSA native AOT compiled by clang (planning: Tier 0/1/2 + Cranelift/LLVM per ADR-0003) | [0003](docs/adr/0003-tiered-execution.md), [0009](docs/adr/0009-tiered-execution-implementation.md), [0010](docs/adr/0010-native-compiler-backend.md) |
 | Memory | Non-moving objects, reference counting plus cycle collection; 16-byte tagged `Value`; unboxed specialized paths | [0004](docs/adr/0004-memory-model-refcount-cycle-gc.md) |
 | Extensions | `.py` is strict Python; `.nyx` adds statement grammar only where Python is invalid, plus directive built-ins that use ordinary decorator resolution | [0005](docs/adr/0005-dialect-model-and-extensions.md) |
-| AI backend | Phase 0 planning: Rust supervisor launching a pinned Python/PyTorch sidecar. Current release: native zero-dependency workspace crates (`nyx_tensor`, `nyx_autograd`, `nyx_json`, `nyx_nn`, `nyx_agents`, `nyx_aig`) exposed as `nyx_ai`; the sidecar is not implemented | [0006](docs/adr/0006-ai-engine-python-sidecar.md), [0012](docs/adr/0012-native-ai-stack.md) |
+| AI backend | Phase 0 planning: Rust supervisor launching a pinned Python/PyTorch sidecar. Current release: native zero-dependency workspace crates (`nyx_tensor`, `nyx_autograd`, `nyx_json`, `nyx_nn`, `nyx_agents`, `nyx_aig`, `nyx_media`, `nyx_data`) exposed as `nyx_ai`; the sidecar is not implemented. AI performance Mission 3 uses Protocol 3.0 (75 rows: 59 WIN / 1 LOSS / 3 TIE matched + 12 GPU NYXO-ONLY) | [0006](docs/adr/0006-ai-engine-python-sidecar.md), [0012](docs/adr/0012-native-ai-stack.md), [0025](docs/adr/0025-ai-performance-mission-3-protocol-3.md) |
 | AI hardware | CPU-first with runtime AVX1/scalar dispatch; CUDA is an explicit compiled-out boundary that fails loudly | [0011](docs/adr/0011-ai-hardware-backend.md) |
 | AI graphs and benchmarks | Explicit `nyx_aig` graphs for optimisation/planning; compiler hooks are analysis-only; permanent benchmark suite with matched inputs and verified outputs | [0013](docs/adr/0013-ai-graph-optimization-and-benchmarks.md) |
 | Concurrency | GIL-observable semantics by default; `@parallel` is opt-in, checked, and isolated | [0007](docs/adr/0007-concurrency-single-threaded-semantics.md) |
@@ -241,13 +261,13 @@ See [02 — Python compatibility](docs/spec/02-python-compatibility.md) for the 
 
 - The tiered paths are partial by design: the Tier 3 JIT covers hot pure-integer functions/regions with `while`/`range` loops and self-recursion, but no floats, strings, BigInt, containers, classes, exceptions, cross-function calls, OSR or PGO, and is not a complete general JIT. `nyxo build --aot` compiles all 18 canonical benchmark suites within its documented static subset, rejects unsupported constructs with line-numbered `error[NYX0001]` diagnostics, and is not a whole-language native compiler: it has no GC/free (bump arena), iterates dicts in table order, and lacks `try/except`, closures, generators, comprehensions, slices, inheritance and arbitrary imports. Generators and `async` stay on Tier 0. See `benchmarks/NYXO_PERFORMANCE_REPORT.md` for measured results and the full limitations list.
 - Performance is measured honestly against CPython 3.14.7, optimized C++ and Rust. The default Tier 3 runtime is 10.009x faster (geometric mean) than the frozen original 0.1.0 interpreter (17/18 faster; `file_io` is 0.889x of the committed baseline but 1.022x the same-session original), beats CPython on 4 of 18 suites with 1 tie, and is slower than C++ and Rust on all 18. The native AOT compiler wins 18/18 against the audited optimized C++ baseline (geometric mean 2.023x; 101-run confirmation 18/18, 2.028x, all CI lower bounds > 1.0) and 15/18 against Rust, but several C++ margins are thin and `fibonacci_recursive` is memoisation-assisted; these results apply to the canonical suites examined, not to arbitrary programs or the default runtime.
-- The planned Cranelift/LLVM tiers, typed MIR pipeline, package manager, LSP/DAP, sampling CPU profiler (`nyxo profile` reports tier/JIT statistics only), and the Phase 0 integrated AI engine (PyTorch sidecar and the `@web`, `@database`, `@ui`, `@gpu`, `@test`, `@speed` directives beyond the minimal `@display`/`@database` behavior already documented) are not implemented. The native `nyx_ai` stack described above is separate from those directives: it is CPU-only (no CUDA), f32 training, validated format subsets, slower than NumPy/OpenBLAS on the reference host, and not usable from the native AOT compiler.
+- The planned Cranelift/LLVM tiers, typed MIR pipeline, package manager, LSP/DAP, sampling CPU profiler (`nyxo profile` reports tier/JIT statistics only), and the Phase 0 integrated AI engine (PyTorch sidecar and the `@web`, `@database`, `@ui`, `@gpu`, `@test`, `@speed` directives beyond the minimal `@display`/`@database` behavior already documented) are not implemented. The native `nyx_ai` stack described above is separate from those directives: its Protocol 3.0 non-wins are one ANN incremental-update loss and three statistical ties, its 12 GPU rows are OpenCL NYXO-ONLY on a GT 730 (no CUDA), training is f32-only, formats are validated subsets, the full `import nyx_ai` surface is not usable from the native AOT compiler (a CPU-only tensor subset is), and shared-host block variance is disclosed in the Mission 3 report.
 - Python interop does not exist. `.py` files parse under the `python` dialect, but nothing imports a CPython module or shares a C ABI.
 - The licence is unresolved (ADR-0008).
 
 ## Repository status
 
-The Rust workspace has nine crates. The language crates are `nyx_frontend` (source model, lexer, parser, diagnostics), `nyx_runtime` (values, built-ins, tree-walking interpreter, `vm.rs` bytecode VM + verifier, `jit.rs` Tier 3 x86-64 JIT, `native/` typed-SSA AOT compiler and runtime, plus the earlier `aot.rs` scalar-subset C backend; its `ai/` module bridges the `nyx_ai` package), and `nyxo_cli` (the `nyxo` binary). The AI crates are `nyx_tensor`, `nyx_autograd`, `nyx_json`, `nyx_nn`, `nyx_agents` and `nyx_aig`; `benchmarks/ai/harness` (`nyx_ai_bench`) is a benchmark-only workspace member. A corpus harness under `crates/nyx_runtime/tests` runs every `.nyx` fixture byte-for-byte (180 cases), `tests/ai_runtime.rs` runs 7 AI `.nyx` cases byte-for-byte, `tests/tiers.rs` checks tiers 0-3 for matching output and errors on 22 inline programs, `tests/native_passes.rs` tests AOT IR passes, runtime semantics and 3 AI regression checks, and `crates/nyxo_cli/tests/profile.rs` tests the `profile` command (`cargo test --offline --workspace`: 232 tests, 0 failures). The 18-suite six-configuration benchmark (`nyxo`, `nyxo-base`, `python`, `cpp`, `rust`, `nyxo-aot`) and raw results live under `benchmarks/`; findings are in [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md). The AI benchmark suite and its results live in [`benchmarks/ai/`](benchmarks/ai/README.md). `tools/validate_docs.py` checks links, YAML, EBNF and traceability for the documentation set.
+The Rust workspace has eleven crates. The language crates are `nyx_frontend` (source model, lexer, parser, diagnostics), `nyx_runtime` (values, built-ins, tree-walking interpreter, `vm.rs` bytecode VM + verifier, `jit.rs` Tier 3 x86-64 JIT, `native/` typed-SSA AOT compiler and runtime, plus the earlier `aot.rs` scalar-subset C backend; its `ai/` module bridges the `nyx_ai` package), and `nyxo_cli` (the `nyxo` binary). The AI crates are `nyx_tensor`, `nyx_autograd`, `nyx_json`, `nyx_nn`, `nyx_agents`, `nyx_aig`, `nyx_media` and `nyx_data`; `benchmarks/ai/harness` (`nyx_ai_bench`) is a benchmark-only workspace member. A corpus harness under `crates/nyx_runtime/tests` runs the 180-case corpus (163 output + 17 error cases) byte-for-byte, `tests/ai_runtime.rs` runs 10 AI `.nyx` cases byte-for-byte, `tests/tiers.rs` checks tiers 0-3 for matching output and errors on 22 inline programs, `tests/native_passes.rs` tests AOT IR passes, runtime semantics and 3 AI regression checks, and `crates/nyxo_cli/tests/profile.rs` tests the `profile` command (`cargo test --offline --workspace`: 432 tests, 0 failures, 0 ignored; preserves the 432-test baseline). The 18-suite six-configuration benchmark (`nyxo`, `nyxo-base`, `python`, `cpp`, `rust`, `nyxo-aot`) and raw results live under `benchmarks/`; findings are in [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md). The AI benchmark suite and its Protocol 3.0 results (75 rows: 63 matched with 59 WIN / 1 LOSS / 3 TIE + 12 GPU NYXO-ONLY, 75/75 validated) live in [`benchmarks/ai/`](benchmarks/ai/README.md). `tools/validate_docs.py` checks links, YAML, EBNF and traceability for the documentation set.
 
 The traceability tables in the specification still describe the design baseline rather than every 0.1.0 implementation detail.
 
