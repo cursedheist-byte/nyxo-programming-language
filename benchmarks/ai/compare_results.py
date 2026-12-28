@@ -831,12 +831,31 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("  per-entry JSON metadata filter/clone). Python numbers are therefore a lower bound on a")
     lines.append("  like-for-like metadata-aware implementation.")
     lines.append("- Quantized matmul rows (domain A): NYXO runs the fused `nyx_nn::quant::quantized_matmul` kernel,")
-    lines.append("  which reads packed quantized weights and dequantizes them inside every timed call. The Python")
-    lines.append("  reference mirrors the exact quantization rules (float32, ties half-away-from-zero, per-channel /")
-    lines.append("  per-tensor affine / group-32 layouts) once before timing and then runs OpenBLAS SGEMM on the")
-    lines.append("  pre-dequantized f32 weight. The fingerprint check verifies numerical equivalence of the quantization")
-    lines.append("  and matmul result, not equal work: this is not an apples-to-apples SGEMM comparison and NYXO's")
+    lines.append("  which reads packed quantized weights and dequantizes them inside every timed call. Since protocol")
+    lines.append("  2.4 the kernel is hybrid: for M>=8 and every full 16-column panel it dequantises the panel once")
+    lines.append("  into 16-column-major f32 scratch (no row-major f32 weight copy) and calls the AVX1 4x16 GEMM")
+    lines.append("  microkernel over 16-row task bands; small batches and column tails accumulate directly from the")
+    lines.append("  packed weights. The Python reference mirrors the exact quantization rules (float32, ties")
+    lines.append("  half-away-from-zero, per-channel / per-tensor affine / group-32 layouts) once before timing and")
+    lines.append("  then runs OpenBLAS SGEMM on the pre-dequantized f32 weight. The fingerprint check verifies")
+    lines.append("  numerical equivalence of the quantization and matmul result, not equal work: this is not an")
+    lines.append("  apples-to-apples SGEMM comparison (NYXO still unpacks quantized storage every call) and NYXO's")
     lines.append("  losses on these rows are reported as measured.")
+    lines.append("- Multimodal preprocessing rows (domain D, protocol 2.4): `media.image.decode_png_1024x768` compares")
+    lines.append("  the dependency-free `nyx_media::Image::decode_png` (CRC-verified chunks, full DEFLATE inflate,")
+    lines.append("  scanline unfiltering) with Pillow 12.3.0 on the same committed 1024x768 PNG fixture; fingerprints are")
+    lines.append("  exact. `media.image.resize_1024x768_to_256x192` compares `Image::resize_bilinear` with a NumPy mirror")
+    lines.append("  of the identical documented bilinear formula (half-pixel centres, clamp-to-edge, f32 weights, round")
+    lines.append("  half away from zero); fingerprints are exact. `media.audio.logmel_10s_16k_80mel` compares")
+    lines.append("  `nyx_media::log_mel_spectrogram` (f32 symmetric Hann, radix-2 FFT, power spectrum, HTK mel filterbank,")
+    lines.append("  ln floor 1e-10) with NumPy float64 rfft + matrix product on the same decoded 16 kHz PCM16 fixture")
+    lines.append("  (tolerance 1e-3 relative + 1e-2 absolute for f32-vs-f64 rounding). `media.image.encode_png_256x192`")
+    lines.append("  compares `Image::encode_png` (filter-0 scanlines, stored-block zlib, CRC-32 chunks) with NumPy +")
+    lines.append("  `zlib.compress(raw, 0)`; both outputs are valid PNGs of identical length on the fixture, byte")
+    lines.append("  fingerprints are compared at 1e-3 relative because stored-block split boundaries may differ, and")
+    lines.append("  each side verifies its output decodes back to the input pixels. Decode/encode/audio timings are")
+    lines.append("  single-threaded on the NYXO side and the reference side is CPython + C libraries; losses are reported")
+    lines.append("  honestly.")
     lines.append("- Fused attention row (domain A): NYXO runs a real single-pass online-softmax CPU GQA kernel")
     lines.append("  (`nyx_nn::attention::fused_attention`) with causal bound; it is explicitly NOT FlashAttention.")
     lines.append("  The Python reference is a materialised causal GQA implementation (scores, mask, softmax, P@V via")
@@ -1049,6 +1068,10 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
         "output_bytes", "mb_per_sec", "sse_decode_mismatches", "workers",
         "calls_per_iter", "calls", "sleep_ms_per_call", "tool_batch_mismatches",
         "latency_us", "top_id", "top_score",
+        # P7/P8 rows: tokenizer/JSON/vector extras and media preprocessing.
+        "bytes_per_iter", "compressed_bytes", "raw_bytes", "width", "height",
+        "channels", "frames", "n_fft", "hop", "n_mels", "samples",
+        "out_width", "out_height", "encoded_bytes", "roundtrip_verified",
     )
     for row_id, proto in protocol_map.items():
         nx = nyxo_map.get(row_id)
@@ -1333,6 +1356,7 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
             "self_check_policy": "NYXO-only rows with a protocol-declared self_check (model.quant.*, P5 gradcheck/trainer rows, P6 ANN/SSE/tool-batch rows) must report the named metric within [0, bound] and self_verified=true; compare_results.py fails the run otherwise. Self-checks verify correctness/state against NYXO's own exact reference or deterministic expectation and never convert a NYXO-only row into a win or loss.",
             "p6_ann_policy": "P6 ANN rows (agent.ann.*) are NYXO-only because FAISS/hnswlib are not installed on this host. HNSW recall@10 over 32 held-out queries is verified against NYXO's own exact VectorIndex (error <= 0.05); persistence identity and incremental mutation accounting are exact self-checks. The persistence row uses a 128-vector index (nyx_json save+load dominates at 2,048 vectors), while search/filter/batch/mutation rows use the full 2,048-vector graph.",
             "cold_warm_policy": "CPU and GPU kernel rows measure warm per-iteration time after warmup reps. Compilation/startup (gpu.startup.*), H2D/D2H transfers (gpu.transfer.*) and host end-to-end time (e2e_* extras, e2e_statistics) are separate. Exception: gpu.reduction.sum_1M_f32 is a two-launch op, so its headline is the complete-op host wall time, as stated in its timing_source.",
+            "p7_p8_policy": "Protocol 2.4 adds P7 fast paths and P8 multimodal preprocessing on the same workloads as protocol 2.3: JSON parser strict fast path with exact document/source equivalence checks, byte-level tokenizer with exact id/text roundtrip, exact vector search with bounded worst-first top-k heap and AVX1 f64 dot at dim>=16 (tie-break score desc, id asc), hybrid packed-panel quantized matmul (disclosed in the quant rows), and four media.* rows against Pillow/NumPy/zlib on committed fixtures. Decode and resize media fingerprints must match exactly; log-mel and PNG encode fingerprints use the per-row tolerances stated in the protocol because of f32-vs-f64 accumulation and stored-block split boundaries respectively. Multimodal rows never convert a loss into a win; reference rows exist for all four and are timed on this host.",
         },
         "environment": {
             "nyxo_harness": nyxo_env,

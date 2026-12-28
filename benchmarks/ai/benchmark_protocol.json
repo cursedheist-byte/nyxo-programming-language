@@ -1,5 +1,5 @@
 {
-  "protocol_version": "2.3",
+  "protocol_version": "2.4",
   "suite": "nyxo_ai_bench",
   "domains": {
     "A_numerical_computing": {
@@ -30,7 +30,8 @@
     "All model rows use the same tiny randomly initialised CausalLM (295,552 parameters, seed 7) for numerical verification and timing only; this is not a language-quality benchmark.",
     "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and are verified by pre-registered self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 for INT8 per-channel, <= 0.5 for INT4 group-32); they are never counted as wins or losses. Embeddings, tied LM head and norms stay f32; only linear-layer weights are quantized.",
     "P5 training rows (gradcheck.*, causal_lm.lora_train_step.*, trainer.grad_accum.*, trainer.checkpoint_roundtrip.*) are NYXO-only on this host (PyTorch/PEFT unavailable) and are verified by protocol-declared self-checks: finite-difference gradient verification with explicit f64 tolerances, trainer partial-group accumulation equivalence to a manual full-batch-mean reference, and exact checkpoint roundtrip including dropout seed/counter state. They never count as wins or losses.",
-    "P6 AI-engine rows (agent.ann.*, agent.sse.*, agent.tool_batch.*) are NYXO-only on this host (FAISS/hnswlib, external streaming decoders and external agent frameworks are not installed) and are verified by protocol-declared self-checks: HNSW recall@10 over 32 held-out queries against NYXO's exact VectorIndex (>= 0.95, error <= 0.05), exact ANN persistence roundtrip (to_json() identity, 0 mismatches), incremental mutation state accounting (0 errors), exact SSE stream decode (0 mismatches over 130 events / 128 content deltas) and exact agent tool-batch results in input order (0 mismatches). They never count as wins or losses. The ANN graph is built once (untimed, build time reported as ann_build_ms median); HNSW search is single-threaded. The persistence row uses a 128-vector index because nyx_json save+load dominates at 2,048 vectors; the 2,048-vector rows use the full index."
+    "P6 AI-engine rows (agent.ann.*, agent.sse.*, agent.tool_batch.*) are NYXO-only on this host (FAISS/hnswlib, external streaming decoders and external agent frameworks are not installed) and are verified by protocol-declared self-checks: HNSW recall@10 over 32 held-out queries against NYXO's exact VectorIndex (>= 0.95, error <= 0.05), exact ANN persistence roundtrip (to_json() identity, 0 mismatches), incremental mutation state accounting (0 errors), exact SSE stream decode (0 mismatches over 130 events / 128 content deltas) and exact agent tool-batch results in input order (0 mismatches). They never count as wins or losses. The ANN graph is built once (untimed, build time reported as ann_build_ms median); HNSW search is single-threaded. The persistence row uses a 128-vector index because nyx_json save+load dominates at 2,048 vectors; the 2,048-vector rows use the full index.",
+    "Protocol 2.4 (P7+P8, Omniversal): quantized matmul rows describe the hybrid packed-weight kernel (M>=8 full 16-column panels are dequantised once per panel into 16-column-major f32 scratch and multiplied by the AVX1 4x16 GEMM microkernels; small batches and column tails accumulate directly from packed weights), superseding the protocol-2.3 all-scalar description. Four multimodal preprocessing rows (media.*, domain D) were added: PNG decode vs Pillow/libpng (exact bytes), bilinear resize vs a NumPy mirror of the same documented formula (exact bytes), log-mel spectrogram vs NumPy float64 rfft/HTK mel (f32-vs-f64 tolerance 1e-3 rel + 1e-2 abs), and PNG encode vs NumPy + zlib stored blocks (byte fingerprint compared at 1e-3 rel because stored-block boundaries may differ; both outputs are valid decodable PNGs of identical length on the fixture)."
   ],
   "benchmarks": [
     {
@@ -297,7 +298,7 @@
       "framework_nyxo": "nyx_nn::quant::QuantizedTensor::quantize (PerChannel, symmetric, INT8) + nyx_nn::quant::quantized_matmul",
       "framework_reference": "NumPy mirror of nyx_nn::quant quantization/dequantization (float32, half-away-from-zero rounding) + OpenBLAS SGEMM + bias",
       "backend_reference": "CPU / OpenBLAS SGEMM",
-      "framework_reference_note": "Reference quantizes once before timing and calls SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8 weights and dequantizes inside every timed call. Not a pure SGEMM-to-SGEMM comparison; NYXO losses are reported honestly.",
+      "framework_reference_note": "Reference quantizes once before timing and calls OpenBLAS SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8/INT4 weights, dequantizes one 16-column panel at a time into scratch and reuses its AVX1 4x16 GEMM microkernel inside every timed call. Not a pure SGEMM-to-SGEMM comparison (NYXO also pays quantization-format unpacking per call); NYXO losses are reported honestly.",
       "dims": {
         "M": 256,
         "N": 256,
@@ -334,8 +335,8 @@
       "dtype": "float32 activations/bias/output, INT8 weight-only quantized (symmetric per output channel) with f32 scales",
       "precision": "float32 activations and accumulation; weights quantized to int8 (scale = max_abs/127 per output channel, ties half-away-from-zero), dequantized on the fly; deterministic row-major accumulation",
       "batch": 1,
-      "algorithm": "per call: scan packed INT8 weight, dequantize value * per-channel f32 scale, f32 dot products with x rows, add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
-      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); fused kernel is single-threaded row-parallel over output rows",
+      "algorithm": "hybrid packed-weight kernel, per call: for M>=8 and every full 16-column panel of N (M=256 uses 16 panels), dequantize that panel's packed INT8 weights once into a 16-column panel-major f32 scratch buffer (value * per-channel f32 scale) and run the AVX1 4x16 register-blocked GEMM microkernel over 16-row task bands; any column tail (or batches with M<8, N<16 or K<16) accumulates directly from the packed weights by applying the per-channel scale inside the dot product; add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); M>=8 full panels: panel dequantisation is single-threaded, then AVX1 4x16 GEMM microkernels run over 16-row task bands on the persistent thread pool; small batches / column tails: direct packed-weight dot products on the persistent thread pool (rows when enough, else 8-column blocks so M=1 decode uses all threads)",
       "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8",
       "warmup": 2,
       "reps": 30,
@@ -356,7 +357,7 @@
       "framework_nyxo": "nyx_nn::quant::QuantizedTensor::quantize (PerTensor, affine, INT8) + nyx_nn::quant::quantized_matmul",
       "framework_reference": "NumPy mirror of nyx_nn::quant quantization/dequantization (float32, half-away-from-zero rounding) + OpenBLAS SGEMM + bias",
       "backend_reference": "CPU / OpenBLAS SGEMM",
-      "framework_reference_note": "Reference quantizes once before timing and calls SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8 weights and dequantizes inside every timed call. Not a pure SGEMM-to-SGEMM comparison; NYXO losses are reported honestly.",
+      "framework_reference_note": "Reference quantizes once before timing and calls OpenBLAS SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8/INT4 weights, dequantizes one 16-column panel at a time into scratch and reuses its AVX1 4x16 GEMM microkernel inside every timed call. Not a pure SGEMM-to-SGEMM comparison (NYXO also pays quantization-format unpacking per call); NYXO losses are reported honestly.",
       "dims": {
         "M": 256,
         "N": 256,
@@ -393,8 +394,8 @@
       "dtype": "float32 activations/bias/output, INT8 weight-only quantized (affine per tensor) with f32 scale and zero point",
       "precision": "float32 activations/accumulation; weight q = clamp(round_half_away(w/scale + zero_point), -128, 127), scale=(hi-lo)/255, zero_point=round(-128 - lo/scale), constant-weight rule scale=1/zero_point=round(lo); dequantized (q - zero_point) * scale",
       "batch": 1,
-      "algorithm": "per call: scan packed INT8 weight, dequantize (q - zero_point) * f32 scale, f32 dot products with x rows, add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
-      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); fused kernel is single-threaded row-parallel over output rows",
+      "algorithm": "hybrid packed-weight kernel, per call: for M>=8 and every full 16-column panel of N (M=256 uses 16 panels), dequantize that panel's packed INT8 weights once into a 16-column panel-major f32 scratch buffer ((q - zero_point) * f32 scale) and run the AVX1 4x16 register-blocked GEMM microkernel over 16-row task bands; any column tail (or batches with M<8, N<16 or K<16) accumulates directly from the packed weights by applying the affine rule inside the dot product; add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); M>=8 full panels: panel dequantisation is single-threaded, then AVX1 4x16 GEMM microkernels run over 16-row task bands on the persistent thread pool; small batches / column tails: direct packed-weight dot products on the persistent thread pool (rows when enough, else 8-column blocks so M=1 decode uses all threads)",
       "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8",
       "warmup": 2,
       "reps": 30,
@@ -415,7 +416,7 @@
       "framework_nyxo": "nyx_nn::quant::QuantizedTensor::quantize (Group{32}, symmetric, INT4) + nyx_nn::quant::quantized_matmul",
       "framework_reference": "NumPy mirror of nyx_nn::quant quantization/dequantization (float32, half-away-from-zero rounding) + OpenBLAS SGEMM + bias",
       "backend_reference": "CPU / OpenBLAS SGEMM",
-      "framework_reference_note": "Reference quantizes once before timing and calls SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT4 weights and dequantizes inside every timed call. Not a pure SGEMM-to-SGEMM comparison; NYXO losses are reported honestly.",
+      "framework_reference_note": "Reference quantizes once before timing and calls OpenBLAS SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8/INT4 weights, dequantizes one 16-column panel at a time into scratch and reuses its AVX1 4x16 GEMM microkernel inside every timed call. Not a pure SGEMM-to-SGEMM comparison (NYXO also pays quantization-format unpacking per call); NYXO losses are reported honestly.",
       "dims": {
         "M": 256,
         "N": 256,
@@ -453,8 +454,8 @@
       "dtype": "float32 activations/bias/output, INT4 weight-only quantized (symmetric group-32, two values packed per byte) with f32 scales",
       "precision": "float32 activations/accumulation; weights quantized to int4 (scale = max_abs/7 per 32-element group, ties half-away-from-zero), nibble-packed; dequantized value * group scale on the fly",
       "batch": 1,
-      "algorithm": "per call: scan packed INT4 weight (two signed nibbles per byte), dequantize each 32-element group with its f32 scale, f32 dot products with x rows, add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
-      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); fused kernel is single-threaded row-parallel over output rows",
+      "algorithm": "hybrid packed-weight kernel, per call: for M>=8 and every full 16-column panel of N (M=256 uses 16 panels), dequantize that panel's packed INT4 weights once into a 16-column panel-major f32 scratch buffer (two signed nibbles per byte, value * per-32-element-group f32 scale) and run the AVX1 4x16 register-blocked GEMM microkernel over 16-row task bands; any column tail (or batches with M<8, N<16 or K<16) accumulates directly from the packed weights by applying the group scale inside the dot product; add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); M>=8 full panels: panel dequantisation is single-threaded, then AVX1 4x16 GEMM microkernels run over 16-row task bands on the persistent thread pool; small batches / column tails: direct packed-weight dot products on the persistent thread pool (rows when enough, else 8-column blocks so M=1 decode uses all threads)",
       "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8",
       "warmup": 2,
       "reps": 30,
@@ -2535,6 +2536,135 @@
       },
       "memory_bytes_estimate": 2097152,
       "reference_available": false
+    },
+    {
+      "id": "media.image.decode_png_1024x768",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "Decode a 1024x768 8-bit RGB PNG (1492933 bytes, Pillow-generated dynamic-Huffman DEFLATE) to interleaved raw RGB",
+      "framework_nyxo": "nyx_media::Image::decode_png",
+      "framework_reference": "Pillow (PIL.Image.open + convert('RGB').tobytes())",
+      "backend_reference": "CPU / CPython + Pillow 12.3.0 C PNG decoder",
+      "framework_reference_note": "Pillow uses its bundled C libpng-derived decoder and does not verify PNG chunk CRC-32 on load, whereas nyx_media verifies every chunk CRC-32 and the zlib Adler-32 checksum and is a pure dependency-free Rust implementation. Both decode the identical committed fixture to identical bytes.",
+      "dims": {
+        "width": 1024,
+        "height": 768,
+        "channels": 3,
+        "compressed_bytes": 1492933,
+        "raw_bytes": 2359296
+      },
+      "dtype": "u8 RGB pixels",
+      "precision": "lossless (exact byte equality)",
+      "batch": 1,
+      "algorithm": "CRC-32-checked chunk walk, full DEFLATE inflate (stored/fixed/dynamic Huffman), PNG scanline unfiltering (None/Sub/Up/Average/Paeth), RGB interleaving, Adler-32 check",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded CPython/Pillow",
+      "warmup": 2,
+      "reps": 12,
+      "expected_output": "raw RGB bytes 1024*768*3 = 2,359,296; fingerprint (numel, first, sum, abs_sum) in float64",
+      "tolerance": {
+        "kind": "exact",
+        "rule": "exact byte equality via fingerprint: rel=0, abs=0 on numel, first, sum, abs_sum"
+      },
+      "memory_bytes_estimate": 3852229,
+      "reference_available": true
+    },
+    {
+      "id": "media.image.resize_1024x768_to_256x192",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "Bilinear resize 1024x768 RGB -> 256x192 RGB on an in-memory decoded image (decode excluded)",
+      "framework_nyxo": "nyx_media::Image::resize_bilinear",
+      "framework_reference": "NumPy vectorised mirror of the documented NYXO bilinear formula",
+      "backend_reference": "CPU / CPython + NumPy 2.5.2",
+      "framework_reference_note": "The reference implements the identical documented formula (half-pixel centres, clamp-to-edge, float32 weights, round half away from zero) in NumPy because Pillow's resize does not expose the same arithmetic as a standalone primitive; this compares two implementations of the same filter, not resampling quality. Fingerprints match exactly (rel=0, abs=0).",
+      "dims": {
+        "in_width": 1024,
+        "in_height": 768,
+        "out_width": 256,
+        "out_height": 192,
+        "channels": 3
+      },
+      "dtype": "u8 RGB pixels",
+      "precision": "exact u8 equality (f32 interpolation weights)",
+      "batch": 1,
+      "algorithm": "for each destination pixel: src=(dst+0.5)*(src_size/dst_size)-0.5, clamp-to-edge 2x2 taps, horizontal then vertical lerp in f32, round half away from zero",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded NumPy",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "raw RGB 256*192*3 = 147,456 bytes; fingerprint (numel, first, sum, abs_sum) in float64",
+      "tolerance": {
+        "kind": "exact",
+        "rule": "exact byte equality via fingerprint: rel=0, abs=0 on numel, first, sum, abs_sum"
+      },
+      "memory_bytes_estimate": 2506752,
+      "reference_available": true
+    },
+    {
+      "id": "media.audio.logmel_10s_16k_80mel",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "Log-mel spectrogram of a 10 s 16 kHz mono PCM16 tone mixture (160,000 samples): n_fft=512, hop=160, 80 HTK mel filters (WAV decode excluded)",
+      "framework_nyxo": "nyx_media::log_mel_spectrogram",
+      "framework_reference": "NumPy float64 rfft of Hann-windowed frames, power spectrum @ HTK mel filterbank, ln(max(E,1e-10)), cast to float32",
+      "backend_reference": "CPU / CPython + NumPy 2.5.2 (pocketfft)",
+      "framework_reference_note": "NYXO computes window, radix-2 FFT and mel accumulation in f32; the reference uses float64 rfft, float64 matrix product and float64 accumulation then casts to float32. Spectral definitions (symmetric Hann 0.5-0.5*cos(2*pi*n/(N-1)), no centre padding, power STFT, HTK mel triangles, ln floor 1e-10) are identical; the 1e-3 relative + 1e-2 absolute fingerprint tolerance covers f32-vs-f64 rounding. Both start from the identical committed 16 kHz PCM16 fixture.",
+      "dims": {
+        "sample_rate": 16000,
+        "samples": 160000,
+        "n_fft": 512,
+        "hop": 160,
+        "n_mels": 80,
+        "fmin": 0.0,
+        "fmax": 8000.0,
+        "frames": 997
+      },
+      "dtype": "f32 samples -> f32 log-mel",
+      "precision": "f32 output; reference accumulates in f64",
+      "batch": 1,
+      "algorithm": "per frame: symmetric Hann window, radix-2 FFT (no padding, n_fft=512 -> 257 bins), power spectrum Re^2+Im^2, HTK mel filterbank (2595*log10(1+hz/700), n_mels+2 triangle points), ln(max(E,1e-10)); 997 frames -> [80, 997]",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8 (NumPy rfft over frames; the small power @ mel.T product may use OpenBLAS threads)",
+      "warmup": 1,
+      "reps": 10,
+      "expected_output": "[80, 997] f32 log-mel (numel=79,760); fingerprint (numel, first, sum, abs_sum) in float64",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32-vs-f64 fingerprint tolerance: |diff| <= 1e-3 * max(1, |nyxo|, |ref|) + 1e-2 on numel, first, sum, abs_sum",
+        "rel": 0.001,
+        "abs_floor": 0.01
+      },
+      "memory_bytes_estimate": 959040,
+      "reference_available": true
+    },
+    {
+      "id": "media.image.encode_png_256x192",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "Encode a 256x192 RGB image to PNG with filter-0 scanlines, stored-block zlib and CRC-32 chunks",
+      "framework_nyxo": "nyx_media::Image::encode_png",
+      "framework_reference": "NumPy scanline assembly + zlib.compress(raw, 0) stored blocks + zlib.crc32 chunks",
+      "backend_reference": "CPU / CPython + zlib",
+      "framework_reference_note": "Both encoders emit filter-0 scanlines, one IDAT with stored DEFLATE blocks and CRC-32 chunks; on this fixture outputs are valid PNGs of identical length (147,726 bytes). Stored-block split boundaries can differ slightly between zlib's deflate_stored and NYXO's 65,531-byte chunking, so emitted-byte fingerprints are compared at 1e-3 relative tolerance. The Python encoder's output is decoded by Pillow and checked pixel-exact; the NYXO harness verifies its own output round-trips through nyx_media::Image::decode_png.",
+      "dims": {
+        "width": 256,
+        "height": 192,
+        "channels": 3
+      },
+      "dtype": "u8 RGB pixels -> PNG bytes",
+      "precision": "lossless in-memory roundtrip; exact emitted length on this fixture",
+      "batch": 1,
+      "algorithm": "filter-0 scanlines, zlib header 0x78 0x01 with stored DEFLATE blocks (<=65,531 bytes each) and Adler-32 trailer, IHDR/IDAT/IEND chunks with CRC-32, 8-byte PNG signature",
+      "threads_nyxo": "single-threaded",
+      "threads_reference": "single-threaded CPython",
+      "warmup": 2,
+      "reps": 20,
+      "expected_output": "PNG bytes (147,726 for this fixture); fingerprint (numel, first, sum, abs_sum) over emitted bytes in float64; decode roundtrip exact",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "emitted-byte fingerprint tolerance: |diff| <= 1e-3 * max(1, |nyxo|, |ref|) on numel, first, sum, abs_sum (covers stored-block boundary differences)",
+        "rel": 0.001,
+        "abs_floor": 0.0
+      },
+      "memory_bytes_estimate": 297456,
+      "reference_available": true
     }
   ]
 }

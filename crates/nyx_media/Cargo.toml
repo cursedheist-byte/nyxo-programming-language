@@ -1,0 +1,13 @@
+[package]
+name = "nyx_media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Dependency-free image and audio decoding, preprocessing and feature extraction for NYXO"
+
+[dependencies]
+nyx_tensor = { path = "../nyx_tensor" }
+
+[dev-dependencies]
+nyx_json = { path = "../nyx_json" }

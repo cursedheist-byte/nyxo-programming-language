@@ -24,6 +24,7 @@ Phase 0 records are **accepted for planning**; the project owner's formal sign-o
 | [0016](0016-inference-quantization-interop.md) | Weight-only INT8/INT4 quantization, fused online-softmax CPU attention (not FlashAttention), plain-tensor inference engine with KV cache, Hugging Face Llama-subset config/checkpoint interop, independent format fixtures and ONNX Runtime model benchmark reference (protocol 2.1) | Accepted (implementation record) |
 | [0017](0017-training-engine-hardening.md) | Training engine hardening: public finite-difference `nyx_autograd::gradcheck` with explicit dtype tolerances, partial-group gradient-accumulation fix, exact dropout checkpoint/resume state, explicit F32-only training (mixed precision unavailable), protocol 2.2 Domain-B rows | Accepted (implementation record) |
 | [0018](0018-agent-transport-streaming-ann-hardening.md) | Agent/RAG hardening: built-in WinHTTP HTTPS with OS certificate validation and worker-thread deadline/cancel, provider retry/`Retry-After`/rate limiting/SSE streaming, typed tool arguments with run-correlated audit and atomic budgets, bounded parallel tool batches, `VectorIndex` persistence and HNSW `AnnIndex`, protocol 2.3 rows | Accepted (implementation record) |
+| [0019](0019-omniversal-fast-paths-and-multimodal.md) | Omniversal P7/P8: JSON/tokenizer/vector top-k fast paths, hybrid packed-panel quantized matmul, dependency-free `nyx_media` crate (PNG/BMP/PPM, WAV, resize/crop/grayscale/tensor/patchify, FFT/STFT/log-mel/MFCC), protocol 2.4 rows | Accepted (implementation record) |
 
 ## Adding an ADR
 

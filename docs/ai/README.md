@@ -12,20 +12,24 @@ source through the `nyx_ai` package and is exercised by the executable examples
 in [`examples/ai/`](../../examples/ai/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU (protocol 2.3: 66 benchmark rows, 29 matched reference rows verified;
+CPU (protocol 2.4: 70 benchmark rows, 33 matched reference rows verified;
 training includes a public finite-difference gradcheck API, fixed partial-group
 gradient accumulation and exact dropout checkpoint resume, with F32-only
 training and mixed precision explicitly rejected; agents/RAG add built-in
 Windows HTTPS through WinHTTP with OS certificate validation, provider
 retry/rate-limit/SSE streaming, typed tool arguments with atomic budgets and
 bounded parallel tool batches, `VectorIndex` persistence and a from-scratch
-HNSW ANN index); CUDA is an explicit, compiled-out boundary that fails loudly
-and is never substituted with CPU; NYXO loses most kernel/model/quantized-matmul
-rows to OpenBLAS and ONNX Runtime and only wins a minority honestly reported;
-the fused CPU attention kernel is not FlashAttention; HF/ONNX support is a
-validated subset. See [STATUS.md](STATUS.md) for the component-by-component
-matrix and [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the
-full report.
+HNSW ANN index; P7 fast paths accelerate JSON, tokenizer, exact vector top-k
+and hybrid packed-panel quantized matmul; P8 adds the dependency-free
+`nyx_media` crate for PNG/BMP/PPM image decode/encode/resize/crop/tensor and
+WAV/STFT/log-mel/MFCC audio preprocessing, benchmarked against
+Pillow/NumPy/zlib); CUDA is an explicit, compiled-out boundary that fails
+loudly and is never substituted with CPU; NYXO loses most kernel/model rows to
+OpenBLAS and ONNX Runtime and wins a minority honestly reported; the fused CPU
+attention kernel is not FlashAttention; HF/ONNX support is a validated subset.
+See [STATUS.md](STATUS.md) for the component-by-component matrix and
+[NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the protocol-2.3
+ecosystem report.
 
 ## Quick start
 
@@ -157,15 +161,19 @@ that do not import `nyx_ai` do not enter that code path.
   `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`).
-- Protocol 2.3 pooled results on the reference host (see
-  `benchmarks/ai/RESULTS.md`; 66 rows, 14 protocol self-checks PASS): domain A
-  6/12 wins, geomean S = 0.627 (tensor 5/8, quantized matmul 0/3, fused
-  attention 1/1 vs a materialised reference); domain B 9 NYXO-only rows
-  (including gradcheck, LoRA, accumulation and checkpoint rows); domain C
-  2/13 wins, geomean S = 0.294 vs ONNX Runtime 1.30.0 (`engine.decode_step`
-  and `engine.generate`; module rows and `engine.forward` lose, plus 3
-  NYXO-only rows: 2 quantized models and SSE); domain D 0/4 wins, geomean
-  S = 0.072 (plus 7 NYXO-only rows: 2 retriever + 5 ANN); domain E 6
+- Protocol 2.4 pooled results on the reference host (see
+  `benchmarks/ai/RESULTS.md`; 70 rows, 14 protocol self-checks PASS, 12/33
+  matched rows won): domain A 6/12 wins, geomean S = 1.025 (tensor 5/8;
+  quantized matmul 0/3 with S = 0.634/0.675/0.600 after the P7 hybrid kernel,
+  up from 0.117/0.082/0.054; fused attention 1/1 S = 3.614 vs a materialised
+  reference); domain B 9 NYXO-only rows (including gradcheck, LoRA,
+  accumulation and checkpoint rows); domain C 1/13 wins, geomean S = 0.277 vs
+  ONNX Runtime 1.30.0 (`engine.decode_step` S = 1.064 win, `engine.generate`
+  S = 0.989 close; module rows and `engine.forward` lose, plus 3 NYXO-only
+  rows: 2 quantized models and SSE); domain D 5/8 wins, geomean S = 0.932
+  (tokenizer 1.214, JSON 1.648, vector 1.931, filtered vector 1.107, media
+  resize 3.699; losses: media PNG decode 0.301, media log-mel 0.309, media PNG
+  encode 0.387; plus 7 NYXO-only rows: 2 retriever + 5 ANN); domain E 6
   NYXO-only rows (4 prior + 2 tool-batch); 12 GPU rows NYXO-only. No
   PyTorch/transformers, FAISS/hnswlib, external SSE/agent framework or hosted
   LLM provider comparison exists.
@@ -173,9 +181,17 @@ that do not import `nyx_ai` do not enter that code path.
   precision/AMP and loss scaling are not implemented. `nyx_autograd::gradcheck`
   is a public Rust API (not wrapped in the `nyx_ai` runtime bridge).
 - Quantization is weight-only inference (INT8/INT4, per-tensor/per-channel/
-  group, symmetric/affine) with a scalar fused kernel; no activation
-  quantization, integer GEMM or quantized training. Externally quantized model
-  rows are self-checked against the NYXO f32 engine, not an external runtime.
+  group, symmetric/affine) with a hybrid fused kernel (panel-major f32 scratch
+  panels + AVX1 4x16 GEMM microkernels for M>=8, direct packed accumulation
+  otherwise); no activation quantization, integer GEMM or quantized training.
+  Externally quantized model rows are self-checked against the NYXO f32
+  engine, not an external runtime.
+- `nyx_media` is a Rust API subset (no `nyx_ai` runtime binding yet): PNG
+  (8-bit, non-interlaced, 1/2/4/8-bit greyscale and palette), BMP 24/32
+  BI_RGB, PPM/PGM, WAV PCM/float/extensible, linear resampling, radix-2
+  FFT/STFT/log-mel/MFCC only; 16-bit/interlaced PNG, JPEG/WebP/GIF, MP3/FLAC
+  and other codecs are explicitly rejected, and three of four media benchmark
+  rows lose to Pillow/NumPy/zlib.
 - Model formats are validated subsets (see [INTEROP.md](INTEROP.md)): the
   independent fixtures and ONNX Runtime model reference are real external
   checks, but no real production HF/GGUF/ONNX checkpoint was loaded offline.

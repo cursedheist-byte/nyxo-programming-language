@@ -18,3 +18,4 @@ nyx_nn = { path = "../../../crates/nyx_nn" }
 nyx_agents = { path = "../../../crates/nyx_agents" }
 nyx_json = { path = "../../../crates/nyx_json" }
 nyx_aig = { path = "../../../crates/nyx_aig" }
+nyx_media = { path = "../../../crates/nyx_media" }

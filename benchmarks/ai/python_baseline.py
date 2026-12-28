@@ -619,7 +619,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="benchmarks/ai/results/python_numpy_bench.json")
     ap.add_argument("--only", default=None,
-                    help="comma list: numeric,quant,attention,tokenizer,json,vector,models")
+                    help="comma list: numeric,quant,attention,tokenizer,json,vector,models,media")
     ap.add_argument("--model-dir", default=str(Path(__file__).resolve().parent / "results" / "model_export"))
     args = ap.parse_args()
     only = set(args.only.split(",")) if args.only else None
@@ -870,6 +870,146 @@ def main():
               cos_search_filtered, "queries/s",
               "NumPy pre-masked float64 cosine + ascending-id tie-broken lexsort top-10; no metadata",
               fp=False, extras={"top_index": int(topf[0]), "top_score": cosine_score(int(topf[0]))})
+
+    if want("media"):
+        import io
+        import wave
+        import zlib
+        from PIL import Image as PILImage
+
+        media_dir = Path(__file__).resolve().parent / "fixtures"
+        png_bytes = (media_dir / "image" / "photo_1024x768.png").read_bytes()
+
+        def decode_png_ref():
+            with PILImage.open(io.BytesIO(png_bytes)) as im:
+                im.load()
+                rgb = im.convert("RGB")
+                return np.frombuffer(rgb.tobytes(), dtype=np.uint8)
+
+        dec = decode_png_ref()
+        assert dec.size == 1024 * 768 * 3
+        r.run("media.image.decode_png_1024x768", "media_image",
+              "1024x768 RGB 8-bit PNG -> raw RGB bytes", "u8 RGB pixels", 2, 12,
+              decode_png_ref, "MB/s (compressed input)",
+              "Pillow (libpng-derived) Image.open(...).load() + convert('RGB').tobytes() on the same PNG fixture",
+              fp=True,
+              extras={"bytes": len(png_bytes), "compressed_bytes": len(png_bytes),
+                      "width": 1024, "height": 768, "channels": 3, "raw_bytes": dec.size})
+
+        with PILImage.open(io.BytesIO(png_bytes)) as im:
+            src_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+        def bilinear_resize_np(arr, new_w, new_h):
+            """NumPy mirror of nyx_media bilinear resize (half-pixel centres)."""
+            h, w, c = arr.shape
+            a = arr.astype(np.float32)
+            ys = (np.arange(new_h, dtype=np.float64) + 0.5) * (h / new_h) - 0.5
+            xs = (np.arange(new_w, dtype=np.float64) + 0.5) * (w / new_w) - 0.5
+            y0f = np.floor(ys)
+            wy = (ys - y0f).astype(np.float32)[:, None, None]
+            x0f = np.floor(xs)
+            wx = (xs - x0f).astype(np.float32)[None, :, None]
+            y0 = np.clip(y0f, 0, h - 1).astype(np.int64)
+            y1 = np.clip(y0f + 1, 0, h - 1).astype(np.int64)
+            x0 = np.clip(x0f, 0, w - 1).astype(np.int64)
+            x1 = np.clip(x0f + 1, 0, w - 1).astype(np.int64)
+            p00 = a[y0][:, x0]
+            p01 = a[y0][:, x1]
+            p10 = a[y1][:, x0]
+            p11 = a[y1][:, x1]
+            one = np.float32(1.0)
+            top = p00 * (one - wx) + p01 * wx
+            bot = p10 * (one - wx) + p11 * wx
+            v = top * (one - wy) + bot * wy
+            return np.clip(np.floor(v + np.float32(0.5)), 0.0, 255.0).astype(np.uint8)
+
+        r.run("media.image.resize_1024x768_to_256x192", "media_image",
+              "1024x768 RGB -> 256x192 RGB", "u8 RGB pixels", 3, 30,
+              lambda: bilinear_resize_np(src_arr, 256, 192), "Mpixels/s",
+              "NumPy vectorised mirror of the documented NYXO bilinear formula (half-pixel centres, "
+              "clamp-to-edge, round half away from zero, float32 weights)", fp=True,
+              extras={"out_width": 256, "out_height": 192, "channels": 3},
+              rate_scale=256 * 192 / 1e6)
+
+        # Audio reference: identical decoded int16 samples -> vectorised NumPy log-mel.
+        with wave.open(str(media_dir / "audio" / "tone_10s_16k.wav"), "rb") as wf:
+            assert wf.getnchannels() == 1 and wf.getframerate() == 16000
+            raw16 = wf.readframes(wf.getnframes())
+        samples = np.frombuffer(raw16, dtype="<i2").astype(np.float64) / 32768.0
+        SR, NFFT, HOP, NMELS = 16000, 512, 160, 80
+        win = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(NFFT, dtype=np.float64) / (NFFT - 1))
+
+        def mel_fb(sr_, n_fft, n_mels, fmin, fmax):
+            nyq = sr_ / 2.0
+            fmin = min(max(fmin, 0.0), nyq)
+            fmax = min(max(fmax, fmin), nyq)
+            hz2m = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)
+            m2hz = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+            pts = m2hz(np.linspace(hz2m(fmin), hz2m(fmax), n_mels + 2))
+            bins = n_fft // 2 + 1
+            fb = np.zeros((n_mels, bins), dtype=np.float64)
+            bin_hz = sr_ / n_fft
+            for m in range(n_mels):
+                left, center, right = pts[m], pts[m + 1], pts[m + 2]
+                for k in range(bins):
+                    f = k * bin_hz
+                    if left < f <= center and center > left:
+                        fb[m, k] = (f - left) / (center - left)
+                    elif center < f < right and right > center:
+                        fb[m, k] = (right - f) / (right - center)
+                    fb[m, k] = np.float32(fb[m, k])
+            return fb
+
+        fb80 = mel_fb(SR, NFFT, NMELS, 0.0, 8000.0)
+        frames_n = 1 + (samples.size - NFFT) // HOP
+        frame_idx = np.arange(NFFT)[None, :] + HOP * np.arange(frames_n)[:, None]
+
+        def logmel_ref():
+            seg = samples[frame_idx] * win
+            spec = np.fft.rfft(seg, axis=1)
+            power = spec.real ** 2 + spec.imag ** 2
+            mel = power @ fb80.T
+            return np.log(np.maximum(mel, 1e-10)).T.astype(np.float32)
+
+        lm = logmel_ref()
+        assert lm.shape == (NMELS, frames_n)
+        r.run("media.audio.logmel_10s_16k_80mel", "media_audio",
+              "160000 samples (10 s @ 16 kHz) -> [80, %d]" % frames_n,
+              "f32 samples -> f32 log-mel", 1, 10, logmel_ref, "STFT frames/s",
+              "NumPy float64 rfft on frames * symmetric Hann, power spectrum, HTK mel filterbank "
+              "(80 filters) matrix product, ln(max(E,1e-10)), cast to float32", fp=True,
+              extras={"frames": frames_n, "n_fft": NFFT, "hop": HOP, "n_mels": NMELS,
+                      "samples": int(samples.size)},
+              rate_scale=frames_n / 1.0)
+
+        # PNG encode reference: filter-0 scanlines + stored-block zlib + CRC chunks.
+        enc_src = bilinear_resize_np(src_arr, 256, 192)
+        ew, eh = 256, 192
+        zeros_col = np.zeros((eh, 1), dtype=np.uint8)
+        flat_rgb = enc_src.reshape(eh, ew * 3)
+
+        def png_encode_ref():
+            raw = np.concatenate([zeros_col, flat_rgb], axis=1).tobytes()
+            z = zlib.compress(raw, 0)
+            def chunk(t, d):
+                return (len(d).to_bytes(4, "big") + t + d
+                        + (zlib.crc32(t + d) & 0xFFFFFFFF).to_bytes(4, "big"))
+            ihdr = ew.to_bytes(4, "big") + eh.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+            sig = b"\x89PNG\r\n\x1a\n"
+            png = sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", z) + chunk(b"IEND", b"")
+            return np.frombuffer(png, dtype=np.uint8)
+
+        enc_out = png_encode_ref()
+        with PILImage.open(io.BytesIO(enc_out.tobytes())) as im:
+            assert im.size == (ew, eh) and im.mode == "RGB"
+            assert np.array_equal(np.asarray(im), enc_src)
+        r.run("media.image.encode_png_256x192", "media_image",
+              "256x192 RGB raw -> PNG bytes", "u8 RGB pixels -> PNG", 2, 20,
+              png_encode_ref, "MB/s (output)",
+              "NumPy scanline assembly + zlib.compress(raw, 0) stored blocks + zlib.crc32 chunks; "
+              "output verified decodable by Pillow", fp=True,
+              extras={"bytes": int(enc_out.size), "encoded_bytes": int(enc_out.size),
+                      "roundtrip_verified": True})
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

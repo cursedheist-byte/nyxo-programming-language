@@ -52,6 +52,7 @@ dependencies = [
  "nyx_aig",
  "nyx_autograd",
  "nyx_json",
+ "nyx_media",
  "nyx_nn",
  "nyx_tensor",
 ]
@@ -78,6 +79,14 @@ version = "0.1.0"
 [[package]]
 name = "nyx_json"
 version = "0.1.0"
+
+[[package]]
+name = "nyx_media"
+version = "0.1.0"
+dependencies = [
+ "nyx_json",
+ "nyx_tensor",
+]
 
 [[package]]
 name = "nyx_nn"

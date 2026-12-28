@@ -5,18 +5,19 @@ Measured numbers for the reference host are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
 preserved in `benchmarks/ai/results/raw/`. This page documents the rules the
 suite follows so results can be interpreted and reproduced honestly. The
-current static protocol is version 2.3 (`benchmark_protocol.json`, 66 rows:
-54 CPU rows + 12 real OpenCL GPU rows = 29 matched reference rows + 25 CPU
-NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
+current static protocol is version 2.4 (`benchmark_protocol.json`, 70 rows:
+58 CPU rows + 12 real OpenCL GPU rows = 33 matched reference rows + 25 CPU
+NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.4).
 
 ## Rules
 
 1. **Measured on the real implementation.** The Rust harness
    (`nyx_ai_bench`, package `benchmarks/ai/harness`) links the workspace crates
    directly (`nyx_tensor`, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_json`,
-   `nyx_aig`) in release mode (`thin` LTO, one codegen unit). It is not a
-   simulation. External references are NumPy/OpenBLAS, Python stdlib and ONNX
-   Runtime 1.30.0 (CPUExecutionProvider) for the hand-encoded ONNX model graph.
+   `nyx_aig`, `nyx_media`) in release mode (`thin` LTO, one codegen unit). It is
+   not a simulation. External references are NumPy/OpenBLAS, Python stdlib,
+   Pillow 12.3.0 + zlib (media rows) and ONNX Runtime 1.30.0
+   (CPUExecutionProvider) for the hand-encoded ONNX model graph.
 2. **Identical inputs and workloads.** Both harnesses use the same
    deterministic generator so f32 inputs and weights are bit-identical; shapes,
    dtypes (matched rows use float32 compute; float64 is used only for the
@@ -41,6 +42,12 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
      7.1.26 erf approximation while ORT uses exact erf;
    - greedy generation rows: exact equality of the 24 `generated_token_ids` and
      of `finish_reason` (`exact_token_ids`);
+   - media rows (protocol 2.4): PNG decode and bilinear resize vs Pillow / a
+     NumPy mirror of the identical formula use `rel=0, abs=0` exact-byte
+     fingerprints; log-mel uses `rel=1e-3, abs_floor=1e-2` (NYXO f32 radix-2
+     FFT vs NumPy f64 rfft) and PNG encode uses `rel=1e-3, abs_floor=0` over
+     emitted bytes (stored-block split boundaries may differ; both encoders
+     emit valid PNGs of identical length on the fixture);
    - NYXO-only rows use protocol-declared `self_check` entries validated by
      `compare_results.py` (metric bound plus `self_verified == true`; a failed
      self-check fails the run):
@@ -64,8 +71,8 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
      - P6 SSE row: `sse_decode_mismatches == 0` with `self_verified == true`;
      - P6 tool-batch rows: `tool_batch_mismatches == 0` with
        `self_verified == true` for both sequential and 4-worker batches.
-     Protocol 2.3 has 14 pre-registered self-check rows (4 P5 training, 2
-     quantized model, 8 P6); all 14 PASS in the reference window.
+     Protocol 2.4 has the same 14 pre-registered self-check rows (4 P5
+     training, 2 quantized model, 8 P6); all 14 PASS in the reference window.
    A row that fails verification makes the script exit non-zero. Rows are
    labelled PASS/FAIL in `results/comparison.md`.
 5. **Fair comparison, clearly split.** The Python/NumPy side sets
@@ -78,10 +85,19 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
    - Python vector search uses NumPy float64 cosine/dot over prebuilt arrays
      without metadata filtering while NYXO clones JSON metadata per hit;
    - quantized matmul rows: NYXO's fused packed-weight kernel dequantizes
-     inside every timed call, while the NumPy reference mirrors the exact
-     quantization rules once before timing and then runs OpenBLAS SGEMM on the
-     pre-dequantized f32 weight — this is **not** equal work and NYXO's losses
-     are reported as measured;
+     each full 16-column panel into panel-major f32 scratch and calls its AVX1
+     4x16 GEMM microkernel inside every timed call, while the NumPy reference
+     mirrors the exact quantization rules once before timing and then runs
+     OpenBLAS SGEMM on the pre-dequantized f32 weight - this is **not** equal
+     work and NYXO's losses are reported as measured;
+   - media rows: NYXO `nyx_media` is pure dependency-free Rust, single-threaded
+     per row; references are Pillow 12.3.0's bundled C PNG decoder (which does
+     not verify PNG chunk CRCs on load, unlike NYXO), a NumPy vectorised mirror
+     of NYXO's documented bilinear formula (same arithmetic, not Pillow's own
+     filter), NumPy float64 rfft/HTK mel vs NYXO f32 radix-2 FFT/accumulation,
+     and NumPy + zlib stored-block PNG encoding vs NYXO's stored-block encoder;
+     losses (decode 0.301, log-mel 0.309, encode 0.387 against wins resize
+     3.699) are reported honestly;
    - fused attention row: NYXO runs a single-pass CPU online-softmax GQA kernel
      (explicitly **not FlashAttention**) while the reference materialises the
      `S x S` score matrix and runs batched OpenBLAS GEMMs; the timing gap
@@ -169,8 +185,26 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
   loss decrease verified), `Trainer` partial-group gradient accumulation
   (4 micro-batches, accum=3, equivalence to manual reference), and dropout
   checkpoint save+load roundtrip (weights, optimizer, dropout state).
+- **Multimodal preprocessing (protocol 2.4, 4 matched rows):** 1024x768 RGB
+  PNG decode (1,492,933-byte Pillow-generated dynamic-Huffman fixture),
+  bilinear resize 1024x768 -> 256x192 on the pre-decoded image, 10 s 16 kHz
+  mono PCM16 log-mel spectrogram (n_fft 512, hop 160, 80 HTK mel filters, 997
+  frames) and 256x192 RGB PNG encode (stored-block zlib). Fixtures and
+  reference fingerprints are committed under `benchmarks/ai/fixtures/` and
+  generated by `benchmarks/ai/media_fixtures.py`; decode/encode exclude
+  fixture file I/O from the timed region only where stated (decode reads
+  in-memory bytes, encode takes a pre-decoded image).
+- **P7 fast-path rows (protocol 2.4, same workloads as 2.3):** tokenizer
+  byte-level round trip (240,000 bytes), JSON stringify+parse (512 records),
+  exact vector top-10 (2,048x128, with/without filter) and the three hybrid
+  packed-panel quantized matmul rows; all matched against their Python
+  references.
 - **Real GPU rows (OpenCL 1.1, NYXO-only):** 12 rows (startup cold/warm, H2D/D2H
   4 MiB, add/SiLU 1M, GEMV, GEMM, sum, softmax, LayerNorm, fused attention).
+
+  Addendum: `benchmarks/ai/README.md` lists the exact commands; the harness
+  accepts `--only media` as well as the earlier section filters, and
+  `python_baseline.py --only media` runs the matching references.
 
 ## What is not measured
 
@@ -200,53 +234,58 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
 `T_NYXO` and `T_ref` are pooled medians of all raw per-rep timings across the
 three runs; `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
 `R_throughput = P_NYXO / P_ref`. Per-domain summaries are never combined into
-one score. In protocol 2.3 on the reference host (66 rows; 8 wins / 21 losses
-out of 29 matched rows):
+one score. In protocol 2.4 on the reference host (70 rows; 12 wins / 21 losses
+out of 33 matched rows):
 
-- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 0.627.
-  Tensor rows: 5/8 wins (bmm 1.578, softmax 1.471, LayerNorm 1.531, embedding
-  1.056, attention 1.074; loses matmul 0.878, MLP 0.679, transformer block
-  0.783). Quantized matmul: 0/3 wins, S = 0.117 (INT8 per-channel), 0.082
-  (INT8 affine per-tensor), 0.054 (INT4 group-32) — the scalar fused kernel
-  loses heavily to pre-dequantized OpenBLAS SGEMM. Fused attention: 1/1 win,
-  S = 3.801, against the materialised reference only (not a FlashAttention
-  claim).
+- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 1.025.
+  Tensor rows: 5/8 wins (bmm 1.553, softmax 1.401, LayerNorm 1.545, embedding
+  1.031 flagged close, attention 1.060; loses matmul 0.884, MLP 0.650,
+  transformer block 0.683). Quantized matmul: 0/3 wins, S = 0.634 (INT8
+  per-channel, 0.9644 vs 0.6116 ms), 0.675 (INT8 affine, 0.9183 vs 0.6199 ms),
+  0.600 (INT4 group-32, 1.0192 vs 0.6119 ms) - the hybrid packed-panel kernel
+  recovers 4-10x over protocol 2.3 but still loses to pre-dequantized OpenBLAS
+  SGEMM. Fused attention: 1/1 win, S = 3.614 (3.4386 vs 12.4283 ms), against
+  the materialised reference only (not a FlashAttention claim).
 - **Domain B (ML training):** 9 NYXO-only rows (4 training steps + 5 P5
   gradcheck/LoRA/grad-accum/checkpoint rows), no external reference.
-- **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 2/13, geometric
-  mean S = 0.294. Module `CausalLM` rows lose (S = 0.143..0.273). Plain-tensor
-  engine: forward S = 0.512 (loss), decode-step ctx32 S = 1.094 (win), greedy
-  generate S = 1.020 (win, flagged close, p = 0.0015). Three NYXO-only rows in
-  Domain C: two quantized model rows (self-checked) and the SSE decode row.
-- **Domain D (4 matched vs Python):** 0/4 wins, geometric mean S = 0.072
-  (tokenizer 0.008, JSON 0.056, vector 0.155, filtered vector 0.379); plus 7
-  NYXO-only rows (5 ANN + 2 retriever).
+- **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 1/13, geometric
+  mean S = 0.277. Module `CausalLM` rows lose (S = 0.136..0.357). Plain-tensor
+  engine: forward S = 0.425 (loss), decode-step ctx32 S = 1.064 (win), greedy
+  generate S = 0.989 (close, p = 0.0665, statistically indistinguishable).
+  Three NYXO-only rows in Domain C: two quantized model rows (self-checked)
+  and the SSE decode row.
+- **Domain D (8 matched vs Python/Pillow/NumPy/zlib):** 5/8 wins, geometric
+  mean S = 0.932 (wins: tokenizer 1.214, JSON 1.648, vector 1.931, filtered
+  vector 1.107, media resize 3.699; losses: media PNG decode 0.301, media
+  log-mel 0.309, media PNG encode 0.387); plus 7 NYXO-only rows (5 ANN + 2
+  retriever).
 - **Domain E (agents):** 6 NYXO-only rows (4 prior + 2 P6 tool-batch rows),
   no reference.
 - **GPU (12 rows):** NYXO-only, reported separately with `gpu_vs_cpu_nyxo`
-  informational comparison (softmax 7.001x kernel, LayerNorm 1.420x, GEMM
-  0.253x, attention 0.134x).
+  informational comparison (from this run: softmax 6.881x kernel, LayerNorm
+  1.415x, GEMM 0.248x, attention 0.133x).
 
-P6 NYXO-only highlights (never counted as wins/losses): ANN unfiltered top-10
-0.0788 ms (12,690 q/s, recall@10 1.000), filtered 0.0842 ms (recall 1.000),
-batch32 2.721 ms (85.1 us/query), persistence roundtrip 48.392 ms (262,587
-bytes, 0 mismatches), incremental 48 mutations 13.469 ms (3,564 mutations/s);
-SSE decode 0.8164 ms (156,795 deltas/s, 0 mismatches); tool batch sequential
-20.094 ms vs 4 workers 7.064 ms (2.84x wall reduction on 8 x 2 ms sleep
-calls, 0 mismatches).
+P6/P7 NYXO-only highlights (never counted as wins/losses; protocol 2.4 pooled
+values): ANN unfiltered top-10 0.0473 ms (21,142 q/s), filtered 0.0569 ms,
+batch32 1.8331 ms (17,457 q/s), persistence roundtrip 5.4813 ms (0
+mismatches), incremental 48 mutations 6.3098 ms (7,607 mutations/s);
+SSE decode 0.5344 ms (239,499 deltas/s, 0 mismatches); tool batch sequential
+18.9172 ms vs 4 workers 6.0001 ms (0 mismatches). ANN recall@10 is 1.000 on
+all three recall self-checks and build time (239.431 ms median) is untimed.
 
 These outcomes are reported as measured; host load during the window is noted
-in `RESULTS.md` and CIs/statistical tests are provided per row. All 29 matched
-rows are statistically significant (Mann-Whitney U p < 0.05); all Domain A
-rows have p < 0.0001, and `model.engine.generate.greedy_24tok_f32` is flagged
+in `RESULTS.md` and CIs/statistical tests are provided per row. All 33 matched
+rows are verified (fingerprint or semantic checks PASS); 32 have Mann-Whitney
+U p < 0.05, and `tensor.embedding` (S = 1.031, p = 0.0001) and
+`model.engine.generate.greedy_24tok_f32` (S = 0.989, p = 0.0665) are flagged
 close because 0.95 <= S <= 1.05.
 
 ## Reproducing
 
 See [`benchmarks/ai/README.md`](../../benchmarks/ai/README.md) for exact
 PowerShell commands (release build, 3 runs per harness, `compare_results.py`).
-The harness accepts `--only numeric|gpu|models|train|agents`, `--out <path>`,
-`--export-model <dir>` and `--export-onnx <dir>`. Python needs NumPy and
-ONNX Runtime for the model rows (`--only numeric,quant,attention,tokenizer,json,vector,models`,
+The harness accepts `--only numeric|gpu|models|train|agents|media`, `--out
+<path>`, `--export-model <dir>` and `--export-onnx <dir>`. Python needs NumPy,
+ONNX Runtime and Pillow (media rows) (`--only numeric,quant,attention,tokenizer,json,vector,models,media`,
 default all); `onnx_graph.py` + `results/model_export/` provide the ORT
 reference graph.

@@ -1,0 +1,238 @@
+{
+  "bmp24_40x30.bmp": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 444280.0,
+      "first": 9.0,
+      "numel": 3600,
+      "sum": 444280.0
+    },
+    "height": 30,
+    "sha256": "51f18cd13bb16b0a4058e38ae4866e1959d8a7ca586ff36d4e0397783e349592",
+    "width": 40
+  },
+  "bmp32_32x24.bmp": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 240000.0,
+      "first": 11.0,
+      "numel": 2304,
+      "sum": 240000.0
+    },
+    "height": 24,
+    "sha256": "ac6662c4d33acc9e8cb3e0b432fe94673fa8a744365dfe5b629b704d1e8f3524",
+    "width": 32
+  },
+  "float32_16k.wav": {
+    "channels": 1,
+    "first_samples": [
+      0.0,
+      0.1913417161825449,
+      0.3535533905932738,
+      0.46193976625564337,
+      0.5,
+      0.4619397662556434,
+      0.3535533905932738,
+      0.19134171618254495
+    ],
+    "frames": 1600,
+    "sample_rate": 16000,
+    "sample_sum": -2.2104186405357835e-14
+  },
+  "gray16_16x8.png": {
+    "unsupported_bit_depth": 16
+  },
+  "gray_40x30.png": {
+    "channels": 1,
+    "fp": {
+      "abs_sum": 158160.0,
+      "first": 0.0,
+      "numel": 1200,
+      "sum": 158160.0
+    },
+    "height": 30,
+    "sha256": "ee29359f395571dbbf737babfe64047aab773a615e9e1892f177521e73245cf2",
+    "width": 40
+  },
+  "logmel_tone_fp": {
+    "abs_sum": 45149.81246292195,
+    "first": -9.21765146197859,
+    "numel": 3880,
+    "sum": -35992.9243252353
+  },
+  "logmel_tone_frames": 97,
+  "logmel_tone_params": {
+    "fmax": 8000.0,
+    "fmin": 0.0,
+    "hop": 160,
+    "n_fft": 512,
+    "n_mels": 40,
+    "sample_rate": 16000
+  },
+  "mfcc_tone_fp": {
+    "abs_sum": 16986.910973930466,
+    "first": -57.88965573515578,
+    "numel": 1261,
+    "sum": -4779.934837465498
+  },
+  "palette_32x24.png": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 247584.0,
+      "first": 255.0,
+      "numel": 2304,
+      "sum": 247584.0
+    },
+    "height": 24,
+    "sha256": "a4a1c177e163e9295b2cd659ced1d115b04095666130fb561ac997510cffa80f",
+    "width": 32
+  },
+  "palette_trns_16x16.png": {
+    "channels": 4,
+    "fp": {
+      "abs_sum": 127360.0,
+      "first": 10.0,
+      "numel": 1024,
+      "sum": 127360.0
+    },
+    "height": 16,
+    "sha256": "c6d099c6d26d234e60420b8e30b04fe014fa95f4f7cc64ed66a9947e3bcb08f5",
+    "width": 16
+  },
+  "pgm_16x12.pgm": {
+    "channels": 1,
+    "fp": {
+      "abs_sum": 16128.0,
+      "first": 0.0,
+      "numel": 192,
+      "sum": 16128.0
+    },
+    "height": 12,
+    "sha256": "91d8fa03fc519179928bb551f073413b54bae1fc14a0a3f96bedcc4c572070a8",
+    "width": 16
+  },
+  "ppm_16x12.ppm": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 42720.0,
+      "first": 21.0,
+      "numel": 576,
+      "sum": 42720.0
+    },
+    "height": 12,
+    "sha256": "2023fb5177eedc5263f9ee7885b646d8c1b126abcbb37cda2ce63501b0b9d739",
+    "width": 16
+  },
+  "resample_tone_to_8k_fp": {
+    "abs_sum": 2335.771484375,
+    "first": 0.0,
+    "numel": 8000,
+    "sum": 0.0
+  },
+  "resize_nearest_rgb_64x48_to_13x10": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 47726.0,
+      "first": 15.0,
+      "numel": 390,
+      "sum": 47726.0
+    },
+    "height": 10,
+    "sha256": "b27e8ac9284f43a2a0030e829320f3efc8eaa8fdc5aa89967dd44a46386f070d",
+    "width": 13
+  },
+  "resize_rgb_64x48_to_13x9": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 42754.0,
+      "first": 15.0,
+      "numel": 351,
+      "sum": 42754.0
+    },
+    "height": 9,
+    "width": 13
+  },
+  "resize_rgb_64x48_to_23x17": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 142361.0,
+      "first": 7.0,
+      "numel": 1173,
+      "sum": 142361.0
+    },
+    "height": 17,
+    "width": 23
+  },
+  "rgb_64x48.png": {
+    "channels": 3,
+    "fp": {
+      "abs_sum": 1118208.0,
+      "first": 1.0,
+      "numel": 9216,
+      "sum": 1118208.0
+    },
+    "height": 48,
+    "sha256": "1bdeba9643ae3f819fffe32f188f5b52ba62842114d97aeda296dd8809e5f8d8",
+    "width": 64
+  },
+  "rgba_32x24.png": {
+    "channels": 4,
+    "fp": {
+      "abs_sum": 328704.0,
+      "first": 5.0,
+      "numel": 3072,
+      "sum": 328704.0
+    },
+    "height": 24,
+    "sha256": "fbe0d4d9bf829bad387ea7c5a032bbad4f5e6f4aa4417c81dbcc7ae174c4ddae",
+    "width": 32
+  },
+  "stereo_8k_24bit.wav": {
+    "channels": 2,
+    "first_samples": [
+      0.0,
+      0.0,
+      0.14006710052490234,
+      0.11480498313903809,
+      0.27239418029785156,
+      0.21213197708129883,
+      0.38966870307922363,
+      0.2771637439727783
+    ],
+    "frames": 400,
+    "sample_rate": 8000,
+    "sample_sum": 0.0
+  },
+  "tone_16k_mono.wav": {
+    "channels": 1,
+    "first_samples": [
+      0.0,
+      0.111358642578125,
+      0.217193603515625,
+      0.312469482421875,
+      0.39306640625,
+      0.456329345703125,
+      0.501007080078125,
+      0.52740478515625
+    ],
+    "frames": 16000,
+    "sample_rate": 16000,
+    "sample_sum": 0.0
+  },
+  "u8_8k.wav": {
+    "channels": 1,
+    "first_samples": [
+      0.0,
+      0.15625,
+      0.296875,
+      0.3984375,
+      0.453125,
+      0.4609375,
+      0.40625,
+      0.3046875
+    ],
+    "frames": 800,
+    "sample_rate": 8000,
+    "sample_sum": 0.0
+  }
+}

@@ -13,6 +13,7 @@ mod agents;
 mod common;
 mod export;
 mod gpu;
+mod media;
 mod models;
 mod numeric;
 mod train;
@@ -330,6 +331,11 @@ fn main() {
         println!();
         println!("-- agents (JSON, tools, workflows, RAG, vector search) --");
         sections.push(("agents", agents::run_agents()));
+    }
+    if want("media") {
+        println!();
+        println!("-- media (PNG decode/encode, bilinear resize, log-mel spectrogram) --");
+        sections.push(("media", media::run_media()));
     }
 
     let mut failed = false;
