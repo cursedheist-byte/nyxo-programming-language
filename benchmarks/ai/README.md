@@ -1,7 +1,7 @@
 # benchmarks/ai
 
 Permanent AI benchmark suite for NYXO's native AI stack (Mission 2, protocol
-2.2: 58 protocol rows = 46 CPU/NYXO rows [29 matched + 17 NYXO-only] + 12 real
+2.3: 66 protocol rows = 54 CPU/NYXO rows [29 matched + 25 NYXO-only] + 12 real
 OpenCL GPU rows NYXO-only).
 
 ## Layout
@@ -29,12 +29,13 @@ OpenCL GPU rows NYXO-only).
   `OnnxCausalLM` wrapper that executes it with ONNX Runtime 1.30.0
   (`CPUExecutionProvider`). Used for all `model.*` and `model.engine.*`
   matched rows; never used by NYXO itself.
-- `benchmark_protocol.json` - static per-benchmark protocol (version 2.2, 58
+- `benchmark_protocol.json` - static per-benchmark protocol (version 2.3, 66
   rows): ID, domain, workload, framework, backend, dims, dtype, precision,
   batch, algorithm, thread policy, warmup, reps, expected output, per-row
   tolerance/self_check and memory estimate.
 - `compare_results.py` - merges three independent runs per harness by pooling
-  all raw per-rep timings (`n = 90` typical), verifies numerical equivalence
+  all raw per-rep timings (`n = 3 x reps` per row: 90 typical, 1,200 for the
+  400-rep ANN search rows, 360 for 120-rep rows), verifies numerical equivalence
   from the protocol row (fingerprint tolerance, generated token ids +
   `finish_reason`, top-1 ids, byte counts, throughput consistency, NYXO-only
   `self_check` bounds + `self_verified`), computes `R_t = T_NYXO / T_ref`,
@@ -44,9 +45,10 @@ OpenCL GPU rows NYXO-only).
   - `results/comparison.md` and `results/comparison.json`
   - `AI_BENCHMARK_MANIFEST.json` (protocol + measured data + raw timings +
     statistics + checksums + memory + compiler/hardware/ONNX Runtime config;
-    manifest 2.2, 58 IDs: 46 CPU/NYXO + 12 real GPU rows)
+    manifest 2.3, 66 IDs: 54 CPU/NYXO + 12 real GPU rows)
   It exits non-zero if any verification, self-check, missing-reference or
-  manifest coverage check fails.
+  manifest coverage check fails. All 14 protocol-declared self-checks (4 P5
+  training, 2 quantized model, 8 P6) are enforced.
 - `interop_fixtures.py` - generates the 101 independently produced format
   fixtures (valid + malformed) under `crates/nyx_nn/tests/fixtures/p4/` using
   only Python stdlib + NumPy, no NYXO code and no third-party format packages.
@@ -161,14 +163,29 @@ Domains are reported separately and never combined into one score.
   greedy 24 tokens) vs the same ORT reference. `model.quant.*` adds 2
   NYXO-only rows (INT8 per-channel, INT4 group-32 weight-only engines) verified
   by protocol-declared self-checks against the f32 engine (bounds 0.05 / 0.5).
+  P6 adds 1 NYXO-only row `agent.sse.decode_openai_stream_128deltas`
+  (`OpenAiStreamDecoder`/`SseParser` decoding a 128-delta stream in 97-byte
+  chunks, exact content/event self-check, no network or external decoder).
 - **D AI data infrastructure**: byte-level tokenizer encode+decode (240,000
   bytes), `nyx_json` stringify+parse round trip (512 nested objects, 71,967
   bytes), `VectorIndex` exact cosine search (2048x128, top-10, unfiltered and
   metadata-filtered), `Retriever` hashing-embedding search and context
-  construction (96 docs -> 480 chunks, dim 256).
+  construction (96 docs -> 480 chunks, dim 256). P6 adds 5 NYXO-only HNSW rows
+  over `nyx_agents::ann::AnnIndex` (2,048 clustered 128-d vectors, M=16,
+  ef_construction=200, ef_search=64): unfiltered top-10, metadata-filtered
+  top-10 (`group=3`, 256 matches), 32-query batch, JSON persistence roundtrip
+  (`nyxo.ann_index.v1`, 128-vector index because `nyx_json` dominates at
+  2,048 vectors) and incremental mutations (16 deletes + 16 inserts + 16
+  upserts per rep). Recall@10 over 32 held-out queries is verified against
+  NYXO's own exact `VectorIndex` (error <= 0.05); persistence and mutation
+  accounting are exact self-checks. FAISS/hnswlib are not installed, so these
+  rows are NYXO-only and never counted as wins or losses.
 - **E agents** (`agents` section): `ToolRegistry` dispatch (single-threaded and
   8-thread concurrent), in-process streaming Agent via `MockProvider`, 9-step
-  workflow with an 8-way parallel fan-out.
+  workflow with an 8-way parallel fan-out. P6 adds `agent.tool_batch.*`: 8 tool
+  calls per `Agent::run` (each sleeps 2 ms) run sequentially (`max_parallel_tools=1`)
+  or as two groups of 4 on scoped worker threads (`max_parallel_tools=4`), with
+  results/records/events verified in input order; both are NYXO-only.
 - **Real GPU** (`gpu` section, domain A separately reported): OpenCL context
   open + program build (cold/warm), 4 MiB H2D/D2H transfers, add 1M f32, SiLU
   1M f32, GEMV 1024x1024, GEMM 512x512, sum 1M f32, softmax 256x1024, LayerNorm
@@ -200,7 +217,14 @@ Domains are reported separately and never combined into one score.
   (PyTorch/transformers/`onnx` packages are not installed; the model's weights
   and greedy loop are identical). ONNX Runtime environment/providers/model
   SHA-256 are recorded in results and the manifest. Quantized model rows and
-  training/agent/retriever rows are NYXO-only and never counted as wins.
+  training/agent/ANN/SSE/retriever rows are NYXO-only and never counted as wins.
+- P6 ANN rows (no FAISS/hnswlib baseline on this host): single-threaded HNSW
+  search on a deterministic clustered dataset; recall@10 is 1.000 for unfiltered
+  and filtered queries on this synthetic data, but recall is self-checked against
+  NYXO's own exact index, not an external ANN. The persistence row declares the
+  smaller 128-vector index explicitly. The SSE row is in-memory decoding with no
+  network or provider, and the tool-batch rows are sleep-bound scheduling tests
+  (16 ms / 4 ms sleep floors), not CPU throughput claims.
 - Domain-B P5 rows measure float64 or float32 as declared in each protocol
   row; the gradcheck rows are verified by explicit finite-difference
   tolerances (eps 1e-6, atol 1e-5, rtol 1e-4; max_abs_error <= 1e-5), the

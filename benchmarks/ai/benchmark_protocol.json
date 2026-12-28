@@ -1,5 +1,5 @@
 {
-  "protocol_version": "2.2",
+  "protocol_version": "2.3",
   "suite": "nyxo_ai_bench",
   "domains": {
     "A_numerical_computing": {
@@ -29,7 +29,8 @@
     "Model rows compare against ONNX Runtime 1.30.0 CPUExecutionProvider running an ONNX graph (IR 7, opset 17) hand-encoded in benchmarks/ai/onnx_graph.py from the Safetensors checkpoint exported by nyx_ai_bench --export-model, because PyTorch/transformers/onnx Python packages are not available offline. NYXO's GELU uses the A&S 7.1.26 erf approximation while ORT uses exact erf; logit fingerprints are checked at 2e-4 relative + 1e-5 absolute floor and greedy generated token ids/finish_reason are checked for exact equality.",
     "All model rows use the same tiny randomly initialised CausalLM (295,552 parameters, seed 7) for numerical verification and timing only; this is not a language-quality benchmark.",
     "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and are verified by pre-registered self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 for INT8 per-channel, <= 0.5 for INT4 group-32); they are never counted as wins or losses. Embeddings, tied LM head and norms stay f32; only linear-layer weights are quantized.",
-    "P5 training rows (gradcheck.*, causal_lm.lora_train_step.*, trainer.grad_accum.*, trainer.checkpoint_roundtrip.*) are NYXO-only on this host (PyTorch/PEFT unavailable) and are verified by protocol-declared self-checks: finite-difference gradient verification with explicit f64 tolerances, trainer partial-group accumulation equivalence to a manual full-batch-mean reference, and exact checkpoint roundtrip including dropout seed/counter state. They never count as wins or losses."
+    "P5 training rows (gradcheck.*, causal_lm.lora_train_step.*, trainer.grad_accum.*, trainer.checkpoint_roundtrip.*) are NYXO-only on this host (PyTorch/PEFT unavailable) and are verified by protocol-declared self-checks: finite-difference gradient verification with explicit f64 tolerances, trainer partial-group accumulation equivalence to a manual full-batch-mean reference, and exact checkpoint roundtrip including dropout seed/counter state. They never count as wins or losses.",
+    "P6 AI-engine rows (agent.ann.*, agent.sse.*, agent.tool_batch.*) are NYXO-only on this host (FAISS/hnswlib, external streaming decoders and external agent frameworks are not installed) and are verified by protocol-declared self-checks: HNSW recall@10 over 32 held-out queries against NYXO's exact VectorIndex (>= 0.95, error <= 0.05), exact ANN persistence roundtrip (to_json() identity, 0 mismatches), incremental mutation state accounting (0 errors), exact SSE stream decode (0 mismatches over 130 events / 128 content deltas) and exact agent tool-batch results in input order (0 mismatches). They never count as wins or losses. The ANN graph is built once (untimed, build time reported as ann_build_ms median); HNSW search is single-threaded. The persistence row uses a 128-vector index because nyx_json save+load dominates at 2,048 vectors; the 2,048-vector rows use the full index."
   ],
   "benchmarks": [
     {
@@ -1794,6 +1795,331 @@
         "rule": "all 9 steps succeed"
       },
       "memory_bytes_estimate": null,
+      "reference_available": false
+    },
+    {
+      "id": "agent.ann.cosine_2048x128_top10",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "HNSW approximate cosine top-10 search over 2,048 clustered float32 vectors of dimension 128 (no filter)",
+      "framework_nyxo": "nyx_agents::ann::AnnIndex::search (HNSW, M=16, ef_construction=200, ef_search=64)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "FAISS and hnswlib are not installed on this host (offline registry); NYXO-only row verified by a protocol-declared self-check, not a cross-framework ratio",
+      "dims": {
+        "vectors": 2048,
+        "dim": 128,
+        "k": 10,
+        "metric": "cosine",
+        "clusters": 32,
+        "queries_verified": 32,
+        "m": 16,
+        "ef_construction": 200,
+        "ef_search": 64,
+        "seed": "0x243F6A8885A308D3"
+      },
+      "dtype": "float32 vectors, f64 scoring, nyx_json metadata",
+      "precision": "f32 stored vectors, f64 cosine scoring, deterministic tie-break score desc then id asc; recall@10 measured against NYXO exact VectorIndex",
+      "batch": 1,
+      "algorithm": "HNSW graph built once per benchmark (untimed) from 2,048 vectors generated deterministically from det_f32 (32 centers, 64 noisy points per center); each timed search descends the hierarchy from the entry point with ef_search=64 candidates on the base layer and returns top-10 hits; recall@10 over 32 held-out queries verified once against brute-force VectorIndex",
+      "threads_nyxo": "single-threaded search on the harness main thread; graph build untimed",
+      "threads_reference": null,
+      "warmup": 20,
+      "reps": 400,
+      "expected_output": "top_id/top_score of query 0 and recall@10 over 32 held-out queries vs exact VectorIndex; recall@10 >= 0.95 (error <= 0.05, pre-registered self-check); top-1 id equals exact top-1 and score within 1e-6",
+      "tolerance": {
+        "kind": "approximate_recall_vs_exact",
+        "rule": "recall@10 over 32 held-out queries >= 0.95 (error <= 0.05); top-1 id equals exact top-1 and score within 1e-6"
+      },
+      "self_check": {
+        "metric": "ann_recall_at_10_error",
+        "bound": 0.05,
+        "require_self_verified": true,
+        "method": "protocol-declared ANN self-check: recall@10 over 32 held-out queries against NYXO's own exact VectorIndex on identical inputs; self_verified=true only when recall error <= 0.05 and top-1 matches exact (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 3145728,
+      "reference_available": false
+    },
+    {
+      "id": "agent.ann.cosine_2048x128_top10_filtered",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "HNSW approximate cosine top-10 search over 2,048 clustered float32 vectors with metadata filter group=3 (256 matching vectors)",
+      "framework_nyxo": "nyx_agents::ann::AnnIndex::search with Filter (HNSW, M=16, ef_construction=200, ef_search=64)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "FAISS and hnswlib are not installed on this host (offline registry); NYXO-only row verified by a protocol-declared self-check, not a cross-framework ratio",
+      "dims": {
+        "vectors": 2048,
+        "dim": 128,
+        "k": 10,
+        "metric": "cosine",
+        "filter": {
+          "group": 3
+        },
+        "matching_vectors": 256,
+        "clusters": 32,
+        "queries_verified": 32,
+        "m": 16,
+        "ef_construction": 200,
+        "ef_search": 64
+      },
+      "dtype": "float32 vectors, f64 scoring, nyx_json metadata",
+      "precision": "f32 stored vectors, f64 cosine scoring, deterministic tie-break score desc then id asc; filter evaluated on collected hits while non-matching nodes still route traversal; recall@10 measured against NYXO exact filtered VectorIndex",
+      "batch": 1,
+      "algorithm": "same HNSW graph as agent.ann.cosine_2048x128_top10; each timed search passes a metadata filter group=3 (256 of 2,048 vectors match); the filter is evaluated on collected nodes while non-matching nodes still route the graph; filtered recall@10 over 32 held-out queries verified once against brute-force VectorIndex with the same filter",
+      "threads_nyxo": "single-threaded search on the harness main thread; graph build untimed",
+      "threads_reference": null,
+      "warmup": 20,
+      "reps": 400,
+      "expected_output": "top_id/top_score of query 0 and filtered recall@10 over 32 held-out queries vs exact filtered VectorIndex; filtered recall@10 >= 0.95 (error <= 0.05, pre-registered self-check); top-1 id equals exact filtered top-1 and score within 1e-6",
+      "tolerance": {
+        "kind": "approximate_recall_vs_exact",
+        "rule": "filtered recall@10 over 32 held-out queries >= 0.95 (error <= 0.05); top-1 id equals exact filtered top-1 and score within 1e-6"
+      },
+      "self_check": {
+        "metric": "ann_filtered_recall_at_10_error",
+        "bound": 0.05,
+        "require_self_verified": true,
+        "method": "protocol-declared filtered ANN self-check: recall@10 over 32 held-out queries against NYXO's own exact filtered VectorIndex on identical inputs; self_verified=true only when recall error <= 0.05 and top-1 matches exact (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 3145728,
+      "reference_available": false
+    },
+    {
+      "id": "agent.ann.cosine_2048x128_batch32_top10",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "Batch HNSW approximate cosine top-10 search: 32 held-out queries per measured iteration over 2,048 clustered float32 vectors",
+      "framework_nyxo": "nyx_agents::ann::AnnIndex::search_batch (HNSW, M=16, ef_construction=200, ef_search=64)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "FAISS and hnswlib are not installed on this host (offline registry); NYXO-only row verified by a protocol-declared self-check, not a cross-framework ratio",
+      "dims": {
+        "vectors": 2048,
+        "dim": 128,
+        "k": 10,
+        "batch": 32,
+        "metric": "cosine",
+        "clusters": 32,
+        "queries_verified": 32,
+        "m": 16,
+        "ef_construction": 200,
+        "ef_search": 64
+      },
+      "dtype": "float32 vectors, f64 scoring, nyx_json metadata",
+      "precision": "f32 stored vectors, f64 cosine scoring, deterministic tie-break score desc then id asc; recall@10 measured against NYXO exact VectorIndex",
+      "batch": 32,
+      "algorithm": "same HNSW graph as agent.ann.cosine_2048x128_top10; each timed iteration calls search_batch with the 32 held-out queries and returns 32 top-10 result lists (sequential per-query searches inside one call, no query parallelism); rate is queries/s = 32 / T_iter; recall@10 over all 32 queries verified once against brute-force VectorIndex",
+      "threads_nyxo": "single-threaded on the harness main thread; graph build untimed",
+      "threads_reference": null,
+      "warmup": 5,
+      "reps": 120,
+      "expected_output": "batch of 32 top-10 result lists (320 hits) per iter; recall@10 over 32 queries >= 0.95 (error <= 0.05, pre-registered self-check)",
+      "tolerance": {
+        "kind": "approximate_recall_vs_exact",
+        "rule": "recall@10 over the 32 batched queries >= 0.95 (error <= 0.05); every query returns exactly k=10 hits"
+      },
+      "self_check": {
+        "metric": "ann_recall_at_10_error",
+        "bound": 0.05,
+        "require_self_verified": true,
+        "method": "protocol-declared ANN batch self-check: recall@10 over 32 held-out queries against NYXO's own exact VectorIndex on identical inputs; self_verified=true only when recall error <= 0.05 (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 3145728,
+      "reference_available": false
+    },
+    {
+      "id": "agent.ann.persistence_save_load_128x128",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "ANN index persistence roundtrip: save a 128-vector dim-128 HNSW index to JSON (temp file + atomic rename) and load with strict graph validation",
+      "framework_nyxo": "nyx_agents::ann::AnnIndex::{save, load, to_json, from_json} (format nyxo.ann_index.v1)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No FAISS/hnswlib persistence benchmark available on this host; NYXO-only roundtrip correctness/timing row verified by a protocol-declared self-check",
+      "dims": {
+        "vectors": 128,
+        "dim": 128,
+        "k": 10,
+        "metric": "cosine",
+        "m": 16,
+        "ef_construction": 200,
+        "ef_search": 64,
+        "persistence_format": "nyxo.ann_index.v1"
+      },
+      "dtype": "nyxo.ann_index.v1 JSON (float32 vectors, nyx_json metadata, adjacency lists, RNG state)",
+      "precision": "exact persistence: reloaded index to_json() equals original to_json(); f32 vectors preserved bit-exactly; graph degrees/dimensions/finiteness validated on load",
+      "batch": 1,
+      "algorithm": "untimed setup builds a 128-vector dim-128 HNSW index (same det_f32 generator as the 2,048-vector rows, first 128 vectors); each timed rep calls AnnIndex::save (serialize JSON, write temp file, atomic rename) then AnnIndex::load (parse + strict graph validation); after timing the reloaded index is compared to the original. A 128-vector index is used because nyx_json save+load dominates at 2,048 vectors (about 10 s per roundtrip in development probing) and is disclosed; the format is identical",
+      "threads_nyxo": "single-threaded JSON serialization/parsing and local temp-file I/O",
+      "threads_reference": null,
+      "warmup": 1,
+      "reps": 10,
+      "expected_output": "ann_persistence_mismatches=0 (reloaded to_json() identical to original), live vectors 128, file_bytes reported (262,587 bytes in the protocol-2.3 window); self_verified=true",
+      "tolerance": {
+        "kind": "exact_roundtrip",
+        "rule": "reloaded to_json() == original to_json(); live count 128; mismatch count 0"
+      },
+      "self_check": {
+        "metric": "ann_persistence_mismatches",
+        "bound": 0.0,
+        "require_self_verified": true,
+        "method": "protocol-declared persistence self-check: save+load roundtrip must reproduce to_json() exactly and preserve the live count; self_verified=true only on exact equality (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 131072,
+      "reference_available": false
+    },
+    {
+      "id": "agent.ann.incremental_update_2048x128",
+      "domain": "D_ai_data_infrastructure",
+      "workload": "Incremental HNSW mutations: per batch 16 deletes + 16 inserts + 16 upserts on a 2,064-live-vector dim-128 index",
+      "framework_nyxo": "nyx_agents::ann::AnnIndex::{remove, add, upsert, search} (HNSW, M=16, ef_construction=200, ef_search=64)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "FAISS and hnswlib are not installed on this host (offline registry); NYXO-only row verified by a protocol-declared self-check, not a cross-framework ratio",
+      "dims": {
+        "dim": 128,
+        "live_vectors": 2064,
+        "base_vectors": 2048,
+        "hot_vectors": 16,
+        "removes_per_iter": 16,
+        "inserts_per_iter": 16,
+        "upserts_per_iter": 16,
+        "mutations_per_iter": 48,
+        "metric": "cosine",
+        "m": 16,
+        "ef_construction": 200,
+        "ef_search": 64
+      },
+      "dtype": "float32 vectors, nyx_json metadata, tombstoned HNSW graph nodes",
+      "precision": "exact state accounting: removed ids absent, inserted/hot ids present, node/tombstone counts exact; top-10 search returns 10 hits after timing",
+      "batch": 48,
+      "algorithm": "untimed setup builds 2,048 base vectors + 16 hot vectors (2,064 live); each of 30 timed reps removes 16 live base ids (tombstone, still used for graph routing), inserts 16 new ids and upserts 16 hot ids with replacement vectors (delete + reinsert); after timing verified live count 2,064, every removed id absent, every inserted/hot id present, nodes 3,088 (2,064 + 32 new nodes per rep), tombstones 1,024, and a top-10 search returns 10 hits",
+      "threads_nyxo": "single-threaded mutations on the harness main thread; build untimed",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "live_vectors_after=2064, nodes_after=3088, tombstones_after=1024, ann_update_errors=0, self_verified=true",
+      "tolerance": {
+        "kind": "exact_state_verification",
+        "rule": "exact mutation state: live 2064, nodes 3088, tombstones 1024, zero errors"
+      },
+      "self_check": {
+        "metric": "ann_update_errors",
+        "bound": 0.0,
+        "require_self_verified": true,
+        "method": "protocol-declared incremental-mutation self-check: after timing, verify live count, presence/absence of all affected ids, node and tombstone accounting and a top-10 search; self_verified=true only with zero errors (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 4194304,
+      "reference_available": false
+    },
+    {
+      "id": "agent.sse.decode_openai_stream_128deltas",
+      "domain": "C_model_inference",
+      "workload": "OpenAI-compatible SSE streaming chat-completion decode: 128 content delta events + finish event + [DONE], fed in 97-byte chunks (21,946 input bytes)",
+      "framework_nyxo": "nyx_agents::sse::OpenAiStreamDecoder + SseParser (incremental feed/finish)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No external OpenAI SSE streaming decoder is benchmarked on this host; NYXO-only row verified by a protocol-declared self-check, not a cross-framework ratio",
+      "dims": {
+        "deltas": 128,
+        "events": 130,
+        "input_bytes": 21946,
+        "chunk_bytes": 97,
+        "output_bytes": 786,
+        "model": "gpt-bench",
+        "finish_reason": "stop"
+      },
+      "dtype": "UTF-8 text/event-stream SSE with OpenAI chat.completion.chunk JSON payloads",
+      "precision": "exact decoded content and metadata: 128 deltas concatenated byte-exactly, event count 130 (128 content + finish + [DONE]), finish_reason=stop, model=gpt-bench",
+      "batch": 1,
+      "algorithm": "untimed build of a deterministic OpenAI chat.completion.chunk SSE stream (128 content deltas 'tok{i} ' across 128 events, one finish_reason=stop event, one [DONE] event); each timed rep creates OpenAiStreamDecoder, feeds the whole stream in 97-byte chunks (events split across chunk boundaries) then calls finish(); no network or provider involved; rate is content delta events/s = 128 / T_iter",
+      "threads_nyxo": "single-threaded on the harness main thread",
+      "threads_reference": null,
+      "warmup": 5,
+      "reps": 120,
+      "expected_output": "sse_decode_mismatches=0: 130 events, 128 deltas, 786-byte concatenated content exact, finish_reason=stop, model=gpt-bench; self_verified=true",
+      "tolerance": {
+        "kind": "exact_decode",
+        "rule": "exact content, event/delta counts, finish_reason and model; mismatch count 0"
+      },
+      "self_check": {
+        "metric": "sse_decode_mismatches",
+        "bound": 0.0,
+        "require_self_verified": true,
+        "method": "protocol-declared SSE decode self-check: decoded content, delta count, event count, finish_reason and model must match the constructed stream exactly; self_verified=true only with zero mismatches (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 65536,
+      "reference_available": false
+    },
+    {
+      "id": "agent.tool_batch.mock8_sleep2ms_sequential",
+      "domain": "E_agents_orchestration",
+      "workload": "Agent tool-call batch: 8 tool calls per run (each sleeps 2 ms and doubles its integer argument), executed sequentially with max_parallel_tools=1",
+      "framework_nyxo": "nyx_agents::agent::Agent::run + ToolRegistry (typed ToolArgs, run-scoped audit) + MockProvider",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No external agent framework baseline is installed on this host; NYXO-only timing/self-check row, not a cross-framework ratio",
+      "dims": {
+        "calls": 8,
+        "sleep_ms_per_call": 2,
+        "max_parallel_tools": 1,
+        "tool": "sleepy(i) -> 2*i"
+      },
+      "dtype": "nyx_json tool arguments/results, MockProvider turns",
+      "precision": "exact result equality: call c{i} returns 2*i in input order, no tool errors, final assistant output 'done'",
+      "batch": 8,
+      "algorithm": "MockProvider emits one assistant turn with 8 tool calls c0..c7, then a final text turn 'done'; each tool sleeps 2 ms and returns 2*i. With max_parallel_tools=1 the agent executes the batch inline on the calling thread; 8 tool calls per agent run (16 ms floor from sleeps), rate is tool calls/s = 8 / T_iter",
+      "threads_nyxo": "calling thread only (sequential, max_parallel_tools=1)",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 15,
+      "expected_output": "tool_batch_mismatches=0: 8/8 tool results {c{i}: 2*i} in input order, final output 'done'; self_verified=true",
+      "tolerance": {
+        "kind": "exact_agent_run",
+        "rule": "exact tool results in input order, zero tool errors, final output 'done'; mismatch count 0"
+      },
+      "self_check": {
+        "metric": "tool_batch_mismatches",
+        "bound": 0.0,
+        "require_self_verified": true,
+        "method": "protocol-declared agent tool-batch self-check: final output and every tool-call record id/result verified after each timed run on a fresh MockProvider-backed agent; self_verified=true only with zero mismatches (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 65536,
+      "reference_available": false
+    },
+    {
+      "id": "agent.tool_batch.mock8_sleep2ms_workers4",
+      "domain": "E_agents_orchestration",
+      "workload": "Agent tool-call batch: 8 tool calls per run (each sleeps 2 ms and doubles its integer argument), executed with bounded parallelism max_parallel_tools=4",
+      "framework_nyxo": "nyx_agents::agent::Agent::run parallel tool batches (std::thread::scope, max_parallel_tools=4) + ToolRegistry + MockProvider",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No external agent framework baseline is installed on this host; NYXO-only timing/self-check row, not a cross-framework ratio",
+      "dims": {
+        "calls": 8,
+        "sleep_ms_per_call": 2,
+        "max_parallel_tools": 4,
+        "batches": 2,
+        "tool": "sleepy(i) -> 2*i"
+      },
+      "dtype": "nyx_json tool arguments/results, MockProvider turns",
+      "precision": "exact result equality: call c{i} returns 2*i in input order, no tool errors, final assistant output 'done'",
+      "batch": 8,
+      "algorithm": "MockProvider emits one assistant turn with 8 tool calls c0..c7, then a final text turn 'done'; each tool sleeps 2 ms and returns 2*i. With max_parallel_tools=4 the agent runs the batch as two groups of up to 4 calls on scoped worker threads, joins them and emits records/events in input order; 8 tool calls per agent run (4 ms floor from sleeps), rate is tool calls/s = 8 / T_iter",
+      "threads_nyxo": "up to 4 worker threads per batch (max_parallel_tools=4), batch execution orchestrated by Agent::run",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 15,
+      "expected_output": "tool_batch_mismatches=0: 8/8 tool results {c{i}: 2*i} in input order, final output 'done'; self_verified=true",
+      "tolerance": {
+        "kind": "exact_agent_run",
+        "rule": "exact tool results in input order, zero tool errors, final output 'done'; mismatch count 0"
+      },
+      "self_check": {
+        "metric": "tool_batch_mismatches",
+        "bound": 0.0,
+        "require_self_verified": true,
+        "method": "protocol-declared agent tool-batch self-check: final output and every tool-call record id/result verified after each timed run on a fresh MockProvider-backed agent; self_verified=true only with zero mismatches (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 65536,
       "reference_available": false
     },
     {
