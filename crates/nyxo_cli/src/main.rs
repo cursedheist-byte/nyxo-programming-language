@@ -12,6 +12,10 @@ commands:\n\
   build --aot <file>  compile a program to a standalone native executable\n\
   fmt <path>        print formatted source for a file, or rewrite files under a directory\n\
   test <dir>        run recorded corpus cases under a directory\n\
+  new <dir>         create a project scaffold (nyxo.json, main.nyx, tests, README)\n\
+  doctor [path]     report tool/CPU/GPU/AOT environment and validate a project or bundle\n\
+  deploy <path>     build a deployment bundle (app/, launchers, SHA-256 manifest)\n\
+  verify <dir>      verify a deployment bundle manifest, sizes and SHA-256 checksums\n\
   repl              interactive read-eval loop over stdin\n\
   version           print the tool version\n\
 \n\
@@ -22,9 +26,13 @@ options:\n\
                     interpreter, 1 bytecode VM, 2 VM + specialization,\n\
                     3 VM + specialization + native JIT (default 3)\n\
   --no-jit          disable Tier 3 native compilation (same as --tier 2)\n\
-  --json            with `profile`, print the profile report as JSON on stderr\n\
+  --json            with `profile` (stderr) or `doctor` (stdout), print JSON\n\
   --cache-limit N   with `profile`, set the JIT code-cache byte budget\n\
-  --aot             with `build`, compile to a native executable";
+  --aot             with `build`, compile to a native executable; with `deploy`,\n\
+                    also compile the entry to a native executable\n\
+  -o, --output PATH with `build --aot`, the executable path; with `deploy`,\n\
+                    the bundle output directory (default dist/<name>)\n\
+  --name NAME       with `new`/`deploy`, override the project/bundle name";
 
 /// Stack reserved for the interpreter thread.
 ///
@@ -252,6 +260,10 @@ fn run(args: Vec<String>) -> i32 {
             let path = PathBuf::from(target);
             nyx_runtime::project::test_path(&path)
         }
+        "new" => cmd_new(&args),
+        "doctor" => cmd_doctor(&args),
+        "deploy" => cmd_deploy(&args),
+        "verify" => cmd_verify(&args),
         "repl" => run_repl(),
         other => {
             eprintln!("error[NYX0001]: unknown command `{}`", other);
@@ -389,6 +401,199 @@ fn run_fmt(path: &std::path::Path) -> i32 {
     } else {
         eprintln!("error[NYX0001]: `nyxo fmt` needs a .nyx/.py file or a directory");
         nyx_runtime::EXIT_USAGE
+    }
+}
+
+fn cmd_new(args: &[String]) -> i32 {
+    let mut name: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--name" {
+            i += 1;
+            match args.get(i) {
+                Some(n) => name = Some(n.clone()),
+                None => {
+                    eprintln!("error[NYX0001]: `--name` needs a value");
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if let Some(rest) = a.strip_prefix("--name=") {
+            name = Some(rest.to_string());
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if dir.is_none() {
+            dir = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
+        eprintln!("error[NYX0001]: `nyxo new` needs a directory");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    match nyx_runtime::tooling::scaffold_project(&PathBuf::from(&dir), name.as_deref()) {
+        Ok(r) => {
+            println!("created project `{}` in {}", r.name, r.dir.display());
+            for f in &r.files {
+                println!("  {}", f);
+            }
+            nyx_runtime::EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("error[NYX0001]: {}", e);
+            if e.contains("invalid name") {
+                nyx_runtime::EXIT_USAGE
+            } else {
+                nyx_runtime::EXIT_DIAGNOSTICS
+            }
+        }
+    }
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let mut json = false;
+    let mut target: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--json" {
+            json = true;
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+        i += 1;
+    }
+    let target_path = target.as_deref().map(PathBuf::from);
+    let (report, ok) = nyx_runtime::tooling::doctor_report(target_path.as_deref());
+    if json {
+        println!("{}", report.stringify());
+    } else {
+        print!("{}", nyx_runtime::tooling::doctor_text(&report));
+    }
+    if ok {
+        nyx_runtime::EXIT_OK
+    } else {
+        nyx_runtime::EXIT_DIAGNOSTICS
+    }
+}
+
+fn cmd_deploy(args: &[String]) -> i32 {
+    let mut aot = false;
+    let mut out: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--aot" {
+            aot = true;
+        } else if a == "-o" || a == "--output" {
+            i += 1;
+            match args.get(i) {
+                Some(o) => out = Some(PathBuf::from(o)),
+                None => {
+                    eprintln!("error[NYX0001]: `{}` needs a path", a);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if let Some(rest) = a.strip_prefix("--output=") {
+            out = Some(PathBuf::from(rest));
+        } else if a == "--name" {
+            i += 1;
+            match args.get(i) {
+                Some(n) => name = Some(n.clone()),
+                None => {
+                    eprintln!("error[NYX0001]: `--name` needs a value");
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if let Some(rest) = a.strip_prefix("--name=") {
+            name = Some(rest.to_string());
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("error[NYX0001]: `nyxo deploy` needs a source file or project directory");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    match nyx_runtime::tooling::deploy_bundle(
+        &PathBuf::from(&target),
+        out.as_deref(),
+        name.as_deref(),
+        aot,
+    ) {
+        Ok(r) => {
+            let total: u64 = r.files.iter().map(|f| f.bytes).sum();
+            println!("deploy: wrote bundle `{}` to {}", r.name, r.output.display());
+            println!("  entry: {} (aot={})", r.entry, r.aot);
+            println!("  files: {}, bytes: {}", r.files.len(), total);
+            if let Some(exe) = &r.executable {
+                println!("  executable: {} ({} bytes)", exe.path, exe.bytes);
+            }
+            println!("  manifest: {}", r.manifest.display());
+            println!("  launchers: run.cmd, run.sh");
+            nyx_runtime::EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("error[NYX0001]: {}", e);
+            if e.contains("invalid name") {
+                nyx_runtime::EXIT_USAGE
+            } else {
+                nyx_runtime::EXIT_DIAGNOSTICS
+            }
+        }
+    }
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let Some(target) = args.get(1) else {
+        eprintln!("error[NYX0001]: `nyxo verify` needs a bundle directory");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    if let Some(extra) = args.get(2) {
+        eprintln!("error[NYX0001]: unexpected argument `{}`", extra);
+        return nyx_runtime::EXIT_USAGE;
+    }
+    match nyx_runtime::tooling::verify_bundle(&PathBuf::from(target)) {
+        Ok(r) => {
+            println!(
+                "verify: ok `{}`: {} files, {} bytes (entry {}, aot={}{})",
+                r.name,
+                r.files_checked,
+                r.bytes_total,
+                r.entry,
+                r.aot,
+                if r.executable_checked {
+                    ", executable checked"
+                } else {
+                    ""
+                }
+            );
+            nyx_runtime::EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("error[NYX0001]: {}", e);
+            nyx_runtime::EXIT_DIAGNOSTICS
+        }
     }
 }
 

@@ -25,6 +25,7 @@ pub mod project;
 pub mod re;
 pub mod reduce;
 pub mod stdlib;
+pub mod tooling;
 pub mod unicode;
 pub mod unicode_ranges;
 pub mod value;

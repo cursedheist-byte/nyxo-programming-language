@@ -1,6 +1,6 @@
 # 08 — CLI, tooling, packages, and editor integration
 
-> **Status:** Phase 0 design, with 0.1.0 implementation notes. The 0.1.0 CLI implements `run` (with tier flags), `profile` (tier/JIT statistics), `check`, `build` (directory/file check plus the typed-SSA native `--aot` route, which compiles all 18 canonical benchmark suites within its static subset), `fmt`, `test`, `repl`, `version` and `help`; the other commands and flags below remain the Phase 9 design unless marked implemented. See sections 3.1, 3.2 and 4.1 for the exact 0.1.0 surface.
+> **Status:** Phase 0 design, with 0.1.0 implementation notes. The 0.1.0 CLI implements `run` (with tier flags), `profile` (tier/JIT statistics), `check`, `build` (directory/file check plus the typed-SSA native `--aot` route, which compiles all 18 canonical benchmark suites within its static subset), `fmt`, `test`, `repl`, `version` and `help`; Omniversal P11 additionally implements `new`, `doctor`, `deploy` and `verify` (section 21, ADR-0022). The other commands and flags below remain the Phase 9 design unless marked implemented. See sections 3.1, 3.2, 4.1 and 21 for the exact 0.1.0 surface.
 > **Goal:** the familiar `python file.py` gesture, with first-class build/test/package/debug workflows and no hidden magic.
 
 ## 1. Invocation model
@@ -481,4 +481,21 @@ Installers: Windows MSI/zip, macOS signed/notarized pkg, Linux tarball plus dist
 - No in-place hot reload for UI/backend state; development restarts the process.
 - No full Sphinx/pytest/IPython compatibility; the documented subsets are the contract.
 - The formatter and LSP are new code, not forks of existing Python tools; feature parity with Black/Pylance is not claimed.
+
+## 21. Omniversal 0.1.0 additions (`new`, `doctor`, `deploy`, `verify`)
+
+Implemented in `crates/nyx_runtime/src/tooling.rs`, `crates/nyxo_cli/src/main.rs` and documented in [ADR-0022](../adr/0022-cli-project-deploy-and-doctor.md). This is a deliberate, narrow subset; the TOML package manager, lockfile, registry and publishing sections above remain unimplemented design.
+
+```text
+nyxo new <dir> [--name NAME]
+nyxo doctor [--json] [path]
+nyxo deploy <path> [-o DIR | --output DIR] [--name NAME] [--aot]
+nyxo verify <dir>
+```
+
+- `new` creates `nyxo.json` (format `nyxo.project`, format version 1), `main.nyx`, `tests/basic.nyx` + `.expected`, `README.md` and `.gitignore` in a missing or empty directory. Names are `[a-z0-9][a-z0-9_-]*` (default derived from the directory name).
+- `doctor` prints tool/CPU/JIT/OpenCL/CUDA/native-AOT diagnostics; `--json` prints the same compact JSON on stdout. With a path it validates a project (`nyxo.json`) or deployment bundle (`nyxo-deploy.json`); an invalid/unrecognised path exits 1. Absence of a GPU or C compiler is reported, not an error.
+- `deploy` writes `app/` payload, `run.cmd`, `run.sh` and `nyxo-deploy.json` (format `nyxo.deploy`, format version 1, per-file bytes + SHA-256, optional `executable`). Project payloads exclude hidden files, top-level `tests/`, `README.md`, `nyxo.json`, `dist/`, `.nyxo/`, `node_modules/`, `target/`, `nyxo-target/`, `__pycache__/`; symlinks are rejected. `--aot` uses the ADR-0010 native backend and fails explicitly (exit 1, empty output directory) if unavailable. Output defaults to `dist/<name>`; a non-empty output directory is refused.
+- `verify` checks manifest structure, safe relative paths, duplicate entries, file sizes, SHA-256 checksums, the optional executable entry, entry presence and unlisted extra files under `app/`.
+- Checksums provide integrity, not authenticity (no signing/key trust). Non-AOT bundles need `nyxo` on `PATH`. Single-file deploys copy only that file. See ADR-0022 for tests and limitations.
 

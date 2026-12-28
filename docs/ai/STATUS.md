@@ -183,3 +183,8 @@ Total workspace tests after P10: **388 passed, 0 failed, 0 ignored**
 (`cargo test --offline --workspace`, 2026-12-28; 8 `nyx_aig` GPU graph tests +
 1 `nyx_runtime` GPU graph runtime test added; 10th `ai_cases` program added
 inside the existing corpus test; existing non-AI and AI tests unchanged).
+
+Total workspace tests after P11 (CLI/deployment, ADR-0022): **401 passed,
+0 failed, 0 ignored** (`cargo test --offline --workspace`, 2026-12-28; 5
+`tooling` unit tests in `nyx_runtime` + 8 CLI integration tests in
+`nyxo_cli/tests/tooling.rs` added; existing tests unchanged).

@@ -186,6 +186,19 @@ fn pad_message(data: &[u8], block: usize, len_bytes: usize) -> Vec<u8> {
     msg
 }
 
+/// Lower-case hexadecimal SHA-256 digest of `data` (used by deployment
+/// bundle manifests and verification).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_family("sha256", data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn sha256_family(name: &str, data: &[u8]) -> Vec<u8> {
     let (mut state, out_words) = match name {
         "sha224" => (

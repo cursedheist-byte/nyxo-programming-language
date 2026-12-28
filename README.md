@@ -33,8 +33,24 @@ nyxo run --no-jit examples\hello.nyx     # same as --tier 2
 nyxo profile examples\hello.nyx          # run + tier/JIT profile stats on stderr
 nyxo profile --json --cache-limit 65536 examples\hello.nyx
 nyxo build --aot examples\hello.nyx -o hello.exe
+nyxo new demo                            # scaffold nyxo.json, main.nyx, tests/basic.nyx, README
+nyxo doctor --json                       # CPU, JIT, OpenCL/CUDA probes and AOT compiler availability
+nyxo deploy demo                         # bundle in dist\demo\ (app/, run.cmd, run.sh, SHA-256 manifest)
+nyxo verify dist\demo                    # re-check manifest, sizes, checksums and unlisted files
 ```
 
+- **Project and deployment tooling (`new`/`doctor`/`deploy`/`verify`):**
+  `nyxo new <dir>` creates a project with a `nyxo.json` manifest
+  (`format: nyxo.project`), a runnable `main.nyx` and a passing recorded-output
+  test. `nyxo doctor [--json] [path]` reports tool/CPU/JIT/OpenCL/CUDA/AOT
+  status and validates a project or bundle. `nyxo deploy <path> [-o DIR]
+  [--aot]` writes `app/`, `run.cmd`/`run.sh` and `nyxo-deploy.json` with
+  per-file sizes and SHA-256 checksums; `nyxo verify <dir>` checks them and
+  rejects missing, modified or unlisted payload files. Checksums are integrity
+  only (no signing); non-AOT bundles require `nyxo` on `PATH`; `--aot` uses the
+  native backend and fails explicitly without a C compiler. On this host
+  `native_aot` is unavailable. See
+  [`docs/adr/0022-cli-project-deploy-and-doctor.md`](docs/adr/0022-cli-project-deploy-and-doctor.md).
 - **Default Tier 3 speedup:** 10.009x geometric mean over the frozen original
   0.1.0 interpreter across 18 suites (17/18 faster, 0.889x–421.56x; `file_io`
   is 12.5% slower than the committed baseline median but 1.022x the
