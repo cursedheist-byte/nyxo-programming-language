@@ -1,0 +1,186 @@
+# NYXO AI example 10 — quantized inference: INT8/INT4 weight-only quantization,
+# fused vs reference attention, Hugging Face config/checkpoint interop and the
+# cached greedy CausalLM inference engine.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/10_inference_quantization.nyx
+import os
+from nyx_ai import Tensor, nn
+
+if not os.path.exists(".tmp/nyxo_examples"):
+    os.makedirs(".tmp/nyxo_examples")
+
+def r4(v):
+    return round(float(v), 4)
+
+def r6(v):
+    return round(float(v), 6)
+
+def max_abs(a, b):
+    la = a.flatten().tolist()
+    lb = b.flatten().tolist()
+    return max(abs(x - y) for x, y in zip(la, lb))
+
+# ---------------------------------------------------------------------------
+# 1. Weight-only quantization: INT8 per-channel / affine per-tensor / INT4 groups
+# ---------------------------------------------------------------------------
+w = Tensor.randn([64, 128], seed=11, dtype="float32")
+x = Tensor.randn([4, 128], seed=12, dtype="float32")
+b = Tensor.randn([64], seed=13, dtype="float32") * 0.1
+
+recipes = [
+    nn.QuantConfig.int8_per_channel(),
+    nn.QuantConfig.int8_affine_per_channel(),
+    nn.QuantConfig(8, "per_tensor", False),
+    nn.QuantConfig.int4_group(32),
+    nn.QuantConfig.int4_affine_group(32),
+    "int8_per_channel_sym",
+    "int4_group32_sym",
+]
+print("recipe labels:", [c.label for c in recipes[:5]], "parsed:", [nn.QuantConfig.from_label(s).label for s in recipes[5:]])
+for cfg in [recipes[0], recipes[1], recipes[2], recipes[3], recipes[4]]:
+    q = nn.quantize(w, cfg)
+    dq = q.dequantize()
+    yq = nn.quantized_matmul(x, q, b)
+    yref = x @ dq.t() + b
+    print(
+        cfg.label,
+        "max abs err:", r4(max_abs(w, dq)),
+        "compression:", r4(q.compression_ratio),
+        "memory/original bytes:", q.memory_bytes, q.original_f32_bytes,
+        "bits/ndim/rows/groups:", q.bits, q.ndim, q.rows, q.num_groups,
+        "dequant matmul max diff:", r6(max_abs(yq, yref)),
+    )
+
+q8 = nn.quantize(w, recipes[0])
+print("quantized tensor:", str(q8))
+print("q.matmul == q.forward == nn.quantized_matmul:",
+      max_abs(q8.matmul(x, b), q8.forward(x, b)) == 0.0
+      and max_abs(q8.matmul(x, b), nn.quantized_matmul(x, q8, b)) == 0.0)
+print("nn.dequantize matches method:", max_abs(nn.dequantize(q8), q8.dequantize()) == 0.0,
+      "config roundtrip:", q8.config.label, q8.config.bits, q8.config.granularity, q8.config.symmetric)
+
+# Same bit width and symmetry: per-channel scales adapt per output row.
+q_pt_sym = nn.quantize(w, nn.QuantConfig(8, "per_tensor", True))
+print("int8 symmetric per-channel vs per-tensor max abs err:", r4(max_abs(w, q8.dequantize())),
+      r4(max_abs(w, q_pt_sym.dequantize())),
+      "per-channel <= per-tensor:", max_abs(w, q8.dequantize()) <= max_abs(w, q_pt_sym.dequantize()))
+
+# ---------------------------------------------------------------------------
+# 2. Attention: materialised reference vs fused online-softmax kernel
+# ---------------------------------------------------------------------------
+qa = Tensor.randn([2, 4, 6, 8], seed=21, dtype="float32")
+ka = Tensor.randn([2, 2, 10, 8], seed=22, dtype="float32")   # GQA: 4 query heads, 2 KV heads
+va = Tensor.randn([2, 2, 10, 8], seed=23, dtype="float32")
+ref_full = nn.reference_attention(qa, ka, va, False, 0)
+fus_full = nn.fused_attention(qa, ka, va, False, 0)
+ref_causal = nn.reference_attention(qa, ka, va, True, 4)     # Tq=6, S=10, start_pos=4
+fus_causal = nn.fused_attention(qa, ka, va, True, 4)
+print("attention shapes:", ref_full.shape, ref_causal.shape)
+print("non-causal reference vs fused max diff:", r6(max_abs(ref_full, fus_full)))
+print("causal GQA start_pos=4 reference vs fused max diff:", r6(max_abs(ref_causal, fus_causal)))
+# Causal + start_pos=4: query i sits at absolute position 4+i, so key
+# position 9 is only visible to the last query (absolute position 9).
+# Changing key/value at position 9 must leave queries 0..4 untouched.
+k_list = ka.tolist()
+v_list = va.tolist()
+for h in range(2):
+    k_list[1][h][9] = [25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0]
+    v_list[1][h][9] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+k_mod = Tensor(k_list, dtype="float32")
+v_mod = Tensor(v_list, dtype="float32")
+ref_mod = nn.fused_attention(qa, k_mod, v_mod, True, 4)
+masked_diffs = [r6(max_abs(ref_causal.narrow(2, t, 1), ref_mod.narrow(2, t, 1))) for t in range(6)]
+print("causal start_pos=4 mask (queries 0..4 unchanged, last query changes):",
+      masked_diffs[:5] == [0.0, 0.0, 0.0, 0.0, 0.0], masked_diffs[5] > 1e-4)
+print("causal output differs from non-causal:", max_abs(ref_causal, ref_full.narrow(2, 0, 6)) > 1e-6)
+
+# ---------------------------------------------------------------------------
+# 3. Hugging Face config + state dict + checkpoint interoperability
+# ---------------------------------------------------------------------------
+hf_cfg = {
+    "architectures": ["LlamaForCausalLM"],
+    "model_type": "llama",
+    "vocab_size": 256,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "max_position_embeddings": 32,
+    "rms_norm_eps": 1e-5,
+    "rope_theta": 10000.0,
+    "hidden_act": "silu",
+    "tie_word_embeddings": True,
+    "torch_dtype": "float32",
+}
+cfg = nn.ModelConfig.from_hf_json(hf_cfg)
+hf_back = cfg.to_hf_json()
+print("hf config:", cfg.vocab_size, cfg.hidden_size, cfg.num_layers, cfg.num_heads, cfg.num_kv_heads,
+      cfg.activation, cfg.rms_norm, cfg.use_rope, cfg.tie_embeddings)
+print("hf config roundtrip:", hf_back["architectures"][0], hf_back["model_type"], hf_back["hidden_act"],
+      hf_back["num_key_value_heads"], hf_back["tie_word_embeddings"], hf_back["rms_norm_eps"])
+
+model = nn.CausalLM(cfg, seed=7)
+hf_sd = model.hf_state_dict()
+nyxo_sd = nn.hf_to_nyxo_state_dict(cfg, hf_sd)
+hf_sd2 = nn.nyxo_to_hf_state_dict(cfg, nyxo_sd)
+hf_keys = sorted(hf_sd.keys())
+print("hf tensors:", len(hf_keys), "first/last:", hf_keys[0], hf_keys[-1])
+print("nyxo tensors after mapping:", len(nyxo_sd.keys()),
+      "roundtrip keys equal:", sorted(hf_sd2.keys()) == hf_keys,
+      "roundtrip values equal:", all(max_abs(hf_sd[k], hf_sd2[k]) == 0.0 for k in hf_keys))
+
+hf_dir = ".tmp/nyxo_examples/hf_tiny"
+model.save_hf(hf_dir)
+hf_loaded = nn.CausalLM.load_hf(hf_dir)
+probe = Tensor([[1, 2, 3, 4, 5, 6]], dtype="int64")
+logits_a = model.forward_tokens(probe)
+logits_b = hf_loaded.forward_tokens(probe)
+print("save_hf/load_hf logits max diff:", r6(max_abs(logits_a, logits_b)))
+
+# ---------------------------------------------------------------------------
+# 4. Inference engine: f32 vs INT8 vs INT4 weight-only, cached decode, greedy
+# ---------------------------------------------------------------------------
+eng = nn.InferenceEngine.from_model(model)
+eng8 = nn.InferenceEngine.from_model(model, "int8_per_channel_sym")
+eng4 = nn.InferenceEngine.from_model(model, nn.QuantConfig.int4_group(32))
+eng4a = nn.QuantizedCausalLM.from_model(model, "int4_group32_affine")
+for name, e in [("f32", eng), ("int8", eng8), ("int4", eng4), ("int4-affine", eng4a)]:
+    print(name, "engine:", e.quantization, "weights:", e.weight_bytes, "/", e.f32_weight_bytes,
+          "ratio:", r4(e.compression_ratio), "linear params:", e.linear_parameters)
+
+ids = Tensor([[3, 17, 42, 99, 5]], dtype="int64")
+lf = eng.forward_tokens(ids)
+l8 = eng8.forward_tokens(ids)
+l4 = eng4.forward_tokens(ids)
+print("logits shape:", lf.shape, "f32 vs int8 max diff:", r4(max_abs(lf, l8)),
+      "f32 vs int4 max diff:", r4(max_abs(lf, l4)))
+
+# from_pretrained (NYXO directory) and from_hf_pretrained (HF directory)
+nyxo_dir = ".tmp/nyxo_examples/infer_engine_lm"
+model.save(nyxo_dir)
+eng_pre = nn.InferenceEngine.from_pretrained(nyxo_dir, "int8_per_channel_sym")
+eng_hf = nn.InferenceEngine.from_hf_pretrained(hf_dir, "int8_per_channel_sym")
+print("from_pretrained int8 == from_model int8:", max_abs(eng_pre.forward_tokens(ids), l8) < 1e-6)
+print("from_hf_pretrained int8 == from_model int8:", max_abs(eng_hf.forward_tokens(ids), l8) < 1e-6)
+
+# Cached prefill + single-token step must equal a full forward pass
+cache = eng.create_cache()
+pf = eng.prefill([3, 17, 42, 99], cache)
+print("prefill shape:", pf.shape, "seq_len:", cache.seq_len, "layers:", cache.layers, "bytes:", cache.memory_bytes)
+step = eng.forward_cached([5], cache)
+full_row = Tensor([lf.tolist()[0][4]], dtype="float32")
+print("decode step shape:", step.shape, "seq_len:", cache.seq_len,
+      "cached vs full max diff:", r6(max_abs(step, full_row)))
+cache.reset()
+print("cache reset:", cache.seq_len, cache.memory_bytes)
+
+# Greedy decoding (prompt tokens stay fixed; generated ids are deterministic)
+prompt = [3, 17, 42, 99]
+gen_f32 = eng.generate_greedy(prompt, 8)
+gen_i8 = eng8.generate_greedy(prompt, 8)
+gen_stop = eng.generate_greedy(prompt, 8, gen_f32[0])
+print("greedy f32 8 tokens:", gen_f32)
+print("greedy int8 8 tokens:", gen_i8, "same as f32:", gen_f32 == gen_i8)
+print("greedy stops at eos:", gen_stop == [gen_f32[0]], "len:", len(gen_stop))

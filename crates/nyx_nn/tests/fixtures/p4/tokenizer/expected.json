@@ -1,0 +1,87 @@
+{
+  "source": "python independent BPE implementation over the documented merge rule; GPT-2 byte table",
+  "valid_file": "valid.json",
+  "vocab_size": 266,
+  "eos_token_id": 265,
+  "bos_token_id": null,
+  "pad_token_id": null,
+  "token_ids": {
+    "hello": 259,
+    "Ġworld": 264,
+    "Ġ": 32,
+    "hell": 258
+  },
+  "split_hello_world": [
+    "hello",
+    " world"
+  ],
+  "cases": [
+    {
+      "text": "hello world",
+      "ids": [
+        259,
+        264
+      ],
+      "decoded": "hello world"
+    },
+    {
+      "text": " hello world",
+      "ids": [
+        32,
+        259,
+        264
+      ],
+      "decoded": " hello world"
+    },
+    {
+      "text": "hello<|endoftext|> world",
+      "ids": [
+        259,
+        265,
+        264
+      ],
+      "decoded": "hello<|endoftext|> world"
+    },
+    {
+      "text": "world!",
+      "ids": [
+        119,
+        261,
+        263,
+        33
+      ],
+      "decoded": "world!"
+    },
+    {
+      "text": "hell",
+      "ids": [
+        258
+      ],
+      "decoded": "hell"
+    },
+    {
+      "text": "hello",
+      "ids": [
+        259
+      ],
+      "decoded": "hello"
+    }
+  ],
+  "malformed": [
+    "unsupported_model_type.json",
+    "bad_version.json",
+    "non_null_normalizer.json",
+    "non_null_post_processor.json",
+    "unsupported_pretokenizer.json",
+    "byte_fallback.json",
+    "non_contiguous_ids.json",
+    "duplicate_ids.json",
+    "missing_model.json",
+    "missing_version.json",
+    "bad_merge.json",
+    "non_string_merge.json",
+    "added_out_of_range.json",
+    "added_mismatch.json",
+    "invalid_json.json"
+  ]
+}

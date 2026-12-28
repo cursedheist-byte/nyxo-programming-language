@@ -740,7 +740,10 @@ pub fn f16_to_f32(h: u16) -> f32 {
                 e -= 1;
             }
             m &= 0x03ff;
-            sign | (((127 - 15 + e + 1) as u32) << 23) | (m << 13)
+            // After the normalising shifts `m` has its leading bit at bit 10
+            // and the value is `(m / 2^10) * 2^(-14 - k)` where `e = -1 - k`;
+            // the binary32 exponent field is therefore `127 - 15 + e + 2`.
+            sign | (((127 - 15 + e + 2) as u32) << 23) | (m << 13)
         }
     } else if exp == 31 {
         sign | 0x7f80_0000 | (frac << 13)

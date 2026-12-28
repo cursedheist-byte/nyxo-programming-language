@@ -1,0 +1,62 @@
+{
+  "source": "python stdlib struct/json (independent of NYXO)",
+  "valid_file": "valid.safetensors",
+  "metadata": {
+    "format": "pt",
+    "generator": "python-independent"
+  },
+  "tensors": {
+    "a": {
+      "dtype": "F32",
+      "shape": [
+        2,
+        3
+      ],
+      "values": [
+        0.25,
+        -1.5,
+        3.0,
+        0.0010000000474974513,
+        7.5,
+        -0.125
+      ]
+    },
+    "b": {
+      "dtype": "I64",
+      "shape": [
+        3
+      ],
+      "values": [
+        1,
+        -2,
+        123456789
+      ]
+    },
+    "c": {
+      "dtype": "F16",
+      "shape": [
+        4
+      ],
+      "values": [
+        0.5,
+        -1.25,
+        2.0,
+        0.0
+      ]
+    }
+  },
+  "malformed": [
+    "truncated.safetensors",
+    "header_too_long.safetensors",
+    "header_over_limit.safetensors",
+    "bad_json.safetensors",
+    "non_object_header.safetensors",
+    "invalid_utf8_header.safetensors",
+    "unsupported_dtype.safetensors",
+    "shape_byte_mismatch.safetensors",
+    "overlap.safetensors",
+    "reversed_offsets.safetensors",
+    "invalid_bool.safetensors",
+    "metadata_non_string.safetensors"
+  ]
+}

@@ -3,13 +3,17 @@
 
 use std::fmt;
 
+pub mod attention;
 pub mod data;
 pub mod formats;
 pub mod generate;
+pub mod hf;
+pub mod infer;
 pub mod init;
 pub mod layers;
 pub mod losses;
 pub mod optim;
+pub mod quant;
 pub mod tokenizer;
 pub mod train;
 pub mod transformer;

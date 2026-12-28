@@ -1,0 +1,268 @@
+# P4 stack: weight-only quantization (INT8/INT4, per-channel/group/affine),
+# fused vs reference attention, Hugging Face config/state-dict/checkpoint
+# interop and the cached CausalLM inference engine.
+import os
+from nyx_ai import Tensor, nn
+
+if not os.path.exists(".tmp"):
+    os.makedirs(".tmp")
+
+def r4(v):
+    return round(float(v), 4)
+
+def r6(v):
+    return round(float(v), 6)
+
+def max_abs(a, b):
+    la = a.flatten().tolist()
+    lb = b.flatten().tolist()
+    return max(abs(x - y) for x, y in zip(la, lb))
+
+def expect(label, fn):
+    try:
+        fn()
+        print(label + ": no error")
+    except Exception as e:
+        print(label + ":", type(e).__name__)
+
+# --- QuantConfig ---------------------------------------------------------------
+cfgs = [
+    nn.QuantConfig.int8_per_channel(),
+    nn.QuantConfig.int8_affine_per_channel(),
+    nn.QuantConfig.int8_per_tensor(),
+    nn.QuantConfig.int4_group(32),
+    nn.QuantConfig.int4_affine_group(16),
+    nn.QuantConfig(4, "group", False, 16),
+    nn.QuantConfig(8, "per_tensor", False),
+    nn.QuantConfig(bits=4, granularity="per_channel"),
+    nn.QuantConfig(group_size=8),
+    nn.QuantConfig.from_label("int4_group64_sym"),
+]
+for c in cfgs:
+    print("cfg:", c.label, c.bits, c.granularity, c.symmetric, c.group_size)
+print("cfg repr:", str(nn.QuantConfig.int4_group(8)))
+print("cfg label attr:", nn.QuantConfig.int8_per_channel().label, "str:", "int8_per_channel_sym" in str(nn.QuantConfig.int8_per_channel()))
+expect("cfg bits", lambda: nn.QuantConfig(3))
+expect("cfg granularity", lambda: nn.QuantConfig(8, "block"))
+expect("cfg group0", lambda: nn.QuantConfig(8, "group0"))
+expect("cfg group neg", lambda: nn.QuantConfig(8, 16, True, 0))
+expect("cfg label bits", lambda: nn.QuantConfig.from_label("int3_group32_sym"))
+expect("cfg label suffix", lambda: nn.QuantConfig.from_label("int8_per_channel_foo"))
+expect("cfg label short", lambda: nn.QuantConfig.from_label("int8"))
+
+# --- QuantizedTensor -----------------------------------------------------------
+w = Tensor.randn([32, 64], seed=11, dtype="float32")
+x = Tensor.randn([3, 64], seed=12, dtype="float32")
+bias = Tensor.randn([32], seed=13, dtype="float32") * 0.1
+q8 = nn.quantize(w, "int8_per_channel_sym")
+q8b = nn.quantize(w, nn.QuantConfig.int8_affine_per_channel())
+q4 = nn.quantize(w, "int4_group32_sym")
+q4a = nn.quantize(w, nn.QuantConfig.int4_affine_group(16))
+for name, q in [("int8", q8), ("int8-affine", q8b), ("int4", q4), ("int4-affine", q4a)]:
+    dq = q.dequantize()
+    yq = nn.quantized_matmul(x, q, bias)
+    yref = x @ dq.t() + bias
+    print(name, "attrs:", q.bits, q.granularity, q.group_size, q.symmetric, q.shape, q.numel, q.num_groups, q.rows, q.ndim)
+    print(name, "bytes:", q.memory_bytes, q.original_f32_bytes, r4(q.compression_ratio), "err:", r4(max_abs(w, dq)), "matmul diff:", r6(max_abs(yq, yref)))
+print("q repr:", str(q8))
+print("q config:", q8.config.label, q4.config.group_size, q4a.config.symmetric)
+print("quantized matmul no bias:", max_abs(nn.quantized_matmul(x, q8), x @ q8.dequantize().t()) < 1e-4)
+print("q matmul/forward:", max_abs(q8.matmul(x, bias), q8.forward(x, bias)) == 0.0, max_abs(nn.dequantize(q8), q8.dequantize()) == 0.0)
+print("q positional cfg:", nn.quantize(w, 8, "per_tensor", True).config.label, nn.quantize(w, 4, 32).config.label, nn.quantize(w, bits=8, group_size=16).config.label)
+print("quantize accepts nested list:", nn.quantize(w.tolist(), "int8_per_channel_sym").shape)
+expect("quantize non-tensor", lambda: nn.quantize("not a tensor", "int8_per_channel_sym"))
+expect("quantize bad label", lambda: nn.quantize(w, "bad_recipe"))
+expect("dequantize non-quantized", lambda: nn.dequantize(w))
+expect("quantized_matmul non-quantized", lambda: nn.quantized_matmul(x, w))
+expect("quantized_matmul bad width", lambda: nn.quantized_matmul(Tensor.randn([2, 32], seed=1), q8))
+expect("quantized_matmul bias shape", lambda: nn.quantized_matmul(x, q8, Tensor.ones([31])))
+
+# --- Attention -----------------------------------------------------------------
+qa = Tensor.randn([2, 3, 4, 8], seed=21, dtype="float32")
+ka = Tensor.randn([2, 1, 6, 8], seed=22, dtype="float32")
+va = Tensor.randn([2, 1, 6, 8], seed=23, dtype="float32")
+rf = nn.reference_attention(qa, ka, va, False, 0)
+ff = nn.fused_attention(qa, ka, va, False, 0)
+rc = nn.reference_attention(qa, ka, va, True, 2)
+fc = nn.fused_attention(qa, ka, va, True, 2)
+print("attn:", rf.shape, ff.shape, rf.dtype, "noncausal diff:", r6(max_abs(rf, ff)), "causal diff:", r6(max_abs(rc, fc)))
+print("attn causal vs noncausal differs:", max_abs(rc, rf.narrow(2, 0, 4)) > 1e-4)
+# Causal start_pos=2: key 5 is only visible to the last query (position 5).
+kl = ka.tolist()
+vl = va.tolist()
+kl[0][0][5] = [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]
+vl[0][0][5] = [7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]
+fc2 = nn.fused_attention(qa, Tensor(kl, dtype="float32"), Tensor(vl, dtype="float32"), True, 2)
+per_t = [r6(max_abs(fc.narrow(2, t, 1), fc2.narrow(2, t, 1))) for t in range(4)]
+print("attn start_pos mask:", per_t[:3] == [0.0, 0.0, 0.0], per_t[3] > 1e-4)
+print("attn batch/head mix:", max_abs(rf.narrow(0, 0, 1), ff.narrow(0, 0, 1)) < 1e-5)
+expect("attn dtype", lambda: nn.fused_attention(qa.double(), ka, va, False, 0))
+expect("attn rank", lambda: nn.fused_attention(qa.reshape([2, 3, 32]), ka, va, False, 0))
+expect("attn kv mismatch", lambda: nn.fused_attention(qa, Tensor.randn([2, 1, 5, 8], seed=2), va, False, 0))
+expect("attn causal bound", lambda: nn.reference_attention(qa, ka, va, True, 3))
+expect("attn head split", lambda: nn.fused_attention(Tensor.randn([1, 4, 2, 8], seed=3), Tensor.randn([1, 3, 2, 8], seed=4), Tensor.randn([1, 3, 2, 8], seed=4), False, 0))
+expect("attn batch mismatch", lambda: nn.fused_attention(qa, ka.narrow(0, 0, 1), va.narrow(0, 0, 1), False, 0))
+expect("attn empty kv", lambda: nn.fused_attention(qa, ka.narrow(2, 0, 0), va.narrow(2, 0, 0), False, 0))
+
+# --- HF config interop ---------------------------------------------------------
+hf_cfg = {
+    "architectures": ["LlamaForCausalLM"],
+    "model_type": "llama",
+    "vocab_size": 64,
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "max_position_embeddings": 16,
+    "rms_norm_eps": 1e-5,
+    "rope_theta": 10000.0,
+    "hidden_act": "silu",
+    "tie_word_embeddings": True,
+    "torch_dtype": "float32",
+}
+cfg = nn.ModelConfig.from_hf_json(hf_cfg)
+print("hf cfg:", cfg.vocab_size, cfg.hidden_size, cfg.intermediate_size, cfg.num_layers, cfg.num_heads, cfg.num_kv_heads, cfg.max_seq_len, cfg.activation, cfg.rms_norm, cfg.use_rope, cfg.tie_embeddings, cfg.bias, cfg.eps)
+hj = cfg.to_hf_json()
+print("hf cfg json:", hj["architectures"], hj["model_type"], hj["num_hidden_layers"], hj["num_key_value_heads"], hj["hidden_act"], hj["tie_word_embeddings"], hj["torch_dtype"], hj["use_cache"])
+mistral = dict(hf_cfg)
+mistral["architectures"] = ["MistralForCausalLM"]
+mistral["model_type"] = "mistral"
+mistral["attention_bias"] = True
+mistral["mlp_bias"] = True
+mistral["torch_dtype"] = "bfloat16"
+mc = nn.ModelConfig.from_hf_json(mistral)
+print("mistral cfg:", mc.activation, mc.bias, mc.tie_embeddings, mc.to_hf_json()["attention_bias"])
+expect("hf missing arch", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, architectures=[])))
+bad_arch = dict(hf_cfg)
+bad_arch["architectures"] = ["GPT2LMHeadModel"]
+expect("hf bad arch", lambda: nn.ModelConfig.from_hf_json(bad_arch))
+expect("hf bad model_type", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, model_type="gpt2")))
+expect("hf gelu", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, hidden_act="gelu")))
+expect("hf rope_scaling", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, rope_scaling={"type": "linear", "factor": 2.0})))
+expect("hf sliding", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, sliding_window=8)))
+expect("hf quant cfg", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, quantization_config={"bits": 4})))
+expect("hf moe", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, num_local_experts=2)))
+expect("hf mixed bias", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, attention_bias=True, mlp_bias=False)))
+expect("hf head_dim", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, head_dim=4)))
+expect("hf missing size", lambda: nn.ModelConfig.from_hf_json({"architectures": ["LlamaForCausalLM"], "vocab_size": 64}))
+expect("hf non-object", lambda: nn.ModelConfig.from_hf_json("[1, 2]"))
+expect("hf non-positive", lambda: nn.ModelConfig.from_hf_json(dict(hf_cfg, hidden_size=0)))
+gelu_cfg = nn.ModelConfig(vocab_size=64, hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, num_kv_heads=1, max_seq_len=16, activation="gelu")
+expect("to_hf gelu", lambda: gelu_cfg.to_hf_json())
+
+# --- HF state dict + checkpoint -------------------------------------------------
+model = nn.CausalLM(cfg, seed=7)
+hf_sd = model.hf_state_dict()
+nyxo_sd = nn.hf_to_nyxo_state_dict(cfg, hf_sd)
+back = nn.nyxo_to_hf_state_dict(cfg, nyxo_sd)
+hkeys = sorted(hf_sd.keys())
+print("hf sd:", len(hkeys), hkeys[0], hkeys[1], hkeys[len(hkeys) - 1], "nyxo keys:", len(nyxo_sd.keys()))
+print("hf sd roundtrip:", sorted(back.keys()) == hkeys, all(max_abs(hf_sd[k], back[k]) == 0.0 for k in hkeys))
+print("tied lm_head present in hf/nyxo:", "lm_head.weight" in hf_sd, "lm_head.weight" in nyxo_sd)
+missing = dict(hf_sd)
+del missing["model.norm.weight"]
+extra = dict(hf_sd)
+extra["model.extra.weight"] = hf_sd["model.norm.weight"]
+nonfloat = dict(hf_sd)
+nonfloat["model.norm.weight"] = Tensor([[1, 2, 3, 4]], dtype="int64")
+tied_bad = dict(hf_sd)
+tied_bad["lm_head.weight"] = hf_sd["model.embed_tokens.weight"] * 2.0
+tied_ok = dict(hf_sd)
+tied_ok["lm_head.weight"] = hf_sd["model.embed_tokens.weight"]
+expect("hf sd missing", lambda: nn.hf_to_nyxo_state_dict(cfg, missing))
+expect("hf sd extra", lambda: nn.hf_to_nyxo_state_dict(cfg, extra))
+expect("hf sd non-float", lambda: nn.hf_to_nyxo_state_dict(cfg, nonfloat))
+expect("hf sd tied conflict", lambda: nn.hf_to_nyxo_state_dict(cfg, tied_bad))
+print("hf sd tied equal accepted:", len(nn.hf_to_nyxo_state_dict(cfg, tied_ok).keys()) == len(nyxo_sd.keys()))
+untied = nn.ModelConfig(vocab_size=64, hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, num_kv_heads=1, max_seq_len=16, rms_norm=True, use_rope=True, tie_embeddings=False, activation="silu")
+um = nn.CausalLM(untied, seed=9)
+uhf = um.hf_state_dict()
+print("untied hf json tie:", untied.to_hf_json()["tie_word_embeddings"], "lm_head present:", "lm_head.weight" in uhf, "keys:", len(uhf.keys()))
+print("untied roundtrip:", sorted(nn.nyxo_to_hf_state_dict(untied, nn.hf_to_nyxo_state_dict(untied, uhf)).keys()) == sorted(uhf.keys()))
+
+hf_dir = ".tmp/ai_case08_hf"
+print("save_hf:", model.save_hf(hf_dir))
+loaded = nn.CausalLM.load_hf(hf_dir)
+probe = Tensor([[1, 2, 3, 4, 5, 6]], dtype="int64")
+lm = model.forward_tokens(probe)
+ll = loaded.forward_tokens(probe)
+print("load_hf logits:", lm.shape, r6(max_abs(lm, ll)), "params:", loaded.num_parameters() == model.num_parameters())
+print("load_model_hf fn:", r6(max_abs(nn.load_model_hf(hf_dir).forward_tokens(probe), lm)))
+print("save_model_hf fn:", nn.save_model_hf(loaded, ".tmp/ai_case08_hf2"), os.path.exists(".tmp/ai_case08_hf2/config.json"))
+expect("save_hf gelu", lambda: nn.CausalLM(gelu_cfg, seed=1).save_hf(".tmp/ai_case08_bad"))
+expect("load_hf missing", lambda: nn.CausalLM.load_hf(".tmp/no_such_hf_dir"))
+
+# --- InferenceEngine -----------------------------------------------------------
+eng = nn.InferenceEngine.from_model(model)
+eng8 = nn.InferenceEngine.from_model(model, nn.QuantConfig.int8_per_channel())
+eng4 = nn.QuantizedCausalLM.from_model(model, "int4_group16_sym")
+print("engine f32:", eng.quantization, eng.vocab_size, eng.hidden_size, eng.num_layers, eng.weight_bytes, eng.f32_weight_bytes, eng.linear_parameters, r4(eng.compression_ratio))
+print("engine int8:", eng8.quantization, eng8.weight_bytes, r4(eng8.compression_ratio), "attr:", eng8.compression_ratio > 1.2)
+print("engine int4:", eng4.quantization, eng4.weight_bytes, r4(eng4.compression_ratio))
+print("engine ratios ordered:", eng.compression_ratio <= 1.0, eng8.compression_ratio > 1.2, eng4.compression_ratio > eng8.compression_ratio)
+ids2 = Tensor([[1, 2, 3], [4, 5, 6]], dtype="int64")
+le = eng.forward_tokens(ids2)
+lm2 = model.forward_tokens(ids2)
+print("engine vs model logits:", le.shape, le.dtype, r6(max_abs(le, lm2)), max_abs(le, lm2) < 1e-5)
+l8 = eng8.forward_tokens(ids2)
+print("engine int8 vs f32 diff positive:", r4(max_abs(le, l8)), max_abs(le, l8) > 1e-6, max_abs(le, l8) < 1.0)
+print("engine repr:", str(eng8).split(" ")[0], "label" if "int8_per_channel_sym" in str(eng8) else "missing")
+
+cache = eng.create_cache()
+pf = eng.prefill([1, 2, 3, 4], cache)
+print("engine prefill:", pf.shape, cache.seq_len, cache.layers, cache.memory_bytes > 0, str(cache).split(" ")[0])
+st = eng.forward_cached([5], cache)
+full = eng.forward_tokens(Tensor([[1, 2, 3, 4, 5]], dtype="int64"))
+print("engine cached step:", st.shape, cache.seq_len, cache.memory_bytes > 0, r6(max_abs(st, Tensor([full.tolist()[0][4]], dtype="float32"))))
+print("engine prefill rows:", r6(max_abs(Tensor(pf.tolist()[0][2], dtype="float32"), Tensor([full.tolist()[0][2]], dtype="float32"))))
+cache.reset()
+print("engine cache reset:", cache.seq_len, cache.memory_bytes)
+auto = nn.InferKvCache()
+print("cache auto layers:", auto.layers, auto.seq_len, auto.memory_bytes)
+s0 = eng.forward_cached([9], auto)
+print("cache auto grew:", auto.layers, auto.seq_len, s0.shape)
+print("cache explicit:", nn.InferKvCache.new(2).layers, nn.InferKvCache(0).layers, nn.InferKvCache.new(3).layers)
+
+gen = eng.generate_greedy([1, 2, 3, 4], 6)
+gen_i8 = eng8.generate_greedy([1, 2, 3, 4], 6)
+print("engine greedy:", len(gen), gen == eng.generate_greedy([1, 2, 3, 4], 6), gen_i8 == gen, "eos:", eng.generate_greedy([1, 2, 3, 4], 6, gen[0]) == [gen[0]], "zero:", eng.generate_greedy([1, 2, 3], 0))
+# Greedy output must equal argmax of the full-forward logits one token at a time.
+step_ids = [1, 2, 3, 4]
+expect_chain = []
+for i in range(len(gen)):
+    lg = eng.forward_tokens(Tensor([step_ids], dtype="int64")).tolist()[0][len(step_ids) - 1]
+    best = 0
+    for j in range(1, 64):
+        if lg[j] > lg[best]:
+            best = j
+    expect_chain.append(best)
+    step_ids.append(best)
+print("engine greedy matches full forward argmax:", gen == expect_chain)
+# Context limit (max_seq_len 16): prompt 4 tokens + 12 decoded positions are fed
+# through the cache; the token predicted from the final (16th) position is still
+# returned, so at most 13 new tokens are produced.
+long_gen = eng.generate_greedy([1, 2, 3, 4], 20)
+print("engine greedy context limit:", len(long_gen), len(long_gen) == 13)
+
+engine_dir = ".tmp/ai_case08_nyxo_lm"
+model.save(engine_dir)
+ep = nn.InferenceEngine.from_pretrained(engine_dir, "int8_per_channel_sym")
+eh = nn.InferenceEngine.from_hf_pretrained(hf_dir, "int8_per_channel_sym")
+print("from_pretrained:", r6(max_abs(ep.forward_tokens(ids2), l8)), "from_hf_pretrained:", r6(max_abs(eh.forward_tokens(ids2), l8)))
+
+expect("engine bad recipe", lambda: nn.InferenceEngine.from_model(model, "int8_per_channel_unknown"))
+expect("engine int4 group too large", lambda: nn.InferenceEngine.from_model(model, "int4_group32_sym"))
+expect("engine 1d ids", lambda: eng.forward_tokens(Tensor([1, 2, 3], dtype="int64")))
+expect("engine float ids", lambda: eng.forward_tokens(Tensor([[1.0, 2.0]], dtype="float32")))
+expect("engine id range", lambda: eng.forward_tokens(Tensor([[1, 999]], dtype="int64")))
+expect("engine cache layers", lambda: eng.forward_cached([1], nn.InferKvCache.new(3)))
+expect("engine empty step", lambda: eng.forward_cached([], eng.create_cache()))
+expect("engine empty prompt", lambda: eng.generate_greedy([], 4))
+expect("engine context overflow", lambda: eng.prefill(list(range(17)), eng.create_cache()))
+expect("engine max_new type", lambda: eng.generate_greedy([1], -1))
+expect("engine token range step", lambda: eng.forward_cached([1000], eng.create_cache()))
+c = eng.create_cache()
+eng.prefill([1, 2], c)
+expect("engine continuing overflow", lambda: eng.prefill([1] * 15, c))
+print("engine still usable after errors:", eng.forward_tokens(ids2).shape)

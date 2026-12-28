@@ -1,0 +1,63 @@
+{
+  "source": "python stdlib raw protobuf wire encoding (independent of NYXO and onnx package)",
+  "valid_file": "valid_mlp.onnx",
+  "input_name": "x",
+  "input_shape": [
+    2,
+    3
+  ],
+  "input": [
+    [
+      0.5,
+      -1.0,
+      2.0
+    ],
+    [
+      1.5,
+      0.25,
+      -0.75
+    ]
+  ],
+  "output_name": "y",
+  "output_shape": [
+    2,
+    2
+  ],
+  "expected_output": [
+    [
+      0.6570104956626892,
+      0.29629576206207275
+    ],
+    [
+      0.5118727684020996,
+      0.46894627809524536
+    ]
+  ],
+  "ort_sanity": {
+    "available": true,
+    "onnxruntime_version": "1.30.0",
+    "max_abs_diff_vs_reference": 3.114867686004885e-08
+  },
+  "expected_producer": "python-independent",
+  "expected_opset": 17,
+  "expected_ir_version": 7,
+  "expected_nodes": [
+    "Gemm",
+    "Relu",
+    "Gemm",
+    "Sigmoid"
+  ],
+  "malformed": [
+    "unsupported_op.onnx",
+    "unsupported_opset.onnx",
+    "unsupported_ir.onnx",
+    "truncated.onnx",
+    "missing_input.onnx",
+    "bad_raw_len.onnx",
+    "unsupported_attr.onnx",
+    "no_graph.onnx",
+    "unsupported_elem_type.onnx",
+    "duplicate_output.onnx",
+    "output_not_produced.onnx"
+  ]
+}

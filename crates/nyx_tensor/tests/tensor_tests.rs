@@ -43,6 +43,31 @@ fn f16_bf16_roundtrip_and_edges() {
     );
     assert!(f16_to_f32(f32_to_f16(f32::INFINITY)).is_infinite());
     assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+    // Subnormals decode to the exact binary32 value (no off-by-one exponent).
+    assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+    assert_eq!(f16_to_f32(0x0200), 2f32.powi(-15));
+    assert_eq!(f16_to_f32(0x03ff), 1023.0 * 2f32.powi(-24));
+    assert_eq!(f16_to_f32(0x8098), -152.0 * 2f32.powi(-24));
+    for &v in &[
+        -152.0 * 2f32.powi(-24),
+        -153.0 * 2f32.powi(-24),
+        252.0 * 2f32.powi(-24),
+        -2f32.powi(-24),
+    ] {
+        let h = f32_to_f16(v);
+        assert_eq!(f16_to_f32(h), v, "subnormal roundtrip {} -> {:#06x}", v, h);
+    }
+    // F16 tensor storage round-trips subnormal values (used by HF F16 import).
+    let sub = Tensor::from_slice_with_dtype(
+        &[3],
+        &[-152.0 * 2f64.powi(-24), 252.0 * 2f64.powi(-24), 0.0],
+        DType::F16,
+    )
+    .unwrap();
+    assert_eq!(
+        sub.to_vec_f32(),
+        vec![-152.0 * 2f32.powi(-24), 252.0 * 2f32.powi(-24), 0.0]
+    );
     // Overflow to infinity above 65504 with rounding.
     assert!(f16_to_f32(f32_to_f16(70000.0)).is_infinite());
     for &v in &[0.0f32, 1.0, -3.5, 0.125, 256.0, -0.0625] {

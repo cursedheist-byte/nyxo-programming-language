@@ -9,14 +9,18 @@ use std::rc::Rc;
 
 use nyx_autograd::Var;
 use nyx_json::Json;
+use nyx_nn::attention::{fused_attention, reference_attention};
 use nyx_nn::data::{CausalLmDataset, DataLoader};
 use nyx_nn::formats::gguf::{GgufFile, GgufValue};
 use nyx_nn::formats::onnx::{OnnxAttr, OnnxModel, OnnxNode};
 use nyx_nn::formats::safetensors;
 use nyx_nn::generate::{self, GenerationConfig};
+use nyx_nn::hf;
+use nyx_nn::infer::{CausalLMEngine, InferKvCache};
 use nyx_nn::layers::{self as L, Module, Parameter};
 use nyx_nn::losses;
 use nyx_nn::optim::{self as O, AdamW, LrSchedule, Optimizer, Sgd};
+use nyx_nn::quant::{self as Q, QuantBits, QuantConfig, QuantGranularity, QuantizedTensor};
 use nyx_nn::tokenizer::Tokenizer;
 use nyx_nn::train::{self as tr, EpochMetrics, EvalMetrics, TrainConfig, TrainSummary, Trainer};
 use nyx_nn::transformer::{CausalLM, KvCache, ModelConfig};
@@ -25,8 +29,8 @@ use nyx_tensor::{DType, Tensor};
 use super::tensor::{self, wrap_tensor, wrap_var};
 use super::{
     aerr, as_bool, as_dtype, as_f64, as_i64, as_isize, as_shape, as_string, as_usize, dict_of,
-    jerr, json_to_value, kwarg, method_value, native_rc, nerr, new_native, next_seed, opt_arg,
-    opt_dtype, req_arg, terr, value_to_f64_list, value_to_json,
+    jerr, json_arg, json_to_value, kwarg, method_value, native_rc, nerr, new_native, next_seed,
+    opt_arg, opt_dtype, req_arg, terr, value_to_f64_list, value_to_json,
 };
 use crate::interp::Interp;
 use crate::value::{NyxError, Value};
@@ -1171,6 +1175,60 @@ pub struct GgufFileObj {
     pub gguf: RefCell<GgufFile>,
 }
 
+pub struct QuantConfigObj {
+    pub cfg: QuantConfig,
+}
+
+pub struct QuantizedTensorObj {
+    pub q: RefCell<QuantizedTensor>,
+}
+
+pub struct InferKvCacheObj {
+    pub cache: RefCell<InferKvCache>,
+}
+
+pub struct InferenceEngineObj {
+    pub engine: Rc<CausalLMEngine>,
+}
+
+fn wrap_quant_config(cfg: QuantConfig) -> Value {
+    new_native(
+        "nn.QuantConfig",
+        "QuantConfig",
+        "nyx_ai.nn",
+        Rc::new(QuantConfigObj { cfg }),
+    )
+}
+
+fn wrap_quantized(q: QuantizedTensor) -> Value {
+    new_native(
+        "nn.QuantizedTensor",
+        "QuantizedTensor",
+        "nyx_ai.nn",
+        Rc::new(QuantizedTensorObj { q: RefCell::new(q) }),
+    )
+}
+
+fn wrap_infer_cache(c: InferKvCache) -> Value {
+    new_native(
+        "nn.InferKvCache",
+        "InferKvCache",
+        "nyx_ai.nn",
+        Rc::new(InferKvCacheObj {
+            cache: RefCell::new(c),
+        }),
+    )
+}
+
+fn wrap_inference_engine(e: CausalLMEngine) -> Value {
+    new_native(
+        "nn.InferenceEngine",
+        "InferenceEngine",
+        "nyx_ai.nn",
+        Rc::new(InferenceEngineObj { engine: Rc::new(e) }),
+    )
+}
+
 fn wrap_model(model: CausalLM) -> Value {
     new_native(
         "nn.CausalLM",
@@ -1323,6 +1381,265 @@ fn value_to_u32_vec(v: &Value, what: &str) -> Result<Vec<u32>, NyxError> {
             what,
             other.type_name()
         ))),
+    }
+}
+
+// ---- P4: quantization / attention / inference engine helpers ----
+
+fn quant_bits_from_value(v: &Value) -> Result<QuantBits, NyxError> {
+    match v {
+        Value::Int(8) => Ok(QuantBits::Int8),
+        Value::Int(4) => Ok(QuantBits::Int4),
+        Value::Str(s) => QuantBits::from_name(s).map_err(nerr),
+        other => Err(NyxError::value_error(format!(
+            "quantization bits must be 8, 4, 'int8' or 'int4', got '{}'",
+            other.to_display()
+        ))),
+    }
+}
+
+fn quant_granularity_from_value(
+    v: &Value,
+    group_size: Option<usize>,
+) -> Result<QuantGranularity, NyxError> {
+    match v {
+        Value::Str(s) => {
+            let norm = s.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "per_tensor" | "tensor" => Ok(QuantGranularity::PerTensor),
+                "per_channel" | "channel" => Ok(QuantGranularity::PerChannel),
+                "group" => {
+                    let g = group_size.unwrap_or(32);
+                    if g == 0 {
+                        return Err(NyxError::value_error("group_size must be positive"));
+                    }
+                    Ok(QuantGranularity::Group(g))
+                }
+                other => {
+                    if let Some(rest) = other.strip_prefix("group") {
+                        let g: usize = rest.parse().map_err(|_| {
+                            NyxError::value_error(format!(
+                                "invalid quantization granularity '{}'",
+                                s
+                            ))
+                        })?;
+                        if g == 0 {
+                            return Err(NyxError::value_error("group_size must be positive"));
+                        }
+                        Ok(QuantGranularity::Group(g))
+                    } else {
+                        Err(NyxError::value_error(format!(
+                            "unsupported quantization granularity '{}' (expected per_tensor, per_channel or groupN)",
+                            s
+                        )))
+                    }
+                }
+            }
+        }
+        Value::Int(g) if *g > 0 => Ok(QuantGranularity::Group(*g as usize)),
+        other => Err(NyxError::value_error(format!(
+            "quantization granularity must be a string or a positive group size, got '{}'",
+            other.to_display()
+        ))),
+    }
+}
+
+/// Parse a recipe label such as `int8_per_channel_sym` or `int4_group32_affine`.
+fn parse_quant_label(label: &str) -> Result<QuantConfig, NyxError> {
+    let mut parts = label.split('_');
+    let bits = QuantBits::from_name(parts.next().unwrap_or("")).map_err(nerr)?;
+    let rest: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+    if rest.len() < 2 {
+        return Err(NyxError::value_error(format!(
+            "invalid quantization recipe '{}'",
+            label
+        )));
+    }
+    let symmetric = match rest[rest.len() - 1] {
+        "sym" | "symmetric" => true,
+        "affine" | "asym" => false,
+        _ => {
+            return Err(NyxError::value_error(format!(
+                "invalid quantization recipe '{}' (expected _sym or _affine suffix)",
+                label
+            )))
+        }
+    };
+    let gran_name = rest[..rest.len() - 1].join("_");
+    let granularity = quant_granularity_from_value(&Value::str(&gran_name), None)?;
+    Ok(QuantConfig::new(bits, granularity, symmetric))
+}
+
+fn quant_config_from_value(v: &Value) -> Result<QuantConfig, NyxError> {
+    if let Some(rc) = native_rc::<QuantConfigObj>(v) {
+        return Ok(rc.cfg);
+    }
+    if let Value::Str(s) = v {
+        return parse_quant_label(s);
+    }
+    Err(NyxError::type_error(
+        "expected a QuantConfig or a recipe label string such as 'int8_per_channel_sym'",
+    ))
+}
+
+fn resolve_quant_config(
+    bits_v: Option<&Value>,
+    gran_v: Option<&Value>,
+    sym_v: Option<&Value>,
+    group_v: Option<&Value>,
+) -> Result<QuantConfig, NyxError> {
+    let bits = match bits_v {
+        Some(v) if !matches!(v, Value::None) => quant_bits_from_value(v)?,
+        _ => QuantBits::Int8,
+    };
+    let group_size = match group_v {
+        Some(v) if !matches!(v, Value::None) => Some(as_usize(v, "group_size")?),
+        _ => None,
+    };
+    if let Some(g) = group_size {
+        if g == 0 {
+            return Err(NyxError::value_error("group_size must be positive"));
+        }
+    }
+    let granularity = match gran_v {
+        Some(v) if !matches!(v, Value::None) => quant_granularity_from_value(v, group_size)?,
+        _ => {
+            if bits == QuantBits::Int4 {
+                QuantGranularity::Group(group_size.unwrap_or(32))
+            } else if let Some(g) = group_size {
+                QuantGranularity::Group(g)
+            } else {
+                QuantGranularity::PerChannel
+            }
+        }
+    };
+    let symmetric = match sym_v {
+        Some(v) if !matches!(v, Value::None) => as_bool(v, "symmetric")?,
+        _ => true,
+    };
+    Ok(QuantConfig::new(bits, granularity, symmetric))
+}
+
+/// Parse a quantization recipe from positional/keyword arguments starting at
+/// `start`.  `args[start]` may be a `QuantConfig`, a recipe label string, or
+/// the bit width (followed positionally by granularity, symmetric, group
+/// size).  Keyword-only forms (`bits=...`, `granularity=...`) are accepted as
+/// well.
+fn config_from_slot_args(
+    args: &[Value],
+    kwargs: &[(String, Value)],
+    start: usize,
+) -> Result<QuantConfig, NyxError> {
+    if let Some(v) = kwarg(kwargs, "config") {
+        if !matches!(v, Value::None) {
+            return quant_config_from_value(v);
+        }
+    }
+    if let Some(v) = args.get(start) {
+        if !matches!(v, Value::None) {
+            let is_recipe = native_rc::<QuantConfigObj>(v).is_some()
+                || matches!(v, Value::Str(s) if s.contains('_'));
+            if is_recipe {
+                return quant_config_from_value(v);
+            }
+            let bits_v = Some(v);
+            let gran_v = args.get(start + 1).or_else(|| kwarg(kwargs, "granularity"));
+            let sym_v = args.get(start + 2).or_else(|| kwarg(kwargs, "symmetric"));
+            let group_v = args.get(start + 3).or_else(|| kwarg(kwargs, "group_size"));
+            return resolve_quant_config(bits_v, gran_v, sym_v, group_v);
+        }
+    }
+    resolve_quant_config(
+        kwarg(kwargs, "bits"),
+        kwarg(kwargs, "granularity"),
+        kwarg(kwargs, "symmetric"),
+        kwarg(kwargs, "group_size"),
+    )
+}
+
+fn has_quant_spec(args: &[Value], kwargs: &[(String, Value)], start: usize) -> bool {
+    let non_none = |v: &Value| !matches!(v, Value::None);
+    if args.get(start).map_or(false, non_none) {
+        return true;
+    }
+    ["config", "bits", "granularity", "symmetric", "group_size"]
+        .iter()
+        .any(|k| kwarg(kwargs, k).map_or(false, non_none))
+}
+
+/// Like [`config_from_slot_args`] but returns `None` when no quantization
+/// recipe was supplied at all (used by `InferenceEngine.from_model` to build
+/// an f32 engine by default).
+fn optional_quant_config(
+    args: &[Value],
+    kwargs: &[(String, Value)],
+    start: usize,
+) -> Result<Option<QuantConfig>, NyxError> {
+    if !has_quant_spec(args, kwargs, start) {
+        return Ok(None);
+    }
+    config_from_slot_args(args, kwargs, start).map(Some)
+}
+
+fn quantized_tensor_of(v: &Value, what: &str) -> Result<Rc<QuantizedTensorObj>, NyxError> {
+    native_rc::<QuantizedTensorObj>(v).ok_or_else(|| {
+        NyxError::type_error(format!(
+            "{} expects a QuantizedTensor, got '{}'",
+            what,
+            v.type_name()
+        ))
+    })
+}
+
+fn infer_cache_of(v: &Value, what: &str) -> Result<Rc<InferKvCacheObj>, NyxError> {
+    native_rc::<InferKvCacheObj>(v).ok_or_else(|| {
+        NyxError::type_error(format!(
+            "{} expects an InferKvCache, got '{}'",
+            what,
+            v.type_name()
+        ))
+    })
+}
+
+fn engine_of(v: &Value) -> Result<Rc<InferenceEngineObj>, NyxError> {
+    native_rc::<InferenceEngineObj>(v)
+        .ok_or_else(|| NyxError::type_error("expected an InferenceEngine"))
+}
+
+fn token_ids_tensor_2d(v: &Value, what: &str) -> Result<Tensor, NyxError> {
+    if let Some(t) = tensor::as_tensor(v) {
+        return Ok(t);
+    }
+    match v {
+        Value::List(_) | Value::Tuple(_) => {
+            let ids = value_to_u32_vec(v, what)?;
+            if ids.is_empty() {
+                return Err(NyxError::value_error(format!("{} must not be empty", what)));
+            }
+            let ids64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
+            Tensor::from_slice_i64(&[1, ids.len()], &ids64).map_err(terr)
+        }
+        other => Err(NyxError::type_error(format!(
+            "{} must be a [B, T] integer tensor or a list of token ids, got '{}'",
+            what,
+            other.type_name()
+        ))),
+    }
+}
+
+fn opt_u32(v: Option<&Value>, what: &str) -> Result<Option<u32>, NyxError> {
+    match v {
+        None | Some(Value::None) => Ok(None),
+        Some(x) => {
+            let n = as_i64(x, what)?;
+            if n < 0 || n > u32::MAX as i64 {
+                return Err(NyxError::value_error(format!(
+                    "{} must be a non-negative 32-bit token id, got {}",
+                    what, n
+                )));
+            }
+            Ok(Some(n as u32))
+        }
     }
 }
 
@@ -1898,7 +2215,7 @@ const OPTIM_METHODS: &[&str] = &[
     "load_state_dict",
     "param_count",
 ];
-const MODEL_CONFIG_METHODS: &[&str] = &["__repr__", "__str__", "validate", "to_json"];
+const MODEL_CONFIG_METHODS: &[&str] = &["__repr__", "__str__", "validate", "to_json", "to_hf_json"];
 const MODEL_METHODS: &[&str] = &[
     "__repr__",
     "__str__",
@@ -1913,8 +2230,23 @@ const MODEL_METHODS: &[&str] = &[
     "apply_lora",
     "merge_lora",
     "save",
+    "save_hf",
+    "hf_state_dict",
     "state_dict",
     "load_state_dict",
+];
+const QUANT_CONFIG_METHODS: &[&str] = &["__repr__", "__str__"];
+const QUANTIZED_TENSOR_METHODS: &[&str] =
+    &["__repr__", "__str__", "dequantize", "matmul", "forward"];
+const INFER_CACHE_METHODS: &[&str] = &["__repr__", "__str__", "reset"];
+const INFERENCE_ENGINE_METHODS: &[&str] = &[
+    "__repr__",
+    "__str__",
+    "forward_tokens",
+    "forward_cached",
+    "prefill",
+    "generate_greedy",
+    "create_cache",
 ];
 const KVCACHE_METHODS: &[&str] = &["__repr__", "__str__", "reset", "seq_len"];
 const TOKENIZER_METHODS: &[&str] = &[
@@ -2220,6 +2552,74 @@ pub fn get_attr(value: &Value, name: &str) -> Option<Result<Value, NyxError>> {
         };
         return Some(r);
     }
+    if let Some(rc) = native_rc::<QuantConfigObj>(value) {
+        let c = rc.cfg;
+        let r = match name {
+            "bits" => Ok(Value::Int(c.bits.bits() as i64)),
+            "granularity" => Ok(Value::str(&c.granularity.describe())),
+            "group_size" => Ok(match c.granularity {
+                QuantGranularity::Group(g) => Value::Int(g as i64),
+                _ => Value::None,
+            }),
+            "symmetric" => Ok(Value::Bool(c.symmetric)),
+            "label" => Ok(Value::str(&c.label())),
+            n if is_method(n, QUANT_CONFIG_METHODS) => Ok(method_value(value, n)),
+            _ => return None,
+        };
+        return Some(r);
+    }
+    if let Some(rc) = native_rc::<QuantizedTensorObj>(value) {
+        let q = rc.q.borrow();
+        let r = match name {
+            "bits" => Ok(Value::Int(q.bits.bits() as i64)),
+            "granularity" => Ok(Value::str(&q.granularity.describe())),
+            "group_size" => Ok(Value::Int(q.group_size as i64)),
+            "symmetric" => Ok(Value::Bool(q.symmetric)),
+            "shape" => Ok(shape_list(&q.shape)),
+            "numel" => Ok(Value::Int(q.numel() as i64)),
+            "num_groups" => Ok(Value::Int(q.num_groups() as i64)),
+            "ndim" => Ok(Value::Int(q.ndim() as i64)),
+            "rows" => Ok(Value::Int(q.rows() as i64)),
+            "memory_bytes" => Ok(Value::Int(q.memory_bytes() as i64)),
+            "original_f32_bytes" => Ok(Value::Int(q.original_f32_bytes() as i64)),
+            "compression_ratio" => Ok(Value::Float(q.compression_ratio())),
+            "config" => Ok(wrap_quant_config(q.config())),
+            n if is_method(n, QUANTIZED_TENSOR_METHODS) => Ok(method_value(value, n)),
+            _ => return None,
+        };
+        return Some(r);
+    }
+    if let Some(rc) = native_rc::<InferKvCacheObj>(value) {
+        let c = rc.cache.borrow();
+        let r = match name {
+            "seq_len" => Ok(Value::Int(c.seq_len as i64)),
+            "layers" => Ok(Value::Int(c.layers.len() as i64)),
+            "memory_bytes" => Ok(Value::Int(c.memory_bytes() as i64)),
+            n if is_method(n, INFER_CACHE_METHODS) => Ok(method_value(value, n)),
+            _ => return None,
+        };
+        return Some(r);
+    }
+    if let Some(rc) = native_rc::<InferenceEngineObj>(value) {
+        let e = &rc.engine;
+        let r = match name {
+            "config" => Ok(wrap_model_config(e.config.clone())),
+            "vocab_size" => Ok(Value::Int(e.config.vocab_size as i64)),
+            "hidden_size" => Ok(Value::Int(e.config.hidden_size as i64)),
+            "num_layers" => Ok(Value::Int(e.blocks.len() as i64)),
+            "quantization" => Ok(match &e.quantization {
+                Some(q) => Value::str(&q.label()),
+                None => Value::None,
+            }),
+            "compression_ratio" => Ok(Value::Float(e.compression_ratio())),
+            "weight_bytes" => Ok(Value::Int(e.weight_bytes as i64)),
+            "f32_weight_bytes" => Ok(Value::Int(e.f32_weight_bytes as i64)),
+            "linear_parameters" => Ok(Value::Int(e.linear_parameters as i64)),
+            n if is_method(n, INFERENCE_ENGINE_METHODS) => Ok(method_value(value, n)),
+            _ => return None,
+        };
+        return Some(r);
+    }
     None
 }
 
@@ -2328,6 +2728,10 @@ fn model_config_method(name: &str, recv: &Value) -> Result<Value, NyxError> {
             Ok(Value::None)
         }
         "to_json" => Ok(json_to_value(&rc.cfg.to_json())),
+        "to_hf_json" => {
+            let j = rc.cfg.to_hf_json().map_err(nerr)?;
+            Ok(json_to_value(&j))
+        }
         _ => Err(NyxError::attribute_error(format!(
             "ModelConfig has no method '{}'",
             name
@@ -2356,6 +2760,158 @@ fn kv_cache_method(name: &str, recv: &Value, _args: &[Value]) -> Result<Value, N
         "seq_len" => Ok(Value::Int(rc.cache.borrow().seq_len as i64)),
         _ => Err(NyxError::attribute_error(format!(
             "KvCache has no method '{}'",
+            name
+        ))),
+    }
+}
+
+fn quant_config_method(name: &str, recv: &Value) -> Result<Value, NyxError> {
+    let rc = native_rc::<QuantConfigObj>(recv)
+        .ok_or_else(|| NyxError::type_error("expected a QuantConfig"))?;
+    match name {
+        "__repr__" | "__str__" => Ok(Value::str(&format!(
+            "QuantConfig(recipe={}, bits={}, granularity={}, symmetric={})",
+            rc.cfg.label(),
+            rc.cfg.bits.bits(),
+            rc.cfg.granularity.describe(),
+            rc.cfg.symmetric
+        ))),
+        "label" => Ok(Value::str(&rc.cfg.label())),
+        _ => Err(NyxError::attribute_error(format!(
+            "QuantConfig has no method '{}'",
+            name
+        ))),
+    }
+}
+
+fn quantized_tensor_method(
+    name: &str,
+    recv: &Value,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Value, NyxError> {
+    let rc = quantized_tensor_of(recv, name)?;
+    match name {
+        "__repr__" | "__str__" => {
+            let q = rc.q.borrow();
+            Ok(Value::str(&format!(
+                "QuantizedTensor(recipe={}, shape={:?}, groups={}, bytes={}, ratio={:.3}x)",
+                q.config().label(),
+                q.shape,
+                q.num_groups(),
+                q.memory_bytes(),
+                q.compression_ratio()
+            )))
+        }
+        "dequantize" => {
+            let dq = rc.q.borrow().dequantize().map_err(nerr)?;
+            Ok(wrap_tensor(dq))
+        }
+        "matmul" | "forward" => {
+            let x = tensor_arg(arg_at(args, 1, name)?, "x")?;
+            let bias = match opt_arg(args, kwargs, 2, "bias") {
+                Some(v) if !matches!(v, Value::None) => Some(tensor_arg(v, "bias")?),
+                _ => None,
+            };
+            let y = Q::quantized_matmul(&x, &rc.q.borrow(), bias.as_ref()).map_err(nerr)?;
+            Ok(wrap_tensor(y))
+        }
+        _ => Err(NyxError::attribute_error(format!(
+            "QuantizedTensor has no method '{}'",
+            name
+        ))),
+    }
+}
+
+fn infer_cache_method(name: &str, recv: &Value) -> Result<Value, NyxError> {
+    let rc = infer_cache_of(recv, name)?;
+    match name {
+        "__repr__" | "__str__" => {
+            let c = rc.cache.borrow();
+            Ok(Value::str(&format!(
+                "InferKvCache(layers={}, seq_len={}, bytes={})",
+                c.layers.len(),
+                c.seq_len,
+                c.memory_bytes()
+            )))
+        }
+        "reset" => {
+            rc.cache.borrow_mut().reset();
+            Ok(Value::None)
+        }
+        "seq_len" => Ok(Value::Int(rc.cache.borrow().seq_len as i64)),
+        "memory_bytes" => Ok(Value::Int(rc.cache.borrow().memory_bytes() as i64)),
+        _ => Err(NyxError::attribute_error(format!(
+            "InferKvCache has no method '{}'",
+            name
+        ))),
+    }
+}
+
+fn inference_engine_method(
+    name: &str,
+    recv: &Value,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Value, NyxError> {
+    let rc = engine_of(recv)?;
+    let engine = &rc.engine;
+    match name {
+        "__repr__" | "__str__" => Ok(Value::str(&format!(
+            "InferenceEngine(recipe={}, vocab_size={}, hidden_size={}, layers={}, weight_bytes={}, ratio={:.3}x)",
+            engine
+                .quantization
+                .as_ref()
+                .map(|q| q.label())
+                .unwrap_or_else(|| "f32".to_string()),
+            engine.config.vocab_size,
+            engine.config.hidden_size,
+            engine.blocks.len(),
+            engine.weight_bytes,
+            engine.compression_ratio()
+        ))),
+        "forward_tokens" => {
+            let ids = token_ids_tensor_2d(arg_at(args, 1, "forward_tokens")?, "input_ids")?;
+            let logits = engine.forward_tokens(&ids).map_err(nerr)?;
+            Ok(wrap_tensor(logits))
+        }
+        "prefill" => {
+            let ids_v = arg_at(args, 1, "prefill")?;
+            let ids = value_to_u32_vec(ids_v, "token_ids")?;
+            let cache = infer_cache_of(arg_at(args, 2, "prefill")?, "prefill")?;
+            let out = engine
+                .prefill(&ids, &mut cache.cache.borrow_mut())
+                .map_err(nerr)?;
+            Ok(wrap_tensor(out))
+        }
+        "forward_cached" => {
+            let ids_v = arg_at(args, 1, "forward_cached")?;
+            let ids = value_to_u32_vec(ids_v, "token_ids")?;
+            let cache = infer_cache_of(arg_at(args, 2, "forward_cached")?, "forward_cached")?;
+            let out = engine
+                .forward_cached(&ids, &mut cache.cache.borrow_mut())
+                .map_err(nerr)?;
+            Ok(wrap_tensor(out))
+        }
+        "generate_greedy" => {
+            let prompt = value_to_u32_vec(arg_at(args, 1, "generate_greedy")?, "prompt_ids")?;
+            let max_new = match opt_arg(args, kwargs, 2, "max_new_tokens") {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "max_new_tokens")?,
+                _ => 16,
+            };
+            let eos = opt_u32(
+                opt_arg(args, kwargs, 3, "eos").or_else(|| kwarg(kwargs, "eos_token_id")),
+                "eos",
+            )?;
+            let out = engine.generate_greedy(&prompt, max_new, eos).map_err(nerr)?;
+            Ok(Value::list(
+                out.into_iter().map(|t| Value::Int(t as i64)).collect(),
+            ))
+        }
+        "create_cache" => Ok(wrap_infer_cache(InferKvCache::new(engine.blocks.len()))),
+        "compression_ratio" => Ok(Value::Float(engine.compression_ratio())),
+        _ => Err(NyxError::attribute_error(format!(
+            "InferenceEngine has no method '{}'",
             name
         ))),
     }
@@ -2685,6 +3241,20 @@ fn model_method(
             let dir = as_string(arg_at(args, 1, "save")?, "dir")?;
             rc.borrow().save(&dir).map_err(nerr)?;
             Ok(Value::str(&dir))
+        }
+        "save_hf" => {
+            let dir = as_string(arg_at(args, 1, "save_hf")?, "dir")?;
+            rc.borrow().save_hf(&dir).map_err(nerr)?;
+            Ok(Value::str(&dir))
+        }
+        "hf_state_dict" => {
+            let m = rc.borrow();
+            let pairs: Vec<(String, Tensor)> = Module::named_parameters(&*m)
+                .into_iter()
+                .map(|(k, p)| (k, p.data()))
+                .collect();
+            let mapped = hf::nyxo_to_hf_state_dict(&m.config, &pairs).map_err(nerr)?;
+            Ok(tensors_to_dict(mapped))
         }
         "state_dict" => {
             let pairs = Module::named_parameters(&*rc.borrow())
@@ -3111,6 +3681,18 @@ pub fn call_method(
     if native_rc::<GgufFileObj>(recv).is_some() {
         return Some(gguf_method(name, recv, args));
     }
+    if native_rc::<QuantConfigObj>(recv).is_some() {
+        return Some(quant_config_method(name, recv));
+    }
+    if native_rc::<QuantizedTensorObj>(recv).is_some() {
+        return Some(quantized_tensor_method(name, recv, args, kwargs));
+    }
+    if native_rc::<InferKvCacheObj>(recv).is_some() {
+        return Some(infer_cache_method(name, recv));
+    }
+    if native_rc::<InferenceEngineObj>(recv).is_some() {
+        return Some(inference_engine_method(name, recv, args, kwargs));
+    }
     None
 }
 
@@ -3398,6 +3980,22 @@ pub fn construct(
             };
             Ok(wrap_kvcache(KvCache::new(n)))
         })(),
+        "nn.QuantConfig" => (|| {
+            if let Some(first) = args.first() {
+                if let Some(rc) = native_rc::<QuantConfigObj>(first) {
+                    return Ok(wrap_quant_config(rc.cfg));
+                }
+            }
+            let cfg = config_from_slot_args(args, kwargs, 0)?;
+            Ok(wrap_quant_config(cfg))
+        })(),
+        "nn.InferKvCache" => (|| {
+            let n = match opt_arg(args, kwargs, 0, "num_layers") {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "num_layers")?,
+                _ => 0,
+            };
+            Ok(wrap_infer_cache(InferKvCache::new(n)))
+        })(),
         "nn.Tokenizer" => (|| {
             if args.is_empty() && kwargs.is_empty() {
                 return Ok(wrap_tokenizer(Tokenizer::byte_level()));
@@ -3614,6 +4212,14 @@ pub fn static_call(
             let v = arg_at(args, 0, "from_json")?;
             Ok(wrap_model_config(model_config_from_value(v)?))
         })(),
+        "nn.ModelConfig" if name == "from_hf_json" => (|| {
+            let v = arg_at(args, 0, "from_hf_json")
+                .map_err(|_| NyxError::type_error("ModelConfig.from_hf_json() missing 'config'"))?;
+            let j = json_arg(v, "config")?;
+            Ok(wrap_model_config(
+                ModelConfig::from_hf_json(&j).map_err(nerr)?,
+            ))
+        })(),
         "nn.CausalLM" if name == "load" || name == "load_model" => (|| {
             let dir = as_string(
                 arg_at(args, 0, "load")
@@ -3622,6 +4228,85 @@ pub fn static_call(
             )?;
             Ok(wrap_model(CausalLM::load(&dir).map_err(nerr)?))
         })(),
+        "nn.CausalLM" if name == "load_hf" => (|| {
+            let dir = as_string(
+                arg_at(args, 0, "load_hf")
+                    .map_err(|_| NyxError::type_error("CausalLM.load_hf() missing 'dir'"))?,
+                "dir",
+            )?;
+            Ok(wrap_model(CausalLM::load_hf(&dir).map_err(nerr)?))
+        })(),
+        "nn.QuantConfig" if name == "int8_per_channel" => {
+            Ok(wrap_quant_config(QuantConfig::int8_per_channel()))
+        }
+        "nn.QuantConfig" if name == "int8_affine_per_channel" => {
+            Ok(wrap_quant_config(QuantConfig::int8_affine_per_channel()))
+        }
+        "nn.QuantConfig" if name == "int8_per_tensor" => {
+            Ok(wrap_quant_config(QuantConfig::int8_per_tensor()))
+        }
+        "nn.QuantConfig" if name == "int4_group" => (|| {
+            let g = as_usize(arg_at(args, 0, "int4_group")?, "group_size")?;
+            Ok(wrap_quant_config(QuantConfig::int4_group(g)))
+        })(),
+        "nn.QuantConfig" if name == "int4_affine_group" => (|| {
+            let g = as_usize(arg_at(args, 0, "int4_affine_group")?, "group_size")?;
+            Ok(wrap_quant_config(QuantConfig::int4_affine_group(g)))
+        })(),
+        "nn.QuantConfig" if name == "from_label" => (|| {
+            let label = as_string(arg_at(args, 0, "from_label")?, "label")?;
+            Ok(wrap_quant_config(parse_quant_label(&label)?))
+        })(),
+        "nn.QuantizedTensor" if name == "from_tensor" => (|| {
+            let t = tensor_arg(arg_at(args, 0, "from_tensor")?, "tensor")?;
+            let cfg = config_from_slot_args(args, kwargs, 1)?;
+            Q::quantize(&t, cfg).map(wrap_quantized).map_err(nerr)
+        })(),
+        "nn.InferKvCache" if name == "new" => (|| {
+            let n = match args.first() {
+                Some(v) => as_usize(v, "num_layers")?,
+                None => 0,
+            };
+            Ok(wrap_infer_cache(InferKvCache::new(n)))
+        })(),
+        "nn.InferenceEngine" | "nn.QuantizedCausalLM"
+            if name == "from_model" || name == "from_causal_lm" =>
+        {
+            (|| {
+                let model_v = arg_at(args, 0, name).map_err(|_| {
+                    NyxError::type_error(format!("InferenceEngine.{}() missing 'model'", name))
+                })?;
+                let rc = model_rc_of(model_v)?;
+                let qc = optional_quant_config(args, kwargs, 1)?;
+                let engine = CausalLMEngine::from_causal_lm(&rc.borrow(), qc).map_err(nerr)?;
+                Ok(wrap_inference_engine(engine))
+            })()
+        }
+        "nn.InferenceEngine" | "nn.QuantizedCausalLM" if name == "from_pretrained" => (|| {
+            let dir = as_string(
+                arg_at(args, 0, "from_pretrained").map_err(|_| {
+                    NyxError::type_error("InferenceEngine.from_pretrained() missing 'dir'")
+                })?,
+                "dir",
+            )?;
+            let qc = optional_quant_config(args, kwargs, 1)?;
+            Ok(wrap_inference_engine(
+                CausalLMEngine::from_pretrained(&dir, qc).map_err(nerr)?,
+            ))
+        })(),
+        "nn.InferenceEngine" | "nn.QuantizedCausalLM" if name == "from_hf_pretrained" => (|| {
+            let dir = as_string(
+                arg_at(args, 0, "from_hf_pretrained").map_err(|_| {
+                    NyxError::type_error("InferenceEngine.from_hf_pretrained() missing 'dir'")
+                })?,
+                "dir",
+            )?;
+            let qc = optional_quant_config(args, kwargs, 1)?;
+            let model = CausalLM::load_hf(&dir).map_err(nerr)?;
+            let engine = CausalLMEngine::from_causal_lm(&model, qc).map_err(nerr)?;
+            Ok(wrap_inference_engine(engine))
+        })(
+        ),
         "nn.KvCache" if name == "new" => {
             let n = match args.first() {
                 Some(v) => as_usize(v, "num_layers"),
@@ -4082,6 +4767,69 @@ pub fn call_fn(
         })(),
         "onnx_mlp" => build_onnx_mlp(args),
 
+        // ---- P4: quantization, attention, HF interop, inference engine ----
+        "quantize" => (|| {
+            let t = tensor_arg(req_arg(args, kwargs, 0, "tensor", name)?, "tensor")?;
+            let cfg = config_from_slot_args(args, kwargs, 1)?;
+            Q::quantize(&t, cfg).map(wrap_quantized).map_err(nerr)
+        })(),
+        "dequantize" => (|| {
+            let rc = quantized_tensor_of(req_arg(args, kwargs, 0, "quantized", name)?, name)?;
+            let t = rc.q.borrow().dequantize().map_err(nerr)?;
+            Ok(wrap_tensor(t))
+        })(),
+        "quantized_matmul" => (|| {
+            let x = tensor_arg(req_arg(args, kwargs, 0, "x", name)?, "x")?;
+            let rc = quantized_tensor_of(
+                req_arg(args, kwargs, 1, "weight", name)?,
+                "quantized_matmul",
+            )?;
+            let bias = match opt_arg(args, kwargs, 2, "bias") {
+                Some(v) if !matches!(v, Value::None) => Some(tensor_arg(v, "bias")?),
+                _ => None,
+            };
+            let y = Q::quantized_matmul(&x, &rc.q.borrow(), bias.as_ref()).map_err(nerr)?;
+            Ok(wrap_tensor(y))
+        })(),
+        "reference_attention" | "fused_attention" => (|| {
+            let q = tensor_arg(req_arg(args, kwargs, 0, "q", name)?, "q")?;
+            let k = tensor_arg(req_arg(args, kwargs, 1, "k", name)?, "k")?;
+            let v = tensor_arg(req_arg(args, kwargs, 2, "v", name)?, "v")?;
+            let causal = bool_opt(args, kwargs, 3, "causal", false)?;
+            let start_pos = match opt_arg(args, kwargs, 4, "start_pos") {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "start_pos")?,
+                _ => 0,
+            };
+            let out = if name == "reference_attention" {
+                reference_attention(&q, &k, &v, causal, start_pos)
+            } else {
+                fused_attention(&q, &k, &v, causal, start_pos)
+            }
+            .map_err(nerr)?;
+            Ok(wrap_tensor(out))
+        })(),
+        "hf_to_nyxo_state_dict" | "nyxo_to_hf_state_dict" => (|| {
+            let cfg = model_config_from_value(req_arg(args, kwargs, 0, "config", name)?)?;
+            let tensors = tensors_from_dict(req_arg(args, kwargs, 1, "state_dict", name)?)?;
+            let mapped = if name == "hf_to_nyxo_state_dict" {
+                hf::hf_to_nyxo_state_dict(&cfg, &tensors)
+            } else {
+                hf::nyxo_to_hf_state_dict(&cfg, &tensors)
+            }
+            .map_err(nerr)?;
+            Ok(tensors_to_dict(mapped))
+        })(),
+        "load_model_hf" => (|| {
+            let dir = as_string(req_arg(args, kwargs, 0, "dir", name)?, "dir")?;
+            Ok(wrap_model(CausalLM::load_hf(&dir).map_err(nerr)?))
+        })(),
+        "save_model_hf" => (|| {
+            let m = model_rc_of(req_arg(args, kwargs, 0, "model", name)?)?;
+            let dir = as_string(req_arg(args, kwargs, 1, "dir", name)?, "dir")?;
+            m.borrow().save_hf(&dir).map_err(nerr)?;
+            Ok(Value::str(&dir))
+        })(),
+
         _ => return None,
     };
     Some(res)
@@ -4122,6 +4870,11 @@ pub fn nn_items() -> Vec<(&'static str, &'static str)> {
         ("GenerationConfig", "@nn.GenerationConfig"),
         ("TrainConfig", "@nn.TrainConfig"),
         ("Trainer", "@nn.Trainer"),
+        ("QuantConfig", "@nn.QuantConfig"),
+        ("QuantizedTensor", "@nn.QuantizedTensor"),
+        ("QuantizedCausalLM", "@nn.QuantizedCausalLM"),
+        ("InferenceEngine", "@nn.InferenceEngine"),
+        ("InferKvCache", "@nn.InferKvCache"),
     ]
 }
 
@@ -4202,5 +4955,14 @@ pub fn api_items() -> Vec<(&'static str, &'static str)> {
         ("onnx_load", "onnx_load"),
         ("onnx_from_bytes", "onnx_from_bytes"),
         ("onnx_mlp", "onnx_mlp"),
+        ("quantize", "quantize"),
+        ("dequantize", "dequantize"),
+        ("quantized_matmul", "quantized_matmul"),
+        ("reference_attention", "reference_attention"),
+        ("fused_attention", "fused_attention"),
+        ("hf_to_nyxo_state_dict", "hf_to_nyxo_state_dict"),
+        ("nyxo_to_hf_state_dict", "nyxo_to_hf_state_dict"),
+        ("load_model_hf", "load_model_hf"),
+        ("save_model_hf", "save_model_hf"),
     ]
 }

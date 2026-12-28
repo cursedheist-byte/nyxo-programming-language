@@ -1,0 +1,16 @@
+python-independentfixture:é
++
+x
+w1
+b1h1gemm1"Gemm*
+transB 
+
+h1h2relu"Relu
+/
+h2
+w2
+b2y_lingemm2"Gemm*
+transB 
+
+y_linysigmoid"Sigmoid
+python_mlp*<

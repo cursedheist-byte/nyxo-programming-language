@@ -1,0 +1,114 @@
+cfg: int8_per_channel_sym 8 per_channel True None
+cfg: int8_per_channel_affine 8 per_channel False None
+cfg: int8_per_tensor_sym 8 per_tensor True None
+cfg: int4_group32_sym 4 group32 True 32
+cfg: int4_group16_affine 4 group16 False 16
+cfg: int4_group16_affine 4 group16 False 16
+cfg: int8_per_tensor_affine 8 per_tensor False None
+cfg: int4_per_channel_sym 4 per_channel True None
+cfg: int8_group8_sym 8 group8 True 8
+cfg: int4_group64_sym 4 group64 True 64
+cfg repr: QuantConfig(recipe=int4_group8_sym, bits=4, granularity=group8, symmetric=true)
+cfg label attr: int8_per_channel_sym str: True
+cfg bits: ValueError
+cfg granularity: ValueError
+cfg group0: ValueError
+cfg group neg: ValueError
+cfg label bits: ValueError
+cfg label suffix: ValueError
+cfg label short: ValueError
+int8 attrs: 8 per_channel 64 True [32, 64] 2048 32 32 2
+int8 bytes: 2176 8192 3.7647 err: 0.0127 matmul diff: 7e-06
+int8-affine attrs: 8 per_channel 64 False [32, 64] 2048 32 32 2
+int8-affine bytes: 2304 8192 3.5556 err: 0.0111 matmul diff: 7e-06
+int4 attrs: 4 group32 32 True [32, 64] 2048 64 32 2
+int4 bytes: 1280 8192 6.4 err: 0.2209 matmul diff: 5e-06
+int4-affine attrs: 4 group16 16 False [32, 64] 2048 128 32 2
+int4-affine bytes: 2048 8192 4.0 err: 0.1535 matmul diff: 5e-06
+q repr: QuantizedTensor(recipe=int8_per_channel_sym, shape=[32, 64], groups=32, bytes=2176, ratio=3.765x)
+q config: int8_per_channel_sym 32 False
+quantized matmul no bias: True
+q matmul/forward: True True
+q positional cfg: int8_per_tensor_sym int4_group32_sym int8_group16_sym
+quantize accepts nested list: [32, 64]
+quantize non-tensor: TypeError
+quantize bad label: ValueError
+dequantize non-quantized: TypeError
+quantized_matmul non-quantized: TypeError
+quantized_matmul bad width: ValueError
+quantized_matmul bias shape: ValueError
+attn: (2, 3, 4, 8) (2, 3, 4, 8) float32 noncausal diff: 0.0 causal diff: 0.0
+attn causal vs noncausal differs: True
+attn start_pos mask: True True
+attn batch/head mix: True
+attn dtype: ValueError
+attn rank: ValueError
+attn kv mismatch: ValueError
+attn causal bound: ValueError
+attn head split: ValueError
+attn batch mismatch: ValueError
+attn empty kv: ValueError
+hf cfg: 64 16 32 2 2 1 16 silu True True True False 1e-05
+hf cfg json: ['LlamaForCausalLM'] llama 2 1 silu True float32 True
+mistral cfg: silu True True True
+hf missing arch: ValueError
+hf bad arch: ValueError
+hf bad model_type: ValueError
+hf gelu: ValueError
+hf rope_scaling: ValueError
+hf sliding: ValueError
+hf quant cfg: ValueError
+hf moe: ValueError
+hf mixed bias: ValueError
+hf head_dim: ValueError
+hf missing size: ValueError
+hf non-object: ValueError
+hf non-positive: ValueError
+to_hf gelu: ValueError
+hf sd: 20 model.embed_tokens.weight model.layers.0.input_layernorm.weight model.norm.weight nyxo keys: 20
+hf sd roundtrip: True True
+tied lm_head present in hf/nyxo: False False
+hf sd missing: KeyError
+hf sd extra: ValueError
+hf sd non-float: ValueError
+hf sd tied conflict: ValueError
+hf sd tied equal accepted: True
+untied hf json tie: False lm_head present: True keys: 12
+untied roundtrip: True
+save_hf: .tmp/ai_case08_hf
+load_hf logits: (1, 6, 64) 0.0 params: True
+load_model_hf fn: 0.0
+save_model_hf fn: .tmp/ai_case08_hf2 True
+save_hf gelu: ValueError
+load_hf missing: OSError
+engine f32: None 64 16 2 26944 26944 4608 1.0
+engine int8: int8_per_channel_sym 14144 1.905 attr: True
+engine int4: int4_group16_sym 11968 2.2513
+engine ratios ordered: True True True
+engine vs model logits: (2, 3, 64) float32 0.0 True
+engine int8 vs f32 diff positive: 0.0016 True True
+engine repr: InferenceEngine(recipe=int8_per_channel_sym, label
+engine prefill: (1, 4, 64) 4 2 True InferKvCache(layers=2,
+engine cached step: (1, 1, 64) 5 True 0.0
+engine prefill rows: 0.0
+engine cache reset: 0 0
+cache auto layers: 0 0 0
+cache auto grew: 2 1 (1, 1, 64)
+cache explicit: 2 0 3
+engine greedy: 6 True True eos: True zero: []
+engine greedy matches full forward argmax: True
+engine greedy context limit: 13 True
+from_pretrained: 0.0 from_hf_pretrained: 0.0
+engine bad recipe: ValueError
+engine int4 group too large: ValueError
+engine 1d ids: ValueError
+engine float ids: ValueError
+engine id range: ValueError
+engine cache layers: ValueError
+engine empty step: ValueError
+engine empty prompt: ValueError
+engine context overflow: ValueError
+engine max_new type: ValueError
+engine token range step: ValueError
+engine continuing overflow: ValueError
+engine still usable after errors: (2, 3, 64)

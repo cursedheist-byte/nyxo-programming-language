@@ -1,0 +1,164 @@
+{
+  "source": "python stdlib struct (independent of NYXO)",
+  "valid_file": "valid.gguf",
+  "metadata": {
+    "general.architecture": {
+      "type": "str",
+      "value": "llama"
+    },
+    "test.u32": {
+      "type": "u32",
+      "value": 4000000000
+    },
+    "test.i32": {
+      "type": "i32",
+      "value": -99999
+    },
+    "test.f32": {
+      "type": "f32",
+      "value": 0.25
+    },
+    "test.bool": {
+      "type": "bool",
+      "value": true
+    },
+    "test.str": {
+      "type": "str",
+      "value": "héllo ✓ 世界"
+    },
+    "test.u64": {
+      "type": "u64",
+      "value": "18446744073709551615"
+    },
+    "test.i64": {
+      "type": "i64",
+      "value": "-9223372036854775808"
+    },
+    "test.f64": {
+      "type": "f64",
+      "value": -1.5e+300
+    },
+    "test.arr_u32": {
+      "type": "array",
+      "value": [
+        1,
+        2,
+        3
+      ]
+    },
+    "test.arr_str": {
+      "type": "array",
+      "value": [
+        "a",
+        "b"
+      ]
+    }
+  },
+  "tensors": {
+    "w": {
+      "dtype": "F32",
+      "shape": [
+        2,
+        3
+      ],
+      "values": [
+        0.25,
+        -1.5,
+        3.0,
+        0.0010000000474974513,
+        7.5,
+        -0.125
+      ]
+    },
+    "h": {
+      "dtype": "F32",
+      "shape": [
+        4
+      ],
+      "values": [
+        0.5,
+        -1.25,
+        2.0,
+        0.0
+      ]
+    },
+    "q": {
+      "dtype": "F32",
+      "shape": [
+        32
+      ],
+      "values": [
+        -0.5,
+        -0.46875,
+        -0.4375,
+        -0.40625,
+        -0.375,
+        -0.34375,
+        -0.3125,
+        -0.28125,
+        -0.25,
+        -0.21875,
+        -0.1875,
+        -0.15625,
+        -0.125,
+        -0.09375,
+        -0.0625,
+        -0.03125,
+        0.0,
+        0.03125,
+        0.0625,
+        0.09375,
+        0.125,
+        0.15625,
+        0.1875,
+        0.21875,
+        0.25,
+        0.28125,
+        0.3125,
+        0.34375,
+        0.375,
+        0.40625,
+        0.4375,
+        0.46875
+      ]
+    }
+  },
+  "v2_file": "v2.gguf",
+  "v2_tensor": {
+    "name": "x",
+    "shape": [
+      2
+    ],
+    "values": [
+      1.5,
+      -2.25
+    ]
+  },
+  "align64_file": "align64.gguf",
+  "align64": {
+    "first": [
+      1234.5,
+      -77.25
+    ],
+    "second": [
+      7.25
+    ],
+    "alignment": 64
+  },
+  "malformed": [
+    "bad_magic.gguf",
+    "bad_version.gguf",
+    "truncated_payload.gguf",
+    "unsupported_q4.gguf",
+    "bad_q8_blocks.gguf",
+    "bad_alignment.gguf",
+    "dup_tensor.gguf",
+    "overlap.gguf",
+    "unaligned_offset.gguf",
+    "unknown_meta_type.gguf",
+    "bad_meta_bool.gguf",
+    "bad_meta_utf8.gguf",
+    "dup_meta_key.gguf",
+    "zero_dims.gguf"
+  ]
+}

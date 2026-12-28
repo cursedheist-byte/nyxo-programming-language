@@ -1,6 +1,6 @@
 # NYXO AI examples
 
-Nine executable `.nyx` programs that use only the real `nyx_ai` API. Run any
+Ten executable `.nyx` programs that use only the real `nyx_ai` API. Run any
 of them from the repository root with a built NYXO CLI on the interpreter/VM
 tiers. Example 09 (CPU tensor subset) also runs as a native AOT binary:
 
@@ -11,9 +11,9 @@ E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_ba
 nyxo build --aot examples\ai\09_aot_tensors.nyx -o .tmp\example09.exe
 ```
 
-All nine examples exit with code 0 on the reference host and example 09's AOT
+All ten examples exit with code 0 on the reference host and example 09's AOT
 binary output is byte-identical to the interpreter (verified 2026-12-28).
-Examples 03-08 write scratch files under `.tmp/nyxo_examples/`, which is
+Examples 03-08 and 10 write scratch files under `.tmp/nyxo_examples/`, which is
 git-ignored.
 
 | Example | What it demonstrates | Highlights from the verified run |
@@ -27,6 +27,7 @@ git-ignored.
 | `07_compiled_graph.nyx` | `nyx_aig` graph stats, `optimize()` (fold/simplify/CSE/fuse/dead), `CompiledGraph` execution vs tensor reference, run stats, memory plan, kernel plan (`cpu.matmul.f32.avx1`, `cpu.softmax.stable`, `cpu.elementwise.fused`), fusion/CSE graph, static specialisation, JSON save/load, CUDA device error boundary | Optimise `17 -> 11` nodes; output matches reference; memory plan saves 48 bytes (`peak 184` vs naive `232`); `cuda` request raises `RuntimeError`, graph device stays `cpu` |
 | `08_interop_formats.nyx` | Safetensors bytes/file round trip, GGUF v3 metadata + F32 tensors + Q8_0 quantise/dequantise, ONNX MLP export/parse/execute vs direct tensor math, tokenizer JSON round trip with special tokens | All round trips `True`; Q8_0 dequant max abs error `0.0` for the constant block; ONNX graph equals `((x @ w1.T + b1).relu() @ w2.T + b2).relu()`; tokenizer vocab 259 both sides |
 | `09_aot_tensors.nyx` | Native AOT tensor subset: fused elementwise chains (`AiFused`), reflected ops, non-contiguous views, zero-sized tensors, CPU device branch folding, allclose check; identical output under `nyxo run` and `nyxo build --aot` | Fused cell/chain outputs match interpreter byte-for-byte; `view strides: (1, 2)`, `is_contiguous: False`; `empty: (0, 3) 0 []`; `allclose: True` |
+| `10_inference_quantization.nyx` | Weight-only quantization (INT8 per-channel/affine per-tensor, INT4 group-32 symmetric/affine, packed memory + compression ratio, fused `quantized_matmul` vs dequantized reference), fused online-softmax vs reference attention (causal, GQA, `start_pos`), HF `config.json` + state-dict + `save_hf`/`load_hf` round trip, `InferenceEngine` f32/INT8/INT4 with cached prefill/decode and greedy generation | INT8 per-channel `3.88x`, INT4 group-32 `6.4x` weight compression; fused vs reference attention max diff `0.0`; engine logits vs f32 diff `0.0049` (INT8) / `0.0739` (INT4); cached decode == full forward; greedy INT8 == f32 for 8 tokens |
 
 ## Notes and limits visible in the examples
 
@@ -50,3 +51,12 @@ git-ignored.
   `gpu_available()` fold to `False` in AOT because no OpenCL/CUDA backend is
   linked into the AOT binary; the interpreter on this host reports
   `gpu_available() == True` through the separate OpenCL API.
+- Example 10's "fused" attention is a single-pass CPU online-softmax kernel
+  with GQA and causal masking; it is **not** FlashAttention (no shared-memory
+  tiling, no GPU kernel). Quantization is weight-only: activations stay f32 and
+  the `quantized_matmul` kernel dequantizes on the fly. Hugging Face export
+  (`save_hf`) supports only the gated-SiLU + RMSNorm + RoPE Llama layout;
+  GELU models are rejected explicitly. `compression_ratio` on an engine counts
+  norms/embeddings too, so it is lower than the ratio of the quantized linear
+  weights alone. Greedy generation from the INT8 engine happened to match the
+  f32 engine on this tiny model; that is an observation, not a guarantee.
