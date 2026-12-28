@@ -1,0 +1,95 @@
+# GPU graph execution subset: compile-time checks, explicit unsupported-op
+# errors and CPU/GPU numeric parity.  This corpus case is deterministic on any
+# host (it never opens an OpenCL context); actual device execution is covered
+# by `nyx_aig/tests/gpu_graph_test.rs` and `tests/gpu_graph_runtime.rs`.
+from nyx_ai import Tensor, graph as G
+
+def expect(label, fn):
+    try:
+        fn()
+        print(label + ": no error")
+    except Exception as e:
+        print(label + ":", type(e).__name__, str(e))
+
+# A supported graph: matmul + equal-shape add + relu + last-axis softmax.
+g = G.Graph()
+x = g.input("x", [2, 3], "float32")
+w = g.constant(Tensor([[0.1, 0.2, -0.3, 0.4], [0.5, -0.6, 0.7, 0.8], [-0.9, 1.0, 0.2, -0.1]]))
+b = g.constant(Tensor([[0.05, -0.05, 0.1, 0.0], [-0.05, 0.05, 0.0, 0.1]]))
+h = g.relu(g.add(g.matmul(x, w), b))
+y = g.softmax(h, -1)
+g.set_outputs([y])
+
+print("gpu class exported:", hasattr(G, "GpuCompiledGraph"), "check supported:", G.check_gpu_supported(g))
+cg = g.compile_gpu()
+print("compiled:", str(cg), "open:", cg.is_open(), "inputs:", cg.inputs()[0]["name"], cg.inputs()[0]["shape"], cg.inputs()[0]["dtype"])
+print("report:", cg.report(), "graph outputs:", len(cg.graph()["outputs"]))
+
+xin = Tensor([[1.0, -2.0, 0.5], [0.25, 3.0, -1.5]])
+cpu = G.run_graph(g, [xin])[0]
+print("cpu run shape:", cpu.shape, "row sums:", [round(float(v), 4) for v in cpu.sum(axis=-1).tolist()])
+
+# Opening the context is explicit; on a host without an OpenCL GPU it raises
+# an explicit RuntimeError (covered by `gpu_graph_runtime.rs`), never a fake
+# CPU result.  Here we only verify that compiling does not open a device.
+print("compile does not open device:", not cg.is_open())
+
+# Unsupported binary op (div has no OpenCL kernel).
+bad = G.Graph()
+bx = bad.input("x", [2], "float32")
+by = bad.input("y", [2], "float32")
+bz = bad.div(bx, by)
+bad.set_outputs([bz])
+expect("div compile_gpu", lambda: bad.compile_gpu())
+expect("div check", lambda: G.check_gpu_supported(bad))
+expect("div run_gpu", lambda: G.run_graph_gpu(bad, [Tensor([1.0, 2.0]), Tensor([1.0, 2.0])]))
+
+# Broadcasting add is outside the GPU subset (kernels require equal shapes).
+br = G.Graph()
+bx2 = br.input("x", [2, 3], "float32")
+bb = br.constant(Tensor([1.0, 2.0, 3.0]))
+bz2 = br.add(bx2, bb)
+br.set_outputs([bz2])
+expect("broadcast add", lambda: br.compile_gpu())
+
+# Non-last-axis softmax.
+sm = G.Graph()
+sx = sm.input("x", [3, 4], "float32")
+sy = sm.softmax(sx, 0)
+sm.set_outputs([sy])
+expect("softmax axis 0", lambda: sm.compile_gpu())
+
+# reduce_all min has no OpenCL kernel; axis reductions are CPU only.
+mn = G.Graph()
+mx = mn.input("x", [4], "float32")
+my = mn.min(mx)
+mn.set_outputs([my])
+expect("reduce_all min", lambda: mn.compile_gpu())
+
+# reshape is a shape op with no OpenCL kernel.
+rs = G.Graph()
+rx = rs.input("x", [2, 3], "float32")
+ry = rs.reshape(rx, [3, 2])
+rs.set_outputs([ry])
+expect("reshape", lambda: rs.compile_gpu())
+
+# Fused elementwise nodes are CPU-only; compile_gpu never fuses chains.
+fs = G.Graph()
+fx = fs.input("x", [8], "float32")
+fa = fs.relu(fx)
+fb = fs.sigmoid(fa)
+fs.set_outputs([fb])
+G.fuse_elementwise(fs)
+expect("fused elementwise", lambda: fs.compile_gpu())
+
+# Float64 is outside the float32 GPU subset.
+f64 = G.Graph()
+dx = f64.input("x", [4], "float64")
+dy = f64.relu(dx)
+f64.set_outputs([dy])
+expect("float64", lambda: f64.compile_gpu())
+
+# Constructing a GpuCompiledGraph directly and through .compile().
+g1 = G.GpuCompiledGraph(g)
+g2 = G.GpuCompiledGraph.compile(g)
+print("constructors:", str(g1), str(g2))

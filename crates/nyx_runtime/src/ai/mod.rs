@@ -118,6 +118,8 @@ pub fn gerr(e: nyx_aig::AigError) -> NyxError {
         DeviceUnavailable(m) => NyxError::new("RuntimeError", format!("device unavailable: {}", m)),
         MissingInput(m) => NyxError::new("KeyError", format!("missing input: {}", m)),
         InputMismatch(m) => NyxError::value_error(format!("input mismatch: {}", m)),
+        UnsupportedOp(m) => NyxError::new("NotImplementedError", format!("unsupported GPU op: {}", m)),
+        Gpu(m) => NyxError::new("RuntimeError", format!("GPU error: {}", m)),
     }
 }
 

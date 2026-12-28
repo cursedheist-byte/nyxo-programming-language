@@ -8,7 +8,7 @@
 # The same graph IR is used by the native SSA bridge (set NYXO_AI_PLAN=1 when
 # running `nyxo build --aot` on a float-heavy program to see planning output).
 import os
-from nyx_ai import Tensor, zeros, ones, graph as G
+from nyx_ai import Tensor, zeros, ones, graph as G, gpu_available
 
 def r3(v):
     return round(float(v), 3)
@@ -120,3 +120,38 @@ try:
     print("cuda graph compiled")
 except RuntimeError as e:
     print("cuda unavailable (explicit error):", "cuda" in str(e).lower(), "graph device still:", gd.node_info(gx)["device"])
+
+# ---------------------------------------------------------------------------
+# 7. OpenCL GPU subset: explicit compile/run, no silent fallback
+#
+# The GPU executor accepts float32 graphs made of Input/Const, equal-shape
+# add/sub/mul, relu/sigmoid/tanh/silu/gelu, scalar add/sub/mul, 2-D matmul,
+# reduce_all sum/mean/max, last-axis softmax/log_softmax and affine LayerNorm.
+# Any other op fails at compile time with NotImplementedError.
+# ---------------------------------------------------------------------------
+gg = G.Graph()
+gx2 = gg.input("x", [2, 3], "float32")
+gw = gg.constant(Tensor([[0.1, 0.2, -0.3, 0.4], [0.5, -0.6, 0.7, 0.8], [-0.9, 1.0, 0.2, -0.1]]))
+gb = gg.constant(Tensor([[0.05, -0.05, 0.1, 0.0], [-0.05, 0.05, 0.0, 0.1]]))
+gy = gg.softmax(gg.relu(gg.add(gg.matmul(gx2, gw), gb)), -1)
+gg.set_outputs([gy])
+print("gpu subset supported:", G.check_gpu_supported(gg))
+gpu_compiled = gg.compile_gpu()
+print("gpu compiled:", str(gpu_compiled), "report:", gpu_compiled.report())
+gxin = Tensor([[1.0, -2.0, 0.5], [0.25, 3.0, -1.5]])
+gref = G.run_graph(gg, [gxin])[0]
+if gpu_available():
+    gout = gpu_compiled.run([gxin])[0]
+    gst = gpu_compiled.last_stats()
+    print("gpu run matches cpu:", gout.allclose(gref, 1e-4, 1e-5), "nodes:", gst["nodes_executed"], "uploads:", gst["inputs_uploaded"], "downloads:", gst["outputs_downloaded"])
+else:
+    print("gpu run skipped: no OpenCL GPU (compile checks above still ran)")
+gdiv = G.Graph()
+gdx = gdiv.input("x", [2], "float32")
+gdy = gdiv.input("y", [2], "float32")
+gdiv.set_outputs([gdiv.div(gdx, gdy)])
+try:
+    gdiv.compile_gpu()
+    print("gpu div compiled")
+except NotImplementedError as e:
+    print("gpu unsupported op (explicit error):", "div" in str(e), "no OpenCL kernel" in str(e))

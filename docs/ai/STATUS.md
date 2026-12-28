@@ -1,6 +1,6 @@
 # AI component status matrix
 
-Status is per component as of this change set (protocol 2.5 / ADR-0020) on the
+Status is per component as of this change set (protocol 2.5 / ADR-0021) on the
 reference host (Windows x86_64, 8 logical CPUs, AVX1, no CUDA toolkit,
 offline; real OpenCL 1.1 GPU execution through the NVIDIA driver on a GeForce
 GT 730; ONNX Runtime 1.30.0 CPUExecutionProvider and pandas 3.0.5 available on
@@ -21,7 +21,7 @@ compiled, never silently substituted.
 | Shapes, strides, views (transpose/permute/slice/select/broadcast), contiguous materialisation | Implemented | tensor tests, benchmark fingerprints | Reshape of non-contiguous copies |
 | Broadcasting binary ops, matmul, batched matmul, reductions, activations, softmax/log-softmax, norms, embedding, conv2d/pool2d | Implemented | tensor tests, benchmarks (12 matched domain-A rows PASS) | Native f32 paths for matmul/bmm/binary/scalar/softmax/log-softmax/LayerNorm/RMSNorm/activations/embedding/contiguous; reductions still f64; conv2d/pool2d still f64; pooled protocol 2.5 run: domain A 4/12 wins (tensor 3/8, quantized matmul 0/3, fused attention 1/1), geomean S = 0.954 (tensor wins: bmm 1.416, softmax 1.093, LayerNorm 1.101; tensor losses: matmul 0.852, embedding 0.882, attention 0.937, MLP 0.686, transformer block 0.667) |
 | CPU detection, AVX1 runtime dispatch, scalar fallback, aligned buffers, scratch pooling, persistent spin-then-park thread pool, packed-B tiled 4x16 GEMM microkernel, batch-parallel BMM | Implemented | `cpu.rs` tests, `detect_cpu()`/`configured_threads()` exposed | Only AVX1 path exists (no AVX2/AVX-512/NEON kernels); non-x86 uses scalar |
-| GPU backend (OpenCL 1.1, `nyx_tensor::gpu`) | Implemented | `gpu_tests.rs` (10 tests), `examples/gpu_probe.rs`, 12 GPU benchmark rows verified vs CPU | Dynamically loaded OpenCL runtime (zero deps), runtime-compiled OpenCL C 1.1 kernels; GPU-only discovery (`CL_DEVICE_TYPE_GPU`; Intel CPU OpenCL device excluded); H2D/D2H, buffer pool, streams, events/profiling, typed errors, RAII cleanup, `verify_execution()` self-test; ops: add/sub/mul/scalars/ReLU/sigmoid/tanh/SiLU/GELU, GEMM, GEMV, sum/mean/max, softmax/log-softmax, LayerNorm, fused online-softmax attention (not FlashAttention). f32 contiguous buffers only; separate `GpuTensor` API, not a `Device` variant; not integrated into autograd/`nyx_nn`/`nyx_aig` yet; on GT 730 GEMM/attention are slower than NYXO CPU, softmax/LayerNorm faster at kernel level (ADR-0014) |
+| GPU backend (OpenCL 1.1, `nyx_tensor::gpu`) | Implemented | `gpu_tests.rs` (10 tests), `examples/gpu_probe.rs`, 12 GPU benchmark rows verified vs CPU | Dynamically loaded OpenCL runtime (zero deps), runtime-compiled OpenCL C 1.1 kernels; GPU-only discovery (`CL_DEVICE_TYPE_GPU`; Intel CPU OpenCL device excluded); H2D/D2H, buffer pool, streams, events/profiling, typed errors, RAII cleanup, `verify_execution()` self-test; ops: add/sub/mul/scalars/ReLU/sigmoid/tanh/SiLU/GELU, GEMM, GEMV, sum/mean/max, softmax/log-softmax, LayerNorm, fused online-softmax attention (not FlashAttention). f32 contiguous buffers only; separate `GpuTensor` API, not a `Device` variant; not integrated into autograd/`nyx_nn`; since P10 `nyx_aig::gpu` executes an explicit f32 graph subset (ADR-0021); on GT 730 GEMM/attention are slower than NYXO CPU, softmax/LayerNorm faster at kernel level (ADR-0014) |
 | CUDA backend | **Unavailable** | `probe_cuda()` reports driver 9.1 + 1 device (GT 730, cc 2.1) but `available=false`; runtime tests assert explicit error | No CUDA kernels compiled; ADR-0011 boundary unchanged |
 | Autograd graph, grad accumulation, leaves, `zero_grad`, `no_grad`, `backward`, broadcasting unbroadcast | Implemented | `nyx_autograd/tests/autograd_tests.rs` (13 tests), example 02 | No higher-order gradients; `backward()` on non-scalar seeds ones |
 | Gradients for arithmetic, powers, activations, reductions, softmax, reshape/transpose/views, norms, embedding, conv/pool | Implemented | autograd tests + finite differences (max diff ~8e-9 in example 02), `p5_training_test.rs` | |
@@ -122,7 +122,8 @@ runtime binding yet). Directories: `crates/nyx_data` (`value.rs`, `column.rs`,
 | `nyx_aig` IR, shape/dtype inference, JSON serialisation, executor with stats | Implemented | `nyx_aig/tests/aig_test.rs` (27 tests), example 07 | |
 | Optimiser: constant folding, simplify, CSE, elementwise fusion, dead elimination; static specialisation | Implemented | aig_test.rs, example 07 (17→11 nodes) | Scope: straight-line tensor graphs; no automatic loop/control-flow lowering |
 | Kernel selection/cache, memory plan, `CompiledGraph` | Implemented | aig_test.rs, example 07 | Kernel plan chooses among CPU implementations only |
-| CPU↔GPU dispatch | **Unavailable** | — | `nyx_aig` executor is CPU-only; `nyx_tensor::gpu` is an explicit separate GPU API not yet dispatched by `nyx_aig` (ADR-0014) |
+| Explicit OpenCL graph execution (`nyx_aig::gpu`, P10) | Implemented (f32 subset) | `gpu_graph_test.rs` (8 tests), `gpu_graph_runtime.rs` (1 test), `10_gpu_graph.nyx`, example 07 section 7 | `GpuCompiledGraph::compile` optimises with GPU-safe passes (no elementwise fusion), then rejects any live node outside the f32 subset with `AigError::UnsupportedOp` (no CPU fallback); `run`/`run_device` execute on a real `GpuContext`/`GpuStream` via `GpuTensor` kernels; supported: equal-shape add/sub/mul, relu/sigmoid/tanh/silu/gelu, scalar add/sub/mul, 2-D matmul, reduce-all sum/mean/max, last-axis softmax/log_softmax, affine LayerNorm with 1-D tail. Runtime bridge: `Graph.compile_gpu()`, `Graph.run_gpu()`, `GpuCompiledGraph`, `graph.run_graph_gpu`, `graph.check_gpu_supported`. CPU `CompiledGraph` remains default and keeps fusion. No performance claim vs CPU was benchmarked in P10; protocol 2.5 unchanged |
+| CPU↔GPU dispatch (general opacity) | **Unavailable** | `gpu_graph_test.rs` compile-time rejection tests | Only the explicit subset above is dispatched; other ops (div/exp/broadcast/reshape/transpose/concat/axis reductions/rms_norm/embedding/clip/fused elementwise), non-f32 dtypes and CUDA are rejected explicitly, never silently run on CPU |
 | Native SSA scalar CSE (`local_cse_pass`) + SSA→`nyx_aig` float-region planning (`NYXO_AI_PLAN=1`) | Implemented | 3 regression tests in `native_passes.rs` | Planning is diagnostics-only; codegen unchanged |
 | AOT tensor compiler (`import nyx_ai` in `nyxo build --aot`) | Implemented | 4 `p3_aot_*` regression tests in `native_passes.rs`, `examples/ai/09_aot_tensors.nyx`, 24-case static-validation batch | Boxed `NxV`/`NxTensor*` C runtime (`nx_ai_call_fn`, `nx_ai_method_t`, `nx_ai_fused_f32`); static shape/dtype validation, `cuda_available`/`gpu_available` and CPU device folds, tensor introspection folding, f32 elementwise fusion into one C loop; no `Var`/`nn`/formats/agents, no OpenCL in AOT, no exceptions/slices; 18/18 ordinary AOT checksums unchanged |
 
@@ -149,8 +150,9 @@ runtime binding yet). Directories: `crates/nyx_data` (`value.rs`, `column.rs`,
 | `nyx_data` integration tests + doctest | 18 (`data_test.rs`, P9; columns, filters, sort, group-by, join, CSV/JSONL, split, 4,000-row benchmark-shaped ops) + 1 doctest |
 | `nyx_agents` unit tests (in-crate) | 12 (2 ANN, 2 provider, 6 SSE, 2 WinHTTP) |
 | `nyx_agents` integration tests | 85: `provider_tools_test` 18, `rag_test` 12, `agent_workflow_test` 19, `p6_transport_test` 21, `p6_ann_test` 5, `p6_agents_test` 10 |
-| `nyx_aig` integration tests | 27 |
-| `nyx_runtime` AI cases (`.nyx`, byte-exact expected output) | 9 programs + harness test (`09_p6_agents.nyx` added) |
+| `nyx_aig` integration tests | 35 (27 `aig_test.rs` + 8 `gpu_graph_test.rs`) |
+| `nyx_runtime` AI cases (`.nyx`, byte-exact expected output) | 10 programs + harness test (`10_gpu_graph.nyx` added) |
+| `nyx_runtime` GPU graph runtime integration test | 1 (`gpu_graph_runtime.rs`, skips explicitly if no OpenCL GPU) |
 | `nyx_runtime` AI runtime unit tests in `src/ai/*` | included in crate test total |
 | Native AI integration tests (`native_passes.rs`) | 7 (3 CSE/planning + 4 AOT tensor compiler) |
 | Executable `.nyx` examples (`examples/ai/`) | 10 (09 runs under interpreter and AOT) |
@@ -176,3 +178,8 @@ Total workspace tests after P9: **379 passed, 0 failed, 0 ignored**
 (`cargo test --offline --workspace`, 2026-12-28; 18 `nyx_data` integration
 tests + 1 `nyx_data` doctest added; 51 test binaries/doc-test harnesses;
 existing non-AI and AI tests unchanged).
+
+Total workspace tests after P10: **388 passed, 0 failed, 0 ignored**
+(`cargo test --offline --workspace`, 2026-12-28; 8 `nyx_aig` GPU graph tests +
+1 `nyx_runtime` GPU graph runtime test added; 10th `ai_cases` program added
+inside the existing corpus test; existing non-AI and AI tests unchanged).

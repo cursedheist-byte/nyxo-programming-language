@@ -26,7 +26,11 @@ WAV/STFT/log-mel/MFCC audio preprocessing, benchmarked against
 Pillow/NumPy/zlib; P9 adds the dependency-free `nyx_data` columnar data
 engine - RFC 4180 CSV/JSONL, typed columns with validity bits and a string
 arena, filters, stable multi-key sort, hash group-by, hash join and
-deterministic split - benchmarked against pandas 3.0.5); CUDA is an explicit,
+deterministic split - benchmarked against pandas 3.0.5; P10 adds explicit
+OpenCL execution of an f32 `nyx_aig` graph subset through `GpuCompiledGraph`/
+`run_graph_gpu` in Rust and `Graph.compile_gpu()`/`Graph.run_gpu()`/
+`GpuCompiledGraph` in `nyx_ai.graph`, with compile-time rejection of every
+unsupported op and no CPU fallback); CUDA is an explicit,
 compiled-out boundary that fails loudly and is never substituted with CPU;
 NYXO loses most kernel/model rows to OpenBLAS and ONNX Runtime and wins a
 minority honestly reported; the fused CPU attention kernel is not
@@ -59,7 +63,7 @@ Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
 | `04_transformer_lm.nyx` | BPE tokenizer, tiny GQA `CausalLM`, KV cache equivalence, sampling, greedy generation, save/load |
 | `05_agents_tools.nyx` | `MockProvider`, tool registry, policies/approval, workflows, checkpoints, streaming, memory |
 | `06_rag_vector_search.nyx` | documents, chunking, hashing embeddings, vector search, metadata filters, retrieval context |
-| `07_compiled_graph.nyx` | `nyx_aig` graph optimisation, kernel selection, memory plan, compiled execution, CUDA error boundary |
+| `07_compiled_graph.nyx` | `nyx_aig` graph optimisation, kernel selection, memory plan, compiled execution, CUDA error boundary, explicit OpenCL graph subset (`compile_gpu`/`run_gpu`, unsupported-op error) |
 | `08_interop_formats.nyx` | Safetensors, GGUF (Q8_0), ONNX MLP subset, tokenizer JSON round trips |
 | `09_aot_tensors.nyx` | CPU-only `nyx_ai` subset that runs under the interpreter and `nyxo build --aot` (static validation, device folding, f32 fusion) |
 | `10_inference_quantization.nyx` | INT8/INT4 weight-only quantization, reference vs fused attention, HF config/state-dict/checkpoint interop, `InferenceEngine` cached decode and greedy generation |
@@ -90,6 +94,8 @@ transport, streaming, tool execution, vector persistence and ANN hardening),
 [ADR-0019](../adr/0019-omniversal-fast-paths-and-multimodal.md) (P7/P8 fast
 paths and `nyx_media`), [ADR-0020](../adr/0020-nyx-data-columnar-engine.md)
 (P9 `nyx_data` columnar engine and data-engineering benchmark domain),
+[ADR-0021](../adr/0021-aig-opencl-gpu-execution.md) (P10 explicit OpenCL
+execution of the f32 `nyx_aig` graph subset),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
 results for the reference host).
@@ -150,7 +156,15 @@ from nyx_ai import agents, generate, generate_greedy, train_bpe, split_tokens
   `WriteFileTool`, `ListDirTool`, `JsonQueryTool`, `CalculatorTool`).
 - `nyx_ai.data`: the document/CSV/JSONL/chunking/schema helpers.
 - `nyx_ai.graph`: `Graph`, `CompiledGraph`, `run_graph`, kernel-plan and
-  memory-plan inspection. See `examples/ai/07_compiled_graph.nyx`.
+  memory-plan inspection; explicit OpenCL subset: `GpuCompiledGraph` (lazy
+  `open()`, `run(inputs)`, `last_stats()`), `Graph.compile_gpu()`,
+  `Graph.run_gpu(inputs)`, module helpers `run_graph_gpu(graph, inputs)` and
+  `check_gpu_supported(graph)`. Supported: f32 Input/Const, equal-shape
+  add/sub/mul, relu/sigmoid/tanh/silu/gelu, scalar add/sub/mul, 2-D matmul,
+  reduce-all sum/mean/max, last-axis softmax/log_softmax and affine LayerNorm
+  with 1-D tail; anything else raises `NotImplementedError` at compile time
+  (no silent CPU fallback); CUDA is explicitly unavailable. See
+  `examples/ai/07_compiled_graph.nyx`.
 
 Every method call into these objects is handled by the interpreter's native
 object bridge (`crates/nyx_runtime/src/ai/`); ordinary Python/NYXO programs
@@ -160,6 +174,16 @@ that do not import `nyx_ai` do not enter that code path.
 
 - CUDA is not compiled or tested; `Device.parse("cuda")`, `Tensor.to_device`
   and `Graph.set_device("cuda")` all fail with explicit errors.
+- GPU graph execution (`nyx_aig::gpu`, ADR-0021) is an explicit f32 subset
+  with no CPU fallback: equal-shape add/sub/mul, relu/sigmoid/tanh/silu/gelu,
+  scalar add/sub/mul, 2-D matmul, reduce-all sum/mean/max, last-axis softmax/
+  log_softmax and affine LayerNorm (1-D tail). Broadcasting, division, pow,
+  exp/log/sqrt/neg/abs, axis reductions, reshape/transpose/permute/concat,
+  rms_norm, embedding, clip and fused elementwise nodes are rejected at compile
+  time with `NotImplementedError`/`UnsupportedOp`. No GPU autograd, training,
+  quantized kernels or CUDA; on the reference GT 730 kernel-level GEMM and
+  attention are slower than NYXO CPU, and no graph-execution speed claim is
+  made (no GPU graph benchmark row exists in protocol 2.5).
 - The native AOT compiler (`nyxo build --aot`) accepts a CPU-only subset of
   `nyx_ai`: tensors, creation functions, elementwise operators/activations,
   views, reductions, softmax, matmul, concat/split and introspection, with

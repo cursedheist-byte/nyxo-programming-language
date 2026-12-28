@@ -16,21 +16,28 @@
 //! * an interpreter ([`run_graph`]) whose per-node semantics call the same
 //!   kernels as the unfused tensor engine, so numerical differences are
 //!   limited to floating-point rounding inside fused chains;
+//! * optional OpenCL execution of the float32 kernel subset
+//!   ([`GpuCompiledGraph`], [`run_graph_gpu`]) with explicit
+//!   [`AigError::UnsupportedOp`] errors for ops without an OpenCL kernel;
 //! * exact JSON serialization of graphs ([`graph_to_json`], [`graph_from_json`]).
 //!
-//! Execution is CPU-only in this build.  Assigning a CUDA device to a graph
-//! makes execution fail with [`AigError::DeviceUnavailable`]; a CPU result is
-//! never reported as a GPU result.
+//! CPU execution is the default. Assigning a CUDA device to a graph makes
+//! CPU execution fail with [`AigError::DeviceUnavailable`]; a CPU result is
+//! never reported as a GPU result. GPU execution is an explicit separate
+//! entry point ([`run_graph_gpu`]) on a real [`nyx_tensor::gpu::GpuContext`],
+//! and never falls back to the CPU for unsupported ops.
 
 use std::fmt;
 
 pub mod exec;
+pub mod gpu;
 pub mod ir;
 pub mod opt;
 pub mod plan;
 pub mod serialize;
 
 pub use exec::{run_graph, run_node, ExecutionStats, Executor};
+pub use gpu::{check_gpu_supported, run_graph_gpu, GpuCompiledGraph, GpuExecutionStats};
 pub use ir::{
     ElemBinary, ElemExpr, ElemUnary, Graph, GraphStats, Node, NodeId, Op, OpCategory, ReduceOp,
     ScalarOp,
@@ -56,6 +63,10 @@ pub enum AigError {
     DeviceUnavailable(String),
     MissingInput(String),
     InputMismatch(String),
+    /// An op (or op configuration) has no OpenCL kernel in the GPU executor.
+    UnsupportedOp(String),
+    /// An error reported by the OpenCL runtime.
+    Gpu(String),
 }
 
 impl fmt::Display for AigError {
@@ -69,6 +80,8 @@ impl fmt::Display for AigError {
             AigError::DeviceUnavailable(m) => write!(f, "device unavailable: {}", m),
             AigError::MissingInput(m) => write!(f, "missing input: {}", m),
             AigError::InputMismatch(m) => write!(f, "input mismatch: {}", m),
+            AigError::UnsupportedOp(m) => write!(f, "unsupported GPU op: {}", m),
+            AigError::Gpu(m) => write!(f, "GPU error: {}", m),
         }
     }
 }

@@ -13,11 +13,13 @@ use std::path::Path;
 use std::rc::Rc;
 
 use nyx_aig::exec::{ExecutionStats, Executor};
+use nyx_aig::gpu::{GpuCompiledGraph, GpuExecutionStats};
 use nyx_aig::ir::{ElemBinary, ElemUnary, Graph, GraphStats, OpCategory, ReduceOp, ScalarOp};
 use nyx_aig::opt::{self, OptReport, PassReport};
 use nyx_aig::plan::{self, CompiledGraph, KernelPlan, MemoryPlan};
 use nyx_aig::serialize::{graph_from_json, graph_to_json};
 use nyx_json::Json;
+use nyx_tensor::gpu::GpuContext;
 use nyx_tensor::{cpu, DType, Device, Tensor};
 
 use super::tensor::{as_tensor, wrap_tensor};
@@ -38,6 +40,14 @@ pub struct GraphObj {
 
 pub struct CompiledGraphObj {
     pub compiled: RefCell<CompiledGraph>,
+}
+
+/// A compiled graph for the OpenCL subset.  The OpenCL context is opened
+/// lazily on the first `run` (or explicitly through `open`), and the compiled
+/// graph is reused across calls.  No CPU fallback exists on this path.
+pub struct GpuCompiledGraphObj {
+    pub compiled: RefCell<GpuCompiledGraph>,
+    pub context: RefCell<Option<GpuContext>>,
 }
 
 fn wrap_graph(graph: Graph) -> Value {
@@ -62,12 +72,47 @@ fn wrap_compiled(c: CompiledGraph) -> Value {
     )
 }
 
+fn wrap_gpu_compiled(c: GpuCompiledGraph) -> Value {
+    new_native(
+        "graph.GpuCompiledGraph",
+        "GpuCompiledGraph",
+        "nyx_ai.graph",
+        Rc::new(GpuCompiledGraphObj {
+            compiled: RefCell::new(c),
+            context: RefCell::new(None),
+        }),
+    )
+}
+
 fn graph_obj(v: &Value) -> Option<Rc<GraphObj>> {
     native_rc::<GraphObj>(v)
 }
 
 fn compiled_obj(v: &Value) -> Option<Rc<CompiledGraphObj>> {
     native_rc::<CompiledGraphObj>(v)
+}
+
+fn gpu_compiled_obj(v: &Value) -> Option<Rc<GpuCompiledGraphObj>> {
+    native_rc::<GpuCompiledGraphObj>(v)
+}
+
+fn gpu_open() -> Result<GpuContext, NyxError> {
+    GpuContext::open_default().map_err(|e| {
+        NyxError::new(
+            "RuntimeError",
+            format!("OpenCL GPU unavailable: {}", e),
+        )
+    })
+}
+
+fn gpu_exec_stats_to_value(s: &GpuExecutionStats) -> Value {
+    dict_of(vec![
+        ("nodes_executed", Value::Int(s.nodes_executed as i64)),
+        ("inputs_uploaded", Value::Int(s.inputs_uploaded as i64)),
+        ("constants_uploaded", Value::Int(s.constants_uploaded as i64)),
+        ("outputs_downloaded", Value::Int(s.outputs_downloaded as i64)),
+        ("values_released", Value::Int(s.values_released as i64)),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -724,6 +769,19 @@ fn graph_method(
             drop(g);
             return Ok(wrap_compiled(cg));
         }
+        "compile_gpu" => {
+            let cg = GpuCompiledGraph::compile(&g).map_err(gerr)?;
+            drop(g);
+            return Ok(wrap_gpu_compiled(cg));
+        }
+        "run_gpu" => {
+            let ins = tensors_arg(req_arg(args, kwargs, 1, "inputs", name)?, "inputs")?;
+            let mut c = GpuCompiledGraph::compile(&g).map_err(gerr)?;
+            drop(g);
+            let ctx = gpu_open()?;
+            let outs = c.run(&ctx, ctx.default_stream(), &ins).map_err(gerr)?;
+            return Ok(run_to_values(outs));
+        }
         "run" | "execute" => {
             let ins = tensors_arg(req_arg(args, kwargs, 1, "inputs", name)?, "inputs")?;
             let mut ex = Executor::new();
@@ -857,11 +915,97 @@ fn compiled_method(
 }
 
 // ---------------------------------------------------------------------------
+// GPU-compiled graph methods
+// ---------------------------------------------------------------------------
+
+fn gpu_compiled_method(
+    name: &str,
+    recv: &Value,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Value, NyxError> {
+    let obj = gpu_compiled_obj(recv)
+        .ok_or_else(|| NyxError::type_error("expected a GpuCompiledGraph"))?;
+    if name == "__repr__" || name == "__str__" {
+        let c = obj.compiled.borrow();
+        return Ok(Value::str(&format!(
+            "GpuCompiledGraph(inputs={}, nodes={}, open={})",
+            c.inputs.len(),
+            c.graph.len(),
+            obj.context.borrow().is_some()
+        )));
+    }
+    match name {
+        "open" => {
+            let mut ctx = obj.context.borrow_mut();
+            if ctx.is_none() {
+                *ctx = Some(gpu_open()?);
+            }
+            Ok(Value::Bool(true))
+        }
+        "is_open" => Ok(Value::Bool(obj.context.borrow().is_some())),
+        "run" | "execute" => {
+            let ins = tensors_arg(req_arg(args, kwargs, 1, "inputs", name)?, "inputs")?;
+            let mut c = obj.compiled.borrow_mut();
+            let mut ctx_slot = obj.context.borrow_mut();
+            if ctx_slot.is_none() {
+                *ctx_slot = Some(gpu_open()?);
+            }
+            let ctx = ctx_slot.as_ref().unwrap();
+            let outs = c.run(ctx, ctx.default_stream(), &ins).map_err(gerr)?;
+            Ok(run_to_values(outs))
+        }
+        "last_stats" => {
+            let c = obj.compiled.borrow();
+            Ok(match c.last_stats() {
+                Some(s) => gpu_exec_stats_to_value(s),
+                None => Value::None,
+            })
+        }
+        "inputs" => {
+            let c = obj.compiled.borrow();
+            Ok(Value::list(
+                c.inputs
+                    .iter()
+                    .map(|s| {
+                        dict_of(vec![
+                            ("name", Value::str(&s.name)),
+                            (
+                                "shape",
+                                Value::list(
+                                    s.shape.iter().map(|&d| Value::Int(d as i64)).collect(),
+                                ),
+                            ),
+                            ("dtype", Value::str(s.dtype.name())),
+                        ])
+                    })
+                    .collect(),
+            ))
+        }
+        "report" => {
+            let c = obj.compiled.borrow();
+            Ok(dict_of(vec![
+                ("folded", Value::Int(c.folded as i64)),
+                ("simplified", Value::Int(c.simplified as i64)),
+                ("cse", Value::Int(c.cse_removed as i64)),
+                ("dead", Value::Int(c.dead_removed as i64)),
+            ]))
+        }
+        "stats" => Ok(stats_to_value(&obj.compiled.borrow().graph.stats())),
+        "graph" | "to_json" | "to_dict" => Ok(graph_to_value(&obj.compiled.borrow().graph)),
+        other => Err(NyxError::attribute_error(format!(
+            "GpuCompiledGraph has no method '{}'",
+            other
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Attribute lookup and method dispatch
 // ---------------------------------------------------------------------------
 
 pub fn get_attr(value: &Value, name: &str) -> Option<Result<Value, NyxError>> {
-    if graph_obj(value).is_some() || compiled_obj(value).is_some() {
+    if graph_obj(value).is_some() || compiled_obj(value).is_some() || gpu_compiled_obj(value).is_some() {
         return Some(Ok(super::method_value(value, name)));
     }
     None
@@ -879,6 +1023,9 @@ pub fn call_method(
     }
     if compiled_obj(recv).is_some() {
         return Some(compiled_method(name, recv, args, kwargs));
+    }
+    if gpu_compiled_obj(recv).is_some() {
+        return Some(gpu_compiled_method(name, recv, args, kwargs));
     }
     None
 }
@@ -920,6 +1067,12 @@ pub fn construct(
                 .ok_or_else(|| NyxError::type_error("CompiledGraph() missing 'graph'"))?;
             let g = value_to_graph(gv)?;
             Ok(wrap_compiled(CompiledGraph::compile(&g).map_err(gerr)?))
+        })(),
+        "graph.GpuCompiledGraph" => (|| {
+            let gv = opt_arg(args, kwargs, 0, "graph")
+                .ok_or_else(|| NyxError::type_error("GpuCompiledGraph() missing 'graph'"))?;
+            let g = value_to_graph(gv)?;
+            Ok(wrap_gpu_compiled(GpuCompiledGraph::compile(&g).map_err(gerr)?))
         })(),
         _ => return None,
     };
@@ -966,6 +1119,13 @@ pub fn static_call(
                 .ok_or_else(|| NyxError::type_error("CompiledGraph.compile() missing 'graph'"))?;
             let g = value_to_graph(v)?;
             Ok(wrap_compiled(CompiledGraph::compile(&g).map_err(gerr)?))
+        })(),
+        ("graph.GpuCompiledGraph", "compile") => (|| {
+            let v = args
+                .first()
+                .ok_or_else(|| NyxError::type_error("GpuCompiledGraph.compile() missing 'graph'"))?;
+            let g = value_to_graph(v)?;
+            Ok(wrap_gpu_compiled(GpuCompiledGraph::compile(&g).map_err(gerr)?))
         })(),
         _ => return None,
     };
@@ -1049,6 +1209,26 @@ pub fn call_fn(
             let outs = nyx_aig::exec::run_graph(&g, &ins).map_err(gerr)?;
             Ok(run_to_values(outs))
         })(),
+        "compile_gpu" => (|| {
+            let v = req_arg(args, kwargs, 0, "graph", name)?;
+            let g = value_to_graph(v)?;
+            Ok(wrap_gpu_compiled(GpuCompiledGraph::compile(&g).map_err(gerr)?))
+        })(),
+        "run_graph_gpu" => (|| {
+            let v = req_arg(args, kwargs, 0, "graph", name)?;
+            let g = value_to_graph(v)?;
+            let ins = tensors_arg(req_arg(args, kwargs, 1, "inputs", name)?, "inputs")?;
+            let ctx = gpu_open()?;
+            let outs = nyx_aig::gpu::run_graph_gpu(&g, &ctx, ctx.default_stream(), &ins)
+                .map_err(gerr)?;
+            Ok(run_to_values(outs))
+        })(),
+        "check_gpu_supported" => (|| {
+            let v = req_arg(args, kwargs, 0, "graph", name)?;
+            let g = value_to_graph(v)?;
+            nyx_aig::gpu::check_gpu_supported(&g).map_err(gerr)?;
+            Ok(Value::Bool(true))
+        })(),
         "to_json" | "graph_to_json" => (|| {
             let v = req_arg(args, kwargs, 0, "graph", name)?;
             let g = value_to_graph(v)?;
@@ -1067,6 +1247,7 @@ pub fn api_items() -> Vec<(&'static str, &'static str)> {
     vec![
         ("Graph", "@graph.Graph"),
         ("CompiledGraph", "@graph.CompiledGraph"),
+        ("GpuCompiledGraph", "@graph.GpuCompiledGraph"),
         ("optimize", "optimize"),
         ("fold_constants", "fold_constants"),
         ("simplify", "simplify"),
@@ -1077,7 +1258,10 @@ pub fn api_items() -> Vec<(&'static str, &'static str)> {
         ("kernel_plan", "kernel_plan"),
         ("memory_plan", "memory_plan"),
         ("compile", "compile"),
+        ("compile_gpu", "compile_gpu"),
         ("run_graph", "run_graph"),
+        ("run_graph_gpu", "run_graph_gpu"),
+        ("check_gpu_supported", "check_gpu_supported"),
         ("graph_to_json", "graph_to_json"),
         ("graph_from_json", "graph_from_json"),
     ]

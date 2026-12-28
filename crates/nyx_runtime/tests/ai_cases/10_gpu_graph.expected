@@ -1,0 +1,15 @@
+gpu class exported: True check supported: True
+compiled: GpuCompiledGraph(inputs=1, nodes=7, open=false) open: False inputs: x [2, 3] float32
+report: {'folded': 0, 'simplified': 0, 'cse': 0, 'dead': 0} graph outputs: 1
+cpu run shape: (2, 4) row sums: [1.0, 1.0]
+compile does not open device: True
+div compile_gpu: NotImplementedError unsupported GPU op: node 2 (div): binary 'div' has no OpenCL kernel (supported: add, sub, mul)
+div check: NotImplementedError unsupported GPU op: node 2 (div): binary 'div' has no OpenCL kernel (supported: add, sub, mul)
+div run_gpu: NotImplementedError unsupported GPU op: node 2 (div): binary 'div' has no OpenCL kernel (supported: add, sub, mul)
+broadcast add: NotImplementedError unsupported GPU op: node 2 (add): OpenCL binary kernels need equal shapes (no broadcasting), got [2, 3] and [3]
+softmax axis 0: NotImplementedError unsupported GPU op: node 1 (softmax): OpenCL softmax kernels normalize the last axis only, got axis 0 on rank 2
+reduce_all min: NotImplementedError unsupported GPU op: node 1 (reduce_all_min): reduce-all 'min' has no OpenCL kernel (supported: sum, mean, max)
+reshape: NotImplementedError unsupported GPU op: node 1 (reshape): reshape has no OpenCL kernel
+fused elementwise: NotImplementedError unsupported GPU op: node 2 (fused): fused elementwise expressions are CPU-only; GpuCompiledGraph::compile does not fuse elementwise chains
+float64: NotImplementedError unsupported GPU op: node 0 (input): GPU execution supports float32 only, but this node has dtype float64
+constructors: GpuCompiledGraph(inputs=1, nodes=7, open=false) GpuCompiledGraph(inputs=1, nodes=7, open=false)

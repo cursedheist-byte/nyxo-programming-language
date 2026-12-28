@@ -34,7 +34,7 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers with retry/rate-limit/SSE streaming, built-in HTTP transport (WinHTTP HTTPS on Windows, plain TCP HTTP fallback), tools/policies/sandbox/audit/budgets/typed args, agent loop with bounded parallel tool batches, workflows/checkpoints, memory store, documents/chunking/embedding/vector index with persistence, HNSW ANN index, retriever/RAG |
 | `nyx_media` | `crates/nyx_media/src/` | Dependency-free image/audio preprocessing: PNG/BMP/PPM decode, PNG/PPM encode, resize/crop/grayscale/tensor/patchify, WAV decode/encode, FFT/STFT/log-mel/MFCC |
 | `nyx_data` | `crates/nyx_data/src/{value,column,csv,jsonl,table}.rs` | Dependency-free columnar data engine: typed columns with validity bits and a string arena, RFC 4180 CSV reader/writer with type inference, flat JSONL reader, filter, stable multi-key sort, hash group-by, hash join, deterministic split |
-| `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation |
+| `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize,gpu}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation, explicit OpenCL GPU execution of the f32 kernel subset (`GpuCompiledGraph`/`run_graph_gpu`, compile-time rejection of unsupported ops) |
 | `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs` | `nyx_ai` package bridge: native class objects, attribute/method/operator dispatch for the interpreter |
 | `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` |
 
@@ -331,6 +331,19 @@ CPU-only, single-threaded and return `Result` with explicit `DataError`s.
   `KernelKey`; `plan_memory` liveness-analyses buffers into reusable `BufferSlot`s;
   `CompiledGraph` ties validation, optimisation, planning, specialisation and
   cached execution together. Graphs serialise to/from JSON (`serialize.rs`).
+- **Explicit OpenCL execution (`gpu.rs`, ADR-0021):** `GpuCompiledGraph`
+  optimises with the GPU-safe passes (constant folding, simplification, CSE,
+  dead-code elimination; no elementwise fusion), checks every live node at
+  compile time and runs on a real `nyx_tensor::gpu` context. Supported f32
+  subset: equal-shape add/sub/mul, relu/sigmoid/tanh/silu/gelu, scalar
+  add/sub/mul, 2-D matmul, reduce-all sum/mean/max, last-axis softmax/
+  log_softmax and affine LayerNorm with 1-D tail. Everything else fails with
+  `AigError::UnsupportedOp` naming the node; there is no CPU fallback.
+  `run()` takes host tensors (H2D/D2H counted in stats), `run_device()` takes
+  and returns device-resident `GpuTensor`s. The interpreter exposes
+  `Graph.compile_gpu()`, `Graph.run_gpu()`, `GpuCompiledGraph` (lazy context
+  open, reusable) and the module helpers `run_graph_gpu`/`check_gpu_supported`;
+  unsupported graphs raise `NotImplementedError`.
 
 ## Runtime bridge (`nyx_runtime::ai`)
 
@@ -400,6 +413,12 @@ activation quantization, no quantisation-aware/quantized training, no
 mixed-precision autocast/AMP, no paged attention and no sharded checkpoints.
 CUDA is designed for in ADR-0011 and deliberately not claimed.
 
+For GPU graph execution (ADR-0021): f32 subset only (no f64/f16, no
+broadcasting, no fused elementwise OpenCL kernels, no reshape/transpose/concat/
+reduce-axis/rms_norm/embedding kernels), no GPU autograd/training, no
+quantized GPU kernels, no GPU memory planner beyond last-use release, and no
+CUDA. On the reference GT 730 the kernel-level GEMM/attention rows are slower
+than NYXO CPU (ADR-0014); no graph-execution speed claim is made.
 For agents/RAG (ADR-0018): no TLS on non-Windows (the fallback transport is
 plain HTTP only), no proxy authentication, client certificates, HTTP/2,
 redirect following or chunked trailers, no hosted-LLM API test, no ANN SIMD
@@ -409,4 +428,5 @@ For multimodal (ADR-0019) and data engineering (ADR-0020): no JPEG/WebP/GIF,
 16-bit/interlaced PNG, MP3/FLAC/Opus, inverse STFT or windowed-sinc resampler;
 no Parquet/ORC/Arrow, streaming/out-of-core or multi-threaded data operators,
 SQL layer or runtime-bridge exposure of `nyx_media`/`nyx_data`.
-See [STATUS.md](STATUS.md), ADR-0016, ADR-0018, ADR-0019 and ADR-0020.
+See [STATUS.md](STATUS.md), ADR-0016, ADR-0018, ADR-0019, ADR-0020 and
+ADR-0021.
