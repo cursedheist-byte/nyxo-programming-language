@@ -461,6 +461,26 @@ impl MultiHeadAttention {
         })
     }
 
+    /// Number of attention-dropout masks drawn by this module.
+    pub fn dropout_counter(&self) -> u64 {
+        self.drop_counter.get()
+    }
+
+    /// Restore the attention-dropout mask counter from a checkpoint.
+    pub fn set_dropout_counter(&self, value: u64) {
+        self.drop_counter.set(value);
+    }
+
+    /// Seed mixed with the attention-dropout mask counter.
+    pub fn dropout_seed(&self) -> u64 {
+        self.drop_seed
+    }
+
+    /// Restore the attention-dropout seed from a checkpoint.
+    pub fn set_dropout_seed(&mut self, seed: u64) {
+        self.drop_seed = seed;
+    }
+
     fn project(&self, proj: &Linear, x: &Var, heads: usize) -> Result<Var> {
         let shape = x.shape();
         let (b, t) = (shape[0], shape[1]);
@@ -1170,6 +1190,57 @@ impl CausalLM {
     /// model uses dropout.
     pub fn any_training(&self) -> bool {
         self.blocks.iter().any(|b| b.attn.is_training())
+    }
+
+    /// Snapshot all stochastic dropout mask counters in a stable order:
+    /// two entries per block (attention dropout, MLP dropout).
+    pub fn dropout_counters(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.blocks.len() * 2);
+        for b in &self.blocks {
+            out.push(b.attn.dropout_counter());
+            out.push(b.mlp.dropout.as_ref().map(|d| d.counter()).unwrap_or(0));
+        }
+        out
+    }
+
+    /// Snapshot stochastic dropout state `(seed, counter)` in a stable order:
+    /// two entries per block (attention dropout, MLP dropout; `(0, 0)` when a
+    /// block has no MLP dropout configured).
+    pub fn dropout_state(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::with_capacity(self.blocks.len() * 2);
+        for b in &self.blocks {
+            out.push((b.attn.dropout_seed(), b.attn.dropout_counter()));
+            match &b.mlp.dropout {
+                Some(d) => out.push((d.seed(), d.counter())),
+                None => out.push((0, 0)),
+            }
+        }
+        out
+    }
+
+    /// Restore stochastic dropout seeds and mask counters saved by
+    /// [`CausalLM::dropout_state`].  Both are required: model loading rebuilds
+    /// modules from `config.json`, which does not carry the construction seed.
+    pub fn restore_dropout_state(&mut self, states: &[(u64, u64)]) -> Result<()> {
+        let expected = self.blocks.len() * 2;
+        if states.len() != expected {
+            return Err(NnError::Format(format!(
+                "dropout state has {} entries, expected {}",
+                states.len(),
+                expected
+            )));
+        }
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let (aseed, acount) = states[2 * i];
+            b.attn.set_dropout_seed(aseed);
+            b.attn.set_dropout_counter(acount);
+            if let Some(d) = b.mlp.dropout.as_mut() {
+                let (mseed, mcount) = states[2 * i + 1];
+                d.set_seed(mseed);
+                d.set_counter(mcount);
+            }
+        }
+        Ok(())
     }
 
     /// Attach LoRA adapters to every attention and feed-forward projection and

@@ -2,10 +2,12 @@
 //! accumulation, gradient clipping, learning-rate schedules, metrics and
 //! resumable checkpoints.
 //!
-//! Training is deterministic (no dropout, fixed batch order, fixed arithmetic)
-//! for a given seed and configuration.  With dropout enabled, the dropout
-//! counters are not checkpointed, so a resumed run continues with a fresh mask
-//! sequence; this is documented rather than hidden.
+//! Training is deterministic (fixed batch order, fixed arithmetic) for a given
+//! seed and configuration.  With dropout enabled, each site's seed and mask
+//! counter are stored in `train_state.json` (`dropout_state`) and restored on
+//! checkpoint resume, so a resumed run draws the same masks as an uninterrupted
+//! run.  Legacy checkpoints without `dropout_state` resume with a fresh mask
+//! sequence.
 
 use std::fs;
 use std::path::Path;
@@ -310,6 +312,15 @@ impl EvalMetrics {
     }
 }
 
+/// Checkpointed stochastic state of one dropout site: the module seed and the
+/// number of masks already drawn.  Both are persisted because model loading
+/// reconstructs modules without the original construction seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropoutMaskState {
+    pub seed: u64,
+    pub counter: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TrainState {
     /// Next epoch to run (epochs fully completed).
@@ -327,6 +338,9 @@ pub struct TrainState {
     pub epoch_tokens: u64,
     pub epoch_samples: u64,
     pub epoch_steps: u64,
+    /// Stochastic dropout seeds and mask counters captured at checkpoint time.
+    /// Empty in legacy checkpoints written before dropout persistence existed.
+    pub dropout_state: Vec<DropoutMaskState>,
 }
 
 impl TrainState {
@@ -352,6 +366,22 @@ impl TrainState {
         o.set("epoch_tokens", Json::int(self.epoch_tokens as i64));
         o.set("epoch_samples", Json::int(self.epoch_samples as i64));
         o.set("epoch_steps", Json::int(self.epoch_steps as i64));
+        o.set(
+            "dropout_state",
+            Json::Array(
+                self.dropout_state
+                    .iter()
+                    .map(|s| {
+                        let mut item = Json::obj();
+                        // Seeds span the full u64 range; decimal strings keep
+                        // every bit through JSON's signed integer model.
+                        item.set("seed", Json::str(s.seed.to_string()));
+                        item.set("counter", Json::str(s.counter.to_string()));
+                        item
+                    })
+                    .collect(),
+            ),
+        );
         o
     }
 
@@ -406,6 +436,34 @@ impl TrainState {
                 "train state partial-epoch accumulators must be finite".to_string(),
             ));
         }
+        let mut dropout_state = Vec::new();
+        if let Some(Json::Array(items)) = j.get("dropout_state") {
+            let parse_u64 = |item: &Json, key: &str, idx: usize| -> Result<u64> {
+                let bad = || {
+                    NnError::Format(format!(
+                        "train state dropout_state[{}].{} must be an unsigned 64-bit integer",
+                        idx, key
+                    ))
+                };
+                match item.get(key) {
+                    Some(Json::Str(s)) => s.parse::<u64>().map_err(|_| bad()),
+                    Some(Json::Int(v)) if *v >= 0 => Ok(*v as u64),
+                    _ => Err(bad()),
+                }
+            };
+            for (i, item) in items.iter().enumerate() {
+                if !matches!(item, Json::Object(_)) {
+                    return Err(NnError::Format(format!(
+                        "train state dropout_state[{}] must be an object",
+                        i
+                    )));
+                }
+                dropout_state.push(DropoutMaskState {
+                    seed: parse_u64(item, "seed", i)?,
+                    counter: parse_u64(item, "counter", i)?,
+                });
+            }
+        }
         Ok(TrainState {
             epoch: u("epoch"),
             batches_done_in_epoch: u("batches_done_in_epoch") as usize,
@@ -418,6 +476,7 @@ impl TrainState {
             epoch_tokens: partial_tokens,
             epoch_samples: partial_samples,
             epoch_steps: partial_steps,
+            dropout_state,
         })
     }
 }
@@ -443,6 +502,16 @@ pub struct Trainer {
 impl Trainer {
     pub fn new(model: CausalLM, config: TrainConfig) -> Result<Trainer> {
         config.validate()?;
+        // Training is float32 compute + float32 master weights.  Half/bfloat16
+        // parameters are supported for inference/storage only; mixed-precision
+        // training is not implemented and therefore explicitly rejected rather
+        // than silently claimed.
+        if model.config.dtype != nyx_tensor::DType::F32 {
+            return Err(NnError::Invalid(format!(
+                "Trainer supports F32 models only; got {} (mixed-precision training is not implemented or verified)",
+                model.config.dtype.name()
+            )));
+        }
         let params = crate::optim::trainable(&model.parameters());
         if params.is_empty() {
             return Err(NnError::Invalid(
@@ -547,10 +616,16 @@ impl Trainer {
             dir.join("train_config.json"),
             self.config.to_json().stringify(),
         )?;
-        fs::write(
-            dir.join("train_state.json"),
-            self.state.to_json().stringify(),
-        )?;
+        // Capture the live stochastic dropout seeds and mask counters together
+        // with the durable trainer state so dropout resume is exact.
+        let mut state = self.state.clone();
+        state.dropout_state = self
+            .model
+            .dropout_state()
+            .into_iter()
+            .map(|(seed, counter)| DropoutMaskState { seed, counter })
+            .collect();
+        fs::write(dir.join("train_state.json"), state.to_json().stringify())?;
         safetensors::save_file(
             dir.join("optimizer.safetensors"),
             &self.optimizer.state_dict(),
@@ -584,6 +659,14 @@ impl Trainer {
         let opt_tensors = safetensors::load_file(dir.join("optimizer.safetensors"))?;
         let mut trainer = Trainer::new(model, config)?;
         trainer.optimizer.load_state_dict(&opt_tensors)?;
+        if !state.dropout_state.is_empty() {
+            let pairs: Vec<(u64, u64)> = state
+                .dropout_state
+                .iter()
+                .map(|s| (s.seed, s.counter))
+                .collect();
+            trainer.model.restore_dropout_state(&pairs)?;
+        }
         trainer.state = state;
         Ok(trainer)
     }
@@ -638,6 +721,11 @@ impl Trainer {
             let start_batch = self.state.batches_done_in_epoch.min(n_batches);
             let params = self.optimizer.params.clone();
             let mut accum_count = 0usize;
+            // Number of micro-batches in the current accumulation group.  The
+            // final group of an epoch may be shorter than
+            // `grad_accum_steps`; scaling by the actual group length keeps
+            // its gradient an unbiased mean instead of shrinking it.
+            let mut group_len = accum;
             // Resume partial-epoch aggregates from the saved state so a
             // mid-epoch checkpoint produces the same epoch metrics as an
             // uninterrupted run.
@@ -654,8 +742,9 @@ impl Trainer {
                 };
                 if accum_count == 0 {
                     self.optimizer.zero_grad();
+                    group_len = accum.min(n_batches - bi).max(1);
                 }
-                let scale = 1.0 / accum as f64;
+                let scale = 1.0 / group_len as f64;
                 let (loss_var, acc) = self.batch_loss(&batch)?;
                 let loss_val = loss_var.item_f64()?;
                 if !loss_val.is_finite() {
@@ -682,7 +771,7 @@ impl Trainer {
                 self.state.epoch_tokens = tokens_epoch;
                 self.state.epoch_samples = samples_epoch;
                 let is_last = bi + 1 == n_batches;
-                if accum_count == accum || is_last {
+                if accum_count == group_len || is_last {
                     let lr = self
                         .config
                         .schedule

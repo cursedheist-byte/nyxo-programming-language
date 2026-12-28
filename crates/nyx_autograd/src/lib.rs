@@ -11,6 +11,7 @@
 //! input dtype; broadcasting is reversed by summation over the broadcast axes.
 
 mod backward_ops;
+pub mod gradcheck;
 pub mod ops;
 
 use std::cell::{Cell, RefCell};

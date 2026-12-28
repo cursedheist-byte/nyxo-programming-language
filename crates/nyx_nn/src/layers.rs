@@ -790,6 +790,23 @@ impl Dropout {
         d.training = false;
         Ok(d)
     }
+    /// Number of training masks drawn since construction or restore.
+    pub fn counter(&self) -> u64 {
+        self.counter.get()
+    }
+    /// Restore a checkpointed mask counter so resumed training draws the
+    /// same mask sequence as an uninterrupted run.
+    pub fn set_counter(&self, value: u64) {
+        self.counter.set(value);
+    }
+    /// Seed mixed with the mask counter.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+    /// Restore the seed of a checkpointed dropout module.
+    pub fn set_seed(&mut self, seed: u64) {
+        self.seed = seed;
+    }
 }
 
 impl Module for Dropout {
