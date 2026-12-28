@@ -5,9 +5,9 @@ Measured numbers for the reference host are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
 preserved in `benchmarks/ai/results/raw/`. This page documents the rules the
 suite follows so results can be interpreted and reproduced honestly. The
-current static protocol is version 2.2 (`benchmark_protocol.json`, 58 rows:
-46 CPU/NYXO + 12 real OpenCL GPU rows = 29 matched reference rows + 17 CPU
-NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.2).
+current static protocol is version 2.3 (`benchmark_protocol.json`, 66 rows:
+54 CPU rows + 12 real OpenCL GPU rows = 29 matched reference rows + 25 CPU
+NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.3).
 
 ## Rules
 
@@ -56,7 +56,16 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.2).
      - `trainer.checkpoint_roundtrip.*`: `checkpoint_weights_max_abs_diff == 0`
        with optimizer diff 0, dropout state restored and counters equal;
      - `causal_lm.lora_train_step.*`: `loss_last_measured <
-       loss_first_measured` (inequality).
+       loss_first_measured` (inequality);
+     - P6 ANN rows: `ann_recall_at_10_error <= 0.05` (unfiltered and batch),
+       `ann_filtered_recall_at_10_error <= 0.05`, and
+       `ann_persistence_mismatches == 0` / `ann_update_errors == 0`; every row
+       also requires `ann_*_verified == true` / `self_verified == true`;
+     - P6 SSE row: `sse_decode_mismatches == 0` with `self_verified == true`;
+     - P6 tool-batch rows: `tool_batch_mismatches == 0` with
+       `self_verified == true` for both sequential and 4-worker batches.
+     Protocol 2.3 has 14 pre-registered self-check rows (4 P5 training, 2
+     quantized model, 8 P6); all 14 PASS in the reference window.
    A row that fails verification makes the script exit non-zero. Rows are
    labelled PASS/FAIL in `results/comparison.md`.
 5. **Fair comparison, clearly split.** The Python/NumPy side sets
@@ -129,9 +138,30 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.2).
   nested objects (71,967 bytes), tool dispatch sequential and 8-thread
   concurrent with prebuilt arguments, streaming through `MockProvider`
   (315-byte mock text, 27 events), 9-step workflow with 8 parallel + 1
-  sequential tool steps, `VectorIndex` cosine top-10 over 2048x128 with and
-  without a metadata filter, `Retriever` search over 480 chunks and
-  `build_context` with a 900-char budget.
+  sequential tool steps, exact `VectorIndex` cosine top-10 over 2048x128 with
+  and without a metadata filter, `Retriever` search over 480 chunks and
+  `build_context` with a 900-char budget. P6 additions (all NYXO-only):
+  - **ANN (5 rows):** deterministic HNSW build (`M=16`,
+    `ef_construction=200`, `ef_search=64`) over 2,048 clustered dim-128 f32
+    vectors (32 clusters x 64 noisy points, `det_f32` seed) with 32 held-out
+    queries: single-query top-10 unfiltered and filtered (`group=3`, 256
+    matching), `search_batch` of 32 queries, 128-vector `save`+`load`
+    roundtrip (`nyxo.ann_index.v1`, reloaded `to_json()` identical), and 48
+    incremental mutations (16 remove + 16 insert + 16 upsert) verifying live
+    vector/node/tombstone accounting. Recall is computed against the exact
+    `VectorIndex` on the same data; the build is untimed.
+  - **SSE decode (1 row):** deterministic 128-delta OpenAI-style stream
+    (21,946 bytes, 130 events) fed to `OpenAiStreamDecoder` in 97-byte chunks;
+    checks 786 output bytes, finish reason, model and zero mismatches. No
+    network/TLS involved.
+  - **Tool batches (2 rows):** `Agent::run` with a MockProvider returning 8
+    tool calls that each sleep 2 ms and double their integer argument, at
+    `max_parallel_tools = 1` (sequential) and `4`; checks ordered results and
+    zero mismatches. Sleep-bound scheduling measurement, not CPU throughput.
+- **P6 runtime bridge:** `crates/nyx_runtime/tests/ai_cases/09_p6_agents.nyx`
+  exercises the new runtime kwargs (`retry_*`, `rate_limit`, `limits()`,
+  `max_parallel_tools`) and 8-call batches at 1 and 4 workers; the AI case
+  corpus is 9 `.nyx` programs.
 - **Training rows (domain B, NYXO-only):** MLP train step / forward+backward /
   AdamW, tiny CausalLM train step, plus P5 rows: public `gradcheck` over a f64
   2-layer MLP (192/192 elements), sampled `gradcheck` through a f64 CausalLM
@@ -147,6 +177,15 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.2).
 - PyTorch/transformers model latency (not installed); ONNX Runtime is CPU-only
   on this host. No external quantized runtime (ORT quantized ops, llama.cpp,
   PyTorch) was executed, so quantized model rows are NYXO-only self-checks.
+- FAISS/hnswlib (not installed), so all five ANN rows are NYXO-only self-checks
+  against NYXO's own exact index; no external SSE decoder or agent-framework
+  streaming/tool-batch baseline exists either. ANN persistence is measured on
+  a 128-vector index (a 2,048-vector JSON roundtrip costs about 10 s), ANN
+  rows are single-threaded (batch search is sequential), and the tool-batch
+  rows are sleep-scheduling tests.
+- Hosted LLM API latency/throughput: no API key is available and no hosted
+  request was executed; provider HTTP/SSE behaviour is tested against local
+  servers and in-memory streams, not live inference services.
 - Quantized activations, integer-arithmetic GEMM kernels or quantized training.
 - FlashAttention or other GPU attention kernels at model level (the OpenCL
   attention row is a separate NYXO-only kernel row, not a model integration).
@@ -161,30 +200,46 @@ NYXO-only rows + 12 GPU NYXO-only rows; manifest 2.2).
 `T_NYXO` and `T_ref` are pooled medians of all raw per-rep timings across the
 three runs; `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
 `R_throughput = P_NYXO / P_ref`. Per-domain summaries are never combined into
-one score. In protocol 2.2 on the reference host:
+one score. In protocol 2.3 on the reference host (66 rows; 8 wins / 21 losses
+out of 29 matched rows):
 
-- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 0.598.
-  Tensor rows: 5/8 wins (bmm, softmax, LayerNorm, embedding, attention; loses
-  matmul, MLP, transformer block). Quantized matmul: 0/3 wins, S = 0.112
-  (INT8 per-channel), 0.078 (INT8 affine per-tensor), 0.053 (INT4 group-32) —
-  the scalar fused kernel loses heavily to pre-dequantized OpenBLAS SGEMM.
-  Fused attention: 1/1 win, S = 3.338, against the materialised reference only
-  (not a FlashAttention claim).
+- **Domain A (12 matched):** NYXO wins 6/12, geometric mean S = 0.627.
+  Tensor rows: 5/8 wins (bmm 1.578, softmax 1.471, LayerNorm 1.531, embedding
+  1.056, attention 1.074; loses matmul 0.878, MLP 0.679, transformer block
+  0.783). Quantized matmul: 0/3 wins, S = 0.117 (INT8 per-channel), 0.082
+  (INT8 affine per-tensor), 0.054 (INT4 group-32) — the scalar fused kernel
+  loses heavily to pre-dequantized OpenBLAS SGEMM. Fused attention: 1/1 win,
+  S = 3.801, against the materialised reference only (not a FlashAttention
+  claim).
 - **Domain B (ML training):** 9 NYXO-only rows (4 training steps + 5 P5
   gradcheck/LoRA/grad-accum/checkpoint rows), no external reference.
 - **Domain C (13 matched vs ONNX Runtime 1.30.0):** NYXO wins 2/13, geometric
-  mean S = 0.297. Module `CausalLM` rows lose (S = 0.158..0.283). Plain-tensor
-  engine: forward S = 0.461 (loss), decode-step ctx32 S = 1.145 (win), greedy
-  generate S = 1.044 (win). Two NYXO-only quantized model rows pass their
-  pre-registered self-checks and are not counted as wins/losses.
-- **Domain D (4 matched vs Python):** 0/4 wins, geometric mean S = 0.075;
-  plus 2 NYXO-only retriever rows.
-- **Domain E (agents):** 4 NYXO-only rows, no reference.
+  mean S = 0.294. Module `CausalLM` rows lose (S = 0.143..0.273). Plain-tensor
+  engine: forward S = 0.512 (loss), decode-step ctx32 S = 1.094 (win), greedy
+  generate S = 1.020 (win, flagged close, p = 0.0015). Three NYXO-only rows in
+  Domain C: two quantized model rows (self-checked) and the SSE decode row.
+- **Domain D (4 matched vs Python):** 0/4 wins, geometric mean S = 0.072
+  (tokenizer 0.008, JSON 0.056, vector 0.155, filtered vector 0.379); plus 7
+  NYXO-only rows (5 ANN + 2 retriever).
+- **Domain E (agents):** 6 NYXO-only rows (4 prior + 2 P6 tool-batch rows),
+  no reference.
 - **GPU (12 rows):** NYXO-only, reported separately with `gpu_vs_cpu_nyxo`
-  informational comparison.
+  informational comparison (softmax 7.001x kernel, LayerNorm 1.420x, GEMM
+  0.253x, attention 0.134x).
+
+P6 NYXO-only highlights (never counted as wins/losses): ANN unfiltered top-10
+0.0788 ms (12,690 q/s, recall@10 1.000), filtered 0.0842 ms (recall 1.000),
+batch32 2.721 ms (85.1 us/query), persistence roundtrip 48.392 ms (262,587
+bytes, 0 mismatches), incremental 48 mutations 13.469 ms (3,564 mutations/s);
+SSE decode 0.8164 ms (156,795 deltas/s, 0 mismatches); tool batch sequential
+20.094 ms vs 4 workers 7.064 ms (2.84x wall reduction on 8 x 2 ms sleep
+calls, 0 mismatches).
 
 These outcomes are reported as measured; host load during the window is noted
-in `RESULTS.md` and CIs/statistical tests are provided per row.
+in `RESULTS.md` and CIs/statistical tests are provided per row. All 29 matched
+rows are statistically significant (Mann-Whitney U p < 0.05); all Domain A
+rows have p < 0.0001, and `model.engine.generate.greedy_24tok_f32` is flagged
+close because 0.95 <= S <= 1.05.
 
 ## Reproducing
 

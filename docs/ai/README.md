@@ -12,16 +12,20 @@ source through the `nyx_ai` package and is exercised by the executable examples
 in [`examples/ai/`](../../examples/ai/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU (protocol 2.2: 58 benchmark rows, 29 matched reference rows verified;
+CPU (protocol 2.3: 66 benchmark rows, 29 matched reference rows verified;
 training includes a public finite-difference gradcheck API, fixed partial-group
 gradient accumulation and exact dropout checkpoint resume, with F32-only
-training and mixed precision explicitly rejected); CUDA is an explicit,
-compiled-out boundary that fails loudly and is never substituted with CPU;
-NYXO loses most kernel/model/quantized-matmul rows to OpenBLAS and ONNX
-Runtime and only wins a minority honestly reported; the fused CPU attention
-kernel is not FlashAttention; HF/ONNX support is a validated subset. See
-[STATUS.md](STATUS.md) for the component-by-component matrix and
-[NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the full report.
+training and mixed precision explicitly rejected; agents/RAG add built-in
+Windows HTTPS through WinHTTP with OS certificate validation, provider
+retry/rate-limit/SSE streaming, typed tool arguments with atomic budgets and
+bounded parallel tool batches, `VectorIndex` persistence and a from-scratch
+HNSW ANN index); CUDA is an explicit, compiled-out boundary that fails loudly
+and is never substituted with CPU; NYXO loses most kernel/model/quantized-matmul
+rows to OpenBLAS and ONNX Runtime and only wins a minority honestly reported;
+the fused CPU attention kernel is not FlashAttention; HF/ONNX support is a
+validated subset. See [STATUS.md](STATUS.md) for the component-by-component
+matrix and [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the
+full report.
 
 ## Quick start
 
@@ -33,7 +37,7 @@ cargo build --offline -p nyxo_cli
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_basics.nyx
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\04_transformer_lm.nyx
 
-# run the AI test corpus (8 .nyx cases compared byte-for-byte)
+# run the AI test corpus (9 .nyx cases compared byte-for-byte)
 cargo test --offline -p nyx_runtime --test ai_runtime
 ```
 
@@ -62,7 +66,7 @@ Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
 | [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) | Agent loop, providers, tools and security policies, workflows, memory, RAG pipeline, vector search |
 | [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX (own executor + ONNX Runtime reference), tokenizer JSON, Hugging Face Llama subset: supported subsets, independent fixtures, and remaining gaps |
 | [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers |
-| [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Final 16-item ecosystem report with measured results and limitations |
+| [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Final 22-section ecosystem report with measured results and limitations |
 
 Related: [ADR-0011](../adr/0011-ai-hardware-backend.md) (hardware strategy),
 [ADR-0012](../adr/0012-native-ai-stack.md) (native AI stack and runtime
@@ -73,6 +77,8 @@ bridge), [ADR-0013](../adr/0013-ai-graph-optimization-and-benchmarks.md)
 [ADR-0016](../adr/0016-inference-quantization-interop.md) (inference,
 quantization and interop), [ADR-0017](../adr/0017-training-engine-hardening.md)
 (training hardening, gradcheck, accumulation, dropout resume, F32-only),
+[ADR-0018](../adr/0018-agent-transport-streaming-ann-hardening.md) (agent
+transport, streaming, tool execution, vector persistence and ANN hardening),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
 results for the reference host).
@@ -151,15 +157,18 @@ that do not import `nyx_ai` do not enter that code path.
   `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`).
-- Protocol 2.2 pooled results on the reference host (see
-  `benchmarks/ai/RESULTS.md`): domain A 6/12 wins, geomean S = 0.598 (tensor
-  5/8, quantized matmul 0/3, fused attention 1/1 vs a materialised reference);
-  domain B 9 NYXO-only rows (including gradcheck, LoRA, accumulation and
-  checkpoint rows); domain C 2/13 wins, geomean S = 0.297 vs ONNX Runtime
-  1.30.0 (`engine.decode_step` and `engine.generate`; module rows and
-  `engine.forward` lose); domain D 0/4 wins, geomean S = 0.075 (plus 2
-  NYXO-only retriever rows); domain E 4 NYXO-only; 12 GPU rows NYXO-only. No
-  PyTorch/transformers comparison exists.
+- Protocol 2.3 pooled results on the reference host (see
+  `benchmarks/ai/RESULTS.md`; 66 rows, 14 protocol self-checks PASS): domain A
+  6/12 wins, geomean S = 0.627 (tensor 5/8, quantized matmul 0/3, fused
+  attention 1/1 vs a materialised reference); domain B 9 NYXO-only rows
+  (including gradcheck, LoRA, accumulation and checkpoint rows); domain C
+  2/13 wins, geomean S = 0.294 vs ONNX Runtime 1.30.0 (`engine.decode_step`
+  and `engine.generate`; module rows and `engine.forward` lose, plus 3
+  NYXO-only rows: 2 quantized models and SSE); domain D 0/4 wins, geomean
+  S = 0.072 (plus 7 NYXO-only rows: 2 retriever + 5 ANN); domain E 6
+  NYXO-only rows (4 prior + 2 tool-batch); 12 GPU rows NYXO-only. No
+  PyTorch/transformers, FAISS/hnswlib, external SSE/agent framework or hosted
+  LLM provider comparison exists.
 - Training is F32-only and `Trainer::new` rejects non-F32 models; mixed
   precision/AMP and loss scaling are not implemented. `nyx_autograd::gradcheck`
   is a public Rust API (not wrapped in the `nyx_ai` runtime bridge).
@@ -172,6 +181,15 @@ that do not import `nyx_ai` do not enter that code path.
   checks, but no real production HF/GGUF/ONNX checkpoint was loaded offline.
 - `Embedding(padding_idx=i)` accepts the argument but does not zero row `i` at
   construction.
-- No live-provider test was run against a hosted API: the built-in HTTP
-  transport is plain `http://` only (no TLS in the standard library) and HTTPS
-  requires injecting a TLS-capable `HttpTransport`.
+- No live-provider test was run against a hosted LLM API (no API key is
+  available). Built-in HTTPS exists on Windows through the dynamically loaded
+  OS WinHTTP stack with system-trust-store certificate validation (verified
+  against `https://httpbin.org/post` and local bad-certificate servers);
+  non-Windows remains a plain `http://` fallback unless a TLS-capable
+  `HttpTransport` is injected. Provider retries, rate limiting and SSE
+  streaming are verified against local HTTP servers and in-memory fixtures.
+- ANN (`AnnIndex`) and `VectorIndex` JSON persistence are Rust APIs and
+  benchmark harness features; they are not yet exposed through
+  `nyx_ai.agents` in the interpreter. ANN rows are NYXO-only self-checks
+  against NYXO's own exact index (no FAISS/hnswlib baseline installed), and
+  the persistence row uses a 128-vector index.

@@ -139,7 +139,7 @@ Q8_0 (de)quantisation helpers for storage/interchange, not as a training mode.
   KV cache, sampling controls, save/load.
 - `examples/ai/03_neural_networks.nyx` (MSE 279.0 -> 0.0038 on the 1-D fit,
   accuracy 1.0 on the classification split) and `04_transformer_lm.nyx`.
-- Benchmarks (Domain B, NYXO-only, protocol 2.2):
+- Benchmarks (Domain B, NYXO-only, re-measured in protocol 2.3):
   `gradcheck.mlp.b4x8_8_12_4_f64`, `gradcheck.causal_lm.b1x5_f64_sampled`,
   `causal_lm.lora_train_step.b1x32_f32`, `trainer.grad_accum.b7x8_accum3_f32`,
   `trainer.checkpoint_roundtrip.b1x8_f32` plus the four pre-existing MLP /

@@ -17,9 +17,10 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
    with native AI class markers, and the native compiler only *analyses* float
    regions for planning without altering emitted code.
 4. **Everything claimed is tested.** Each crate has its own integration tests;
-   the runtime has 8 byte-for-byte `.nyx` AI cases; `benchmarks/ai/compare_results.py`
+   the runtime has 9 byte-for-byte `.nyx` AI cases; `benchmarks/ai/compare_results.py`
    verifies numerical equivalence against independent NumPy/OpenBLAS and
-   ONNX Runtime references, and independently produced format fixtures
+   ONNX Runtime references plus protocol-declared self-checks for NYXO-only
+   rows, and independently produced format fixtures
    (`crates/nyx_nn/tests/fixtures/p4/`) validate the format readers.
 
 ## Crate map
@@ -30,7 +31,7 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | `nyx_autograd` | `crates/nyx_autograd/src/{lib,ops,gradcheck}.rs` | `Var` (tensor + graph node), tape construction, reverse-mode backward, no-grad, public finite-difference `gradcheck` API |
 | `nyx_json` | `crates/nyx_json/src/lib.rs` | Dependency-free JSON value/parser/serializer shared by NN formats, agents and benchmarks |
 | `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer (HF BPE subset JSON), datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, weight-only quantization (`quant.rs`), attention kernels (`attention.rs`), plain-tensor inference engine (`infer.rs`), Hugging Face config/state-dict/checkpoint interop (`hf.rs`), formats |
-| `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers, tools/policies/sandbox/audit, agent loop, workflows/checkpoints, memory store, documents/chunking/embedding/vector index/retriever/RAG |
+| `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers with retry/rate-limit/SSE streaming, built-in HTTP transport (WinHTTP HTTPS on Windows, plain TCP HTTP fallback), tools/policies/sandbox/audit/budgets/typed args, agent loop with bounded parallel tool batches, workflows/checkpoints, memory store, documents/chunking/embedding/vector index with persistence, HNSW ANN index, retriever/RAG |
 | `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation |
 | `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs` | `nyx_ai` package bridge: native class objects, attribute/method/operator dispatch for the interpreter |
 | `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` |
@@ -183,7 +184,65 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 
 ## Agents, workflows and RAG (`nyx_agents`)
 
-See [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) for the detailed design.
+See [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) for the detailed design. P6
+hardening (ADR-0018) adds:
+
+- **Transport (`provider.rs`, `winhttp.rs`):** `HttpTransport` with
+  `post_json` and an incrementally streaming `post_json_stream`;
+  `HttpResponse` carries lower-cased headers. `default_transport()` is
+  `WinHttpTransport` on Windows and `TcpHttpTransport` elsewhere.
+  `WinHttpTransport` loads `winhttp.dll` dynamically (`LoadLibraryW` /
+  `GetProcAddress`, no new crate or import library), sends HTTPS with
+  `WINHTTP_FLAG_SECURE`, requests TLS 1.2/1.3, rejects post-handshake
+  security flags that are not secure or contain ignore-certificate bits, uses
+  the system trust store, caches the session/connect handles for connection
+  reuse, disables cookies, caps bodies (16 MiB default), decodes UTF-8
+  incrementally and validates URLs/headers before any network I/O. Each
+  exchange runs on a `nyxo-winhttp` worker thread; the caller enforces the
+  total deadline and `CancellationToken` over a bounded `sync_channel(4)` of
+  `Chunk`/`Done` messages. Aborting closes the request handle from the caller
+  (`WinHttpCloseHandle`), unblocking synchronous WinHTTP calls; a drop guard
+  closes the handle once. Certificate error codes map to a
+  `Transport("TLS certificate validation failed for '<host>' ...")` message,
+  12002 to `Timeout`, 12007/12029/12030 to resolve/connect transport errors
+  and 12017 to `Cancelled`. `TcpHttpTransport` remains plain `http://` only.
+- **Provider (`provider.rs`, `sse.rs`):** `ProviderRetryPolicy` (default one
+  attempt; opt-in retries for 408/429/5xx/transport/timeout/transient with
+  exponential backoff, capped `Retry-After`/`Retry-After-ms`, no retry on
+  cancellation, 4xx or malformed success bodies), sliding-window `RateLimit`
+  with interruptible waits, `AgentError::ProviderHttp { status, message }` for
+  non-2xx, and `Provider::stream` over a real incrementally parsed SSE stream
+  (`SseParser` handles LF/CRLF/CR across chunk boundaries, comments,
+  multi-line data, `event`/`data`/`id`; `OpenAiStreamDecoder` handles
+  `[DONE]`, error objects, model/usage, content deltas and fragmented tool
+  calls). A non-SSE JSON body falls back to normal parsing; a
+  `text/event-stream` response with no SSE events is an error.
+- **Tools and agent loop (`tools.rs`, `agent.rs`):** `ToolArgs` typed
+  accessors; run-correlated `AuditEntry`/`ToolEvent` records;
+  `ToolRegistry` keeps run id, per-tool call counts and total calls in one
+  `Mutex<BudgetState>` for atomic budget check-and-reserve;
+  `execute_deferred` returns the event for deterministic emission.
+  `AgentLimits::max_parallel_tools` (default 1) bounds concurrent calls from
+  one assistant message; batches are capped by the remaining
+  `max_tool_calls` budget and run on scoped threads, with events/audit/results
+  emitted/processed in input order on the main thread; fatal errors are
+  reported after the batch, rolling back the run while side effects, audit and
+  emitted events remain.
+- **Vector persistence and ANN (`vector.rs`, `ann.rs`):** `VectorIndex`
+  `to_json`/`from_json`/`save`/`load` (`nyxo.vector_index.v1`, atomic writes,
+  bit-exact f32 round-trip, strict validation). `AnnIndex` is a deterministic
+  from-scratch HNSW graph (`AnnConfig { m: 16, ef_construction: 200,
+  ef_search: 64, seed }`, SplitMix64 levels, diversity heuristic, bidirectional
+  pruned links, tombstones, filters evaluated on collection, greedy + beam
+  search, `(score desc, id asc)` tie-break) persisted as
+  `nyxo.ann_index.v1` with strict graph validation and RNG continuation.
+- **Runtime bridge (`crates/nyx_runtime/src/ai/agents.rs`):**
+  `OpenAIProvider` accepts `retry_attempts`, `retry_base_backoff_ms`,
+  `retry_max_backoff_ms`, `retry_max_retry_after_ms` and
+  `rate_limit=[max_requests, window_ms]`; `Agent` exposes
+  `max_parallel_tools` in its `limits` dict and a `limits()`/`get_limits()`
+  getter. `AnnIndex`/vector persistence are not exposed to NYXO source yet
+  (Rust API and benchmark harness only).
 
 ## AI graph optimiser (`nyx_aig`)
 
@@ -272,5 +331,11 @@ no PyTorch interop, no distributed training, no FlashAttention kernel (only the
 CPU online-softmax fused kernel), no integer-arithmetic quantized GEMM or
 activation quantization, no quantisation-aware/quantized training, no
 mixed-precision autocast/AMP, no paged attention and no sharded checkpoints.
-CUDA is designed for in ADR-0011 and deliberately not claimed. See
-[STATUS.md](STATUS.md) and ADR-0016.
+CUDA is designed for in ADR-0011 and deliberately not claimed.
+
+For agents/RAG (ADR-0018): no TLS on non-Windows (the fallback transport is
+plain HTTP only), no proxy authentication, client certificates, HTTP/2,
+redirect following or chunked trailers, no hosted-LLM API test, no ANN SIMD
+kernel/GPU/compaction/rebuild or external vector-database adapter, and no
+runtime-bridge exposure of `AnnIndex` or `VectorIndex` persistence yet.
+See [STATUS.md](STATUS.md), ADR-0016 and ADR-0018.
