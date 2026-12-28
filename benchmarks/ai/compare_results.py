@@ -349,11 +349,18 @@ def compare(nyxo_rows, py_rows, protocol_map):
     pm = {r["name"]: r for r in py_rows}
     results = []
     for name, py in pm.items():
+        proto = protocol_map.get(name, {})
+        if proto and proto.get("reference_available") is False:
+            results.append({
+                "name": name,
+                "matched": False,
+                "reason": "row is protocol NYXO-only (reference_available=false) but a reference row was emitted",
+            })
+            continue
         if name not in nm:
             results.append({"name": name, "matched": False, "reason": "missing in NYXO results"})
             continue
         nx = nm[name]
-        proto = protocol_map.get(name, {})
         checks = []
         ok = True
 
@@ -365,25 +372,69 @@ def compare(nyxo_rows, py_rows, protocol_map):
         check(
             "iterations",
             nx["warmup"] == py["warmup"] and nx["iters"] == py["iters"],
-            "NYXO warmup=%d iters=%d; Python warmup=%d iters=%d"
+            "NYXO warmup=%d iters=%d; Reference warmup=%d iters=%d"
             % (nx["warmup"], nx["iters"], py["warmup"], py["iters"]),
         )
+        # Per-row tolerance comes from the static protocol when present
+        # (defaults preserve the original domain-A f32 fingerprint rule).
+        tol_spec = proto.get("tolerance") or {}
+        rel_tol = float(tol_spec.get("rel", 2e-4))
+        abs_floor = float(tol_spec.get("abs_floor", 1e-5))
         fnx, fpy = nx.get("fingerprint"), py.get("fingerprint")
         fp_detail = None
         if fnx and fpy:
-            check("numel", fnx["numel"] == fpy["numel"], "NYXO %d, Python %d" % (fnx["numel"], fpy["numel"]))
+            check("numel", fnx["numel"] == fpy["numel"], "NYXO %d, Reference %d" % (fnx["numel"], fpy["numel"]))
             deltas = {}
             fp_ok = True
             for key in ("first", "sum", "abs_sum"):
                 a, b = float(fnx[key]), float(fpy[key])
-                tol = 2e-4 * max(1.0, abs(a), abs(b)) + 1e-5
+                tol = rel_tol * max(1.0, abs(a), abs(b)) + abs_floor
                 d = b - a
-                deltas[key] = {"nyxo": a, "python": b, "diff": d, "tolerance": tol}
+                deltas[key] = {"nyxo": a, "reference": b, "diff": d, "tolerance": tol}
                 fp_ok = fp_ok and abs(d) <= tol
             check("fingerprint", fp_ok, deltas)
             fp_detail = deltas
         elif (fnx is None) != (fpy is None):
             check("fingerprint", False, "fingerprint present on only one side")
+
+        # Generation rows have no tensor fingerprint on either side; verify
+        # the exact generated token sequence and finish reason instead.
+        nx_ids, py_ids = extra(nx, "generated_token_ids"), extra(py, "generated_token_ids")
+        if nx_ids is not None or py_ids is not None:
+            ids_ok = (
+                isinstance(nx_ids, list)
+                and isinstance(py_ids, list)
+                and len(nx_ids) > 0
+                and nx_ids == py_ids
+            )
+            detail = {
+                "equal": ids_ok,
+                "nyxo_tokens": len(nx_ids) if isinstance(nx_ids, list) else None,
+                "reference_tokens": len(py_ids) if isinstance(py_ids, list) else None,
+            }
+            if isinstance(nx_ids, list) and isinstance(py_ids, list) and nx_ids != py_ids:
+                first_diff = next(
+                    ({"index": i, "nyxo": a, "reference": b}
+                     for i, (a, b) in enumerate(zip(nx_ids, py_ids)) if a != b),
+                    None,
+                )
+                detail["first_difference"] = first_diff
+            check("generated_token_ids", ids_ok, detail)
+        nx_finish, py_finish = extra(nx, "finish_reason"), extra(py, "finish_reason")
+        if nx_finish is not None or py_finish is not None:
+            check(
+                "finish_reason",
+                nx_finish is not None and nx_finish == py_finish,
+                "NYXO %r, Reference %r" % (nx_finish, py_finish),
+            )
+        # A protocol row that declares a numeric-fingerprint tolerance must
+        # actually have compared a fingerprint; token rows must have compared
+        # a non-empty generated sequence.  This prevents a row from passing on
+        # timing/iteration checks alone.
+        if tol_spec.get("kind") == "numeric_fingerprint_vs_reference" and not (fnx and fpy):
+            check("reference_fingerprint_present", False, "protocol expects a logits fingerprint comparison")
+        if tol_spec.get("kind") == "exact_token_ids" and not (nx_ids and py_ids):
+            check("generated_token_ids_present", False, "protocol expects generated_token_ids on both sides")
 
         if name.startswith("tokenizer."):
             check("roundtrip", bool(extra(nx, "roundtrip_ok")) and bool(extra(py, "roundtrip_ok")),
@@ -473,9 +524,15 @@ def compare(nyxo_rows, py_rows, protocol_map):
                 "python_fingerprint": fpy,
                 "fingerprint_detail": fp_detail,
                 "nyxo_extra": {k: extra(nx, k) for k in
-                               ("bytes", "bytes_per_iter", "top_id", "top_score") if extra(nx, k) is not None},
+                               ("bytes", "bytes_per_iter", "top_id", "top_score",
+                                "generated_token_ids", "finish_reason", "prompt_tokens",
+                                "parameters", "engine_quantization", "weight_bytes",
+                                "weight_compression_ratio") if extra(nx, k) is not None},
                 "python_extra": {k: extra(py, k) for k in
-                                 ("bytes", "bytes_per_iter", "top_index", "top_score") if extra(py, k) is not None},
+                                 ("bytes", "bytes_per_iter", "top_index", "top_score",
+                                  "generated_token_ids", "finish_reason", "prompt_tokens",
+                                  "parameters", "engine_quantization", "weight_bytes",
+                                  "weight_compression_ratio") if extra(py, k) is not None},
             }
         )
     matched = [r for r in results if r.get("matched")]
@@ -550,6 +607,15 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
                  % (py_env.get("python_version"), py_env.get("numpy_version"), py_env.get("blas_name"),
                     py_env.get("blas_version"), py_env.get("openblas_num_threads_env"),
                     py_env.get("omp_num_threads_env"), py_env.get("logical_cpus")))
+    if py_env.get("onnxruntime_version"):
+        lines.append("- ONNX Runtime model reference: onnxruntime %s, provider `%s` (available: %s), %s; model sha256 `%s`"
+                     % (py_env.get("onnxruntime_version"),
+                        py_env.get("onnxruntime_reference_provider") or "CPUExecutionProvider",
+                        ", ".join(py_env.get("onnxruntime_providers_available") or []),
+                        py_env.get("onnxruntime_graph"),
+                        py_env.get("onnxruntime_model_sha256")))
+        if py_env.get("onnxruntime_session_threads"):
+            lines.append("- ONNX Runtime session threads: %s" % py_env.get("onnxruntime_session_threads"))
     if gpu_only:
         dev = next((d for d in (nyxo_env.get("opencl_devices") or []) if d), {})
         lines.append("- GPU backend: OpenCL 1.1 (dynamically loaded runtime), device `%s` (%s, driver %s, %s, %s compute units, %.0f MiB global memory); execution verified by the in-harness device self-test before any GPU row."
@@ -573,6 +639,12 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
         extras = r.get("nyxo_extra") or {}
         if "top_id" in extras:
             ver += " top_id=%s" % extras["top_id"]
+        if "generated_token_ids" in extras:
+            ver += " tokens=%d" % len(extras["generated_token_ids"])
+        if "finish_reason" in extras:
+            ver += " finish=%s" % extras["finish_reason"]
+        if "engine_quantization" in extras:
+            ver += " quant=%s" % extras["engine_quantization"]
         nst, pst = r["nyxo_statistics"], r["python_statistics"]
         lines.append("| `%s` | %s [%s, %s] | %s [%s, %s] | %.3f | %.3f | %s | %.4f | %s%s | %s |" % (
             r["name"], fmt_ms(r["nyxo_ms"]), fmt_ms(nst["ci95_low_ms"]), fmt_ms(nst["ci95_high_ms"]),
@@ -608,18 +680,35 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("A = numerical computing, B = ML training, C = model inference, D = AI data infrastructure,")
     lines.append("E = agents. A geomean is only computed inside a domain, never across domains.")
     lines.append("")
-    tensor = [r for r in matched if r["category"] == "tensor_cpu"]
-    others = [r for r in matched if r["category"] != "tensor_cpu"]
-    if tensor:
-        gm = geomean([r["S"] for r in tensor])
-        wins = sum(1 for r in tensor if r["nyxo_faster"])
-        lines.append("- Tensor kernel rows (domain A): NYXO faster on %d/%d; geometric mean S = %.3f, geometric mean R_t = %.3f."
-                     % (wins, len(tensor), gm, 1.0 / gm))
-    if others:
-        gm = geomean([r["S"] for r in others])
-        wins = sum(1 for r in others if r["nyxo_faster"])
-        lines.append("- Tokenizer/JSON/vector rows (domain D): NYXO faster on %d/%d; geometric mean S = %.3f."
-                     % (wins, len(others), gm))
+    def category_line(title, subset, reference_name):
+        nonlocal lines
+        if not subset:
+            return
+        gm = geomean([r["S"] for r in subset])
+        wins = sum(1 for r in subset if r["nyxo_faster"])
+        lines.append("- %s: NYXO faster on %d/%d; geometric mean S = %.3f, geometric mean R_t = %.3f (vs %s)."
+                     % (title, wins, len(subset), gm, 1.0 / gm, reference_name))
+
+    category_line("Tensor kernel rows (domain A)",
+                  [r for r in matched if r.get("category") == "tensor_cpu"], "NumPy/OpenBLAS")
+    category_line("Quantized matmul rows (domain A)",
+                  [r for r in matched if r.get("category") == "quantized_kernel"],
+                  "NumPy dequantize + OpenBLAS SGEMM; NYXO fused kernel dequantizes per call")
+    category_line("Fused attention rows (domain A)",
+                  [r for r in matched if r.get("category") == "attention_kernel"],
+                  "materialised NumPy causal GQA reference (NYXO kernel is not FlashAttention)")
+    category_line("Model inference rows (domain C)",
+                  [r for r in matched if r.get("domain") == "C_model_inference"],
+                  "ONNX Runtime 1.30.0 CPU on the exported checkpoint graph")
+    category_line("Data infrastructure rows (domain D)",
+                  [r for r in matched if r.get("domain") == "D_ai_data_infrastructure"],
+                  "Python stdlib/NumPy baseline")
+    other_cats = [
+        r for r in matched
+        if r.get("category") not in ("tensor_cpu", "quantized_kernel", "attention_kernel")
+        and r.get("domain") not in ("C_model_inference", "D_ai_data_infrastructure")
+    ]
+    category_line("Other matched rows", other_cats, "Python baseline")
     lines.append("- All %d matched rows verified: %s." % (
         len(matched), "PASS" if all(r["verified"] for r in matched) else "FAIL"))
     lines.append("")
@@ -644,9 +733,14 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
             extras.append("%.2f %s" % (r["rate"], r.get("rate_unit", "")))
         for key in ("first_token_ms_avg", "decode_tokens_per_sec", "end_to_end_tokens_per_sec",
                     "per_token_ms", "prefill_ms_avg", "parameters", "kv_cache_peak_bytes",
-                    "top_id", "latency_us", "loss_first_measured", "loss_last_measured"):
-            if key in r:
-                extras.append("%s=%s" % (key, fmt_val(r[key])))
+                    "top_id", "latency_us", "loss_first_measured", "loss_last_measured",
+                    "engine_quantization", "weight_bytes", "f32_weight_bytes",
+                    "weight_compression_ratio", "linear_parameters",
+                    "max_abs_diff_vs_f32_engine", "self_check_max_abs_diff_bound",
+                    "self_verified", "max_abs_diff_vs_module_forward"):
+            val = extra(r, key)
+            if val is not None:
+                extras.append("%s=%s" % (key, fmt_val(val) if not isinstance(val, bool) else str(val).lower()))
         lines.append("| `%s` | %s | %s [%s, %s] | %s |" % (
             name, r.get("shape", ""), fmt_ms(st["median_ms"]), fmt_ms(st["ci95_low_ms"]),
             fmt_ms(st["ci95_high_ms"]), ", ".join(extras)))
@@ -725,6 +819,34 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("  metadata handling; NYXO rows use `nyx_agents::vector::VectorIndex` (f32 vectors, f64 scoring,")
     lines.append("  per-entry JSON metadata filter/clone). Python numbers are therefore a lower bound on a")
     lines.append("  like-for-like metadata-aware implementation.")
+    lines.append("- Quantized matmul rows (domain A): NYXO runs the fused `nyx_nn::quant::quantized_matmul` kernel,")
+    lines.append("  which reads packed quantized weights and dequantizes them inside every timed call. The Python")
+    lines.append("  reference mirrors the exact quantization rules (float32, ties half-away-from-zero, per-channel /")
+    lines.append("  per-tensor affine / group-32 layouts) once before timing and then runs OpenBLAS SGEMM on the")
+    lines.append("  pre-dequantized f32 weight. The fingerprint check verifies numerical equivalence of the quantization")
+    lines.append("  and matmul result, not equal work: this is not an apples-to-apples SGEMM comparison and NYXO's")
+    lines.append("  losses on these rows are reported as measured.")
+    lines.append("- Fused attention row (domain A): NYXO runs a real single-pass online-softmax CPU GQA kernel")
+    lines.append("  (`nyx_nn::attention::fused_attention`) with causal bound; it is explicitly NOT FlashAttention.")
+    lines.append("  The Python reference is a materialised causal GQA implementation (scores, mask, softmax, P@V via")
+    lines.append("  batched OpenBLAS GEMMs). The timing gap includes the reference's score-matrix materialisation and")
+    lines.append("  is not a claim of beating FlashAttention.")
+    lines.append("- Model rows (domain C): ONNX Runtime 1.30.0 CPUExecutionProvider executes an ONNX graph (IR 7,")
+    lines.append("  opset 17) hand-encoded by `benchmarks/ai/onnx_graph.py` from the Safetensors checkpoint exported by")
+    lines.append("  `nyx_ai_bench --export-model` (PyTorch, transformers and `onnx` Python packages are not installed).")
+    lines.append("  The reference uses the same weights/inputs/greedy loop. NYXO's GELU uses the A&S 7.1.26 erf")
+    lines.append("  approximation whereas ORT uses exact erf, hence logits differ by ~1e-5..1e-4; fingerprints are")
+    lines.append("  checked with a 2e-4 relative + 1e-5 absolute floor and greedy token ids/finish_reason exactly.")
+    lines.append("- Engine rows: `model.engine.*` measure the plain-tensor `nyx_nn::infer::CausalLMEngine` (no autograd")
+    lines.append("  tape, fused attention, same ORT reference and identical inputs as their `model.*` counterparts).")
+    lines.append("- Quantized model rows `model.quant.*` are NYXO-only (no external quantized runtime was executed on")
+    lines.append("  this host): INT8 per-channel-symmetric and INT4 group-32 symmetric weight-only engines, self-checked")
+    lines.append("  against the NYXO f32 engine on identical inputs with pre-registered max-abs-diff bounds (0.05 and 0.5).")
+    lines.append("  Weight compression covers the 7 linear layers only (229,376 of 295,552 parameters); embeddings, tied")
+    lines.append("  LM head and norms remain f32. Lossy quantization error is reported, and these rows never count as")
+    lines.append("  wins or losses.")
+    lines.append("- All model rows use the same tiny randomly initialised CausalLM (295,552 parameters, seed 7) for")
+    lines.append("  numerical verification and timing only; these numbers say nothing about language quality.")
     if gpu_only:
         lines.append("- GPU rows executed real OpenCL kernels on the device named in the Environment section; the")
         lines.append("  CPU-only OpenCL device (Intel CPU runtime) was excluded and never used. GPU startup/compilation")
@@ -830,6 +952,15 @@ def compiler_section(nyxo_env, py_env):
         "reference_numpy_version": py_env.get("numpy_version"),
         "reference_openblas_threads_env": py_env.get("openblas_num_threads_env"),
         "reference_omp_threads_env": py_env.get("omp_num_threads_env"),
+        "reference_onnxruntime_version": py_env.get("onnxruntime_version"),
+        "reference_onnxruntime_providers_available": py_env.get("onnxruntime_providers_available"),
+        "reference_onnxruntime_reference_provider": py_env.get("onnxruntime_reference_provider"),
+        "reference_onnxruntime_session_providers": py_env.get("onnxruntime_session_providers"),
+        "reference_onnxruntime_graph": py_env.get("onnxruntime_graph"),
+        "reference_onnxruntime_model_sha256": py_env.get("onnxruntime_model_sha256"),
+        "reference_onnxruntime_model_bytes": py_env.get("onnxruntime_model_bytes"),
+        "reference_onnxruntime_model_source": py_env.get("onnxruntime_model_source"),
+        "reference_onnxruntime_session_threads": py_env.get("onnxruntime_session_threads"),
     }
 
 
@@ -848,6 +979,22 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
     entries = []
     missing = []
     gpu_skipped = []
+    missing_reference = [
+        rid for rid, p in protocol_map.items()
+        if p.get("reference_available") and rid in nyxo_map and rid not in py_map
+    ]
+    self_check_failures = []
+    detail_keys = (
+        "parameters", "linear_parameters", "tokens_per_iter", "forwards_per_sec",
+        "prompt_tokens", "logits_numel", "generated_tokens_avg", "engine_quantization",
+        "quantization", "weight_bytes", "f32_weight_bytes", "weight_bytes_quantized",
+        "weight_bytes_f32", "weight_compression_ratio", "working_set_bytes_estimate",
+        "self_verified", "max_abs_diff_vs_f32_engine", "self_check_max_abs_diff_bound",
+        "max_abs_diff_vs_module_forward", "context_tokens", "steps_per_iter",
+        "prefill_ms_avg", "first_token_ms_avg", "decode_ms_avg", "decode_tokens_per_sec",
+        "end_to_end_tokens_per_sec", "kv_cache_bytes_final", "kv_cache_peak_bytes",
+        "generated_token_ids", "finish_reason",
+    )
     for row_id, proto in protocol_map.items():
         nx = nyxo_map.get(row_id)
         py = py_map.get(row_id)
@@ -863,9 +1010,46 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
             missing.append(row_id)
             continue
         st_nx = nx["statistics"]
+
+        # Protocol-declared self-checks (used for NYXO-only rows such as the
+        # weight-only quantized models that have no external reference
+        # runtime).  Failure makes the whole run fail.
+        self_check_result = None
+        sc = proto.get("self_check")
+        if sc:
+            metric = sc.get("metric")
+            bound = float(sc.get("bound"))
+            value = extra(nx, metric)
+            flag = extra(nx, "self_verified")
+            reported_bound = extra(nx, "self_check_max_abs_diff_bound")
+            value_ok = (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+                and 0.0 <= float(value) <= bound
+            )
+            bound_ok = (
+                reported_bound is None
+                or abs(float(reported_bound) - bound) <= 1e-12
+            )
+            flag_ok = (flag is True) if sc.get("require_self_verified", True) else True
+            passed = bool(value_ok and bound_ok and flag_ok)
+            self_check_result = {
+                "metric": metric,
+                "value": value,
+                "bound": bound,
+                "reported_bound": reported_bound,
+                "self_verified": flag,
+                "passed": passed,
+                "method": "pre-registered self-check against the NYXO f32 engine on identical inputs (NYXO-only row, not an external win/loss)",
+            }
+            if not passed:
+                self_check_failures.append({"id": row_id, "detail": self_check_result})
+
         entry = {
             "id": row_id,
             "domain": proto["domain"],
+            "category": nx.get("category"),
             "workload": proto["workload"],
             "shape": nx.get("shape"),
             "framework": {
@@ -914,8 +1098,15 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "description": proto["expected_output"],
                 "nyxo_fingerprint": nx.get("fingerprint"),
                 "reference_fingerprint": py.get("fingerprint") if py else None,
+                "nyxo_generated_token_ids": extra(nx, "generated_token_ids"),
+                "reference_generated_token_ids": extra(py, "generated_token_ids") if py else None,
             },
             "tolerance": proto["tolerance"],
+            "self_check": self_check_result,
+            "details": {
+                "nyxo": {k: extra(nx, k) for k in detail_keys if extra(nx, k) is not None},
+                "reference": {k: extra(py, k) for k in detail_keys if extra(py, k) is not None} if py else None,
+            },
             "raw_timings_ms": {
                 "nyxo": nx.get("raw_timings_ms"),
                 "reference": py.get("raw_timings_ms") if py else None,
@@ -928,7 +1119,14 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "working_set_bytes_estimate_inputs_outputs": proto.get("memory_bytes_estimate"),
                 "nyxo_process_memory": nx.get("process_memory"),
                 "reference_process_memory": py.get("process_memory") if py else None,
-                "kv_cache_bytes_final": nx.get("kv_cache_bytes_final") or nx.get("kv_cache_peak_bytes"),
+                "kv_cache_bytes_final": extra(nx, "kv_cache_bytes_final") or extra(nx, "kv_cache_peak_bytes"),
+                "weight_bytes": extra(nx, "weight_bytes"),
+                "f32_weight_bytes": extra(nx, "f32_weight_bytes"),
+                "weight_bytes_quantized": extra(nx, "weight_bytes_quantized"),
+                "weight_bytes_f32": extra(nx, "weight_bytes_f32"),
+                "weight_compression_ratio": extra(nx, "weight_compression_ratio"),
+                "working_set_bytes_estimate": extra(nx, "working_set_bytes_estimate"),
+                "quantization": extra(nx, "quantization") or extra(nx, "engine_quantization"),
             },
             "throughput": {
                 "nyxo_rate": nx.get("rate"),
@@ -996,8 +1194,14 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "roundtrip_ok", "equality_verified", "output_verified", "top_id", "top_doc",
                 "generated_token_ids", "loss_value", "loss_first_measured",
                 "loss_last_measured", "loss_decreased",
+                "engine_quantization", "weight_bytes", "f32_weight_bytes",
+                "weight_compression_ratio", "self_verified",
+                "max_abs_diff_vs_f32_engine", "self_check_max_abs_diff_bound",
+                "linear_parameters", "quantization", "weight_bytes_quantized",
+                "weight_bytes_f32", "parameters", "prompt_tokens", "generated_tokens_avg",
+                "tokens_per_iter", "max_abs_diff_vs_module_forward",
             )
-            structural = {k: nx.get(k) for k in structural_keys if nx.get(k) is not None}
+            structural = {k: extra(nx, k) for k in structural_keys if extra(nx, k) is not None}
             if structural:
                 entry["checksum"] = {
                     "algorithm": "sha256",
@@ -1011,7 +1215,8 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
         entries.append(entry)
 
     manifest = {
-        "manifest_version": "2.0",
+        "manifest_version": "2.1",
+        "protocol_version": protocol_doc.get("protocol_version"),
         "suite": protocol_doc["suite"],
         "title": "NYXO AI benchmark manifest (Mission 2)",
         "generated_by": "benchmarks/ai/compare_results.py",
@@ -1045,6 +1250,8 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
             "close_comparison_policy": "Two-sided Mann-Whitney U (normal approx, tie/continuity corrected) and Welch t (normal-approx p) are reported for every matched row; 0.95 <= S <= 1.05 is flagged close.",
             "ci_policy": "95% confidence interval of the median via distribution-free order statistics (exact binomial for n <= 1024).",
             "reference_policy": "Reference values exist only where the reference framework executed on this host; NYXO-only rows are never reported as wins.",
+            "model_reference_policy": "Model rows are verified against ONNX Runtime 1.30.0 CPUExecutionProvider running an ONNX graph hand-encoded in benchmarks/ai/onnx_graph.py from the exported Safetensors checkpoint (PyTorch/transformers/onnx packages unavailable offline). Logit fingerprints use 2e-4 relative + 1e-5 absolute tolerance (GELU erf approximation differs: A&S 7.1.26 vs exact erf); greedy rows require exact generated_token_ids and finish_reason equality.",
+            "quantization_policy": "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and require protocol-declared self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 INT8 per-channel, <= 0.5 INT4 group-32) to pass; they never count as wins/losses. Quantized matmul rows compare NYXO's fused kernel (dequantize per call) against a NumPy quantization mirror + OpenBLAS SGEMM on pre-dequantized weights; the different work is disclosed.",
             "cold_warm_policy": "CPU and GPU kernel rows measure warm per-iteration time after warmup reps. Compilation/startup (gpu.startup.*), H2D/D2H transfers (gpu.transfer.*) and host end-to-end time (e2e_* extras, e2e_statistics) are separate. Exception: gpu.reduction.sum_1M_f32 is a two-launch op, so its headline is the complete-op host wall time, as stated in its timing_source.",
         },
         "environment": {
@@ -1068,7 +1275,7 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
         "benchmark_count": len(entries),
         "benchmarks": entries,
     }
-    return manifest, missing
+    return manifest, missing, missing_reference, self_check_failures
 
 
 def gpu_vs_cpu_summary(protocol_map, nyxo_rows):
@@ -1146,10 +1353,11 @@ def main():
     nyxo_only_cpu = [n for n in nyxo_only if not n.startswith("gpu.")]
     gpu_vs_cpu = gpu_vs_cpu_summary(protocol_map, nyxo_rows)
 
-    manifest, missing = build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows,
-                                       nyxo_runs[0]["environment"], py_runs[0]["environment"], args.runs,
-                                       gpu_vs_cpu)
-    manifest_ok = not missing
+    manifest, missing, missing_reference, self_check_failures = build_manifest(
+        protocol_doc, protocol_map, matched, nyxo_rows, py_rows,
+        nyxo_runs[0]["environment"], py_runs[0]["environment"], args.runs,
+        gpu_vs_cpu)
+    manifest_ok = not missing and not missing_reference and not self_check_failures
     if gpu_only:
         # Every measured GPU row must have verified its output against CPU.
         row_map_chk = {r["name"]: r for r in nyxo_rows}
@@ -1173,9 +1381,12 @@ def main():
         "gpu_execution": manifest["gpu_execution"],
         "gpu_vs_cpu_nyxo": gpu_vs_cpu,
         "all_verified": all_ok,
+        "manifest_ok": manifest_ok,
         "manifest": str(Path(args.manifest)),
         "manifest_benchmarks": manifest["benchmark_count"],
         "manifest_missing_measured_rows": missing,
+        "manifest_missing_reference_rows": missing_reference,
+        "self_check_failures": self_check_failures,
         "manifest_skipped_gpu_rows": manifest["gpu_execution"]["skipped_protocol_rows"],
     }
     (results_dir / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -1210,8 +1421,16 @@ def main():
     for d in nyxo_drift + py_drift:
         if d["max_abs_drift"] > 0:
             print("  fingerprint drift %s: %.3e" % (d["name"], d["max_abs_drift"]))
-    print("\nall verified: %s; manifest rows: %d; missing measured rows: %s" % (
-        all_ok, manifest["benchmark_count"], missing or "none"))
+    # Report protocol-declared self-checks (NYXO-only quantized rows) in stdout.
+    for entry in manifest["benchmarks"]:
+        sc = entry.get("self_check")
+        if sc:
+            print("  self-check %-48s %s=%.6g <= %.6g -> %s" % (
+                entry["id"], sc["metric"], float(sc["value"]), sc["bound"],
+                "PASS" if sc["passed"] else "FAIL"))
+    print("\nall matched verified: %s; manifest ok: %s; manifest rows: %d; missing measured rows: %s; missing reference rows: %s; self-check failures: %d" % (
+        all_ok, manifest_ok, manifest["benchmark_count"], missing or "none",
+        missing_reference or "none", len(self_check_failures)))
     if not all_ok or not manifest_ok:
         for r in matched:
             if not r["verified"]:
@@ -1222,6 +1441,10 @@ def main():
             print("  UNMATCHED %s: %s" % (u["name"], u.get("reason")))
         for m in missing:
             print("  MISSING MEASURED ROW for manifest protocol entry: %s" % m)
+        for m in missing_reference:
+            print("  MISSING REFERENCE ROW for protocol entry with reference_available=true: %s" % m)
+        for scf in self_check_failures:
+            print("  SELF-CHECK FAILED %s: %s" % (scf["id"], scf["detail"]))
         sys.exit(1)
 
 

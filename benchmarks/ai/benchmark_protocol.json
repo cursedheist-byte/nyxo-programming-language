@@ -1,5 +1,5 @@
 {
-  "protocol_version": "2.0",
+  "protocol_version": "2.1",
   "suite": "nyxo_ai_bench",
   "domains": {
     "A_numerical_computing": {
@@ -23,7 +23,12 @@
     "Five domains are scored separately; no combined score is produced.",
     "Reference rows exist only where a reference implementation runs on this host; NYXO-only rows carry reference_available=false and must not be reported as wins.",
     "GPU rows (ids starting with 'gpu.', execution_backend='opencl', requires_gpu=true) are emitted only when an OpenCL GPU device is discovered AND GpuContext::verify_execution() passes on real device execution; they are NYXO-only because no reference GPU framework is installed on this host. Host wall time, OpenCL device event time (kernel/transfer) and host end-to-end time are recorded separately.",
-    "Rows with cpu_counterpart link a GPU row to the identical workload measured by the NYXO CPU engine; that comparison is reported separately as NYXO-GPU vs NYXO-CPU and is not an external win/loss."
+    "Rows with cpu_counterpart link a GPU row to the identical workload measured by the NYXO CPU engine; that comparison is reported separately as NYXO-GPU vs NYXO-CPU and is not an external win/loss.",
+    "P4 quantized matmul rows compare NYXO's fused packed-weight quantized_matmul (dequantizes inside each timed call) against a NumPy mirror of the same quantization/dequantization rules followed by OpenBLAS SGEMM on the pre-dequantized f32 weight. This is not an apples-to-apples SGEMM comparison and NYXO losses are reported honestly.",
+    "attention.fused.causal_gqa.4x4x128x64_f32 compares NYXO's single-pass online-softmax CPU kernel (explicitly NOT FlashAttention) against a materialised NumPy/OpenBLAS causal GQA reference; the reference materialises the S x S score matrix, so the timing gap includes that algorithmic difference.",
+    "Model rows compare against ONNX Runtime 1.30.0 CPUExecutionProvider running an ONNX graph (IR 7, opset 17) hand-encoded in benchmarks/ai/onnx_graph.py from the Safetensors checkpoint exported by nyx_ai_bench --export-model, because PyTorch/transformers/onnx Python packages are not available offline. NYXO's GELU uses the A&S 7.1.26 erf approximation while ORT uses exact erf; logit fingerprints are checked at 2e-4 relative + 1e-5 absolute floor and greedy generated token ids/finish_reason are checked for exact equality.",
+    "All model rows use the same tiny randomly initialised CausalLM (295,552 parameters, seed 7) for numerical verification and timing only; this is not a language-quality benchmark.",
+    "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and are verified by pre-registered self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 for INT8 per-channel, <= 0.5 for INT4 group-32); they are never counted as wins or losses. Embeddings, tied LM head and norms stay f32; only linear-layer weights are quantized."
   ],
   "benchmarks": [
     {
@@ -284,6 +289,226 @@
       "reference_available": true
     },
     {
+      "id": "quant.matmul.int8_per_channel.256x512x256",
+      "domain": "A_numerical_computing",
+      "workload": "Weight-only quantized matmul: x[256,512] f32 @ dequantized W[256,512]^T + bias[256] (INT8 symmetric per-output-channel weights)",
+      "framework_nyxo": "nyx_nn::quant::QuantizedTensor::quantize (PerChannel, symmetric, INT8) + nyx_nn::quant::quantized_matmul",
+      "framework_reference": "NumPy mirror of nyx_nn::quant quantization/dequantization (float32, half-away-from-zero rounding) + OpenBLAS SGEMM + bias",
+      "backend_reference": "CPU / OpenBLAS SGEMM",
+      "framework_reference_note": "Reference quantizes once before timing and calls SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8 weights and dequantizes inside every timed call. Not a pure SGEMM-to-SGEMM comparison; NYXO losses are reported honestly.",
+      "dims": {
+        "M": 256,
+        "N": 256,
+        "K": 512,
+        "x_shape": [
+          256,
+          512
+        ],
+        "weight_shape": [
+          256,
+          512
+        ],
+        "bias_shape": [
+          256
+        ],
+        "quantization": "int8_per_channel_sym",
+        "bits": 8,
+        "granularity": "per_channel",
+        "symmetric": true,
+        "group_size": null,
+        "qmin": -128,
+        "qmax": 127,
+        "weight_bytes_quantized": 132096,
+        "weight_bytes_f32": 524288,
+        "weight_compression_ratio": 3.968992,
+        "working_set_bytes_estimate": 1443840,
+        "seed_x": 101,
+        "seed_weight": 102,
+        "seed_bias": 103,
+        "scale_x": 0.5,
+        "scale_weight": 0.25,
+        "scale_bias": 0.1
+      },
+      "dtype": "float32 activations/bias/output, INT8 weight-only quantized (symmetric per output channel) with f32 scales",
+      "precision": "float32 activations and accumulation; weights quantized to int8 (scale = max_abs/127 per output channel, ties half-away-from-zero), dequantized on the fly; deterministic row-major accumulation",
+      "batch": 1,
+      "algorithm": "per call: scan packed INT8 weight, dequantize value * per-channel f32 scale, f32 dot products with x rows, add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); fused kernel is single-threaded row-parallel over output rows",
+      "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "y[256,256] float32; numel=65536; float64 fingerprint; quantized weight bytes=132096 vs 524288 f32 bytes (3.97x)",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum; quantization rounding rule must match, small accumulation-order differences allowed",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1443840,
+      "reference_available": true
+    },
+    {
+      "id": "quant.matmul.int8_affine_per_tensor.256x512x256",
+      "domain": "A_numerical_computing",
+      "workload": "Weight-only quantized matmul: x[256,512] f32 @ dequantized W[256,512]^T + bias[256] (INT8 affine per-tensor weights)",
+      "framework_nyxo": "nyx_nn::quant::QuantizedTensor::quantize (PerTensor, affine, INT8) + nyx_nn::quant::quantized_matmul",
+      "framework_reference": "NumPy mirror of nyx_nn::quant quantization/dequantization (float32, half-away-from-zero rounding) + OpenBLAS SGEMM + bias",
+      "backend_reference": "CPU / OpenBLAS SGEMM",
+      "framework_reference_note": "Reference quantizes once before timing and calls SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT8 weights and dequantizes inside every timed call. Not a pure SGEMM-to-SGEMM comparison; NYXO losses are reported honestly.",
+      "dims": {
+        "M": 256,
+        "N": 256,
+        "K": 512,
+        "x_shape": [
+          256,
+          512
+        ],
+        "weight_shape": [
+          256,
+          512
+        ],
+        "bias_shape": [
+          256
+        ],
+        "quantization": "int8_per_tensor_affine",
+        "bits": 8,
+        "granularity": "per_tensor",
+        "symmetric": false,
+        "group_size": null,
+        "qmin": -128,
+        "qmax": 127,
+        "weight_bytes_quantized": 131080,
+        "weight_bytes_f32": 524288,
+        "weight_compression_ratio": 3.999756,
+        "working_set_bytes_estimate": 1442824,
+        "seed_x": 101,
+        "seed_weight": 102,
+        "seed_bias": 103,
+        "scale_x": 0.5,
+        "scale_weight": 0.25,
+        "scale_bias": 0.1
+      },
+      "dtype": "float32 activations/bias/output, INT8 weight-only quantized (affine per tensor) with f32 scale and zero point",
+      "precision": "float32 activations/accumulation; weight q = clamp(round_half_away(w/scale + zero_point), -128, 127), scale=(hi-lo)/255, zero_point=round(-128 - lo/scale), constant-weight rule scale=1/zero_point=round(lo); dequantized (q - zero_point) * scale",
+      "batch": 1,
+      "algorithm": "per call: scan packed INT8 weight, dequantize (q - zero_point) * f32 scale, f32 dot products with x rows, add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); fused kernel is single-threaded row-parallel over output rows",
+      "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "y[256,256] float32; numel=65536; float64 fingerprint; quantized weight bytes=131080 vs 524288 f32 bytes (4.00x)",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum; quantization rounding rule must match, small accumulation-order differences allowed",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1442824,
+      "reference_available": true
+    },
+    {
+      "id": "quant.matmul.int4_group32.256x512x256",
+      "domain": "A_numerical_computing",
+      "workload": "Weight-only quantized matmul: x[256,512] f32 @ dequantized W[256,512]^T + bias[256] (INT4 symmetric group-32 packed weights)",
+      "framework_nyxo": "nyx_nn::quant::QuantizedTensor::quantize (Group{32}, symmetric, INT4) + nyx_nn::quant::quantized_matmul",
+      "framework_reference": "NumPy mirror of nyx_nn::quant quantization/dequantization (float32, half-away-from-zero rounding) + OpenBLAS SGEMM + bias",
+      "backend_reference": "CPU / OpenBLAS SGEMM",
+      "framework_reference_note": "Reference quantizes once before timing and calls SGEMM on the pre-dequantized f32 weight; NYXO's fused kernel reads packed INT4 weights and dequantizes inside every timed call. Not a pure SGEMM-to-SGEMM comparison; NYXO losses are reported honestly.",
+      "dims": {
+        "M": 256,
+        "N": 256,
+        "K": 512,
+        "x_shape": [
+          256,
+          512
+        ],
+        "weight_shape": [
+          256,
+          512
+        ],
+        "bias_shape": [
+          256
+        ],
+        "quantization": "int4_group32_sym",
+        "bits": 4,
+        "granularity": "group",
+        "group_size": 32,
+        "groups": 4096,
+        "symmetric": true,
+        "qmin": -8,
+        "qmax": 7,
+        "weight_bytes_quantized": 81920,
+        "weight_bytes_f32": 524288,
+        "weight_compression_ratio": 6.4,
+        "working_set_bytes_estimate": 1393664,
+        "seed_x": 101,
+        "seed_weight": 102,
+        "seed_bias": 103,
+        "scale_x": 0.5,
+        "scale_weight": 0.25,
+        "scale_bias": 0.1
+      },
+      "dtype": "float32 activations/bias/output, INT4 weight-only quantized (symmetric group-32, two values packed per byte) with f32 scales",
+      "precision": "float32 activations/accumulation; weights quantized to int4 (scale = max_abs/7 per 32-element group, ties half-away-from-zero), nibble-packed; dequantized value * group scale on the fly",
+      "batch": 1,
+      "algorithm": "per call: scan packed INT4 weight (two signed nibbles per byte), dequantize each 32-element group with its f32 scale, f32 dot products with x rows, add f32 bias; quantization happens once before warmup; 2*M*N*K = 67,108,864 FLOPs equivalent",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); fused kernel is single-threaded row-parallel over output rows",
+      "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "y[256,256] float32; numel=65536; float64 fingerprint; quantized weight bytes=81920 vs 524288 f32 bytes (6.40x)",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum; quantization rounding rule must match, small accumulation-order differences allowed",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1393664,
+      "reference_available": true
+    },
+    {
+      "id": "attention.fused.causal_gqa.4x4x128x64_f32",
+      "domain": "A_numerical_computing",
+      "workload": "Causal grouped-query attention (GQA): B=4, Hq=4, Hkv=2, S=128, D=64, scale=1/sqrt(64), start_pos=0",
+      "framework_nyxo": "nyx_nn::attention::fused_attention (single-pass online-softmax CPU kernel with GQA and causal bound)",
+      "framework_reference": "NumPy materialised causal GQA: repeat KV heads, Q@K^T * scale, causal mask, softmax(-1), P@V",
+      "backend_reference": "CPU / OpenBLAS batched SGEMM + NumPy softmax",
+      "framework_reference_note": "Reference materialises the S x S score matrix and calls batched OpenBLAS GEMMs; NYXO's CPU kernel streams keys/values once per query row with online softmax. This is a real fused CPU kernel but explicitly NOT FlashAttention (no GPU kernel, no tiling, no vectorised exp). The timing gap includes the reference's materialisation overhead and is not a FlashAttention comparison.",
+      "dims": {
+        "B": 4,
+        "Hq": 4,
+        "Hkv": 2,
+        "S": 128,
+        "D": 64,
+        "gqa_group": 2,
+        "causal": true,
+        "start_pos": 0,
+        "scale": 0.125,
+        "seed_q": 151,
+        "seed_k": 152,
+        "seed_v": 153,
+        "input_scale": 0.5,
+        "useful_flops": 33816576
+      },
+      "dtype": "float32",
+      "precision": "float32 QK^T, scaling, online softmax (running max/denominator) and P@V accumulation; no reduced-precision approximations",
+      "batch": 16,
+      "algorithm": "row-parallel over (batch, query head, query row): dot(q_row, k_key) * scale for allowed keys, online softmax update (running max, rescaled denominator and accumulator), add v_key; query head h reads KV head h // (Hq/Hkv); causal bound key_pos <= start_pos + query_pos; useful FLOPs = 2*2*B*Hq*(S*(S+1)/2)*D = 33,816,576",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); query-row groups distributed over the persistent thread pool",
+      "threads_reference": "OPENBLAS_NUM_THREADS/OMP_NUM_THREADS = 8 for batched GEMM; NumPy softmax/mask single-threaded",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "O[4,4,128,64] float32; numel=131072; float64 fingerprint; compared against materialised NumPy causal GQA reference",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum (online vs materialised softmax accumulation order differs slightly)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1572864,
+      "reference_available": true
+    },
+    {
       "id": "mlp.train_step.b128_512_512_10_adamw_f32",
       "domain": "B_machine_learning_training",
       "workload": "Full MLP training step: zero_grad, forward, cross-entropy loss, backward, AdamW update",
@@ -419,9 +644,9 @@
       "domain": "C_model_inference",
       "workload": "CausalLM forward pass, batch 1 x 32 tokens, inference mode",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_tokens under nyx_autograd::with_no_grad",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -441,25 +666,27 @@
       "batch": 1,
       "algorithm": "token embedding -> 2 x (RMSNorm, RoPE GQA attention, residual, RMSNorm, GELU MLP, residual) -> RMSNorm -> tied LM head; outputs logits [1,32,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,32,512] float32; numel=16384; float64 fingerprint",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4200000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.forward.b4x32_f32",
       "domain": "C_model_inference",
       "workload": "CausalLM forward pass, batch 4 x 32 tokens, inference mode",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_tokens under with_no_grad",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -479,25 +706,27 @@
       "batch": 4,
       "algorithm": "same graph as b1x32 with batch 4; outputs logits [4,32,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [4,32,512] float32; numel=65536; float64 fingerprint",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4900000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.prefill.t8_f32",
       "domain": "C_model_inference",
       "workload": "Prompt processing (prefill) of an 8-token prompt",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_tokens under with_no_grad",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -517,25 +746,27 @@
       "batch": 1,
       "algorithm": "full forward over T tokens (no KV cache reuse); logits [1,8,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,8,512]; numel=4096; fingerprint",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 3900000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.prefill.t32_f32",
       "domain": "C_model_inference",
       "workload": "Prompt processing (prefill) of a 32-token prompt",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_tokens under with_no_grad",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -555,25 +786,27 @@
       "batch": 1,
       "algorithm": "full forward over T tokens; logits [1,32,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,32,512]; numel=16384; fingerprint",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4200000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.prefill.t64_f32",
       "domain": "C_model_inference",
       "workload": "Prompt processing (prefill) of a 64-token prompt (max context)",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_tokens under with_no_grad",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -593,25 +826,27 @@
       "batch": 1,
       "algorithm": "full forward over T tokens; logits [1,64,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,64,512]; numel=32768; fingerprint",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4800000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.decode_step.ctx8_f32",
       "domain": "C_model_inference",
       "workload": "Single-token KV-cache decode step with 8 cached context tokens",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_cached",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -632,25 +867,27 @@
       "batch": 1,
       "algorithm": "fresh prefill of ctx tokens (untimed per rep) then one cached decode step (timed); logits [1,1,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,1,512]; numel=512; fingerprint; KV cache final 9,216 bytes",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order); reference runs an untimed prefill of ctx tokens before the timed single decode step",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4100000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.decode_step.ctx32_f32",
       "domain": "C_model_inference",
       "workload": "Single-token KV-cache decode step with 32 cached context tokens",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_cached",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -671,25 +908,27 @@
       "batch": 1,
       "algorithm": "fresh prefill of ctx tokens (untimed per rep) then one cached decode step (timed); logits [1,1,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,1,512]; fingerprint; KV cache final 33,792 bytes",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order); reference runs an untimed prefill of ctx tokens before the timed single decode step",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4500000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.decode_step.ctx60_f32",
       "domain": "C_model_inference",
       "workload": "Single-token KV-cache decode step with 60 cached context tokens",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_cached",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -710,25 +949,27 @@
       "batch": 1,
       "algorithm": "fresh prefill of ctx tokens (untimed per rep) then one cached decode step (timed); logits [1,1,512]",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "logits [1,1,512]; fingerprint; KV cache final 62,464 bytes",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order); reference runs an untimed prefill of ctx tokens before the timed single decode step",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 5100000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.kv_cache_decode.24steps_f32",
       "domain": "C_model_inference",
       "workload": "KV-cache decode throughput: 4-token prefill then 24 single-token decode steps",
       "framework_nyxo": "nyx_nn::transformer::CausalLM::forward_cached",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers not installed",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -749,25 +990,27 @@
       "batch": 1,
       "algorithm": "per rep: fresh KV cache, 4-token prefill (timed separately as prefill_ms_avg), then 24 decode steps timed as one sample; rate = 24 / median decode ms",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 2,
       "reps": 30,
       "expected_output": "final step logits [1,1,512] fingerprint; prefill_ms_avg and per_token_ms extras; final KV cache 28,672 bytes",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order); reference runs an untimed 4-token prefill before each timed 24-step decode loop",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
       },
       "memory_bytes_estimate": 4400000,
-      "reference_available": false
+      "reference_available": true
     },
     {
       "id": "model.generate.greedy_24tok_f32",
       "domain": "C_model_inference",
       "workload": "End-to-end greedy generation of 24 tokens (byte-level tokenizer, prefill + decode + detokenize)",
       "framework_nyxo": "nyx_nn::generate::generate over CausalLM",
-      "framework_reference": null,
-      "backend_reference": null,
-      "framework_reference_note": "PyTorch/transformers/llama.cpp not available on this host",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4).",
       "dims": {
         "vocab": 512,
         "D": 128,
@@ -786,17 +1029,246 @@
       "dtype": "float32 weights/KV cache, byte-level tokenizer",
       "precision": "float32",
       "batch": 1,
-      "algorithm": "generate() greedy (temperature 0): tokenize prompt, prefill, 24 cached decode steps, detokenize; wall time recorded per rep; FTL, prefill and decode sums reported separately",
+      "algorithm": "generate() greedy (temperature 0): tokenize prompt, prefill, 24 cached decode steps, detokenize; wall time recorded per rep; FTL, prefill and decode sums reported separately; ONNX Runtime reference runs the same prompt and greedy loop on the hand-encoded ONNX graph",
       "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
-      "threads_reference": null,
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
       "warmup": 1,
       "reps": 30,
-      "expected_output": "24 generated token ids (deterministic, reported in generated_token_ids); finish_reason=length; printability verified",
+      "expected_output": "24 generated token ids (deterministic, reported in generated_token_ids); finish_reason=length; token ids and finish_reason compared exactly against ONNX Runtime greedy generation",
       "tolerance": {
-        "kind": "deterministic_output",
-        "rule": "logits fingerprint identical across the 3 runs (within 1e-9 relative) and across NYXO processes"
+        "kind": "exact_token_ids",
+        "rule": "generated_token_ids lists (24 ids) and finish_reason must be equal between NYXO and the ONNX Runtime greedy generation; no logits fingerprint is emitted for this row"
       },
       "memory_bytes_estimate": 5000000,
+      "reference_available": true
+    },
+    {
+      "id": "model.engine.forward.b1x32_f32",
+      "domain": "C_model_inference",
+      "workload": "Plain-tensor inference engine forward pass (no autograd tape, fused attention), batch 1 x 32 tokens",
+      "framework_nyxo": "nyx_nn::infer::CausalLMEngine::forward_tokens (plain tensors, fused attention, weight-only engine)",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4). Same ORT reference as model.forward.b1x32_f32; NYXO engine output differs from NYXO CausalLM module forward by ~6e-7 max abs (reported as max_abs_diff_vs_module_forward).",
+      "dims": {
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "FF": 256,
+        "max_seq_len": 64,
+        "parameters": 295552,
+        "weights": "random init seed 7 (timing/verification only)",
+        "B": 1,
+        "S": 32,
+        "engine_quantization": "none_f32",
+        "weight_bytes": 1444352
+      },
+      "dtype": "float32 weights/activations (plain tensors, no autograd tape), int64 tokens",
+      "precision": "float32",
+      "batch": 1,
+      "algorithm": "CausalLMEngine::forward_tokens: token embedding -> 2 x (RMSNorm, RoPE GQA fused attention, residual, RMSNorm, GELU MLP, residual) -> RMSNorm -> tied LM head; no autograd tape; outputs logits [1,32,512]",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "logits [1,32,512] float32; numel=16384; float64 fingerprint; engine_quantization=none_f32, weight_bytes=1444352",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 4200000,
+      "reference_available": true
+    },
+    {
+      "id": "model.engine.decode_step.ctx32_f32",
+      "domain": "C_model_inference",
+      "workload": "Plain-tensor inference engine single-token KV-cache decode step with 32 cached context tokens",
+      "framework_nyxo": "nyx_nn::infer::CausalLMEngine::forward_cached (plain tensors, fused attention)",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4). Same ORT reference as model.decode_step.ctx32_f32; reference runs an untimed prefill of 32 tokens before each timed decode step.",
+      "dims": {
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "FF": 256,
+        "max_seq_len": 64,
+        "parameters": 295552,
+        "weights": "random init seed 7 (timing/verification only)",
+        "B": 1,
+        "ctx": 32,
+        "decode_tokens": 1,
+        "engine_quantization": "none_f32"
+      },
+      "dtype": "float32 KV cache/logits, plain-tensor inference engine, int64 token",
+      "precision": "float32",
+      "batch": 1,
+      "algorithm": "fresh InferKvCache, prefill of 32 tokens (untimed per rep), then one CausalLMEngine::forward_cached decode step (timed); logits [1,1,512]",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "logits [1,1,512]; numel=512; float64 fingerprint; KV cache final 33,792 bytes; engine_quantization=none_f32",
+      "tolerance": {
+        "kind": "numeric_fingerprint_vs_reference",
+        "rule": "logits fingerprint tolerance vs ONNX Runtime: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum, abs_sum with exact numel (difference arises from NYXO's A&S 7.1.26 erf-GELU approximation vs ORT exact erf and f32 accumulation order)",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 4500000,
+      "reference_available": true
+    },
+    {
+      "id": "model.engine.generate.greedy_24tok_f32",
+      "domain": "C_model_inference",
+      "workload": "Plain-tensor inference engine end-to-end greedy generation of 24 tokens (byte-level tokenizer, prefill + decode)",
+      "framework_nyxo": "nyx_nn::infer::CausalLMEngine::generate_greedy (plain tensors, fused attention)",
+      "framework_reference": "ONNX Runtime 1.30.0 CPUExecutionProvider (hand-encoded ONNX graph in benchmarks/ai/onnx_graph.py)",
+      "backend_reference": "CPU / ONNX Runtime MLAS",
+      "framework_reference_note": "ONNX Runtime 1.30.0 is installed, but PyTorch/transformers/onnx Python packages are not. benchmarks/ai/onnx_graph.py hand-encodes the ONNX graph (IR 7, opset 17) directly from the Safetensors checkpoint exported by nyx_ai_bench --export-model, so the reference executes the same weights, inputs and greedy control flow independently of NYXO. ORT implements exact erf GELU while NYXO uses the Abramowitz-Stegun 7.1.26 erf approximation, which accounts for the small logit differences (~1e-5..1e-4). Same ORT greedy-generation reference as model.generate.greedy_24tok_f32.",
+      "dims": {
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "FF": 256,
+        "max_seq_len": 64,
+        "parameters": 295552,
+        "weights": "random init seed 7 (timing/verification only)",
+        "prompt": "the quick brown fox",
+        "prompt_bytes": 19,
+        "max_new_tokens": 24,
+        "engine_quantization": "none_f32"
+      },
+      "dtype": "float32 weights/KV cache, plain-tensor inference engine",
+      "precision": "float32",
+      "batch": 1,
+      "algorithm": "CausalLMEngine::generate_greedy(prompt_ids, 24): tokenize prompt, prefill, 24 cached decode steps; wall time per rep; generated_token_ids and finish_reason recorded",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": "ONNX Runtime defaults: intra_op_num_threads=0, inter_op_num_threads=0, provider CPUExecutionProvider",
+      "warmup": 1,
+      "reps": 30,
+      "expected_output": "24 generated token ids; finish_reason=length; token ids and finish_reason compared exactly against ONNX Runtime greedy generation",
+      "tolerance": {
+        "kind": "exact_token_ids",
+        "rule": "generated_token_ids lists (24 ids) and finish_reason must be equal between NYXO and the ONNX Runtime greedy generation; no logits fingerprint is emitted for this row"
+      },
+      "memory_bytes_estimate": 5000000,
+      "reference_available": true
+    },
+    {
+      "id": "model.quant.int8_per_channel.forward.b1x32",
+      "domain": "C_model_inference",
+      "workload": "Weight-only INT8 per-channel symmetric quantized CausalLM forward, batch 1 x 32 tokens (plain-tensor inference engine)",
+      "framework_nyxo": "nyx_nn::infer::CausalLMEngine + QuantConfig::int8_per_channel (packed INT8 weights, f32 per-channel scales, fused attention)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No external quantized runtime for this weight format (ONNX Runtime quantized kernels / PyTorch / llama.cpp) is benchmarked on this host; NYXO-only row self-checked against the NYXO f32 engine on identical inputs. Never counted as a win or loss.",
+      "dims": {
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "FF": 256,
+        "max_seq_len": 64,
+        "parameters": 295552,
+        "linear_parameters": 229376,
+        "weights": "random init seed 7 (timing/verification only)",
+        "B": 1,
+        "S": 32,
+        "quantization": "int8_per_channel_sym",
+        "bits": 8,
+        "granularity": "per_channel",
+        "symmetric": true,
+        "weight_bytes": 762368,
+        "f32_weight_bytes": 1444352,
+        "weight_compression_ratio": 1.89456,
+        "self_check_max_abs_diff_bound": 0.05
+      },
+      "dtype": "weight-only quantized (int8_per_channel_sym), f32 activations/KV cache, int64 tokens",
+      "precision": "int8 symmetric per-output-channel weights with f32 scales, dequantized on the fly; f32 activations, attention, accumulation and KV cache; embeddings/LM head/norms remain f32",
+      "batch": 1,
+      "algorithm": "CausalLMEngine with f32 token embedding, all 7 linear layers (q/k/v/o, fc1/fc2, tied LM head) replaced by weight-only quantized_matmul, fused online-softmax GQA attention, RMSNorm, RoPE, GELU MLP; same weights (seed 7) and inputs as model.engine.forward.b1x32_f32; logits compared against the NYXO f32 engine",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "logits [1,32,512] float32; numel=16384; float64 fingerprint; engine_quantization=int8_per_channel_sym, weight_bytes=762368 (1.89456x smaller than 1,444,352 f32 bytes); self_verified=true and max_abs_diff_vs_f32_engine <= 0.05",
+      "tolerance": {
+        "kind": "self_check_against_f32_engine",
+        "rule": "max_abs_diff_vs_f32_engine <= 0.05 on identical inputs, all logits finite, self_verified == true; quantization error is expected and reported, not hidden"
+      },
+      "self_check": {
+        "metric": "max_abs_diff_vs_f32_engine",
+        "bound": 0.05,
+        "require_self_verified": true
+      },
+      "memory_bytes_estimate": 4200000,
+      "reference_available": false
+    },
+    {
+      "id": "model.quant.int4_group32.forward.b1x32",
+      "domain": "C_model_inference",
+      "workload": "Weight-only INT4 group-32 symmetric quantized CausalLM forward, batch 1 x 32 tokens (plain-tensor inference engine)",
+      "framework_nyxo": "nyx_nn::infer::CausalLMEngine + QuantConfig::int4_group32 (nibble-packed INT4 weights, f32 group scales, fused attention)",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No external quantized runtime for this weight format (ONNX Runtime quantized kernels / PyTorch / llama.cpp) is benchmarked on this host; NYXO-only row self-checked against the NYXO f32 engine on identical inputs. Never counted as a win or loss.",
+      "dims": {
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "FF": 256,
+        "max_seq_len": 64,
+        "parameters": 295552,
+        "linear_parameters": 229376,
+        "weights": "random init seed 7 (timing/verification only)",
+        "B": 1,
+        "S": 32,
+        "quantization": "int4_group32_sym",
+        "bits": 4,
+        "granularity": "group",
+        "group_size": 32,
+        "symmetric": true,
+        "weight_bytes": 670208,
+        "f32_weight_bytes": 1444352,
+        "weight_compression_ratio": 2.15508,
+        "self_check_max_abs_diff_bound": 0.5
+      },
+      "dtype": "weight-only quantized (int4_group32_sym), f32 activations/KV cache, int64 tokens",
+      "precision": "int4 symmetric group-32 weights (two signed nibbles per byte) with f32 scales, dequantized on the fly; f32 activations, attention, accumulation and KV cache; embeddings/LM head/norms remain f32",
+      "batch": 1,
+      "algorithm": "CausalLMEngine with f32 token embedding, all 7 linear layers (q/k/v/o, fc1/fc2, tied LM head) replaced by weight-only quantized_matmul, fused online-softmax GQA attention, RMSNorm, RoPE, GELU MLP; same weights (seed 7) and inputs as model.engine.forward.b1x32_f32; logits compared against the NYXO f32 engine (INT4 group-32 symmetric)",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "logits [1,32,512] float32; numel=16384; float64 fingerprint; engine_quantization=int4_group32_sym, weight_bytes=670208 (2.15508x smaller than 1,444,352 f32 bytes); self_verified=true and max_abs_diff_vs_f32_engine <= 0.5",
+      "tolerance": {
+        "kind": "self_check_against_f32_engine",
+        "rule": "max_abs_diff_vs_f32_engine <= 0.5 on identical inputs, all logits finite, self_verified == true; quantization error is expected and reported, not hidden"
+      },
+      "self_check": {
+        "metric": "max_abs_diff_vs_f32_engine",
+        "bound": 0.5,
+        "require_self_verified": true
+      },
+      "memory_bytes_estimate": 4200000,
       "reference_available": false
     },
     {

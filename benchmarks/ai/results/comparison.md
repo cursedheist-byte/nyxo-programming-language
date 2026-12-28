@@ -18,6 +18,8 @@ Metric definitions (unambiguous):
 - NYXO harness: windows/x86_64, 8 logical CPUs, SIMD backend `avx1-runtime`, AVX=True AVX2=False FMA=False, CUDA available=False (CUDA backend is not compiled into this build (no CUDA kernels); CUDA driver 9.1 reports 1 device(s): GeForce GT 730 (4096 MiB, compute capability 2.1). Use the OpenCL GPU backend (nyx_tensor::gpu) or CPU.)
 - Compiler: rustc 1.101.0 (4fe83d837 2026-12-22); build profile `release` (release: lto="thin", codegen-units=1 (workspace Cargo.toml))
 - Python baseline: Python 3.14.7, NumPy 2.5.2, scipy-openblas 0.3.34.0.0, OPENBLAS_NUM_THREADS=8, OMP_NUM_THREADS=8, logical CPUs=8
+- ONNX Runtime model reference: onnxruntime 1.30.0, provider `CPUExecutionProvider` (available: AzureExecutionProvider, CPUExecutionProvider), ONNX IR 7, opset 17; hand-encoded protobuf in benchmarks/ai/onnx_graph.py (PyTorch/transformers/onnx Python packages not installed offline); model sha256 `a6e3fcf807cd0efa36df582b4c17b98b1ae9d572374549003aea308185256fed`
+- ONNX Runtime session threads: intra_op_num_threads=0, inter_op_num_threads=0 (ONNX Runtime defaults)
 - GPU backend: OpenCL 1.1 (dynamically loaded runtime), device `GeForce GT 730` (OpenCL 1.1 CUDA, driver 391.35, OpenCL C 1.1, 2 compute units, 4096 MiB global memory); execution verified by the in-harness device self-test before any GPU row.
 - Excluded OpenCL CPU device(s): Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [platform Intel(R) OpenCL]. CUDA: available=False (CUDA backend is not compiled into this build (no CUDA kernels); CUDA driver 9.1 reports 1 device(s): GeForce GT 730 (4096 MiB, compute capability 2.1). Use the OpenCL GPU backend (nyx_tensor::gpu) or CPU.)
 
@@ -25,27 +27,44 @@ Metric definitions (unambiguous):
 
 | Benchmark | NYXO ms (95% CI) | Ref ms (95% CI) | R_t = T_NYXO/T_ref | S = T_ref/T_NYXO | R_throughput | p (Mann-Whitney) | Verdict | Verification |
 |---|---:|---:|---:|---:|---:|---:|---|---|
-| `tensor.matmul.512x512_f32` | 2.702 [2.634, 2.765] | 2.342 [2.139, 2.650] | 1.154 | 0.867 | 0.867 | 0.0057 | reference_faster_statistically_significant | PASS fp (max |d_sum|=0.00e+00, |d_abs_sum|=0.00e+00) |
-| `tensor.bmm.8x128x128_f32` | 0.5067 [0.4704, 0.5970] | 0.9059 [0.8745, 0.9318] | 0.559 | 1.788 | 1.788 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=0.00e+00, |d_abs_sum|=0.00e+00) |
-| `tensor.softmax.256x1024_f32` | 2.718 [2.455, 2.882] | 3.299 [3.220, 3.461] | 0.824 | 1.214 | 1.214 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=2.27e-05, |d_abs_sum|=2.27e-05) |
-| `tensor.layernorm.256x512_f32` | 0.5994 [0.5731, 0.6196] | 1.020 [0.9969, 1.081] | 0.587 | 1.702 | 1.702 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=3.35e-04, |d_abs_sum|=5.21e-03) |
-| `tensor.embedding.8192x256_idx128x64_f32` | 2.826 [2.688, 2.918] | 2.647 [2.578, 2.717] | 1.068 | 0.937 | 0.937 | 0.0088 | reference_faster_statistically_significant | PASS fp (max |d_sum|=0.00e+00, |d_abs_sum|=0.00e+00) |
-| `tensor.attention.4x4x128x64_f32` | 5.433 [5.343, 6.066] | 5.949 [5.880, 6.080] | 0.913 | 1.095 | 1.095 | 0.0187 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=1.48e-06, |d_abs_sum|=1.83e-04) |
-| `tensor.mlp.128x512_2048_relu_f32` | 10.85 [9.375, 11.85] | 8.284 [7.048, 9.007] | 1.309 | 0.764 | 0.764 | 0.0334 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.39e-03, |d_abs_sum|=6.25e-04) |
-| `tensor.transformer_block.2x128x256_f32` | 14.65 [13.43, 16.55] | 13.32 [10.51, 16.27] | 1.100 | 0.909 | 0.909 | 0.0008 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.48e-03, |d_abs_sum|=4.13e-02) |
-| `tokenizer.byte_level_encode_decode_240k` | 368.66 [364.24, 371.69] | 3.387 [3.171, 3.704] | 108.847 | 0.009 | 0.009 | 0.0000 | reference_faster_statistically_significant | PASS |
-| `agent.json.stringify_parse_512records` | 50.65 [50.23, 51.44] | 2.680 [2.660, 2.707] | 18.898 | 0.053 | 0.053 | 0.0000 | reference_faster_statistically_significant | PASS |
-| `agent.vector_index.cosine_2048x128_top10` | 1.312 [1.305, 1.315] | 0.2167 [0.2149, 0.2200] | 6.051 | 0.165 | 0.165 | 0.0000 | reference_faster_statistically_significant | PASS top_id=doc-00001 |
-| `agent.vector_index.cosine_2048x128_top10_filtered` | 0.1956 [0.1778, 0.1998] | 0.0862 [0.0850, 0.0892] | 2.268 | 0.441 | 0.441 | 0.0000 | reference_faster_statistically_significant | PASS top_id=doc-00011 |
+| `tensor.matmul.512x512_f32` | 2.352 [2.286, 2.430] | 2.097 [2.073, 2.143] | 1.121 | 0.892 | 0.892 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=0.00e+00, |d_abs_sum|=0.00e+00) |
+| `tensor.bmm.8x128x128_f32` | 0.2789 [0.2507, 0.4023] | 0.7354 [0.7240, 0.7471] | 0.379 | 2.636 | 2.636 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=0.00e+00, |d_abs_sum|=0.00e+00) |
+| `tensor.softmax.256x1024_f32` | 2.081 [2.056, 2.098] | 3.019 [2.971, 3.086] | 0.689 | 1.451 | 1.451 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=2.27e-05, |d_abs_sum|=2.27e-05) |
+| `tensor.layernorm.256x512_f32` | 0.3265 [0.3243, 0.3312] | 0.5053 [0.5004, 0.5092] | 0.646 | 1.548 | 1.548 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=3.35e-04, |d_abs_sum|=5.21e-03) |
+| `tensor.embedding.8192x256_idx128x64_f32` | 2.163 [2.135, 2.171] | 2.307 [2.271, 2.340] | 0.937 | 1.067 | 1.067 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=0.00e+00, |d_abs_sum|=0.00e+00) |
+| `tensor.attention.4x4x128x64_f32` | 5.079 [4.995, 5.208] | 5.566 [5.489, 5.686] | 0.912 | 1.096 | 1.096 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=1.48e-06, |d_abs_sum|=1.83e-04) |
+| `tensor.mlp.128x512_2048_relu_f32` | 7.711 [7.578, 7.923] | 5.966 [5.814, 6.128] | 1.292 | 0.774 | 0.774 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.39e-03, |d_abs_sum|=6.25e-04) |
+| `tensor.transformer_block.2x128x256_f32` | 13.02 [12.75, 13.29] | 9.232 [9.138, 9.344] | 1.410 | 0.709 | 0.709 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.48e-03, |d_abs_sum|=4.13e-02) |
+| `quant.matmul.int8_per_channel.256x512x256` | 5.391 [5.349, 5.439] | 0.6172 [0.6136, 0.6237] | 8.735 | 0.114 | 0.114 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.76e-02, |d_abs_sum|=5.05e-02) |
+| `quant.matmul.int8_affine_per_tensor.256x512x256` | 7.677 [7.623, 7.725] | 0.6150 [0.6097, 0.6259] | 12.482 | 0.080 | 0.080 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=3.54e-02, |d_abs_sum|=2.71e-02) |
+| `quant.matmul.int4_group32.256x512x256` | 11.33 [11.29, 11.38] | 0.6245 [0.6210, 0.6439] | 18.150 | 0.055 | 0.055 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=8.93e-03, |d_abs_sum|=2.23e-02) |
+| `attention.fused.causal_gqa.4x4x128x64_f32` | 3.452 [3.426, 3.537] | 12.99 [12.84, 13.14] | 0.266 | 3.764 | 3.764 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=1.63e-06, |d_abs_sum|=8.82e-05) |
+| `model.forward.b1x32_f32` | 4.697 [4.621, 4.778] | 0.8099 [0.7633, 0.9622] | 5.799 | 0.172 | 0.172 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.23e-05, |d_abs_sum|=5.26e-05) |
+| `model.forward.b4x32_f32` | 12.76 [12.62, 12.89] | 2.192 [2.075, 2.457] | 5.821 | 0.172 | 0.172 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=3.94e-05, |d_abs_sum|=3.80e-05) |
+| `model.kv_cache_decode.24steps_f32` | 33.60 [33.48, 33.78] | 9.915 [9.589, 10.98] | 3.389 | 0.295 | 0.295 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=8.25e-07, |d_abs_sum|=3.01e-06) |
+| `model.generate.greedy_24tok_f32` | 39.23 [38.93, 39.60] | 10.78 [10.21, 11.47] | 3.640 | 0.275 | 0.275 | 0.0000 | reference_faster_statistically_significant | PASS tokens=24 finish=length |
+| `model.prefill.t8_f32` | 2.272 [2.248, 2.296] | 0.4900 [0.4738, 0.5314] | 4.637 | 0.216 | 0.216 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=5.94e-06, |d_abs_sum|=6.74e-06) |
+| `model.prefill.t32_f32` | 4.624 [4.525, 4.752] | 1.033 [1.026, 1.044] | 4.475 | 0.223 | 0.223 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=2.23e-05, |d_abs_sum|=5.26e-05) |
+| `model.prefill.t64_f32` | 7.870 [7.789, 8.219] | 1.318 [1.278, 1.440] | 5.971 | 0.167 | 0.167 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=9.74e-05, |d_abs_sum|=1.33e-04) |
+| `model.decode_step.ctx8_f32` | 1.366 [1.354, 1.395] | 0.3841 [0.3688, 0.4951] | 3.557 | 0.281 | 0.281 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=6.83e-07, |d_abs_sum|=3.63e-06) |
+| `model.decode_step.ctx32_f32` | 1.749 [1.721, 1.798] | 0.3849 [0.3781, 0.3918] | 4.546 | 0.220 | 0.220 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=3.50e-06, |d_abs_sum|=2.59e-06) |
+| `model.decode_step.ctx60_f32` | 1.926 [1.837, 1.982] | 0.4652 [0.4280, 0.5414] | 4.141 | 0.241 | 0.241 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=1.88e-06, |d_abs_sum|=8.42e-06) |
+| `model.engine.forward.b1x32_f32` | 1.640 [1.621, 1.692] | 1.049 [1.043, 1.056] | 1.563 | 0.640 | 0.640 | 0.0000 | reference_faster_statistically_significant | PASS fp (max |d_sum|=3.66e-05, |d_abs_sum|=3.28e-05) quant=none_f32 |
+| `model.engine.decode_step.ctx32_f32` | 0.3426 [0.3370, 0.3580] | 0.4053 [0.3912, 0.4193] | 0.845 | 1.183 | 1.183 | 0.0000 | NYXO_faster_statistically_significant | PASS fp (max |d_sum|=1.41e-06, |d_abs_sum|=1.75e-06) quant=none_f32 |
+| `model.engine.generate.greedy_24tok_f32` | 9.423 [9.298, 9.545] | 11.29 [10.45, 11.83] | 0.835 | 1.198 | 1.198 | 0.0000 | NYXO_faster_statistically_significant | PASS tokens=24 finish=length quant=none_f32 |
+| `tokenizer.byte_level_encode_decode_240k` | 332.81 [332.49, 333.44] | 2.915 [2.880, 2.944] | 114.159 | 0.009 | 0.009 | 0.0000 | reference_faster_statistically_significant | PASS |
+| `agent.json.stringify_parse_512records` | 48.12 [48.07, 48.19] | 2.712 [2.699, 2.729] | 17.740 | 0.056 | 0.056 | 0.0000 | reference_faster_statistically_significant | PASS |
+| `agent.vector_index.cosine_2048x128_top10` | 1.023 [1.020, 1.025] | 0.2017 [0.2011, 0.2023] | 5.070 | 0.197 | 0.197 | 0.0000 | reference_faster_statistically_significant | PASS top_id=doc-00001 |
+| `agent.vector_index.cosine_2048x128_top10_filtered` | 0.1634 [0.1633, 0.1635] | 0.0836 [0.0834, 0.0845] | 1.955 | 0.512 | 0.512 | 0.0000 | reference_faster_statistically_significant | PASS top_id=doc-00011 |
 
 ## Per-domain summary (no combined score)
 
 | Domain | Matched rows | NYXO wins | NYXO losses | Geomean S (matched) | Geomean R_t | NYXO-only rows (no ratio) |
 |---|---:|---:|---:|---:|---:|---:|
-| `A_numerical_computing` | 8 | 4 | 4 | 1.108 | 0.902 | 0 |
+| `A_numerical_computing` | 12 | 6 | 6 | 0.657 | 1.523 | 0 |
 | `B_machine_learning_training` | 0 | 0 | 0 | n/a | n/a | 4 |
-| `C_model_inference` | 0 | 0 | 0 | n/a | n/a | 10 |
-| `D_ai_data_infrastructure` | 4 | 0 | 4 | 0.077 | 12.963 | 2 |
+| `C_model_inference` | 13 | 2 | 11 | 0.312 | 3.208 | 2 |
+| `D_ai_data_infrastructure` | 4 | 0 | 4 | 0.084 | 11.902 | 2 |
 | `E_agents_orchestration` | 0 | 0 | 0 | n/a | n/a | 4 |
 
 Wins/losses count matched rows with a reference implementation on this host. Rows in the
@@ -53,9 +72,12 @@ NYXO-only column have no reference and are never counted as wins. Domain codes:
 A = numerical computing, B = ML training, C = model inference, D = AI data infrastructure,
 E = agents. A geomean is only computed inside a domain, never across domains.
 
-- Tensor kernel rows (domain A): NYXO faster on 4/8; geometric mean S = 1.108, geometric mean R_t = 0.902.
-- Tokenizer/JSON/vector rows (domain D): NYXO faster on 0/4; geometric mean S = 0.077.
-- All 12 matched rows verified: PASS.
+- Tensor kernel rows (domain A): NYXO faster on 5/8; geometric mean S = 1.165, geometric mean R_t = 0.859 (vs NumPy/OpenBLAS).
+- Quantized matmul rows (domain A): NYXO faster on 0/3; geometric mean S = 0.080, geometric mean R_t = 12.554 (vs NumPy dequantize + OpenBLAS SGEMM; NYXO fused kernel dequantizes per call).
+- Fused attention rows (domain A): NYXO faster on 1/1; geometric mean S = 3.764, geometric mean R_t = 0.266 (vs materialised NumPy causal GQA reference (NYXO kernel is not FlashAttention)).
+- Model inference rows (domain C): NYXO faster on 2/13; geometric mean S = 0.312, geometric mean R_t = 3.208 (vs ONNX Runtime 1.30.0 CPU on the exported checkpoint graph).
+- Data infrastructure rows (domain D): NYXO faster on 0/4; geometric mean S = 0.084, geometric mean R_t = 11.902 (vs Python stdlib/NumPy baseline).
+- All 29 matched rows verified: PASS.
 
 Fingerprint determinism across the three runs: worst absolute drift 0.000e+00 (`tensor.matmul.512x512_f32`).
 
@@ -66,26 +88,18 @@ ratio. Domains are never combined into one score.
 
 | Benchmark | Shape | NYXO ms (95% CI) | Key metrics |
 |---|---|---:|---|
-| `model.forward.b1x32_f32` | B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 5.492 [5.076, 5.740] | 5827.13 tokens/s (batch*seq per forward), parameters=295552 |
-| `model.forward.b4x32_f32` | B=4, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 13.54 [13.31, 13.73] | 9450.78 tokens/s (batch*seq per forward), parameters=295552 |
-| `model.kv_cache_decode.24steps_f32` | B=1, 4-token prefill + 24 single-token steps, D=128, layers=2 | 36.40 [35.83, 37.73] | 659.42 tokens/s (decode steps), per_token_ms=1.524, prefill_ms_avg=1.804 |
-| `model.generate.greedy_24tok_f32` | prompt='the quick brown fox' (19 bytes), max_new_tokens=24, D=128, layers=2 | 42.82 [42.17, 43.33] | 545.67 tokens/s (end-to-end incl. prompt), first_token_ms_avg=4.193, decode_tokens_per_sec=601.7, end_to_end_tokens_per_sec=565.0, prefill_ms_avg=4.193, parameters=295552, kv_cache_peak_bytes=43008 |
-| `model.prefill.t8_f32` | B=1, prompt T=8 tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 2.538 [2.451, 2.617] | 3151.47 tokens/s (prefill), parameters=295552 |
-| `model.prefill.t32_f32` | B=1, prompt T=32 tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 5.821 [5.499, 6.108] | 5497.24 tokens/s (prefill), parameters=295552 |
-| `model.prefill.t64_f32` | B=1, prompt T=64 tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 8.403 [8.132, 8.935] | 7616.15 tokens/s (prefill), parameters=295552 |
-| `model.decode_step.ctx8_f32` | B=1, cached context 8 tokens + 1 decode step, D=128, layers=2, kv_heads=2 | 1.470 [1.442, 1.502] | 680.16 decode steps/s, per_token_ms=1.453 |
-| `model.decode_step.ctx32_f32` | B=1, cached context 32 tokens + 1 decode step, D=128, layers=2, kv_heads=2 | 1.850 [1.794, 1.882] | 540.53 decode steps/s, per_token_ms=1.850 |
-| `model.decode_step.ctx60_f32` | B=1, cached context 60 tokens + 1 decode step, D=128, layers=2, kv_heads=2 | 2.040 [1.989, 2.069] | 490.29 decode steps/s, per_token_ms=2.030 |
-| `mlp.train_step.b128_512_512_10_adamw_f32` | batch=128, Linear(512->512)+ReLU+Linear(512->10), cross-entropy mean, AdamW(lr=1e-3, wd=0.01) | 19.51 [19.29, 20.02] | 51.26 training steps/s, parameters=267786, loss_first_measured=1.975, loss_last_measured=1.607 |
-| `mlp.forward_backward.b128_512_512_10_f32` | batch=128, Linear(512->512)+ReLU+Linear(512->10), cross-entropy mean, backward only | 9.739 [9.462, 9.930] | 102.68 forward+backward steps/s |
-| `mlp.optimizer_step.adamw_512x512_f32` | 267,786 parameters (512x512 + 512 + 512x10 + 10), AdamW(lr=1e-3, wd=0.01), pre-populated gradients | 10.03 [9.905, 10.25] | 99.67 optimizer steps/s, parameters=267786 |
-| `causal_lm.train_step.b1x32_f32` | B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256; forward + CE loss + backward + AdamW(lr=1e-3) | 29.76 [29.12, 29.97] | 33.60 training steps/s, parameters=295552, loss_first_measured=5.535, loss_last_measured=1.028 |
-| `agent.tool_dispatch.add_sequential` | registry with 3 tools; 1 argument-validated call per iter | 0.0024 [0.0024, 0.0025] | 416666.67 calls/s |
-| `agent.tool_dispatch.add_concurrent_8threads` | 8 threads x 1000 calls = 8000 calls per iter | 6.738 [6.335, 7.172] | 1187243.07 calls/s |
-| `agent.streaming.mock_text_315bytes` | assistant text 315 bytes, delta_chars=12, 27 stream events | 0.0185 [0.0184, 0.0185] | 54200.54 runs/s |
-| `agent.workflow.parallel8_plus1` | 8 parallel tool steps + 1 sequential tool step | 0.9032 [0.8799, 0.9306] | 1107.24 workflows/s |
-| `agent.retriever.hashing256_search_top5` | 96 docs -> 480 indexed chunks, dim 256, k=5, Words(40, overlap 8) | 0.2811 [0.2782, 0.2817] | 3558.09 queries/s, latency_us=278.4 |
-| `agent.retriever.build_context_900chars` | search top-5 + context assembly, max_chars=900, 624 chars returned | 0.2933 [0.2906, 0.2938] | 3409.48 contexts/s, latency_us=289.0 |
+| `model.quant.int8_per_channel.forward.b1x32` | B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 2.636 [2.601, 2.704] | 12138.22 tokens/s (batch*seq per forward), parameters=295552, engine_quantization=int8_per_channel_sym, weight_bytes=762368, f32_weight_bytes=1444352, weight_compression_ratio=1.895, linear_parameters=229376, max_abs_diff_vs_f32_engine=0.00964, self_check_max_abs_diff_bound=0.05000, self_verified=true |
+| `model.quant.int4_group32.forward.b1x32` | B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256 | 3.966 [3.892, 4.088] | 8069.50 tokens/s (batch*seq per forward), parameters=295552, engine_quantization=int4_group32_sym, weight_bytes=670208, f32_weight_bytes=1444352, weight_compression_ratio=2.155, linear_parameters=229376, max_abs_diff_vs_f32_engine=0.14421, self_check_max_abs_diff_bound=0.50000, self_verified=true |
+| `mlp.train_step.b128_512_512_10_adamw_f32` | batch=128, Linear(512->512)+ReLU+Linear(512->10), cross-entropy mean, AdamW(lr=1e-3, wd=0.01) | 17.84 [17.70, 18.06] | 56.07 training steps/s, parameters=267786, loss_first_measured=1.975, loss_last_measured=1.607 |
+| `mlp.forward_backward.b128_512_512_10_f32` | batch=128, Linear(512->512)+ReLU+Linear(512->10), cross-entropy mean, backward only | 8.436 [8.337, 8.592] | 118.54 forward+backward steps/s |
+| `mlp.optimizer_step.adamw_512x512_f32` | 267,786 parameters (512x512 + 512 + 512x10 + 10), AdamW(lr=1e-3, wd=0.01), pre-populated gradients | 9.210 [9.155, 9.239] | 108.58 optimizer steps/s, parameters=267786 |
+| `causal_lm.train_step.b1x32_f32` | B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256; forward + CE loss + backward + AdamW(lr=1e-3) | 25.60 [25.21, 25.78] | 39.07 training steps/s, parameters=295552, loss_first_measured=5.535, loss_last_measured=1.028 |
+| `agent.tool_dispatch.add_sequential` | registry with 3 tools; 1 argument-validated call per iter | 0.0019 [0.0019, 0.0019] | 526315.79 calls/s |
+| `agent.tool_dispatch.add_concurrent_8threads` | 8 threads x 1000 calls = 8000 calls per iter | 5.175 [5.106, 5.273] | 1545923.59 calls/s |
+| `agent.streaming.mock_text_315bytes` | assistant text 315 bytes, delta_chars=12, 27 stream events | 0.0137 [0.0137, 0.0137] | 72992.70 runs/s |
+| `agent.workflow.parallel8_plus1` | 8 parallel tool steps + 1 sequential tool step | 0.7575 [0.7525, 0.7635] | 1320.04 workflows/s |
+| `agent.retriever.hashing256_search_top5` | 96 docs -> 480 indexed chunks, dim 256, k=5, Words(40, overlap 8) | 0.2404 [0.2398, 0.2418] | 4158.87 queries/s, latency_us=240.5 |
+| `agent.retriever.build_context_900chars` | search top-5 + context assembly, max_chars=900, 624 chars returned | 0.2447 [0.2440, 0.2467] | 4086.64 contexts/s, latency_us=244.8 |
 
 ## Real GPU results (OpenCL, NYXO-only rows)
 
@@ -98,18 +112,18 @@ host wall time from enqueue to completion of the same command (`e2e_*` extras, p
 
 | Benchmark | Device ms (95% CI) | Host e2e ms (95% CI) | Rate | Verified | Timing source |
 |---|---:|---:|---:|---|---|
-| `gpu.startup.open_context_cold` | 100.71 [41.42, 117.54] | 100.71 [41.42, 117.54] | 9.929 opens/s | PASS | host wall clock |
-| `gpu.startup.open_context_warm` | 90.55 [32.17, 112.31] | 90.55 [32.17, 112.31] | 11.044 opens/s | PASS | host wall clock |
-| `gpu.transfer.h2d_4MB_f32` | 1.445 [1.436, 1.464] | 1.765 [1.747, 1.807] | 692.0 ops/s | PASS | OpenCL event profiling |
-| `gpu.transfer.d2h_4MB_f32` | 1.441 [1.434, 1.448] | 1.657 [1.644, 1.673] | 694.1 ops/s | PASS | OpenCL event profiling |
-| `gpu.elementwise.add_1M_f32` | 0.9684 [0.9677, 0.9690] | 2.162 [1.323, 2.283] | 1032.7 ops/s | PASS | OpenCL event profiling |
-| `gpu.elementwise.silu_1M_f32` | 0.7688 [0.7685, 0.7696] | 1.993 [1.069, 2.234] | 1300.7 ops/s | PASS | OpenCL event profiling |
-| `gpu.gemv.1024x1024_f32` | 0.4089 [0.4082, 0.4096] | 1.634 [0.6707, 1.854] | 2445.6 ops/s | PASS | OpenCL event profiling |
-| `gpu.gemm.512x512_f32` | 9.218 [9.216, 9.220] | 10.36 [9.553, 10.49] | 108.5 ops/s | PASS | OpenCL event profiling |
-| `gpu.reduction.sum_1M_f32` | 1.402 [0.5974, 1.680] | 1.402 [0.5974, 1.680] | 713.3 ops/s | PASS | host wall clock |
-| `gpu.softmax.256x1024_f32` | 0.3004 [0.2998, 0.3007] | 1.488 [0.5928, 1.694] | 3328.7 ops/s | PASS | OpenCL event profiling |
-| `gpu.layernorm.256x512_f32` | 0.2354 [0.2351, 0.2356] | 1.438 [0.4863, 1.644] | 4248.8 ops/s | PASS | OpenCL event profiling |
-| `gpu.attention.4x4x128x64_f32` | 40.08 [40.08, 40.09] | 41.26 [40.43, 41.46] | 24.948 ops/s | PASS | OpenCL event profiling |
+| `gpu.startup.open_context_cold` | 62.95 [41.78, 63.44] | 62.95 [41.78, 63.44] | 15.886 opens/s | PASS | host wall clock |
+| `gpu.startup.open_context_warm` | 33.35 [28.88, 40.14] | 33.35 [28.88, 40.14] | 29.981 opens/s | PASS | host wall clock |
+| `gpu.transfer.h2d_4MB_f32` | 1.439 [1.430, 1.451] | 1.741 [1.723, 1.756] | 695.2 ops/s | PASS | OpenCL event profiling |
+| `gpu.transfer.d2h_4MB_f32` | 1.445 [1.439, 1.451] | 1.650 [1.644, 1.657] | 692.1 ops/s | PASS | OpenCL event profiling |
+| `gpu.elementwise.add_1M_f32` | 1.006 [1.005, 1.007] | 1.112 [1.070, 1.125] | 993.8 ops/s | PASS | OpenCL event profiling |
+| `gpu.elementwise.silu_1M_f32` | 0.7775 [0.7755, 0.7938] | 0.8566 [0.8412, 0.8922] | 1286.2 ops/s | PASS | OpenCL event profiling |
+| `gpu.gemv.1024x1024_f32` | 0.4148 [0.4136, 0.4154] | 0.4733 [0.4713, 0.4803] | 2410.9 ops/s | PASS | OpenCL event profiling |
+| `gpu.gemm.512x512_f32` | 9.237 [9.232, 9.247] | 9.614 [9.486, 9.661] | 108.3 ops/s | PASS | OpenCL event profiling |
+| `gpu.reduction.sum_1M_f32` | 0.4462 [0.4405, 0.4512] | 0.4462 [0.4405, 0.4512] | 2241.1 ops/s | PASS | host wall clock |
+| `gpu.softmax.256x1024_f32` | 0.2959 [0.2955, 0.2979] | 0.3560 [0.3530, 0.3651] | 3379.3 ops/s | PASS | OpenCL event profiling |
+| `gpu.layernorm.256x512_f32` | 0.2341 [0.2338, 0.2344] | 0.2895 [0.2875, 0.3017] | 4271.2 ops/s | PASS | OpenCL event profiling |
+| `gpu.attention.4x4x128x64_f32` | 40.28 [40.26, 40.96] | 42.24 [40.64, 42.31] | 24.824 ops/s | PASS | OpenCL event profiling |
 
 ### NYXO GPU vs NYXO CPU on identical workloads (informational, not an external win/loss)
 
@@ -118,10 +132,10 @@ are the device event time (kernel) and the host end-to-end time of the same GPU 
 
 | GPU row | CPU row | GPU kernel ms | GPU host e2e ms | NYXO CPU ms | S_cpu/gpu_kernel | S_cpu/gpu_e2e | GPU faster (kernel) | GPU faster (e2e) |
 |---|---|---:|---:|---:|---:|---:|---|---|
-| `gpu.gemm.512x512_f32` | `tensor.matmul.512x512_f32` | 9.218 | 10.36 | 2.702 | 0.293 | 0.261 | no | no |
-| `gpu.softmax.256x1024_f32` | `tensor.softmax.256x1024_f32` | 0.3004 | 1.488 | 2.718 | 9.048 | 1.827 | yes | yes |
-| `gpu.layernorm.256x512_f32` | `tensor.layernorm.256x512_f32` | 0.2354 | 1.438 | 0.5994 | 2.547 | 0.417 | yes | no |
-| `gpu.attention.4x4x128x64_f32` | `tensor.attention.4x4x128x64_f32` | 40.08 | 41.26 | 5.433 | 0.136 | 0.132 | no | no |
+| `gpu.gemm.512x512_f32` | `tensor.matmul.512x512_f32` | 9.237 | 9.614 | 2.352 | 0.255 | 0.245 | no | no |
+| `gpu.softmax.256x1024_f32` | `tensor.softmax.256x1024_f32` | 0.2959 | 0.3560 | 2.081 | 7.033 | 5.845 | yes | yes |
+| `gpu.layernorm.256x512_f32` | `tensor.layernorm.256x512_f32` | 0.2341 | 0.2895 | 0.3265 | 1.394 | 1.127 | yes | yes |
+| `gpu.attention.4x4x128x64_f32` | `tensor.attention.4x4x128x64_f32` | 40.28 | 42.24 | 5.079 | 0.126 | 0.120 | no | no |
 
 ## Notes
 
@@ -140,6 +154,34 @@ are the device event time (kernel) and the host end-to-end time of the same GPU 
   metadata handling; NYXO rows use `nyx_agents::vector::VectorIndex` (f32 vectors, f64 scoring,
   per-entry JSON metadata filter/clone). Python numbers are therefore a lower bound on a
   like-for-like metadata-aware implementation.
+- Quantized matmul rows (domain A): NYXO runs the fused `nyx_nn::quant::quantized_matmul` kernel,
+  which reads packed quantized weights and dequantizes them inside every timed call. The Python
+  reference mirrors the exact quantization rules (float32, ties half-away-from-zero, per-channel /
+  per-tensor affine / group-32 layouts) once before timing and then runs OpenBLAS SGEMM on the
+  pre-dequantized f32 weight. The fingerprint check verifies numerical equivalence of the quantization
+  and matmul result, not equal work: this is not an apples-to-apples SGEMM comparison and NYXO's
+  losses on these rows are reported as measured.
+- Fused attention row (domain A): NYXO runs a real single-pass online-softmax CPU GQA kernel
+  (`nyx_nn::attention::fused_attention`) with causal bound; it is explicitly NOT FlashAttention.
+  The Python reference is a materialised causal GQA implementation (scores, mask, softmax, P@V via
+  batched OpenBLAS GEMMs). The timing gap includes the reference's score-matrix materialisation and
+  is not a claim of beating FlashAttention.
+- Model rows (domain C): ONNX Runtime 1.30.0 CPUExecutionProvider executes an ONNX graph (IR 7,
+  opset 17) hand-encoded by `benchmarks/ai/onnx_graph.py` from the Safetensors checkpoint exported by
+  `nyx_ai_bench --export-model` (PyTorch, transformers and `onnx` Python packages are not installed).
+  The reference uses the same weights/inputs/greedy loop. NYXO's GELU uses the A&S 7.1.26 erf
+  approximation whereas ORT uses exact erf, hence logits differ by ~1e-5..1e-4; fingerprints are
+  checked with a 2e-4 relative + 1e-5 absolute floor and greedy token ids/finish_reason exactly.
+- Engine rows: `model.engine.*` measure the plain-tensor `nyx_nn::infer::CausalLMEngine` (no autograd
+  tape, fused attention, same ORT reference and identical inputs as their `model.*` counterparts).
+- Quantized model rows `model.quant.*` are NYXO-only (no external quantized runtime was executed on
+  this host): INT8 per-channel-symmetric and INT4 group-32 symmetric weight-only engines, self-checked
+  against the NYXO f32 engine on identical inputs with pre-registered max-abs-diff bounds (0.05 and 0.5).
+  Weight compression covers the 7 linear layers only (229,376 of 295,552 parameters); embeddings, tied
+  LM head and norms remain f32. Lossy quantization error is reported, and these rows never count as
+  wins or losses.
+- All model rows use the same tiny randomly initialised CausalLM (295,552 parameters, seed 7) for
+  numerical verification and timing only; these numbers say nothing about language quality.
 - GPU rows executed real OpenCL kernels on the device named in the Environment section; the
   CPU-only OpenCL device (Intel CPU runtime) was excluded and never used. GPU startup/compilation
   (`gpu.startup.*`), host/device transfers (`gpu.transfer.*`), device kernel time and host e2e

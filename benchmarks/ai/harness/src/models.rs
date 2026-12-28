@@ -5,13 +5,35 @@ use std::time::Instant;
 
 use nyx_json::Json;
 use nyx_nn::generate::{generate, GenerationConfig};
+use nyx_nn::infer::{CausalLMEngine, InferKvCache};
+use nyx_nn::quant::QuantConfig;
 use nyx_nn::tokenizer::Tokenizer;
 use nyx_nn::transformer::{CausalLM, KvCache, ModelConfig};
 use nyx_tensor::{DType, Tensor};
 
 use crate::common::*;
 
-fn model_config() -> ModelConfig {
+fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f64, String> {
+    if a.shape() != b.shape() {
+        return Err(format!(
+            "max_abs_diff shape mismatch {:?} vs {:?}",
+            a.shape(),
+            b.shape()
+        ));
+    }
+    let av = a.to_vec_f32();
+    let bv = b.to_vec_f32();
+    let mut md = 0.0f64;
+    for (x, y) in av.iter().zip(bv.iter()) {
+        let d = (*x as f64 - *y as f64).abs();
+        if d > md {
+            md = d;
+        }
+    }
+    Ok(md)
+}
+
+pub fn model_config() -> ModelConfig {
     ModelConfig {
         vocab_size: 512,
         hidden_size: 128,
@@ -275,6 +297,14 @@ pub fn run_models() -> Result<Vec<BenchRow>, String> {
             0.0
         };
         let e2e_tps = (avg_tokens * reps as f64) / (total_ms / 1000.0);
+        // Headline rate uses the median per-iteration time like every other
+        // row (rate * per_iter_ms == tokens * 1000); the mean-based pooled
+        // end-to-end throughput is reported separately as an extra.
+        let rate_tps = if per_iter_ms > 0.0 {
+            avg_tokens / (per_iter_ms / 1000.0)
+        } else {
+            0.0
+        };
         let row = BenchRow {
             name: "model.generate.greedy_24tok_f32".to_string(),
             category: "model_inference".to_string(),
@@ -288,7 +318,7 @@ pub fn run_models() -> Result<Vec<BenchRow>, String> {
             iters: reps,
             total_ms,
             per_iter_ms,
-            rate: e2e_tps,
+            rate: rate_tps,
             rate_unit: "tokens/s (end-to-end incl. prompt)".to_string(),
             flops_per_iter: None,
             fingerprint: None,
@@ -435,6 +465,348 @@ pub fn run_models() -> Result<Vec<BenchRow>, String> {
         println!(
             "{:<36} {:>9.3} ms  {:>10.1} steps/s  ({:.3} ms/token, ctx={})",
             row.name, row.per_iter_ms, row.rate, per_iter_ms, ctx_len
+        );
+        rows.push(row);
+    }
+
+    // 7. Plain-tensor InferenceEngine forward (no autograd tape), batch 1 x 32.
+    //    Compared against the ONNX Runtime reference (`model.engine.forward.b1x32_f32`).
+    let eng_f32 = CausalLMEngine::from_causal_lm(&model, None).map_err(|e| e.to_string())?;
+    let tokens_b1x32 = token_batch(1, 32, cfg.vocab_size);
+    let f32_logits_b1x32 = {
+        let (warmup, reps) = (2usize, 30usize);
+        let mut last: Option<Tensor> = None;
+        let timing = time_reps(warmup, reps, || {
+            let v = eng_f32
+                .forward_tokens(&tokens_b1x32)
+                .expect("engine forward");
+            last = Some(v);
+        });
+        let out = last.expect("engine forward output");
+        let module_ref = nyx_autograd::with_no_grad(|| model.forward_tokens(&tokens_b1x32))
+            .map_err(|e| e.to_string())?
+            .data()
+            .contiguous();
+        let diff_vs_module = max_abs_diff(&out, &module_ref)?;
+        let per_iter_ms = timing.median_ms;
+        let tokens_per_iter = 32.0;
+        let row = BenchRow {
+            name: "model.engine.forward.b1x32_f32".to_string(),
+            category: "model_inference".to_string(),
+            shape: "B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256"
+                .to_string(),
+            dtype: "float32 weights/activations (plain tensors, no autograd tape), int64 tokens"
+                .to_string(),
+            warmup,
+            iters: reps,
+            total_ms: timing.total_ms,
+            per_iter_ms,
+            rate: tokens_per_iter / (per_iter_ms / 1000.0),
+            rate_unit: "tokens/s (batch*seq per forward)".to_string(),
+            flops_per_iter: None,
+            fingerprint: Some(fingerprint(&out)),
+            extra: vec![
+                timing.as_extra(),
+                ("parameters".to_string(), Json::int(params as i64)),
+                (
+                    "tokens_per_iter".to_string(),
+                    Json::int(tokens_per_iter as i64),
+                ),
+                (
+                    "forwards_per_sec".to_string(),
+                    Json::float(1000.0 / per_iter_ms),
+                ),
+                ("input_bytes".to_string(), Json::int(input_bytes(1, 32))),
+                (
+                    "engine_quantization".to_string(),
+                    Json::str("none_f32"),
+                ),
+                (
+                    "weight_bytes".to_string(),
+                    Json::int(eng_f32.weight_bytes as i64),
+                ),
+                (
+                    "f32_weight_bytes".to_string(),
+                    Json::int(eng_f32.f32_weight_bytes as i64),
+                ),
+                (
+                    "weight_compression_ratio".to_string(),
+                    Json::float(round6(eng_f32.compression_ratio())),
+                ),
+                (
+                    "max_abs_diff_vs_module_forward".to_string(),
+                    Json::float(diff_vs_module),
+                ),
+            ],
+            notes: "nyx_nn::infer::CausalLMEngine::forward_tokens (plain-tensor inference engine with fused attention, no autograd tape); logits [1,32,512]"
+                .to_string(),
+        };
+        println!(
+            "{:<36} {:>9.3} ms  {:>10.1} {}",
+            row.name, row.per_iter_ms, row.rate, row.rate_unit
+        );
+        rows.push(row);
+        out
+    };
+
+    // 8. InferenceEngine decode step at cached context 32 (matches
+    //    `model.engine.decode_step.ctx32_f32`).
+    {
+        let ctx_len = 32usize;
+        let prefill: Vec<u32> = (0..ctx_len)
+            .map(|i| ((i * 17 + 3) % cfg.vocab_size) as u32)
+            .collect();
+        let (warmup, reps) = (2usize, 30usize);
+        let run_once = || -> (f64, Tensor) {
+            let mut cache = InferKvCache::new(cfg.num_layers);
+            eng_f32
+                .prefill(&prefill, &mut cache)
+                .expect("engine prefill");
+            let t0 = Instant::now();
+            let out = eng_f32
+                .forward_cached(&[7u32], &mut cache)
+                .expect("engine decode step");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            (ms, out)
+        };
+        for _ in 0..warmup {
+            let _ = run_once();
+        }
+        let mut samples: Vec<f64> = Vec::with_capacity(reps);
+        let mut last: Option<Tensor> = None;
+        for _ in 0..reps {
+            let (ms, o) = run_once();
+            samples.push(ms);
+            last = Some(o);
+        }
+        let out = last.expect("engine decode output");
+        let timing = Timing::from_raw(samples);
+        let per_iter_ms = timing.median_ms;
+        let row = BenchRow {
+            name: "model.engine.decode_step.ctx32_f32".to_string(),
+            category: "model_inference".to_string(),
+            shape: format!(
+                "B=1, cached context {} tokens + 1 decode step, D=128, layers=2, kv_heads=2",
+                ctx_len
+            ),
+            dtype: "float32 KV cache/logits, plain-tensor inference engine".to_string(),
+            warmup,
+            iters: reps,
+            total_ms: timing.total_ms,
+            per_iter_ms,
+            rate: 1000.0 / per_iter_ms,
+            rate_unit: "decode steps/s".to_string(),
+            flops_per_iter: None,
+            fingerprint: Some(fingerprint(&out)),
+            extra: vec![
+                timing.as_extra(),
+                ("per_token_ms".to_string(), Json::float(per_iter_ms)),
+                (
+                    "context_tokens".to_string(),
+                    Json::int(ctx_len as i64),
+                ),
+                (
+                    "kv_cache_bytes_final".to_string(),
+                    Json::int(
+                        (cfg.num_layers * 2 * (ctx_len + 1) * cfg.num_kv_heads * cfg.head_dim() * 4)
+                            as i64,
+                    ),
+                ),
+                ("engine_quantization".to_string(), Json::str("none_f32")),
+            ],
+            notes: "one CausalLMEngine::forward_cached decode step after a fresh prefill of 32 tokens (prefill untimed); logits [1,1,512]"
+                .to_string(),
+        };
+        println!(
+            "{:<36} {:>9.3} ms  {:>10.1} steps/s  ({:.3} ms/token, ctx={})",
+            row.name, row.per_iter_ms, row.rate, per_iter_ms, ctx_len
+        );
+        rows.push(row);
+    }
+
+    // 9. InferenceEngine end-to-end greedy generation (matches
+    //    `model.engine.generate.greedy_24tok_f32`).
+    {
+        let tok = Tokenizer::byte_level();
+        let prompt = "the quick brown fox";
+        let prompt_ids: Vec<u32> = tok.encode(prompt).map_err(|e| e.to_string())?;
+        let (warmup, reps) = (1usize, 30usize);
+        let mut wall_samples: Vec<f64> = Vec::with_capacity(reps);
+        let mut last: Option<Vec<u32>> = None;
+        for round in 0..(warmup + reps) {
+            let start = Instant::now();
+            let toks = eng_f32
+                .generate_greedy(&prompt_ids, 24, None)
+                .map_err(|e| e.to_string())?;
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if round >= warmup {
+                wall_samples.push(ms);
+                last = Some(toks);
+            }
+        }
+        let toks = last.expect("engine generation output");
+        let timing = Timing::from_raw(wall_samples);
+        let total_ms = timing.total_ms;
+        let per_iter_ms = timing.median_ms;
+        let timing_extra = timing.as_extra();
+        let e2e_tps = (toks.len() as f64 * reps as f64) / (total_ms / 1000.0);
+        let rate_tps = if per_iter_ms > 0.0 {
+            toks.len() as f64 / (per_iter_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let row = BenchRow {
+            name: "model.engine.generate.greedy_24tok_f32".to_string(),
+            category: "model_inference".to_string(),
+            shape: format!(
+                "prompt='{}' ({} bytes), max_new_tokens=24, D=128, layers=2",
+                prompt,
+                prompt_ids.len()
+            ),
+            dtype: "float32 weights/KV cache, plain-tensor inference engine".to_string(),
+            warmup,
+            iters: reps,
+            total_ms,
+            per_iter_ms,
+            rate: rate_tps,
+            rate_unit: "tokens/s (end-to-end incl. prompt)".to_string(),
+            flops_per_iter: None,
+            fingerprint: None,
+            extra: vec![
+                timing_extra,
+                ("parameters".to_string(), Json::int(params as i64)),
+                (
+                    "generated_tokens_avg".to_string(),
+                    Json::float(toks.len() as f64),
+                ),
+                ("engine_quantization".to_string(), Json::str("none_f32")),
+                (
+                    "prompt_tokens".to_string(),
+                    Json::int(prompt_ids.len() as i64),
+                ),
+                (
+                    "end_to_end_tokens_per_sec".to_string(),
+                    Json::float(e2e_tps),
+                ),
+                // generate_greedy always emits exactly `max_new_tokens` tokens
+                // (no EOS stopping in this deterministic benchmark), so the
+                // finish reason is "length" and is reported explicitly.
+                ("finish_reason".to_string(), Json::str("length")),
+                (
+                    "generated_token_ids".to_string(),
+                    Json::Array(toks.iter().map(|t| Json::int(*t as i64)).collect()),
+                ),
+            ],
+            notes: "CausalLMEngine::generate_greedy: prefill + KV-cache greedy decode loop (no autograd); random-init model repeats a single token"
+                .to_string(),
+        };
+        println!(
+            "{:<36} {:>9.3} ms  e2e={:.1} tok/s  (engine greedy)",
+            row.name, row.per_iter_ms, e2e_tps
+        );
+        rows.push(row);
+    }
+
+    // 10. Weight-only quantized engines (INT8 per-channel, INT4 group-32):
+    //     NYXO-only rows (no quantized reference runtime installed), each
+    //     self-checked against the f32 engine on identical inputs.  Bounds are
+    //     pre-registered in the protocol and printed; quantization error is
+    //     reported, not hidden.
+    for (row_name, label, cfg_q, bound) in [
+        (
+            "model.quant.int8_per_channel.forward.b1x32",
+            "int8_per_channel_sym",
+            QuantConfig::int8_per_channel(),
+            0.05f64,
+        ),
+        (
+            "model.quant.int4_group32.forward.b1x32",
+            "int4_group32_sym",
+            QuantConfig::int4_group(32),
+            0.5f64,
+        ),
+    ] {
+        let eng_q =
+            CausalLMEngine::from_causal_lm(&model, Some(cfg_q)).map_err(|e| e.to_string())?;
+        let (warmup, reps) = (2usize, 30usize);
+        let mut last: Option<Tensor> = None;
+        let timing = time_reps(warmup, reps, || {
+            let v = eng_q
+                .forward_tokens(&tokens_b1x32)
+                .expect("quant engine forward");
+            last = Some(v);
+        });
+        let out = last.expect("quant engine output");
+        let diff = max_abs_diff(&out, &f32_logits_b1x32)?;
+        let finite = out.to_vec_f32().iter().all(|v| v.is_finite());
+        let self_verified = finite && diff <= bound;
+        let per_iter_ms = timing.median_ms;
+        let tokens_per_iter = 32.0;
+        let row = BenchRow {
+            name: row_name.to_string(),
+            category: "model_inference".to_string(),
+            shape: "B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256".to_string(),
+            dtype: format!(
+                "weight-only quantized ({}), f32 activations/KV cache, int64 tokens",
+                label
+            ),
+            warmup,
+            iters: reps,
+            total_ms: timing.total_ms,
+            per_iter_ms,
+            rate: tokens_per_iter / (per_iter_ms / 1000.0),
+            rate_unit: "tokens/s (batch*seq per forward)".to_string(),
+            flops_per_iter: None,
+            fingerprint: Some(fingerprint(&out)),
+            extra: vec![
+                timing.as_extra(),
+                ("parameters".to_string(), Json::int(params as i64)),
+                (
+                    "tokens_per_iter".to_string(),
+                    Json::int(tokens_per_iter as i64),
+                ),
+                (
+                    "forwards_per_sec".to_string(),
+                    Json::float(1000.0 / per_iter_ms),
+                ),
+                ("engine_quantization".to_string(), Json::str(label)),
+                (
+                    "weight_bytes".to_string(),
+                    Json::int(eng_q.weight_bytes as i64),
+                ),
+                (
+                    "f32_weight_bytes".to_string(),
+                    Json::int(eng_q.f32_weight_bytes as i64),
+                ),
+                (
+                    "weight_compression_ratio".to_string(),
+                    Json::float(round6(eng_q.compression_ratio())),
+                ),
+                (
+                    "linear_parameters".to_string(),
+                    Json::int(eng_q.linear_parameters as i64),
+                ),
+                (
+                    "max_abs_diff_vs_f32_engine".to_string(),
+                    Json::float(diff),
+                ),
+                (
+                    "self_check_max_abs_diff_bound".to_string(),
+                    Json::float(bound),
+                ),
+                ("self_verified".to_string(), Json::Bool(self_verified)),
+            ],
+            notes: "nyx_nn::infer::CausalLMEngine with weight-only quantized linear layers (packed weights, fused quantized_matmul, fused attention); output differs from f32 because quantization is lossy"
+                .to_string(),
+        };
+        println!(
+            "{:<36} {:>9.3} ms  {:>10.1} {}  diff_vs_f32={:.5} ratio={:.3}",
+            row.name,
+            row.per_iter_ms,
+            row.rate,
+            row.rate_unit,
+            diff,
+            eng_q.compression_ratio()
         );
         rows.push(row);
     }

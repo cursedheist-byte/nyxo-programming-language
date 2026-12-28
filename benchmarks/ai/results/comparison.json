@@ -71,8 +71,8 @@
       ],
       "build_profile": "release",
       "target_pointer_width": 64,
-      "openblas_num_threads_env": "8",
-      "omp_num_threads_env": "8",
+      "openblas_num_threads_env": null,
+      "omp_num_threads_env": null,
       "rayon_num_threads_env": null,
       "nyx_num_threads_env": null,
       "nyx_tensor_threads": 8,
@@ -81,8 +81,8 @@
       "cargo_profile_settings": "release: lto=\"thin\", codegen-units=1 (workspace Cargo.toml)",
       "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)\nbinary: rustc\ncommit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25\ncommit-date: 2026-12-22\nhost: x86_64-pc-windows-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8",
       "cargo_version": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
-      "process_working_set_bytes_at_start": 16265216,
-      "unix_time_utc": 1798387979,
+      "process_working_set_bytes_at_start": 16257024,
+      "unix_time_utc": 1798418929,
       "harness_package": "nyx_ai_bench",
       "harness_version": "0.1.0"
     },
@@ -98,7 +98,21 @@
       "logical_cpus": 8,
       "openblas_num_threads_env": "8",
       "omp_num_threads_env": "8",
-      "float_precision": "float32 inputs/outputs (fingerprints summed in float64)"
+      "float_precision": "float32 inputs/outputs (fingerprints summed in float64)",
+      "onnxruntime_version": "1.30.0",
+      "onnxruntime_providers_available": [
+        "AzureExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "onnxruntime_reference_provider": "CPUExecutionProvider",
+      "onnxruntime_session_providers": [
+        "CPUExecutionProvider"
+      ],
+      "onnxruntime_model_sha256": "a6e3fcf807cd0efa36df582b4c17b98b1ae9d572374549003aea308185256fed",
+      "onnxruntime_model_bytes": 1468511,
+      "onnxruntime_graph": "ONNX IR 7, opset 17; hand-encoded protobuf in benchmarks/ai/onnx_graph.py (PyTorch/transformers/onnx Python packages not installed offline)",
+      "onnxruntime_model_source": "benchmarks/ai/results/model_export (config.json + model.safetensors, 17 tensors, exported by nyx_ai_bench --export-model from nyx_nn::transformer::CausalLM::new(cfg, 7))",
+      "onnxruntime_session_threads": "intra_op_num_threads=0, inter_op_num_threads=0 (ONNX Runtime defaults)"
     }
   },
   "runs": 3,
@@ -133,6 +147,22 @@
     },
     {
       "name": "tensor.transformer_block.2x128x256_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "quant.matmul.int8_per_channel.256x512x256",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "quant.matmul.int8_affine_per_tensor.256x512x256",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "quant.matmul.int4_group32.256x512x256",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "attention.fused.causal_gqa.4x4x128x64_f32",
       "max_abs_drift": 0.0
     },
     {
@@ -210,6 +240,22 @@
     {
       "name": "model.decode_step.ctx60_f32",
       "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.engine.forward.b1x32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.engine.decode_step.ctx32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.quant.int8_per_channel.forward.b1x32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.quant.int4_group32.forward.b1x32",
+      "max_abs_drift": 0.0
     }
   ],
   "python_fingerprint_drift": [
@@ -244,6 +290,66 @@
     {
       "name": "tensor.transformer_block.2x128x256_f32",
       "max_abs_drift": 0.0
+    },
+    {
+      "name": "quant.matmul.int8_per_channel.256x512x256",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "quant.matmul.int8_affine_per_tensor.256x512x256",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "quant.matmul.int4_group32.256x512x256",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "attention.fused.causal_gqa.4x4x128x64_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.forward.b1x32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.forward.b4x32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.kv_cache_decode.24steps_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.prefill.t8_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.prefill.t32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.prefill.t64_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.decode_step.ctx8_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.decode_step.ctx32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.decode_step.ctx60_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.engine.forward.b1x32_f32",
+      "max_abs_drift": 0.0
+    },
+    {
+      "name": "model.engine.decode_step.ctx32_f32",
+      "max_abs_drift": 0.0
     }
   ],
   "matched": [
@@ -256,72 +362,72 @@
       "matched": true,
       "shape": "512x512 @ 512x512",
       "dtype": "float32",
-      "nyxo_ms": 2.7022,
-      "python_ms": 2.342,
-      "T_NYXO_ms": 2.7022,
-      "T_ref_ms": 2.342,
-      "R_t": 1.1538,
-      "S": 0.866701,
-      "P_NYXO": 370.068833,
-      "P_ref": 426.985482,
+      "nyxo_ms": 2.35195,
+      "python_ms": 2.0973,
+      "T_NYXO_ms": 2.35195,
+      "T_ref_ms": 2.0973,
+      "R_t": 1.121418,
+      "S": 0.891728,
+      "P_NYXO": 425.179107,
+      "P_ref": 476.803509,
       "rate_unit": "ops/s",
-      "R_throughput": 0.866701,
+      "R_throughput": 0.891728,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 2.7022,
-        "mean_ms": 2.806803,
-        "std_ms": 0.434885,
-        "min_ms": 2.1705,
-        "max_ms": 3.9835,
-        "ci95_low_ms": 2.6336,
-        "ci95_high_ms": 2.7646,
+        "median_ms": 2.35195,
+        "mean_ms": 2.380894,
+        "std_ms": 0.185201,
+        "min_ms": 2.1073,
+        "max_ms": 2.7961,
+        "ci95_low_ms": 2.2862,
+        "ci95_high_ms": 2.4304,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 2.342,
-        "mean_ms": 3.025873,
-        "std_ms": 1.51633,
-        "min_ms": 1.9335,
-        "max_ms": 11.6579,
-        "ci95_low_ms": 2.1386,
-        "ci95_high_ms": 2.6504,
+        "median_ms": 2.0973,
+        "mean_ms": 2.196303,
+        "std_ms": 0.254512,
+        "min_ms": 1.9269,
+        "max_ms": 3.0628,
+        "ci95_low_ms": 2.0732,
+        "ci95_high_ms": 2.1429,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 5016.0,
-        "z": 2.7622,
-        "p_value": 0.005741,
-        "rank_biserial": 0.2385,
+        "u_a": 6295.5,
+        "z": 6.4228,
+        "p_value": 0.0,
+        "rank_biserial": 0.5544,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": -1.3175,
-        "df": 103.54,
-        "p_value": 0.187676,
-        "mean_diff_ms": -0.21907,
+        "t": 5.5635,
+        "df": 162.61,
+        "p_value": 0.0,
+        "mean_diff_ms": 0.184591,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.866701,
+      "time_ratio_python_over_nyxo": 0.891728,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=2 iters=30; Python warmup=2 iters=30"
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 262144, Python 262144"
+          "detail": "NYXO 262144, Reference 262144"
         },
         {
           "kind": "fingerprint",
@@ -329,19 +435,19 @@
           "detail": {
             "first": {
               "nyxo": -0.35418701171875,
-              "python": -0.35418701171875,
+              "reference": -0.35418701171875,
               "diff": 0.0,
               "tolerance": 0.00021
             },
             "sum": {
               "nyxo": 88.0,
-              "python": 88.0,
+              "reference": 88.0,
               "diff": 0.0,
               "tolerance": 0.01761
             },
             "abs_sum": {
               "nyxo": 101931.25,
-              "python": 101931.25,
+              "reference": 101931.25,
               "diff": 0.0,
               "tolerance": 20.38626
             }
@@ -350,7 +456,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.866701, 1/R_t=0.866701"
+          "detail": "R_throughput=0.891728, 1/R_t=0.891728"
         }
       ],
       "nyxo_fingerprint": {
@@ -368,19 +474,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": -0.35418701171875,
-          "python": -0.35418701171875,
+          "reference": -0.35418701171875,
           "diff": 0.0,
           "tolerance": 0.00021
         },
         "sum": {
           "nyxo": 88.0,
-          "python": 88.0,
+          "reference": 88.0,
           "diff": 0.0,
           "tolerance": 0.01761
         },
         "abs_sum": {
           "nyxo": 101931.25,
-          "python": 101931.25,
+          "reference": 101931.25,
           "diff": 0.0,
           "tolerance": 20.38626
         }
@@ -397,72 +503,72 @@
       "matched": true,
       "shape": "batch=8, 128x128 @ 128x128",
       "dtype": "float32",
-      "nyxo_ms": 0.5067,
-      "python_ms": 0.9059,
-      "T_NYXO_ms": 0.5067,
-      "T_ref_ms": 0.9059,
-      "R_t": 0.559333,
-      "S": 1.787843,
-      "P_NYXO": 1973.554372,
-      "P_ref": 1103.874601,
+      "nyxo_ms": 0.27895,
+      "python_ms": 0.7354,
+      "T_NYXO_ms": 0.27895,
+      "T_ref_ms": 0.7354,
+      "R_t": 0.379317,
+      "S": 2.636315,
+      "P_NYXO": 3584.871841,
+      "P_ref": 1359.804189,
       "rate_unit": "ops/s",
-      "R_throughput": 1.787843,
+      "R_throughput": 2.636315,
       "throughput_inverse_consistent": true,
       "nyxo_faster": true,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 0.5067,
-        "mean_ms": 0.547927,
-        "std_ms": 0.12646,
-        "min_ms": 0.3698,
-        "max_ms": 0.8698,
-        "ci95_low_ms": 0.4704,
-        "ci95_high_ms": 0.597,
+        "median_ms": 0.27895,
+        "mean_ms": 0.357749,
+        "std_ms": 0.128852,
+        "min_ms": 0.2358,
+        "max_ms": 0.6617,
+        "ci95_low_ms": 0.2507,
+        "ci95_high_ms": 0.4023,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 0.9059,
-        "mean_ms": 1.007533,
-        "std_ms": 0.283088,
-        "min_ms": 0.7165,
-        "max_ms": 2.1407,
-        "ci95_low_ms": 0.8745,
-        "ci95_high_ms": 0.9318,
+        "median_ms": 0.7354,
+        "mean_ms": 0.763631,
+        "std_ms": 0.06879,
+        "min_ms": 0.696,
+        "max_ms": 1.019,
+        "ci95_low_ms": 0.724,
+        "ci95_high_ms": 0.7471,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 147.0,
-        "z": -11.1648,
+        "u_a": 0.0,
+        "z": -11.5855,
         "p_value": 0.0,
-        "rank_biserial": -0.9637,
+        "rank_biserial": -1.0,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": -14.0629,
-        "df": 123.16,
+        "t": -26.3619,
+        "df": 135.92,
         "p_value": 0.0,
-        "mean_diff_ms": -0.459607,
+        "mean_diff_ms": -0.405882,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "NYXO_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 1.787843,
+      "time_ratio_python_over_nyxo": 2.636315,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=3 iters=30; Python warmup=3 iters=30"
+          "detail": "NYXO warmup=3 iters=30; Reference warmup=3 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 131072, Python 131072"
+          "detail": "NYXO 131072, Reference 131072"
         },
         {
           "kind": "fingerprint",
@@ -470,19 +576,19 @@
           "detail": {
             "first": {
               "nyxo": 0.3582611083984375,
-              "python": 0.3582611083984375,
+              "reference": 0.3582611083984375,
               "diff": 0.0,
               "tolerance": 0.00021
             },
             "sum": {
               "nyxo": -37.0,
-              "python": -37.0,
+              "reference": -37.0,
               "diff": 0.0,
               "tolerance": 0.00741
             },
             "abs_sum": {
               "nyxo": 86635.703125,
-              "python": 86635.703125,
+              "reference": 86635.703125,
               "diff": 0.0,
               "tolerance": 17.327150625
             }
@@ -491,7 +597,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=1.787843, 1/R_t=1.787843"
+          "detail": "R_throughput=2.636315, 1/R_t=2.636315"
         }
       ],
       "nyxo_fingerprint": {
@@ -509,19 +615,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": 0.3582611083984375,
-          "python": 0.3582611083984375,
+          "reference": 0.3582611083984375,
           "diff": 0.0,
           "tolerance": 0.00021
         },
         "sum": {
           "nyxo": -37.0,
-          "python": -37.0,
+          "reference": -37.0,
           "diff": 0.0,
           "tolerance": 0.00741
         },
         "abs_sum": {
           "nyxo": 86635.703125,
-          "python": 86635.703125,
+          "reference": 86635.703125,
           "diff": 0.0,
           "tolerance": 17.327150625
         }
@@ -538,72 +644,72 @@
       "matched": true,
       "shape": "256 rows x 1024 cols, axis=-1",
       "dtype": "float32",
-      "nyxo_ms": 2.71825,
-      "python_ms": 3.2993,
-      "T_NYXO_ms": 2.71825,
-      "T_ref_ms": 3.2993,
-      "R_t": 0.823887,
-      "S": 1.213759,
-      "P_NYXO": 367.883749,
-      "P_ref": 303.094596,
+      "nyxo_ms": 2.0812,
+      "python_ms": 3.0191,
+      "T_NYXO_ms": 2.0812,
+      "T_ref_ms": 3.0191,
+      "R_t": 0.689345,
+      "S": 1.450653,
+      "P_NYXO": 480.492024,
+      "P_ref": 331.224537,
       "rate_unit": "ops/s",
-      "R_throughput": 1.213759,
+      "R_throughput": 1.450653,
       "throughput_inverse_consistent": true,
       "nyxo_faster": true,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 2.71825,
-        "mean_ms": 2.707572,
-        "std_ms": 0.619513,
-        "min_ms": 1.9713,
-        "max_ms": 6.2115,
-        "ci95_low_ms": 2.4546,
-        "ci95_high_ms": 2.8817,
+        "median_ms": 2.0812,
+        "mean_ms": 2.111354,
+        "std_ms": 0.10938,
+        "min_ms": 1.9858,
+        "max_ms": 2.4508,
+        "ci95_low_ms": 2.0563,
+        "ci95_high_ms": 2.0977,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 3.2993,
-        "mean_ms": 3.418453,
-        "std_ms": 0.489358,
-        "min_ms": 2.7699,
-        "max_ms": 5.2345,
-        "ci95_low_ms": 3.22,
-        "ci95_high_ms": 3.4613,
+        "median_ms": 3.0191,
+        "mean_ms": 3.195588,
+        "std_ms": 0.353736,
+        "min_ms": 2.7833,
+        "max_ms": 3.8874,
+        "ci95_low_ms": 2.9711,
+        "ci95_high_ms": 3.0856,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 1077.5,
-        "z": -8.5027,
+        "u_a": 0.0,
+        "z": -11.5854,
         "p_value": 0.0,
-        "rank_biserial": -0.734,
+        "rank_biserial": -1.0,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": -8.5424,
-        "df": 168.94,
+        "t": -27.7802,
+        "df": 105.86,
         "p_value": 0.0,
-        "mean_diff_ms": -0.710881,
+        "mean_diff_ms": -1.084233,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "NYXO_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 1.213759,
+      "time_ratio_python_over_nyxo": 1.450653,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=5 iters=30; Python warmup=5 iters=30"
+          "detail": "NYXO warmup=5 iters=30; Reference warmup=5 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 262144, Python 262144"
+          "detail": "NYXO 262144, Reference 262144"
         },
         {
           "kind": "fingerprint",
@@ -611,19 +717,19 @@
           "detail": {
             "first": {
               "nyxo": 0.0003555264265742153,
-              "python": 0.00035552639747038484,
+              "reference": 0.00035552639747038484,
               "diff": -2.9103830456733704e-11,
               "tolerance": 0.00021
             },
             "sum": {
               "nyxo": 256.00002102256985,
-              "python": 255.99999833843322,
+              "reference": 255.99999833843322,
               "diff": -2.268413663841784e-05,
               "tolerance": 0.05121000420451398
             },
             "abs_sum": {
               "nyxo": 256.00002102256985,
-              "python": 255.99999833843322,
+              "reference": 255.99999833843322,
               "diff": -2.268413663841784e-05,
               "tolerance": 0.05121000420451398
             }
@@ -632,7 +738,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=1.213759, 1/R_t=1.213759"
+          "detail": "R_throughput=1.450653, 1/R_t=1.450653"
         }
       ],
       "nyxo_fingerprint": {
@@ -650,19 +756,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": 0.0003555264265742153,
-          "python": 0.00035552639747038484,
+          "reference": 0.00035552639747038484,
           "diff": -2.9103830456733704e-11,
           "tolerance": 0.00021
         },
         "sum": {
           "nyxo": 256.00002102256985,
-          "python": 255.99999833843322,
+          "reference": 255.99999833843322,
           "diff": -2.268413663841784e-05,
           "tolerance": 0.05121000420451398
         },
         "abs_sum": {
           "nyxo": 256.00002102256985,
-          "python": 255.99999833843322,
+          "reference": 255.99999833843322,
           "diff": -2.268413663841784e-05,
           "tolerance": 0.05121000420451398
         }
@@ -679,72 +785,72 @@
       "matched": true,
       "shape": "256 rows x 512 cols, normalized_shape=[512]",
       "dtype": "float32",
-      "nyxo_ms": 0.5994,
-      "python_ms": 1.02035,
-      "T_NYXO_ms": 0.5994,
-      "T_ref_ms": 1.02035,
-      "R_t": 0.587445,
-      "S": 1.702286,
-      "P_NYXO": 1668.335002,
-      "P_ref": 980.055864,
+      "nyxo_ms": 0.32645,
+      "python_ms": 0.5053,
+      "T_NYXO_ms": 0.32645,
+      "T_ref_ms": 0.5053,
+      "R_t": 0.646052,
+      "S": 1.547863,
+      "P_NYXO": 3063.256242,
+      "P_ref": 1979.022365,
       "rate_unit": "ops/s",
-      "R_throughput": 1.702286,
+      "R_throughput": 1.547863,
       "throughput_inverse_consistent": true,
       "nyxo_faster": true,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 0.5994,
-        "mean_ms": 0.577964,
-        "std_ms": 0.122554,
-        "min_ms": 0.3068,
-        "max_ms": 0.8938,
-        "ci95_low_ms": 0.5731,
-        "ci95_high_ms": 0.6196,
+        "median_ms": 0.32645,
+        "mean_ms": 0.358799,
+        "std_ms": 0.057092,
+        "min_ms": 0.3065,
+        "max_ms": 0.4996,
+        "ci95_low_ms": 0.3243,
+        "ci95_high_ms": 0.3312,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 1.02035,
-        "mean_ms": 1.148624,
-        "std_ms": 0.286762,
-        "min_ms": 0.8907,
-        "max_ms": 2.2455,
-        "ci95_low_ms": 0.9969,
-        "ci95_high_ms": 1.0812,
+        "median_ms": 0.5053,
+        "mean_ms": 0.513091,
+        "std_ms": 0.0295,
+        "min_ms": 0.479,
+        "max_ms": 0.6796,
+        "ci95_low_ms": 0.5004,
+        "ci95_high_ms": 0.5092,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 1.0,
-        "z": -11.5825,
+        "u_a": 71.0,
+        "z": -11.3824,
         "p_value": 0.0,
-        "rank_biserial": -0.9998,
+        "rank_biserial": -0.9825,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": -17.36,
-        "df": 120.46,
+        "t": -22.7774,
+        "df": 133.36,
         "p_value": 0.0,
-        "mean_diff_ms": -0.57066,
+        "mean_diff_ms": -0.154292,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "NYXO_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 1.702286,
+      "time_ratio_python_over_nyxo": 1.547863,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=5 iters=30; Python warmup=5 iters=30"
+          "detail": "NYXO warmup=5 iters=30; Reference warmup=5 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 131072, Python 131072"
+          "detail": "NYXO 131072, Reference 131072"
         },
         {
           "kind": "fingerprint",
@@ -752,19 +858,19 @@
           "detail": {
             "first": {
               "nyxo": 2.141944408416748,
-              "python": 2.14194393157959,
+              "reference": 2.14194393157959,
               "diff": -4.76837158203125e-07,
               "tolerance": 0.00043838888168334965
             },
             "sum": {
               "nyxo": 1203.0690196156502,
-              "python": 1203.068684220314,
+              "reference": 1203.068684220314,
               "diff": -0.00033539533615112305,
               "tolerance": 0.24062380392313007
             },
             "abs_sum": {
               "nyxo": 114672.87796360254,
-              "python": 114672.88317263126,
+              "reference": 114672.88317263126,
               "diff": 0.005209028720855713,
               "tolerance": 22.934586634526255
             }
@@ -773,7 +879,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=1.702286, 1/R_t=1.702286"
+          "detail": "R_throughput=1.547863, 1/R_t=1.547863"
         }
       ],
       "nyxo_fingerprint": {
@@ -791,19 +897,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": 2.141944408416748,
-          "python": 2.14194393157959,
+          "reference": 2.14194393157959,
           "diff": -4.76837158203125e-07,
           "tolerance": 0.00043838888168334965
         },
         "sum": {
           "nyxo": 1203.0690196156502,
-          "python": 1203.068684220314,
+          "reference": 1203.068684220314,
           "diff": -0.00033539533615112305,
           "tolerance": 0.24062380392313007
         },
         "abs_sum": {
           "nyxo": 114672.87796360254,
-          "python": 114672.88317263126,
+          "reference": 114672.88317263126,
           "diff": 0.005209028720855713,
           "tolerance": 22.934586634526255
         }
@@ -820,72 +926,72 @@
       "matched": true,
       "shape": "table 8192x256, indices 128x64",
       "dtype": "float32",
-      "nyxo_ms": 2.82625,
-      "python_ms": 2.6473,
-      "T_NYXO_ms": 2.82625,
-      "T_ref_ms": 2.6473,
-      "R_t": 1.067597,
-      "S": 0.936683,
-      "P_NYXO": 353.825741,
-      "P_ref": 377.743361,
+      "nyxo_ms": 2.163,
+      "python_ms": 2.30745,
+      "T_NYXO_ms": 2.163,
+      "T_ref_ms": 2.30745,
+      "R_t": 0.937398,
+      "S": 1.066782,
+      "P_NYXO": 462.320851,
+      "P_ref": 433.378838,
       "rate_unit": "ops/s",
-      "R_throughput": 0.936683,
+      "R_throughput": 1.066782,
       "throughput_inverse_consistent": true,
-      "nyxo_faster": false,
+      "nyxo_faster": true,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 2.82625,
-        "mean_ms": 3.137721,
-        "std_ms": 0.86302,
-        "min_ms": 1.9818,
-        "max_ms": 5.282,
-        "ci95_low_ms": 2.6878,
-        "ci95_high_ms": 2.9176,
+        "median_ms": 2.163,
+        "mean_ms": 2.184698,
+        "std_ms": 0.114106,
+        "min_ms": 2.0281,
+        "max_ms": 2.7354,
+        "ci95_low_ms": 2.1352,
+        "ci95_high_ms": 2.1713,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 2.6473,
-        "mean_ms": 2.770752,
-        "std_ms": 0.386739,
-        "min_ms": 2.2996,
-        "max_ms": 4.2531,
-        "ci95_low_ms": 2.5781,
-        "ci95_high_ms": 2.7174,
+        "median_ms": 2.30745,
+        "mean_ms": 2.351428,
+        "std_ms": 0.168993,
+        "min_ms": 2.1633,
+        "max_ms": 3.0063,
+        "ci95_low_ms": 2.2705,
+        "ci95_high_ms": 2.3397,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 4966.5,
-        "z": 2.6206,
-        "p_value": 0.008777,
-        "rank_biserial": 0.2263,
+        "u_a": 1153.0,
+        "z": -8.2867,
+        "p_value": 0.0,
+        "rank_biserial": -0.7153,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 3.6812,
-        "df": 123.36,
-        "p_value": 0.000232,
-        "mean_diff_ms": 0.366969,
+        "t": -7.7571,
+        "df": 156.19,
+        "p_value": 0.0,
+        "mean_diff_ms": -0.16673,
         "method": "welch_t_normal_approx_p"
       },
-      "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.936683,
+      "verdict": "NYXO_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 1.066782,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=3 iters=30; Python warmup=3 iters=30"
+          "detail": "NYXO warmup=3 iters=30; Reference warmup=3 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 2097152, Python 2097152"
+          "detail": "NYXO 2097152, Reference 2097152"
         },
         {
           "kind": "fingerprint",
@@ -893,19 +999,19 @@
           "detail": {
             "first": {
               "nyxo": -0.912109375,
-              "python": -0.912109375,
+              "reference": -0.912109375,
               "diff": 0.0,
               "tolerance": 0.00021
             },
             "sum": {
               "nyxo": -1024.0,
-              "python": -1024.0,
+              "reference": -1024.0,
               "diff": 0.0,
               "tolerance": 0.20481000000000002
             },
             "abs_sum": {
               "nyxo": 1048576.0,
-              "python": 1048576.0,
+              "reference": 1048576.0,
               "diff": 0.0,
               "tolerance": 209.71521
             }
@@ -914,7 +1020,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.936683, 1/R_t=0.936683"
+          "detail": "R_throughput=1.066782, 1/R_t=1.066782"
         }
       ],
       "nyxo_fingerprint": {
@@ -932,19 +1038,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": -0.912109375,
-          "python": -0.912109375,
+          "reference": -0.912109375,
           "diff": 0.0,
           "tolerance": 0.00021
         },
         "sum": {
           "nyxo": -1024.0,
-          "python": -1024.0,
+          "reference": -1024.0,
           "diff": 0.0,
           "tolerance": 0.20481000000000002
         },
         "abs_sum": {
           "nyxo": 1048576.0,
-          "python": 1048576.0,
+          "reference": 1048576.0,
           "diff": 0.0,
           "tolerance": 209.71521
         }
@@ -961,72 +1067,72 @@
       "matched": true,
       "shape": "B=4, H=4, S=128, D=64",
       "dtype": "float32",
-      "nyxo_ms": 5.4327,
-      "python_ms": 5.9493,
-      "T_NYXO_ms": 5.4327,
-      "T_ref_ms": 5.9493,
-      "R_t": 0.913166,
-      "S": 1.095091,
-      "P_NYXO": 184.070536,
-      "P_ref": 168.087002,
+      "nyxo_ms": 5.07875,
+      "python_ms": 5.5662,
+      "T_NYXO_ms": 5.07875,
+      "T_ref_ms": 5.5662,
+      "R_t": 0.912427,
+      "S": 1.095978,
+      "P_NYXO": 196.898843,
+      "P_ref": 179.655779,
       "rate_unit": "ops/s",
-      "R_throughput": 1.095091,
+      "R_throughput": 1.095978,
       "throughput_inverse_consistent": true,
       "nyxo_faster": true,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 5.4327,
-        "mean_ms": 6.852161,
-        "std_ms": 2.217075,
-        "min_ms": 4.8878,
-        "max_ms": 11.8732,
-        "ci95_low_ms": 5.3427,
-        "ci95_high_ms": 6.0656,
+        "median_ms": 5.07875,
+        "mean_ms": 5.1083,
+        "std_ms": 0.230685,
+        "min_ms": 4.7585,
+        "max_ms": 5.7448,
+        "ci95_low_ms": 4.9947,
+        "ci95_high_ms": 5.2081,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 5.9493,
-        "mean_ms": 6.169694,
-        "std_ms": 1.228904,
-        "min_ms": 5.3097,
-        "max_ms": 16.7838,
-        "ci95_low_ms": 5.8796,
-        "ci95_high_ms": 6.0795,
+        "median_ms": 5.5662,
+        "mean_ms": 5.738429,
+        "std_ms": 0.519393,
+        "min_ms": 5.0577,
+        "max_ms": 7.3372,
+        "ci95_low_ms": 5.4887,
+        "ci95_high_ms": 5.6864,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 3227.5,
-        "z": -2.3517,
-        "p_value": 0.018688,
-        "rank_biserial": -0.2031,
+        "u_a": 815.0,
+        "z": -9.2537,
+        "p_value": 0.0,
+        "rank_biserial": -0.7988,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 2.5541,
-        "df": 138.97,
-        "p_value": 0.010645,
-        "mean_diff_ms": 0.682467,
+        "t": -10.5186,
+        "df": 122.8,
+        "p_value": 0.0,
+        "mean_diff_ms": -0.630129,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "NYXO_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 1.095091,
+      "time_ratio_python_over_nyxo": 1.095978,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=2 iters=30; Python warmup=2 iters=30"
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 131072, Python 131072"
+          "detail": "NYXO 131072, Reference 131072"
         },
         {
           "kind": "fingerprint",
@@ -1034,19 +1140,19 @@
           "detail": {
             "first": {
               "nyxo": -0.013141614384949207,
-              "python": -0.013141614384949207,
+              "reference": -0.013141614384949207,
               "diff": 0.0,
               "tolerance": 0.00021
             },
             "sum": {
               "nyxo": -33.03503521159291,
-              "python": -33.03503373172134,
+              "reference": -33.03503373172134,
               "diff": 1.4798715710639954e-06,
               "tolerance": 0.006617007042318582
             },
             "abs_sum": {
               "nyxo": 5803.151760991663,
-              "python": 5803.151943826117,
+              "reference": 5803.151943826117,
               "diff": 0.0001828344538807869,
               "tolerance": 1.1606403887652235
             }
@@ -1055,7 +1161,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=1.095091, 1/R_t=1.095091"
+          "detail": "R_throughput=1.095978, 1/R_t=1.095978"
         }
       ],
       "nyxo_fingerprint": {
@@ -1073,19 +1179,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": -0.013141614384949207,
-          "python": -0.013141614384949207,
+          "reference": -0.013141614384949207,
           "diff": 0.0,
           "tolerance": 0.00021
         },
         "sum": {
           "nyxo": -33.03503521159291,
-          "python": -33.03503373172134,
+          "reference": -33.03503373172134,
           "diff": 1.4798715710639954e-06,
           "tolerance": 0.006617007042318582
         },
         "abs_sum": {
           "nyxo": 5803.151760991663,
-          "python": 5803.151943826117,
+          "reference": 5803.151943826117,
           "diff": 0.0001828344538807869,
           "tolerance": 1.1606403887652235
         }
@@ -1102,72 +1208,72 @@
       "matched": true,
       "shape": "batch=128, 512->2048->512",
       "dtype": "float32",
-      "nyxo_ms": 10.84735,
-      "python_ms": 8.2837,
-      "T_NYXO_ms": 10.84735,
-      "T_ref_ms": 8.2837,
-      "R_t": 1.309481,
-      "S": 0.763661,
-      "P_NYXO": 92.188414,
-      "P_ref": 120.719002,
+      "nyxo_ms": 7.711,
+      "python_ms": 5.9661,
+      "T_NYXO_ms": 7.711,
+      "T_ref_ms": 5.9661,
+      "R_t": 1.292469,
+      "S": 0.773713,
+      "P_NYXO": 129.684866,
+      "P_ref": 167.613684,
       "rate_unit": "ops/s",
-      "R_throughput": 0.763661,
+      "R_throughput": 0.773713,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 10.84735,
-        "mean_ms": 11.147894,
-        "std_ms": 3.358293,
-        "min_ms": 7.1278,
-        "max_ms": 18.5716,
-        "ci95_low_ms": 9.3754,
-        "ci95_high_ms": 11.8521,
+        "median_ms": 7.711,
+        "mean_ms": 7.833884,
+        "std_ms": 0.619298,
+        "min_ms": 6.7875,
+        "max_ms": 9.4821,
+        "ci95_low_ms": 7.5784,
+        "ci95_high_ms": 7.9231,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 8.2837,
-        "mean_ms": 16.769716,
-        "std_ms": 20.323451,
-        "min_ms": 5.3364,
-        "max_ms": 134.5202,
-        "ci95_low_ms": 7.0477,
-        "ci95_high_ms": 9.0066,
+        "median_ms": 5.9661,
+        "mean_ms": 6.108227,
+        "std_ms": 0.722951,
+        "min_ms": 5.1762,
+        "max_ms": 9.3859,
+        "ci95_low_ms": 5.8145,
+        "ci95_high_ms": 6.1278,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 4794.0,
-        "z": 2.1271,
-        "p_value": 0.033411,
-        "rank_biserial": 0.1837,
+        "u_a": 7811.0,
+        "z": 10.7586,
+        "p_value": 0.0,
+        "rank_biserial": 0.9286,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": -2.5891,
-        "df": 93.86,
-        "p_value": 0.009622,
-        "mean_diff_ms": -5.621821,
+        "t": 17.1976,
+        "df": 173.9,
+        "p_value": 0.0,
+        "mean_diff_ms": 1.725658,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.763661,
+      "time_ratio_python_over_nyxo": 0.773713,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=2 iters=30; Python warmup=2 iters=30"
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 65536, Python 65536"
+          "detail": "NYXO 65536, Reference 65536"
         },
         {
           "kind": "fingerprint",
@@ -1175,19 +1281,19 @@
           "detail": {
             "first": {
               "nyxo": -5.106820106506348,
-              "python": -5.106819152832031,
+              "reference": -5.106819152832031,
               "diff": 9.5367431640625e-07,
               "tolerance": 0.0010313640213012697
             },
             "sum": {
               "nyxo": -662.4071926474571,
-              "python": -662.4047978520393,
+              "reference": -662.4047978520393,
               "diff": 0.0023947954177856445,
               "tolerance": 0.13249143852949144
             },
             "abs_sum": {
               "nyxo": 169396.4422944188,
-              "python": 169396.4416692853,
+              "reference": 169396.4416692853,
               "diff": -0.0006251335144042969,
               "tolerance": 33.87929845888377
             }
@@ -1196,7 +1302,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.763661, 1/R_t=0.763661"
+          "detail": "R_throughput=0.773713, 1/R_t=0.773713"
         }
       ],
       "nyxo_fingerprint": {
@@ -1214,19 +1320,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": -5.106820106506348,
-          "python": -5.106819152832031,
+          "reference": -5.106819152832031,
           "diff": 9.5367431640625e-07,
           "tolerance": 0.0010313640213012697
         },
         "sum": {
           "nyxo": -662.4071926474571,
-          "python": -662.4047978520393,
+          "reference": -662.4047978520393,
           "diff": 0.0023947954177856445,
           "tolerance": 0.13249143852949144
         },
         "abs_sum": {
           "nyxo": 169396.4422944188,
-          "python": 169396.4416692853,
+          "reference": 169396.4416692853,
           "diff": -0.0006251335144042969,
           "tolerance": 33.87929845888377
         }
@@ -1243,72 +1349,72 @@
       "matched": true,
       "shape": "B=2, S=128, D=256, H=4, Dh=64, FF=1024",
       "dtype": "float32",
-      "nyxo_ms": 14.6535,
-      "python_ms": 13.3154,
-      "T_NYXO_ms": 14.6535,
-      "T_ref_ms": 13.3154,
-      "R_t": 1.100493,
-      "S": 0.908684,
-      "P_NYXO": 68.243082,
-      "P_ref": 75.101011,
+      "nyxo_ms": 13.0193,
+      "python_ms": 9.23225,
+      "T_NYXO_ms": 13.0193,
+      "T_ref_ms": 9.23225,
+      "R_t": 1.410198,
+      "S": 0.70912,
+      "P_NYXO": 76.809045,
+      "P_ref": 108.315958,
       "rate_unit": "ops/s",
-      "R_throughput": 0.908684,
+      "R_throughput": 0.70912,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 14.6535,
-        "mean_ms": 17.766812,
-        "std_ms": 6.705747,
-        "min_ms": 11.0512,
-        "max_ms": 36.2762,
-        "ci95_low_ms": 13.431,
-        "ci95_high_ms": 16.5471,
+        "median_ms": 13.0193,
+        "mean_ms": 13.048929,
+        "std_ms": 0.940243,
+        "min_ms": 10.9986,
+        "max_ms": 15.4806,
+        "ci95_low_ms": 12.7534,
+        "ci95_high_ms": 13.2861,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 13.3154,
-        "mean_ms": 15.256148,
-        "std_ms": 7.067342,
-        "min_ms": 8.4958,
-        "max_ms": 38.1451,
-        "ci95_low_ms": 10.5061,
-        "ci95_high_ms": 16.2719,
+        "median_ms": 9.23225,
+        "mean_ms": 9.272617,
+        "std_ms": 0.382476,
+        "min_ms": 8.4632,
+        "max_ms": 10.2425,
+        "ci95_low_ms": 9.1376,
+        "ci95_high_ms": 9.344,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 5219.0,
-        "z": 3.343,
-        "p_value": 0.000829,
-        "rank_biserial": 0.2886,
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 2.4448,
-        "df": 177.51,
-        "p_value": 0.014493,
-        "mean_diff_ms": 2.510664,
+        "t": 35.2938,
+        "df": 117.67,
+        "p_value": 0.0,
+        "mean_diff_ms": 3.776312,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.908684,
+      "time_ratio_python_over_nyxo": 0.70912,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=2 iters=30; Python warmup=2 iters=30"
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
         },
         {
           "kind": "numel",
           "passed": true,
-          "detail": "NYXO 65536, Python 65536"
+          "detail": "NYXO 65536, Reference 65536"
         },
         {
           "kind": "fingerprint",
@@ -1316,19 +1422,19 @@
           "detail": {
             "first": {
               "nyxo": -1.7698590755462646,
-              "python": -1.7698578834533691,
+              "reference": -1.7698578834533691,
               "diff": 1.1920928955078125e-06,
               "tolerance": 0.000363971815109253
             },
             "sum": {
               "nyxo": -808.4682807922363,
-              "python": -808.4707635641098,
+              "reference": -808.4707635641098,
               "diff": -0.002482771873474121,
               "tolerance": 0.16170415271282199
             },
             "abs_sum": {
               "nyxo": 105748.33640289307,
-              "python": 105748.29509103298,
+              "reference": 105748.29509103298,
               "diff": -0.04131186008453369,
               "tolerance": 21.149677280578615
             }
@@ -1337,7 +1443,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.908684, 1/R_t=0.908684"
+          "detail": "R_throughput=0.709120, 1/R_t=0.709120"
         }
       ],
       "nyxo_fingerprint": {
@@ -1355,19 +1461,19 @@
       "fingerprint_detail": {
         "first": {
           "nyxo": -1.7698590755462646,
-          "python": -1.7698578834533691,
+          "reference": -1.7698578834533691,
           "diff": 1.1920928955078125e-06,
           "tolerance": 0.000363971815109253
         },
         "sum": {
           "nyxo": -808.4682807922363,
-          "python": -808.4707635641098,
+          "reference": -808.4707635641098,
           "diff": -0.002482771873474121,
           "tolerance": 0.16170415271282199
         },
         "abs_sum": {
           "nyxo": 105748.33640289307,
-          "python": 105748.29509103298,
+          "reference": 105748.29509103298,
           "diff": -0.04131186008453369,
           "tolerance": 21.149677280578615
         }
@@ -1376,49 +1482,49 @@
       "python_extra": {}
     },
     {
-      "name": "tokenizer.byte_level_encode_decode_240k",
-      "id": "tokenizer.byte_level_encode_decode_240k",
-      "domain": "D_ai_data_infrastructure",
+      "name": "quant.matmul.int8_per_channel.256x512x256",
+      "id": "quant.matmul.int8_per_channel.256x512x256",
+      "domain": "A_numerical_computing",
       "domain_code": null,
-      "category": "tokenization",
+      "category": "quantized_kernel",
       "matched": true,
-      "shape": "240000 bytes -> 240000 tokens -> text",
-      "dtype": "u32 token ids / utf-8",
-      "nyxo_ms": 368.6632,
-      "python_ms": 3.387,
-      "T_NYXO_ms": 368.6632,
-      "T_ref_ms": 3.387,
-      "R_t": 108.846531,
-      "S": 0.009187,
-      "P_NYXO": 0.651001,
-      "P_ref": 70.859167,
-      "rate_unit": "MB/s",
-      "R_throughput": 0.009187,
+      "shape": "x[256,512] f32 @ quantized W[256,512]^T + bias[256] -> [256,256]",
+      "dtype": "float32 activations, weight-only quantized",
+      "nyxo_ms": 5.3914,
+      "python_ms": 0.61725,
+      "T_NYXO_ms": 5.3914,
+      "T_ref_ms": 0.61725,
+      "R_t": 8.734548,
+      "S": 0.114488,
+      "P_NYXO": 185.48058,
+      "P_ref": 1620.089105,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.114488,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 90,
-        "median_ms": 368.6632,
-        "mean_ms": 372.892757,
-        "std_ms": 26.035618,
-        "min_ms": 348.5378,
-        "max_ms": 583.7613,
-        "ci95_low_ms": 364.2375,
-        "ci95_high_ms": 371.689,
+        "median_ms": 5.3914,
+        "mean_ms": 5.481119,
+        "std_ms": 0.272428,
+        "min_ms": 5.2083,
+        "max_ms": 6.4206,
+        "ci95_low_ms": 5.3494,
+        "ci95_high_ms": 5.439,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 90,
-        "median_ms": 3.387,
-        "mean_ms": 3.57876,
-        "std_ms": 0.693706,
-        "min_ms": 2.7811,
-        "max_ms": 5.6295,
-        "ci95_low_ms": 3.1706,
-        "ci95_high_ms": 3.7039,
+        "median_ms": 0.61725,
+        "mean_ms": 0.667424,
+        "std_ms": 0.10358,
+        "min_ms": 0.5922,
+        "max_ms": 1.0544,
+        "ci95_low_ms": 0.6136,
+        "ci95_high_ms": 0.6237,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
@@ -1431,20 +1537,2500 @@
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 134.5225,
-        "df": 89.13,
+        "t": 156.6855,
+        "df": 114.2,
         "p_value": 0.0,
-        "mean_diff_ms": 369.313997,
+        "mean_diff_ms": 4.813694,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.009187,
+      "time_ratio_python_over_nyxo": 0.114488,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=2 iters=30; Python warmup=2 iters=30"
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 65536, Reference 65536"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 17.93192481994629,
+              "reference": 17.931922912597656,
+              "diff": -1.9073486328125e-06,
+              "tolerance": 0.003596384963989258
+            },
+            "sum": {
+              "nyxo": 35512.062620162964,
+              "reference": 35512.03503227234,
+              "diff": -0.027587890625,
+              "tolerance": 7.102422524032593
+            },
+            "abs_sum": {
+              "nyxo": 550083.0186786652,
+              "reference": 550082.9681415558,
+              "diff": -0.050537109375,
+              "tolerance": 110.01661373573305
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.114488, 1/R_t=0.114488"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 65536,
+        "first": 17.93192481994629,
+        "sum": 35512.062620162964,
+        "abs_sum": 550083.0186786652
+      },
+      "python_fingerprint": {
+        "numel": 65536,
+        "first": 17.931922912597656,
+        "sum": 35512.03503227234,
+        "abs_sum": 550082.9681415558
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 17.93192481994629,
+          "reference": 17.931922912597656,
+          "diff": -1.9073486328125e-06,
+          "tolerance": 0.003596384963989258
+        },
+        "sum": {
+          "nyxo": 35512.062620162964,
+          "reference": 35512.03503227234,
+          "diff": -0.027587890625,
+          "tolerance": 7.102422524032593
+        },
+        "abs_sum": {
+          "nyxo": 550083.0186786652,
+          "reference": 550082.9681415558,
+          "diff": -0.050537109375,
+          "tolerance": 110.01661373573305
+        }
+      },
+      "nyxo_extra": {
+        "weight_compression_ratio": 3.968992
+      },
+      "python_extra": {
+        "weight_compression_ratio": 3.968992
+      }
+    },
+    {
+      "name": "quant.matmul.int8_affine_per_tensor.256x512x256",
+      "id": "quant.matmul.int8_affine_per_tensor.256x512x256",
+      "domain": "A_numerical_computing",
+      "domain_code": null,
+      "category": "quantized_kernel",
+      "matched": true,
+      "shape": "x[256,512] f32 @ quantized W[256,512]^T + bias[256] -> [256,256]",
+      "dtype": "float32 activations, weight-only quantized",
+      "nyxo_ms": 7.677,
+      "python_ms": 0.61505,
+      "T_NYXO_ms": 7.677,
+      "T_ref_ms": 0.61505,
+      "R_t": 12.481912,
+      "S": 0.080116,
+      "P_NYXO": 130.259216,
+      "P_ref": 1625.884075,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.080116,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 7.677,
+        "mean_ms": 7.700106,
+        "std_ms": 0.201868,
+        "min_ms": 7.4494,
+        "max_ms": 8.6349,
+        "ci95_low_ms": 7.6229,
+        "ci95_high_ms": 7.7248,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.61505,
+        "mean_ms": 0.662904,
+        "std_ms": 0.105176,
+        "min_ms": 0.5942,
+        "max_ms": 1.0403,
+        "ci95_low_ms": 0.6097,
+        "ci95_high_ms": 0.6259,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 293.2938,
+        "df": 134.0,
+        "p_value": 0.0,
+        "mean_diff_ms": 7.037201,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.080116,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 65536, Reference 65536"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 17.92656707763672,
+              "reference": 17.926559448242188,
+              "diff": -7.62939453125e-06,
+              "tolerance": 0.003595313415527344
+            },
+            "sum": {
+              "nyxo": 35518.202770233154,
+              "reference": 35518.16735839844,
+              "diff": -0.035411834716796875,
+              "tolerance": 7.103650554046631
+            },
+            "abs_sum": {
+              "nyxo": 550018.503528595,
+              "reference": 550018.4764404297,
+              "diff": -0.027088165283203125,
+              "tolerance": 110.003710705719
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.080116, 1/R_t=0.080116"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 65536,
+        "first": 17.92656707763672,
+        "sum": 35518.202770233154,
+        "abs_sum": 550018.503528595
+      },
+      "python_fingerprint": {
+        "numel": 65536,
+        "first": 17.926559448242188,
+        "sum": 35518.16735839844,
+        "abs_sum": 550018.4764404297
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 17.92656707763672,
+          "reference": 17.926559448242188,
+          "diff": -7.62939453125e-06,
+          "tolerance": 0.003595313415527344
+        },
+        "sum": {
+          "nyxo": 35518.202770233154,
+          "reference": 35518.16735839844,
+          "diff": -0.035411834716796875,
+          "tolerance": 7.103650554046631
+        },
+        "abs_sum": {
+          "nyxo": 550018.503528595,
+          "reference": 550018.4764404297,
+          "diff": -0.027088165283203125,
+          "tolerance": 110.003710705719
+        }
+      },
+      "nyxo_extra": {
+        "weight_compression_ratio": 3.999756
+      },
+      "python_extra": {
+        "weight_compression_ratio": 3.999756
+      }
+    },
+    {
+      "name": "quant.matmul.int4_group32.256x512x256",
+      "id": "quant.matmul.int4_group32.256x512x256",
+      "domain": "A_numerical_computing",
+      "domain_code": null,
+      "category": "quantized_kernel",
+      "matched": true,
+      "shape": "x[256,512] f32 @ quantized W[256,512]^T + bias[256] -> [256,256]",
+      "dtype": "float32 activations, weight-only quantized",
+      "nyxo_ms": 11.3345,
+      "python_ms": 0.6245,
+      "T_NYXO_ms": 11.3345,
+      "T_ref_ms": 0.6245,
+      "R_t": 18.14972,
+      "S": 0.055097,
+      "P_NYXO": 88.226212,
+      "P_ref": 1601.281024,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.055097,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 11.3345,
+        "mean_ms": 11.338238,
+        "std_ms": 0.171836,
+        "min_ms": 11.064,
+        "max_ms": 11.91,
+        "ci95_low_ms": 11.2884,
+        "ci95_high_ms": 11.384,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.6245,
+        "mean_ms": 0.68687,
+        "std_ms": 0.120967,
+        "min_ms": 0.5936,
+        "max_ms": 1.1271,
+        "ci95_low_ms": 0.621,
+        "ci95_high_ms": 0.6439,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 480.849,
+        "df": 159.82,
+        "p_value": 0.0,
+        "mean_diff_ms": 10.651368,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.055097,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 65536, Reference 65536"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 17.96573257446289,
+              "reference": 17.96573257446289,
+              "diff": 0.0,
+              "tolerance": 0.0036031465148925784
+            },
+            "sum": {
+              "nyxo": 36195.51672744751,
+              "reference": 36195.52565956116,
+              "diff": 0.008932113647460938,
+              "tolerance": 7.239115131912231
+            },
+            "abs_sum": {
+              "nyxo": 551789.5489463806,
+              "reference": 551789.571264267,
+              "diff": 0.022317886352539062,
+              "tolerance": 110.35792425285341
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.055097, 1/R_t=0.055097"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 65536,
+        "first": 17.96573257446289,
+        "sum": 36195.51672744751,
+        "abs_sum": 551789.5489463806
+      },
+      "python_fingerprint": {
+        "numel": 65536,
+        "first": 17.96573257446289,
+        "sum": 36195.52565956116,
+        "abs_sum": 551789.571264267
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 17.96573257446289,
+          "reference": 17.96573257446289,
+          "diff": 0.0,
+          "tolerance": 0.0036031465148925784
+        },
+        "sum": {
+          "nyxo": 36195.51672744751,
+          "reference": 36195.52565956116,
+          "diff": 0.008932113647460938,
+          "tolerance": 7.239115131912231
+        },
+        "abs_sum": {
+          "nyxo": 551789.5489463806,
+          "reference": 551789.571264267,
+          "diff": 0.022317886352539062,
+          "tolerance": 110.35792425285341
+        }
+      },
+      "nyxo_extra": {
+        "weight_compression_ratio": 6.4
+      },
+      "python_extra": {
+        "weight_compression_ratio": 6.4
+      }
+    },
+    {
+      "name": "attention.fused.causal_gqa.4x4x128x64_f32",
+      "id": "attention.fused.causal_gqa.4x4x128x64_f32",
+      "domain": "A_numerical_computing",
+      "domain_code": null,
+      "category": "attention_kernel",
+      "matched": true,
+      "shape": "B=4, Hq=4, Hkv=2, S=128, D=64, causal, start_pos=0",
+      "dtype": "float32",
+      "nyxo_ms": 3.45205,
+      "python_ms": 12.9928,
+      "T_NYXO_ms": 3.45205,
+      "T_ref_ms": 12.9928,
+      "R_t": 0.265689,
+      "S": 3.763793,
+      "P_NYXO": 289.682942,
+      "P_ref": 76.965704,
+      "rate_unit": "ops/s",
+      "R_throughput": 3.763793,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 3.45205,
+        "mean_ms": 3.502617,
+        "std_ms": 0.139715,
+        "min_ms": 3.3021,
+        "max_ms": 3.9537,
+        "ci95_low_ms": 3.4263,
+        "ci95_high_ms": 3.5366,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 12.9928,
+        "mean_ms": 13.004878,
+        "std_ms": 0.638147,
+        "min_ms": 11.731,
+        "max_ms": 14.6479,
+        "ci95_low_ms": 12.8432,
+        "ci95_high_ms": 13.1368,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 0.0,
+        "z": -11.5854,
+        "p_value": 0.0,
+        "rank_biserial": -1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -137.9941,
+        "df": 97.51,
+        "p_value": 0.0,
+        "mean_diff_ms": -9.502261,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "NYXO_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 3.763793,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 131072, Reference 131072"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": -0.2138671875,
+              "reference": -0.2138671875,
+              "diff": 0.0,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": -44.51450895113521,
+              "reference": -44.514507321757264,
+              "diff": 1.6293779481202364e-06,
+              "tolerance": 0.008912901790227043
+            },
+            "abs_sum": {
+              "nyxo": 7049.107467285561,
+              "reference": 7049.107379038702,
+              "diff": -8.824685937725008e-05,
+              "tolerance": 1.4098314934571123
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=3.763793, 1/R_t=3.763793"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 131072,
+        "first": -0.2138671875,
+        "sum": -44.51450895113521,
+        "abs_sum": 7049.107467285561
+      },
+      "python_fingerprint": {
+        "numel": 131072,
+        "first": -0.2138671875,
+        "sum": -44.514507321757264,
+        "abs_sum": 7049.107379038702
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": -0.2138671875,
+          "reference": -0.2138671875,
+          "diff": 0.0,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": -44.51450895113521,
+          "reference": -44.514507321757264,
+          "diff": 1.6293779481202364e-06,
+          "tolerance": 0.008912901790227043
+        },
+        "abs_sum": {
+          "nyxo": 7049.107467285561,
+          "reference": 7049.107379038702,
+          "diff": -8.824685937725008e-05,
+          "tolerance": 1.4098314934571123
+        }
+      },
+      "nyxo_extra": {},
+      "python_extra": {}
+    },
+    {
+      "name": "model.forward.b1x32_f32",
+      "id": "model.forward.b1x32_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+      "dtype": "float32 weights/activations, int64 tokens",
+      "nyxo_ms": 4.69655,
+      "python_ms": 0.80995,
+      "T_NYXO_ms": 4.69655,
+      "T_ref_ms": 0.80995,
+      "R_t": 5.798568,
+      "S": 0.172456,
+      "P_NYXO": 6813.512046,
+      "P_ref": 39508.611651,
+      "rate_unit": "tokens/s (batch*seq per forward)",
+      "R_throughput": 0.172456,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 4.69655,
+        "mean_ms": 4.713754,
+        "std_ms": 0.24438,
+        "min_ms": 4.3078,
+        "max_ms": 5.3438,
+        "ci95_low_ms": 4.6213,
+        "ci95_high_ms": 4.778,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.80995,
+        "mean_ms": 0.873682,
+        "std_ms": 0.172912,
+        "min_ms": 0.6676,
+        "max_ms": 1.2425,
+        "ci95_low_ms": 0.7633,
+        "ci95_high_ms": 0.9622,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 121.6908,
+        "df": 160.25,
+        "p_value": 0.0,
+        "mean_diff_ms": 3.840072,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.172456,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 16384, Reference 16384"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.09630706906318665,
+              "reference": 0.09630715101957321,
+              "diff": 8.195638656616211e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 43.49690506228944,
+              "reference": 43.49688275472727,
+              "diff": -2.2307562176138163e-05,
+              "tolerance": 0.00870938101245789
+            },
+            "abs_sum": {
+              "nyxo": 2883.8140653139562,
+              "reference": 2883.814117888338,
+              "diff": 5.2574381697922945e-05,
+              "tolerance": 0.5767728235776676
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.172456, 1/R_t=0.172456"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 16384,
+        "first": 0.09630706906318665,
+        "sum": 43.49690506228944,
+        "abs_sum": 2883.8140653139562
+      },
+      "python_fingerprint": {
+        "numel": 16384,
+        "first": 0.09630715101957321,
+        "sum": 43.49688275472727,
+        "abs_sum": 2883.814117888338
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.09630706906318665,
+          "reference": 0.09630715101957321,
+          "diff": 8.195638656616211e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 43.49690506228944,
+          "reference": 43.49688275472727,
+          "diff": -2.2307562176138163e-05,
+          "tolerance": 0.00870938101245789
+        },
+        "abs_sum": {
+          "nyxo": 2883.8140653139562,
+          "reference": 2883.814117888338,
+          "diff": 5.2574381697922945e-05,
+          "tolerance": 0.5767728235776676
+        }
+      },
+      "nyxo_extra": {
+        "parameters": 295552
+      },
+      "python_extra": {
+        "parameters": 295552
+      }
+    },
+    {
+      "name": "model.forward.b4x32_f32",
+      "id": "model.forward.b4x32_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=4, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+      "dtype": "float32 weights/activations, int64 tokens",
+      "nyxo_ms": 12.7601,
+      "python_ms": 2.1921,
+      "T_NYXO_ms": 12.7601,
+      "T_ref_ms": 2.1921,
+      "R_t": 5.820948,
+      "S": 0.171793,
+      "P_NYXO": 10031.269347,
+      "P_ref": 58391.496747,
+      "rate_unit": "tokens/s (batch*seq per forward)",
+      "R_throughput": 0.171793,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 12.7601,
+        "mean_ms": 12.797534,
+        "std_ms": 0.472787,
+        "min_ms": 11.8663,
+        "max_ms": 15.0189,
+        "ci95_low_ms": 12.6231,
+        "ci95_high_ms": 12.8885,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 2.1921,
+        "mean_ms": 2.226384,
+        "std_ms": 0.299603,
+        "min_ms": 1.5475,
+        "max_ms": 2.664,
+        "ci95_low_ms": 2.0755,
+        "ci95_high_ms": 2.457,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 179.1721,
+        "df": 150.55,
+        "p_value": 0.0,
+        "mean_diff_ms": 10.57115,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.171793,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 65536, Reference 65536"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.09630706906318665,
+              "reference": 0.09630715101957321,
+              "diff": 8.195638656616211e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 8.323632670217194,
+              "reference": 8.323593306791736,
+              "diff": -3.93634254578501e-05,
+              "tolerance": 0.0016747265340434389
+            },
+            "abs_sum": {
+              "nyxo": 11795.287092869985,
+              "reference": 11795.287130880548,
+              "diff": 3.801056300289929e-05,
+              "tolerance": 2.35906742617611
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.171793, 1/R_t=0.171793"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 65536,
+        "first": 0.09630706906318665,
+        "sum": 8.323632670217194,
+        "abs_sum": 11795.287092869985
+      },
+      "python_fingerprint": {
+        "numel": 65536,
+        "first": 0.09630715101957321,
+        "sum": 8.323593306791736,
+        "abs_sum": 11795.287130880548
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.09630706906318665,
+          "reference": 0.09630715101957321,
+          "diff": 8.195638656616211e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 8.323632670217194,
+          "reference": 8.323593306791736,
+          "diff": -3.93634254578501e-05,
+          "tolerance": 0.0016747265340434389
+        },
+        "abs_sum": {
+          "nyxo": 11795.287092869985,
+          "reference": 11795.287130880548,
+          "diff": 3.801056300289929e-05,
+          "tolerance": 2.35906742617611
+        }
+      },
+      "nyxo_extra": {
+        "parameters": 295552
+      },
+      "python_extra": {
+        "parameters": 295552
+      }
+    },
+    {
+      "name": "model.kv_cache_decode.24steps_f32",
+      "id": "model.kv_cache_decode.24steps_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, 4-token prefill + 24 single-token steps, D=128, layers=2",
+      "dtype": "float32 KV cache / logits, int64 token",
+      "nyxo_ms": 33.6049,
+      "python_ms": 9.915,
+      "T_NYXO_ms": 33.6049,
+      "T_ref_ms": 9.915,
+      "R_t": 3.389299,
+      "S": 0.295046,
+      "P_NYXO": 714.181563,
+      "P_ref": 2420.574887,
+      "rate_unit": "tokens/s (decode steps)",
+      "R_throughput": 0.295046,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 33.6049,
+        "mean_ms": 33.542674,
+        "std_ms": 0.892733,
+        "min_ms": 31.8292,
+        "max_ms": 37.628,
+        "ci95_low_ms": 33.475,
+        "ci95_high_ms": 33.7845,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 9.915,
+        "mean_ms": 10.643377,
+        "std_ms": 1.625048,
+        "min_ms": 8.8537,
+        "max_ms": 15.2683,
+        "ci95_low_ms": 9.5892,
+        "ci95_high_ms": 10.9799,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 117.1672,
+        "df": 138.24,
+        "p_value": 0.0,
+        "mean_diff_ms": 22.899298,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.295046,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 512, Reference 512"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": -0.08065807074308395,
+              "reference": -0.08065813034772873,
+              "diff": -5.960464477539063e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": -1.330356978927739,
+              "reference": -1.3303561536595225,
+              "diff": 8.252682164311409e-07,
+              "tolerance": 0.00027607139578554786
+            },
+            "abs_sum": {
+              "nyxo": 93.8600311371265,
+              "reference": 93.86002813093364,
+              "diff": -3.0061928555369377e-06,
+              "tolerance": 0.0187820062274253
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.295046, 1/R_t=0.295046"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 512,
+        "first": -0.08065807074308395,
+        "sum": -1.330356978927739,
+        "abs_sum": 93.8600311371265
+      },
+      "python_fingerprint": {
+        "numel": 512,
+        "first": -0.08065813034772873,
+        "sum": -1.3303561536595225,
+        "abs_sum": 93.86002813093364
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": -0.08065807074308395,
+          "reference": -0.08065813034772873,
+          "diff": -5.960464477539063e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": -1.330356978927739,
+          "reference": -1.3303561536595225,
+          "diff": 8.252682164311409e-07,
+          "tolerance": 0.00027607139578554786
+        },
+        "abs_sum": {
+          "nyxo": 93.8600311371265,
+          "reference": 93.86002813093364,
+          "diff": -3.0061928555369377e-06,
+          "tolerance": 0.0187820062274253
+        }
+      },
+      "nyxo_extra": {},
+      "python_extra": {}
+    },
+    {
+      "name": "model.generate.greedy_24tok_f32",
+      "id": "model.generate.greedy_24tok_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "prompt='the quick brown fox' (19 bytes), max_new_tokens=24, D=128, layers=2",
+      "dtype": "float32 weights/KV cache, byte-level tokenizer",
+      "nyxo_ms": 39.2301,
+      "python_ms": 10.7765,
+      "T_NYXO_ms": 39.2301,
+      "T_ref_ms": 10.7765,
+      "R_t": 3.640338,
+      "S": 0.2747,
+      "P_NYXO": 611.775142,
+      "P_ref": 2227.068158,
+      "rate_unit": "tokens/s (end-to-end incl. prompt)",
+      "R_throughput": 0.2747,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 39.2301,
+        "mean_ms": 39.478321,
+        "std_ms": 2.276094,
+        "min_ms": 36.9759,
+        "max_ms": 55.3362,
+        "ci95_low_ms": 38.9303,
+        "ci95_high_ms": 39.5951,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 10.7765,
+        "mean_ms": 11.268906,
+        "std_ms": 1.552435,
+        "min_ms": 9.4891,
+        "max_ms": 14.9747,
+        "ci95_low_ms": 10.21,
+        "ci95_high_ms": 11.4699,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 97.135,
+        "df": 157.07,
+        "p_value": 0.0,
+        "mean_diff_ms": 28.209416,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.2747,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=1 iters=30; Reference warmup=1 iters=30"
+        },
+        {
+          "kind": "generated_token_ids",
+          "passed": true,
+          "detail": {
+            "equal": true,
+            "nyxo_tokens": 24,
+            "reference_tokens": 24
+          }
+        },
+        {
+          "kind": "finish_reason",
+          "passed": true,
+          "detail": "NYXO 'length', Reference 'length'"
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.274700, 1/R_t=0.274700"
+        }
+      ],
+      "nyxo_fingerprint": null,
+      "python_fingerprint": null,
+      "fingerprint_detail": null,
+      "nyxo_extra": {
+        "generated_token_ids": [
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245
+        ],
+        "finish_reason": "length",
+        "parameters": 295552
+      },
+      "python_extra": {
+        "generated_token_ids": [
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245
+        ],
+        "finish_reason": "length",
+        "prompt_tokens": 19,
+        "parameters": 295552
+      }
+    },
+    {
+      "name": "model.prefill.t8_f32",
+      "id": "model.prefill.t8_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, prompt T=8 tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+      "dtype": "float32 weights/activations, int64 tokens",
+      "nyxo_ms": 2.27225,
+      "python_ms": 0.49005,
+      "T_NYXO_ms": 2.27225,
+      "T_ref_ms": 0.49005,
+      "R_t": 4.636772,
+      "S": 0.215667,
+      "P_NYXO": 3520.739355,
+      "P_ref": 16324.864836,
+      "rate_unit": "tokens/s (prefill)",
+      "R_throughput": 0.215667,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 2.27225,
+        "mean_ms": 2.319096,
+        "std_ms": 0.152605,
+        "min_ms": 2.1478,
+        "max_ms": 2.7888,
+        "ci95_low_ms": 2.2477,
+        "ci95_high_ms": 2.2962,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.49005,
+        "mean_ms": 0.537529,
+        "std_ms": 0.093243,
+        "min_ms": 0.4222,
+        "max_ms": 0.7021,
+        "ci95_low_ms": 0.4738,
+        "ci95_high_ms": 0.5314,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 94.5076,
+        "df": 147.32,
+        "p_value": 0.0,
+        "mean_diff_ms": 1.781567,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.215667,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 4096, Reference 4096"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.09630706906318665,
+              "reference": 0.09630715101957321,
+              "diff": 8.195638656616211e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 0.07598416821565479,
+              "reference": 0.07599011017009616,
+              "diff": 5.94195444136858e-06,
+              "tolerance": 0.00021
+            },
+            "abs_sum": {
+              "nyxo": 727.232832750422,
+              "reference": 727.232839487493,
+              "diff": 6.737071089446545e-06,
+              "tolerance": 0.1454565678974986
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.215667, 1/R_t=0.215667"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 4096,
+        "first": 0.09630706906318665,
+        "sum": 0.07598416821565479,
+        "abs_sum": 727.232832750422
+      },
+      "python_fingerprint": {
+        "numel": 4096,
+        "first": 0.09630715101957321,
+        "sum": 0.07599011017009616,
+        "abs_sum": 727.232839487493
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.09630706906318665,
+          "reference": 0.09630715101957321,
+          "diff": 8.195638656616211e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 0.07598416821565479,
+          "reference": 0.07599011017009616,
+          "diff": 5.94195444136858e-06,
+          "tolerance": 0.00021
+        },
+        "abs_sum": {
+          "nyxo": 727.232832750422,
+          "reference": 727.232839487493,
+          "diff": 6.737071089446545e-06,
+          "tolerance": 0.1454565678974986
+        }
+      },
+      "nyxo_extra": {
+        "prompt_tokens": 8,
+        "parameters": 295552
+      },
+      "python_extra": {
+        "prompt_tokens": 8,
+        "parameters": 295552
+      }
+    },
+    {
+      "name": "model.prefill.t32_f32",
+      "id": "model.prefill.t32_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, prompt T=32 tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+      "dtype": "float32 weights/activations, int64 tokens",
+      "nyxo_ms": 4.6243,
+      "python_ms": 1.03345,
+      "T_NYXO_ms": 4.6243,
+      "T_ref_ms": 1.03345,
+      "R_t": 4.474624,
+      "S": 0.223482,
+      "P_NYXO": 6919.966265,
+      "P_ref": 30964.245974,
+      "rate_unit": "tokens/s (prefill)",
+      "R_throughput": 0.223482,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 4.6243,
+        "mean_ms": 4.772349,
+        "std_ms": 0.522082,
+        "min_ms": 4.2705,
+        "max_ms": 7.1583,
+        "ci95_low_ms": 4.525,
+        "ci95_high_ms": 4.752,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 1.03345,
+        "mean_ms": 0.968136,
+        "std_ms": 0.118768,
+        "min_ms": 0.6758,
+        "max_ms": 1.1443,
+        "ci95_low_ms": 1.0261,
+        "ci95_high_ms": 1.0439,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 67.4048,
+        "df": 98.19,
+        "p_value": 0.0,
+        "mean_diff_ms": 3.804213,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.223482,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 16384, Reference 16384"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.09630706906318665,
+              "reference": 0.09630715101957321,
+              "diff": 8.195638656616211e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 43.49690506228944,
+              "reference": 43.49688275472727,
+              "diff": -2.2307562176138163e-05,
+              "tolerance": 0.00870938101245789
+            },
+            "abs_sum": {
+              "nyxo": 2883.8140653139562,
+              "reference": 2883.814117888338,
+              "diff": 5.2574381697922945e-05,
+              "tolerance": 0.5767728235776676
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.223482, 1/R_t=0.223482"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 16384,
+        "first": 0.09630706906318665,
+        "sum": 43.49690506228944,
+        "abs_sum": 2883.8140653139562
+      },
+      "python_fingerprint": {
+        "numel": 16384,
+        "first": 0.09630715101957321,
+        "sum": 43.49688275472727,
+        "abs_sum": 2883.814117888338
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.09630706906318665,
+          "reference": 0.09630715101957321,
+          "diff": 8.195638656616211e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 43.49690506228944,
+          "reference": 43.49688275472727,
+          "diff": -2.2307562176138163e-05,
+          "tolerance": 0.00870938101245789
+        },
+        "abs_sum": {
+          "nyxo": 2883.8140653139562,
+          "reference": 2883.814117888338,
+          "diff": 5.2574381697922945e-05,
+          "tolerance": 0.5767728235776676
+        }
+      },
+      "nyxo_extra": {
+        "prompt_tokens": 32,
+        "parameters": 295552
+      },
+      "python_extra": {
+        "prompt_tokens": 32,
+        "parameters": 295552
+      }
+    },
+    {
+      "name": "model.prefill.t64_f32",
+      "id": "model.prefill.t64_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, prompt T=64 tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+      "dtype": "float32 weights/activations, int64 tokens",
+      "nyxo_ms": 7.8699,
+      "python_ms": 1.31795,
+      "T_NYXO_ms": 7.8699,
+      "T_ref_ms": 1.31795,
+      "R_t": 5.971319,
+      "S": 0.167467,
+      "P_NYXO": 8132.250728,
+      "P_ref": 48560.264043,
+      "rate_unit": "tokens/s (prefill)",
+      "R_throughput": 0.167467,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 7.8699,
+        "mean_ms": 8.341732,
+        "std_ms": 1.01219,
+        "min_ms": 7.1866,
+        "max_ms": 12.6931,
+        "ci95_low_ms": 7.7887,
+        "ci95_high_ms": 8.2193,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 1.31795,
+        "mean_ms": 1.35368,
+        "std_ms": 0.209281,
+        "min_ms": 0.9872,
+        "max_ms": 1.8883,
+        "ci95_low_ms": 1.2777,
+        "ci95_high_ms": 1.4396,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 64.1395,
+        "df": 96.6,
+        "p_value": 0.0,
+        "mean_diff_ms": 6.988052,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.167467,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 32768, Reference 32768"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.09630706906318665,
+              "reference": 0.09630715101957321,
+              "diff": 8.195638656616211e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 122.70682117436081,
+              "reference": 122.70672374911373,
+              "diff": -9.742524707689881e-05,
+              "tolerance": 0.024551364234872163
+            },
+            "abs_sum": {
+              "nyxo": 5728.041513651842,
+              "reference": 5728.041646367696,
+              "diff": 0.00013271585339680314,
+              "tolerance": 1.1456183292735393
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.167467, 1/R_t=0.167467"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 32768,
+        "first": 0.09630706906318665,
+        "sum": 122.70682117436081,
+        "abs_sum": 5728.041513651842
+      },
+      "python_fingerprint": {
+        "numel": 32768,
+        "first": 0.09630715101957321,
+        "sum": 122.70672374911373,
+        "abs_sum": 5728.041646367696
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.09630706906318665,
+          "reference": 0.09630715101957321,
+          "diff": 8.195638656616211e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 122.70682117436081,
+          "reference": 122.70672374911373,
+          "diff": -9.742524707689881e-05,
+          "tolerance": 0.024551364234872163
+        },
+        "abs_sum": {
+          "nyxo": 5728.041513651842,
+          "reference": 5728.041646367696,
+          "diff": 0.00013271585339680314,
+          "tolerance": 1.1456183292735393
+        }
+      },
+      "nyxo_extra": {
+        "prompt_tokens": 64,
+        "parameters": 295552
+      },
+      "python_extra": {
+        "prompt_tokens": 64,
+        "parameters": 295552
+      }
+    },
+    {
+      "name": "model.decode_step.ctx8_f32",
+      "id": "model.decode_step.ctx8_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, cached context 8 tokens + 1 decode step, D=128, layers=2, kv_heads=2",
+      "dtype": "float32 KV cache/logits, int64 token",
+      "nyxo_ms": 1.36625,
+      "python_ms": 0.38415,
+      "T_NYXO_ms": 1.36625,
+      "T_ref_ms": 0.38415,
+      "R_t": 3.556553,
+      "S": 0.281171,
+      "P_NYXO": 731.930467,
+      "P_ref": 2603.149811,
+      "rate_unit": "decode steps/s",
+      "R_throughput": 0.281171,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 1.36625,
+        "mean_ms": 1.54609,
+        "std_ms": 0.380133,
+        "min_ms": 1.294,
+        "max_ms": 2.6438,
+        "ci95_low_ms": 1.3536,
+        "ci95_high_ms": 1.3954,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.38415,
+        "mean_ms": 0.43217,
+        "std_ms": 0.077774,
+        "min_ms": 0.3351,
+        "max_ms": 0.6091,
+        "ci95_low_ms": 0.3688,
+        "ci95_high_ms": 0.4951,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5855,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 27.2354,
+        "df": 96.44,
+        "p_value": 0.0,
+        "mean_diff_ms": 1.11392,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.281171,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 512, Reference 512"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.13093341886997223,
+              "reference": 0.1309332251548767,
+              "diff": -1.9371509552001953e-07,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": -4.133419608697295,
+              "reference": -4.133418926037848,
+              "diff": 6.826594471931458e-07,
+              "tolerance": 0.0008366839217394591
+            },
+            "abs_sum": {
+              "nyxo": 90.6761852055788,
+              "reference": 90.67618157994002,
+              "diff": -3.625638782978058e-06,
+              "tolerance": 0.01814523704111576
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.281171, 1/R_t=0.281171"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 512,
+        "first": 0.13093341886997223,
+        "sum": -4.133419608697295,
+        "abs_sum": 90.6761852055788
+      },
+      "python_fingerprint": {
+        "numel": 512,
+        "first": 0.1309332251548767,
+        "sum": -4.133418926037848,
+        "abs_sum": 90.67618157994002
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.13093341886997223,
+          "reference": 0.1309332251548767,
+          "diff": -1.9371509552001953e-07,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": -4.133419608697295,
+          "reference": -4.133418926037848,
+          "diff": 6.826594471931458e-07,
+          "tolerance": 0.0008366839217394591
+        },
+        "abs_sum": {
+          "nyxo": 90.6761852055788,
+          "reference": 90.67618157994002,
+          "diff": -3.625638782978058e-06,
+          "tolerance": 0.01814523704111576
+        }
+      },
+      "nyxo_extra": {},
+      "python_extra": {}
+    },
+    {
+      "name": "model.decode_step.ctx32_f32",
+      "id": "model.decode_step.ctx32_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, cached context 32 tokens + 1 decode step, D=128, layers=2, kv_heads=2",
+      "dtype": "float32 KV cache/logits, int64 token",
+      "nyxo_ms": 1.74945,
+      "python_ms": 0.38485,
+      "T_NYXO_ms": 1.74945,
+      "T_ref_ms": 0.38485,
+      "R_t": 4.545797,
+      "S": 0.219983,
+      "P_NYXO": 571.60822,
+      "P_ref": 2598.414968,
+      "rate_unit": "decode steps/s",
+      "R_throughput": 0.219983,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 1.74945,
+        "mean_ms": 1.989253,
+        "std_ms": 0.51378,
+        "min_ms": 1.4769,
+        "max_ms": 3.2662,
+        "ci95_low_ms": 1.7209,
+        "ci95_high_ms": 1.7985,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.38485,
+        "mean_ms": 0.417144,
+        "std_ms": 0.073515,
+        "min_ms": 0.3464,
+        "max_ms": 0.6479,
+        "ci95_low_ms": 0.3781,
+        "ci95_high_ms": 0.3918,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 28.736,
+        "df": 92.64,
+        "p_value": 0.0,
+        "mean_diff_ms": 1.572109,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.219983,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 512, Reference 512"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.07900428771972656,
+              "reference": 0.07900438457727432,
+              "diff": 9.685754776000977e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": -2.983022540807724,
+              "reference": -2.9830260411836207,
+              "diff": -3.500375896692276e-06,
+              "tolerance": 0.0006066052082367242
+            },
+            "abs_sum": {
+              "nyxo": 90.19368146406487,
+              "reference": 90.19367887685075,
+              "diff": -2.5872141122817993e-06,
+              "tolerance": 0.018048736292812975
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.219983, 1/R_t=0.219983"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 512,
+        "first": 0.07900428771972656,
+        "sum": -2.983022540807724,
+        "abs_sum": 90.19368146406487
+      },
+      "python_fingerprint": {
+        "numel": 512,
+        "first": 0.07900438457727432,
+        "sum": -2.9830260411836207,
+        "abs_sum": 90.19367887685075
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.07900428771972656,
+          "reference": 0.07900438457727432,
+          "diff": 9.685754776000977e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": -2.983022540807724,
+          "reference": -2.9830260411836207,
+          "diff": -3.500375896692276e-06,
+          "tolerance": 0.0006066052082367242
+        },
+        "abs_sum": {
+          "nyxo": 90.19368146406487,
+          "reference": 90.19367887685075,
+          "diff": -2.5872141122817993e-06,
+          "tolerance": 0.018048736292812975
+        }
+      },
+      "nyxo_extra": {},
+      "python_extra": {}
+    },
+    {
+      "name": "model.decode_step.ctx60_f32",
+      "id": "model.decode_step.ctx60_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, cached context 60 tokens + 1 decode step, D=128, layers=2, kv_heads=2",
+      "dtype": "float32 KV cache/logits, int64 token",
+      "nyxo_ms": 1.92645,
+      "python_ms": 0.4652,
+      "T_NYXO_ms": 1.92645,
+      "T_ref_ms": 0.4652,
+      "R_t": 4.141122,
+      "S": 0.24148,
+      "P_NYXO": 519.089517,
+      "P_ref": 2149.613072,
+      "rate_unit": "decode steps/s",
+      "R_throughput": 0.24148,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 1.92645,
+        "mean_ms": 1.919034,
+        "std_ms": 0.156311,
+        "min_ms": 1.6971,
+        "max_ms": 2.453,
+        "ci95_low_ms": 1.8373,
+        "ci95_high_ms": 1.9817,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.4652,
+        "mean_ms": 0.482754,
+        "std_ms": 0.083457,
+        "min_ms": 0.3656,
+        "max_ms": 0.6802,
+        "ci95_low_ms": 0.428,
+        "ci95_high_ms": 0.5414,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 76.8967,
+        "df": 135.93,
+        "p_value": 0.0,
+        "mean_diff_ms": 1.43628,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.24148,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 512, Reference 512"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": -0.008006945252418518,
+              "reference": -0.008006999269127846,
+              "diff": -5.4016709327697754e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 1.549516904167831,
+              "reference": 1.5495150208007544,
+              "diff": -1.8833670765161514e-06,
+              "tolerance": 0.00031990338083356625
+            },
+            "abs_sum": {
+              "nyxo": 90.01830434333533,
+              "reference": 90.01831276691519,
+              "diff": 8.42357985675335e-06,
+              "tolerance": 0.018013662553383037
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.241480, 1/R_t=0.241480"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 512,
+        "first": -0.008006945252418518,
+        "sum": 1.549516904167831,
+        "abs_sum": 90.01830434333533
+      },
+      "python_fingerprint": {
+        "numel": 512,
+        "first": -0.008006999269127846,
+        "sum": 1.5495150208007544,
+        "abs_sum": 90.01831276691519
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": -0.008006945252418518,
+          "reference": -0.008006999269127846,
+          "diff": -5.4016709327697754e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 1.549516904167831,
+          "reference": 1.5495150208007544,
+          "diff": -1.8833670765161514e-06,
+          "tolerance": 0.00031990338083356625
+        },
+        "abs_sum": {
+          "nyxo": 90.01830434333533,
+          "reference": 90.01831276691519,
+          "diff": 8.42357985675335e-06,
+          "tolerance": 0.018013662553383037
+        }
+      },
+      "nyxo_extra": {},
+      "python_extra": {}
+    },
+    {
+      "name": "model.engine.forward.b1x32_f32",
+      "id": "model.engine.forward.b1x32_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+      "dtype": "float32 weights/activations (plain tensors, no autograd tape), int64 tokens",
+      "nyxo_ms": 1.6404,
+      "python_ms": 1.0492,
+      "T_NYXO_ms": 1.6404,
+      "T_ref_ms": 1.0492,
+      "R_t": 1.563477,
+      "S": 0.6396,
+      "P_NYXO": 19507.437211,
+      "P_ref": 30499.428125,
+      "rate_unit": "tokens/s (batch*seq per forward)",
+      "R_throughput": 0.6396,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 1.6404,
+        "mean_ms": 1.777584,
+        "std_ms": 0.291978,
+        "min_ms": 1.5802,
+        "max_ms": 2.8081,
+        "ci95_low_ms": 1.6211,
+        "ci95_high_ms": 1.6925,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 1.0492,
+        "mean_ms": 0.988692,
+        "std_ms": 0.166718,
+        "min_ms": 0.6838,
+        "max_ms": 1.3973,
+        "ci95_low_ms": 1.0429,
+        "ci95_high_ms": 1.0563,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 22.2593,
+        "df": 141.46,
+        "p_value": 0.0,
+        "mean_diff_ms": 0.788892,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.6396,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 16384, Reference 16384"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.09630706906318665,
+              "reference": 0.09630715101957321,
+              "diff": 8.195638656616211e-08,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": 43.49691933585564,
+              "reference": 43.49688275472727,
+              "diff": -3.658112837001681e-05,
+              "tolerance": 0.008709383867171128
+            },
+            "abs_sum": {
+              "nyxo": 2883.814085099555,
+              "reference": 2883.814117888338,
+              "diff": 3.2788782846182585e-05,
+              "tolerance": 0.5767728235776676
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.639600, 1/R_t=0.639600"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 16384,
+        "first": 0.09630706906318665,
+        "sum": 43.49691933585564,
+        "abs_sum": 2883.814085099555
+      },
+      "python_fingerprint": {
+        "numel": 16384,
+        "first": 0.09630715101957321,
+        "sum": 43.49688275472727,
+        "abs_sum": 2883.814117888338
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.09630706906318665,
+          "reference": 0.09630715101957321,
+          "diff": 8.195638656616211e-08,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": 43.49691933585564,
+          "reference": 43.49688275472727,
+          "diff": -3.658112837001681e-05,
+          "tolerance": 0.008709383867171128
+        },
+        "abs_sum": {
+          "nyxo": 2883.814085099555,
+          "reference": 2883.814117888338,
+          "diff": 3.2788782846182585e-05,
+          "tolerance": 0.5767728235776676
+        }
+      },
+      "nyxo_extra": {
+        "parameters": 295552,
+        "engine_quantization": "none_f32",
+        "weight_bytes": 1444352,
+        "weight_compression_ratio": 1.0
+      },
+      "python_extra": {
+        "parameters": 295552,
+        "engine_quantization": "none_f32"
+      }
+    },
+    {
+      "name": "model.engine.decode_step.ctx32_f32",
+      "id": "model.engine.decode_step.ctx32_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "B=1, cached context 32 tokens + 1 decode step, D=128, layers=2, kv_heads=2",
+      "dtype": "float32 KV cache/logits, plain-tensor inference engine",
+      "nyxo_ms": 0.3426,
+      "python_ms": 0.4053,
+      "T_NYXO_ms": 0.3426,
+      "T_ref_ms": 0.4053,
+      "R_t": 0.8453,
+      "S": 1.183012,
+      "P_NYXO": 2918.855808,
+      "P_ref": 2467.308167,
+      "rate_unit": "decode steps/s",
+      "R_throughput": 1.183012,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 0.3426,
+        "mean_ms": 0.376728,
+        "std_ms": 0.05732,
+        "min_ms": 0.3087,
+        "max_ms": 0.5649,
+        "ci95_low_ms": 0.337,
+        "ci95_high_ms": 0.358,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 0.4053,
+        "mean_ms": 0.439076,
+        "std_ms": 0.072436,
+        "min_ms": 0.3456,
+        "max_ms": 0.6178,
+        "ci95_low_ms": 0.3912,
+        "ci95_high_ms": 0.4193,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 1946.0,
+        "z": -6.0181,
+        "p_value": 0.0,
+        "rank_biserial": -0.5195,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -6.4033,
+        "df": 169.07,
+        "p_value": 0.0,
+        "mean_diff_ms": -0.062348,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "NYXO_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 1.183012,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
+        },
+        {
+          "kind": "numel",
+          "passed": true,
+          "detail": "NYXO 512, Reference 512"
+        },
+        {
+          "kind": "fingerprint",
+          "passed": true,
+          "detail": {
+            "first": {
+              "nyxo": 0.07900425791740417,
+              "reference": 0.07900438457727432,
+              "diff": 1.2665987014770508e-07,
+              "tolerance": 0.00021
+            },
+            "sum": {
+              "nyxo": -2.983024634188041,
+              "reference": -2.9830260411836207,
+              "diff": -1.4069955796003342e-06,
+              "tolerance": 0.0006066052082367242
+            },
+            "abs_sum": {
+              "nyxo": 90.19367712619714,
+              "reference": 90.19367887685075,
+              "diff": 1.7506536096334457e-06,
+              "tolerance": 0.01804873577537015
+            }
+          }
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=1.183012, 1/R_t=1.183012"
+        }
+      ],
+      "nyxo_fingerprint": {
+        "numel": 512,
+        "first": 0.07900425791740417,
+        "sum": -2.983024634188041,
+        "abs_sum": 90.19367712619714
+      },
+      "python_fingerprint": {
+        "numel": 512,
+        "first": 0.07900438457727432,
+        "sum": -2.9830260411836207,
+        "abs_sum": 90.19367887685075
+      },
+      "fingerprint_detail": {
+        "first": {
+          "nyxo": 0.07900425791740417,
+          "reference": 0.07900438457727432,
+          "diff": 1.2665987014770508e-07,
+          "tolerance": 0.00021
+        },
+        "sum": {
+          "nyxo": -2.983024634188041,
+          "reference": -2.9830260411836207,
+          "diff": -1.4069955796003342e-06,
+          "tolerance": 0.0006066052082367242
+        },
+        "abs_sum": {
+          "nyxo": 90.19367712619714,
+          "reference": 90.19367887685075,
+          "diff": 1.7506536096334457e-06,
+          "tolerance": 0.01804873577537015
+        }
+      },
+      "nyxo_extra": {
+        "engine_quantization": "none_f32"
+      },
+      "python_extra": {
+        "engine_quantization": "none_f32"
+      }
+    },
+    {
+      "name": "model.engine.generate.greedy_24tok_f32",
+      "id": "model.engine.generate.greedy_24tok_f32",
+      "domain": "C_model_inference",
+      "domain_code": null,
+      "category": "model_inference",
+      "matched": true,
+      "shape": "prompt='the quick brown fox' (19 bytes), max_new_tokens=24, D=128, layers=2",
+      "dtype": "float32 weights/KV cache, plain-tensor inference engine",
+      "nyxo_ms": 9.423,
+      "python_ms": 11.2862,
+      "T_NYXO_ms": 9.423,
+      "T_ref_ms": 11.2862,
+      "R_t": 0.834913,
+      "S": 1.197729,
+      "P_NYXO": 2546.959567,
+      "P_ref": 2126.490759,
+      "rate_unit": "tokens/s (end-to-end incl. prompt)",
+      "R_throughput": 1.197729,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 9.423,
+        "mean_ms": 9.510618,
+        "std_ms": 0.639372,
+        "min_ms": 8.7165,
+        "max_ms": 13.5407,
+        "ci95_low_ms": 9.2977,
+        "ci95_high_ms": 9.5447,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 11.2862,
+        "mean_ms": 11.459599,
+        "std_ms": 1.605405,
+        "min_ms": 9.409,
+        "max_ms": 14.7877,
+        "ci95_low_ms": 10.4492,
+        "ci95_high_ms": 11.8294,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 761.0,
+        "z": -9.4082,
+        "p_value": 0.0,
+        "rank_biserial": -0.8121,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -10.6998,
+        "df": 116.54,
+        "p_value": 0.0,
+        "mean_diff_ms": -1.948981,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "NYXO_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 1.197729,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=1 iters=30; Reference warmup=1 iters=30"
+        },
+        {
+          "kind": "generated_token_ids",
+          "passed": true,
+          "detail": {
+            "equal": true,
+            "nyxo_tokens": 24,
+            "reference_tokens": 24
+          }
+        },
+        {
+          "kind": "finish_reason",
+          "passed": true,
+          "detail": "NYXO 'length', Reference 'length'"
+        },
+        {
+          "kind": "throughput_consistency",
+          "passed": true,
+          "detail": "R_throughput=1.197729, 1/R_t=1.197729"
+        }
+      ],
+      "nyxo_fingerprint": null,
+      "python_fingerprint": null,
+      "fingerprint_detail": null,
+      "nyxo_extra": {
+        "generated_token_ids": [
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245
+        ],
+        "finish_reason": "length",
+        "prompt_tokens": 19,
+        "parameters": 295552,
+        "engine_quantization": "none_f32"
+      },
+      "python_extra": {
+        "generated_token_ids": [
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245,
+          245
+        ],
+        "finish_reason": "length",
+        "prompt_tokens": 19,
+        "parameters": 295552,
+        "engine_quantization": "none_f32"
+      }
+    },
+    {
+      "name": "tokenizer.byte_level_encode_decode_240k",
+      "id": "tokenizer.byte_level_encode_decode_240k",
+      "domain": "D_ai_data_infrastructure",
+      "domain_code": null,
+      "category": "tokenization",
+      "matched": true,
+      "shape": "240000 bytes -> 240000 tokens -> text",
+      "dtype": "u32 token ids / utf-8",
+      "nyxo_ms": 332.81465,
+      "python_ms": 2.91535,
+      "T_NYXO_ms": 332.81465,
+      "T_ref_ms": 2.91535,
+      "R_t": 114.159415,
+      "S": 0.00876,
+      "P_NYXO": 0.721122,
+      "P_ref": 82.322877,
+      "rate_unit": "MB/s",
+      "R_throughput": 0.00876,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 90,
+        "median_ms": 332.81465,
+        "mean_ms": 335.184854,
+        "std_ms": 11.597193,
+        "min_ms": 328.597,
+        "max_ms": 415.4786,
+        "ci95_low_ms": 332.4875,
+        "ci95_high_ms": 333.4427,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "python_statistics": {
+        "n": 90,
+        "median_ms": 2.91535,
+        "mean_ms": 2.943346,
+        "std_ms": 0.126858,
+        "min_ms": 2.7401,
+        "max_ms": 3.3531,
+        "ci95_low_ms": 2.8801,
+        "ci95_high_ms": 2.9439,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_runs": 3
+      },
+      "mann_whitney": {
+        "u_a": 8100.0,
+        "z": 11.5854,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 271.7667,
+        "df": 89.02,
+        "p_value": 0.0,
+        "mean_diff_ms": 332.241509,
+        "method": "welch_t_normal_approx_p"
+      },
+      "verdict": "reference_faster_statistically_significant",
+      "time_ratio_python_over_nyxo": 0.00876,
+      "verified": true,
+      "checks": [
+        {
+          "kind": "iterations",
+          "passed": true,
+          "detail": "NYXO warmup=2 iters=30; Reference warmup=2 iters=30"
         },
         {
           "kind": "roundtrip",
@@ -1459,7 +4045,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.009187, 1/R_t=0.009187"
+          "detail": "R_throughput=0.008760, 1/R_t=0.008760"
         }
       ],
       "nyxo_fingerprint": null,
@@ -1481,41 +4067,41 @@
       "matched": true,
       "shape": "512 objects, 71967 serialized bytes",
       "dtype": "utf-8 JSON",
-      "nyxo_ms": 50.64705,
-      "python_ms": 2.68005,
-      "T_NYXO_ms": 50.64705,
-      "T_ref_ms": 2.68005,
-      "R_t": 18.8978,
-      "S": 0.052916,
-      "P_NYXO": 1.420952,
-      "P_ref": 26.852857,
+      "nyxo_ms": 48.1198,
+      "python_ms": 2.7125,
+      "T_NYXO_ms": 48.1198,
+      "T_ref_ms": 2.7125,
+      "R_t": 17.740018,
+      "S": 0.05637,
+      "P_NYXO": 1.49558,
+      "P_ref": 26.531613,
       "rate_unit": "MB/s (round trip)",
-      "R_throughput": 0.052916,
+      "R_throughput": 0.05637,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 180,
-        "median_ms": 50.64705,
-        "mean_ms": 52.584974,
-        "std_ms": 5.266342,
-        "min_ms": 47.8016,
-        "max_ms": 74.9388,
-        "ci95_low_ms": 50.2258,
-        "ci95_high_ms": 51.4417,
+        "median_ms": 48.1198,
+        "mean_ms": 48.256487,
+        "std_ms": 0.711729,
+        "min_ms": 47.5077,
+        "max_ms": 55.5872,
+        "ci95_low_ms": 48.0732,
+        "ci95_high_ms": 48.1947,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 180,
-        "median_ms": 2.68005,
-        "mean_ms": 2.870563,
-        "std_ms": 0.509246,
-        "min_ms": 2.4546,
-        "max_ms": 5.8223,
-        "ci95_low_ms": 2.6602,
-        "ci95_high_ms": 2.7066,
+        "median_ms": 2.7125,
+        "mean_ms": 2.718781,
+        "std_ms": 0.102547,
+        "min_ms": 2.4767,
+        "max_ms": 3.1642,
+        "ci95_low_ms": 2.6988,
+        "ci95_high_ms": 2.7295,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
@@ -1528,20 +4114,20 @@
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 126.0632,
-        "df": 182.35,
+        "t": 849.6326,
+        "df": 186.43,
         "p_value": 0.0,
-        "mean_diff_ms": 49.714411,
+        "mean_diff_ms": 45.537706,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.052916,
+      "time_ratio_python_over_nyxo": 0.05637,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=5 iters=60; Python warmup=5 iters=60"
+          "detail": "NYXO warmup=5 iters=60; Reference warmup=5 iters=60"
         },
         {
           "kind": "serialized_bytes",
@@ -1556,7 +4142,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.052916, 1/R_t=0.052916"
+          "detail": "R_throughput=0.056370, 1/R_t=0.056370"
         }
       ],
       "nyxo_fingerprint": null,
@@ -1578,41 +4164,41 @@
       "matched": true,
       "shape": "2048 vectors, dim 128, k=10, metric=cosine, no filter",
       "dtype": "float32 vectors, nyx_json metadata",
-      "nyxo_ms": 1.31165,
-      "python_ms": 0.21675,
-      "T_NYXO_ms": 1.31165,
-      "T_ref_ms": 0.21675,
-      "R_t": 6.051442,
-      "S": 0.16525,
-      "P_NYXO": 762.398505,
-      "P_ref": 4613.610147,
+      "nyxo_ms": 1.02255,
+      "python_ms": 0.2017,
+      "T_NYXO_ms": 1.02255,
+      "T_ref_ms": 0.2017,
+      "R_t": 5.069658,
+      "S": 0.197252,
+      "P_NYXO": 977.947289,
+      "P_ref": 4957.858215,
       "rate_unit": "queries/s",
-      "R_throughput": 0.16525,
+      "R_throughput": 0.197252,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 1200,
-        "median_ms": 1.31165,
-        "mean_ms": 1.328329,
-        "std_ms": 0.2246,
-        "min_ms": 0.9642,
-        "max_ms": 2.5033,
-        "ci95_low_ms": 1.3048,
-        "ci95_high_ms": 1.3155,
+        "median_ms": 1.02255,
+        "mean_ms": 1.037554,
+        "std_ms": 0.058408,
+        "min_ms": 0.9528,
+        "max_ms": 1.5103,
+        "ci95_low_ms": 1.0197,
+        "ci95_high_ms": 1.0249,
         "ci95_method": "order_statistic_normal_approx_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 1200,
-        "median_ms": 0.21675,
-        "mean_ms": 0.277253,
-        "std_ms": 0.108998,
-        "min_ms": 0.1886,
-        "max_ms": 0.8085,
-        "ci95_low_ms": 0.2149,
-        "ci95_high_ms": 0.22,
+        "median_ms": 0.2017,
+        "mean_ms": 0.207283,
+        "std_ms": 0.020012,
+        "min_ms": 0.1885,
+        "max_ms": 0.4544,
+        "ci95_low_ms": 0.2011,
+        "ci95_high_ms": 0.2023,
         "ci95_method": "order_statistic_normal_approx_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
@@ -1625,20 +4211,20 @@
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 145.8452,
-        "df": 1734.08,
+        "t": 465.8398,
+        "df": 1476.69,
         "p_value": 0.0,
-        "mean_diff_ms": 1.051077,
+        "mean_diff_ms": 0.830271,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.16525,
+      "time_ratio_python_over_nyxo": 0.197252,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=20 iters=400; Python warmup=20 iters=400"
+          "detail": "NYXO warmup=20 iters=400; Reference warmup=20 iters=400"
         },
         {
           "kind": "top_id",
@@ -1653,7 +4239,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.165250, 1/R_t=0.165250"
+          "detail": "R_throughput=0.197252, 1/R_t=0.197252"
         }
       ],
       "nyxo_fingerprint": null,
@@ -1677,67 +4263,67 @@
       "matched": true,
       "shape": "2048 vectors, dim 128, k=10, filter group=3 (1/8 match)",
       "dtype": "float32 vectors, nyx_json metadata",
-      "nyxo_ms": 0.19565,
-      "python_ms": 0.08625,
-      "T_NYXO_ms": 0.19565,
-      "T_ref_ms": 0.08625,
-      "R_t": 2.268406,
-      "S": 0.440838,
-      "P_NYXO": 5111.167902,
-      "P_ref": 11594.202893,
+      "nyxo_ms": 0.1634,
+      "python_ms": 0.0836,
+      "T_NYXO_ms": 0.1634,
+      "T_ref_ms": 0.0836,
+      "R_t": 1.954545,
+      "S": 0.511628,
+      "P_NYXO": 6119.95104,
+      "P_ref": 11961.722475,
       "rate_unit": "queries/s",
-      "R_throughput": 0.440838,
+      "R_throughput": 0.511628,
       "throughput_inverse_consistent": true,
       "nyxo_faster": false,
       "close_comparison": false,
       "nyxo_statistics": {
         "n": 1200,
-        "median_ms": 0.19565,
-        "mean_ms": 0.195498,
-        "std_ms": 0.042061,
-        "min_ms": 0.1514,
-        "max_ms": 0.5716,
-        "ci95_low_ms": 0.1778,
-        "ci95_high_ms": 0.1998,
+        "median_ms": 0.1634,
+        "mean_ms": 0.167823,
+        "std_ms": 0.013482,
+        "min_ms": 0.1545,
+        "max_ms": 0.2745,
+        "ci95_low_ms": 0.1633,
+        "ci95_high_ms": 0.1635,
         "ci95_method": "order_statistic_normal_approx_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "python_statistics": {
         "n": 1200,
-        "median_ms": 0.08625,
-        "mean_ms": 0.10864,
-        "std_ms": 0.037431,
-        "min_ms": 0.0767,
-        "max_ms": 0.3882,
-        "ci95_low_ms": 0.085,
-        "ci95_high_ms": 0.0892,
+        "median_ms": 0.0836,
+        "mean_ms": 0.087204,
+        "std_ms": 0.011496,
+        "min_ms": 0.0775,
+        "max_ms": 0.1844,
+        "ci95_low_ms": 0.0834,
+        "ci95_high_ms": 0.0845,
         "ci95_method": "order_statistic_normal_approx_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
       "mann_whitney": {
-        "u_a": 1353565.0,
-        "z": 37.3257,
+        "u_a": 1437475.0,
+        "z": 42.2708,
         "p_value": 0.0,
-        "rank_biserial": 0.88,
+        "rank_biserial": 0.9965,
         "method": "mann_whitney_u_normal_approx_tie_corrected"
       },
       "welch": {
-        "t": 53.4388,
-        "df": 2366.1,
+        "t": 157.6264,
+        "df": 2339.59,
         "p_value": 0.0,
-        "mean_diff_ms": 0.086858,
+        "mean_diff_ms": 0.080619,
         "method": "welch_t_normal_approx_p"
       },
       "verdict": "reference_faster_statistically_significant",
-      "time_ratio_python_over_nyxo": 0.440838,
+      "time_ratio_python_over_nyxo": 0.511628,
       "verified": true,
       "checks": [
         {
           "kind": "iterations",
           "passed": true,
-          "detail": "NYXO warmup=20 iters=400; Python warmup=20 iters=400"
+          "detail": "NYXO warmup=20 iters=400; Reference warmup=20 iters=400"
         },
         {
           "kind": "top_id",
@@ -1747,7 +4333,7 @@
         {
           "kind": "throughput_consistency",
           "passed": true,
-          "detail": "R_throughput=0.440838, 1/R_t=0.440838"
+          "detail": "R_throughput=0.511628, 1/R_t=0.511628"
         }
       ],
       "nyxo_fingerprint": null,
@@ -1764,16 +4350,8 @@
   ],
   "unmatched_python_rows": [],
   "nyxo_only_rows": [
-    "model.forward.b1x32_f32",
-    "model.forward.b4x32_f32",
-    "model.kv_cache_decode.24steps_f32",
-    "model.generate.greedy_24tok_f32",
-    "model.prefill.t8_f32",
-    "model.prefill.t32_f32",
-    "model.prefill.t64_f32",
-    "model.decode_step.ctx8_f32",
-    "model.decode_step.ctx32_f32",
-    "model.decode_step.ctx60_f32",
+    "model.quant.int8_per_channel.forward.b1x32",
+    "model.quant.int4_group32.forward.b1x32",
     "mlp.train_step.b128_512_512_10_adamw_f32",
     "mlp.forward_backward.b128_512_512_10_f32",
     "mlp.optimizer_step.adamw_512x512_f32",
@@ -1829,39 +4407,39 @@
     {
       "gpu_id": "gpu.gemm.512x512_f32",
       "cpu_id": "tensor.matmul.512x512_f32",
-      "gpu_kernel_ms": 9.218368,
-      "gpu_host_e2e_ms": 10.3627,
+      "gpu_kernel_ms": 9.23712,
+      "gpu_host_e2e_ms": 9.61355,
       "gpu_e2e_statistics": {
         "n": 90,
-        "median_ms": 10.3627,
-        "mean_ms": 10.418448,
-        "std_ms": 1.222664,
-        "min_ms": 9.29,
-        "max_ms": 15.443,
-        "ci95_low_ms": 9.5528,
-        "ci95_high_ms": 10.4919,
+        "median_ms": 9.61355,
+        "mean_ms": 9.836329,
+        "std_ms": 0.617599,
+        "min_ms": 9.295,
+        "max_ms": 11.6721,
+        "ci95_low_ms": 9.4858,
+        "ci95_high_ms": 9.6609,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "pooled_across_runs": 3,
         "raw_available": true
       },
-      "cpu_ms": 2.7022,
+      "cpu_ms": 2.35195,
       "cpu_statistics": {
         "n": 90,
-        "median_ms": 2.7022,
-        "mean_ms": 2.806803,
-        "std_ms": 0.434885,
-        "min_ms": 2.1705,
-        "max_ms": 3.9835,
-        "ci95_low_ms": 2.6336,
-        "ci95_high_ms": 2.7646,
+        "median_ms": 2.35195,
+        "mean_ms": 2.380894,
+        "std_ms": 0.185201,
+        "min_ms": 2.1073,
+        "max_ms": 2.7961,
+        "ci95_low_ms": 2.2862,
+        "ci95_high_ms": 2.4304,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
-      "R_t_gpu_kernel_over_cpu": 3.411431,
-      "S_cpu_over_gpu_kernel": 0.293132,
-      "R_t_gpu_e2e_over_cpu": 3.834912,
-      "S_cpu_over_gpu_e2e": 0.260762,
+      "R_t_gpu_kernel_over_cpu": 3.92743,
+      "S_cpu_over_gpu_kernel": 0.254619,
+      "R_t_gpu_e2e_over_cpu": 4.087481,
+      "S_cpu_over_gpu_e2e": 0.244649,
       "gpu_faster_kernel": false,
       "gpu_faster_e2e": false,
       "note": "NYXO GPU (OpenCL device event time / host e2e) vs NYXO CPU (host wall time) on the identical workload; informational, not an external reference win/loss"
@@ -1869,39 +4447,39 @@
     {
       "gpu_id": "gpu.softmax.256x1024_f32",
       "cpu_id": "tensor.softmax.256x1024_f32",
-      "gpu_kernel_ms": 0.300416,
-      "gpu_host_e2e_ms": 1.4879,
+      "gpu_kernel_ms": 0.29592,
+      "gpu_host_e2e_ms": 0.35605,
       "gpu_e2e_statistics": {
         "n": 90,
-        "median_ms": 1.4879,
-        "mean_ms": 1.496816,
-        "std_ms": 1.254191,
-        "min_ms": 0.3403,
-        "max_ms": 6.5061,
-        "ci95_low_ms": 0.5928,
-        "ci95_high_ms": 1.6936,
+        "median_ms": 0.35605,
+        "mean_ms": 0.396151,
+        "std_ms": 0.202251,
+        "min_ms": 0.3417,
+        "max_ms": 2.2533,
+        "ci95_low_ms": 0.353,
+        "ci95_high_ms": 0.3651,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "pooled_across_runs": 3,
         "raw_available": true
       },
-      "cpu_ms": 2.71825,
+      "cpu_ms": 2.0812,
       "cpu_statistics": {
         "n": 90,
-        "median_ms": 2.71825,
-        "mean_ms": 2.707572,
-        "std_ms": 0.619513,
-        "min_ms": 1.9713,
-        "max_ms": 6.2115,
-        "ci95_low_ms": 2.4546,
-        "ci95_high_ms": 2.8817,
+        "median_ms": 2.0812,
+        "mean_ms": 2.111354,
+        "std_ms": 0.10938,
+        "min_ms": 1.9858,
+        "max_ms": 2.4508,
+        "ci95_low_ms": 2.0563,
+        "ci95_high_ms": 2.0977,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
-      "R_t_gpu_kernel_over_cpu": 0.110518,
-      "S_cpu_over_gpu_kernel": 9.048286,
-      "R_t_gpu_e2e_over_cpu": 0.547374,
-      "S_cpu_over_gpu_e2e": 1.826904,
+      "R_t_gpu_kernel_over_cpu": 0.142187,
+      "S_cpu_over_gpu_kernel": 7.032982,
+      "R_t_gpu_e2e_over_cpu": 0.171079,
+      "S_cpu_over_gpu_e2e": 5.845246,
       "gpu_faster_kernel": true,
       "gpu_faster_e2e": true,
       "note": "NYXO GPU (OpenCL device event time / host e2e) vs NYXO CPU (host wall time) on the identical workload; informational, not an external reference win/loss"
@@ -1909,87 +4487,90 @@
     {
       "gpu_id": "gpu.layernorm.256x512_f32",
       "cpu_id": "tensor.layernorm.256x512_f32",
-      "gpu_kernel_ms": 0.23536,
-      "gpu_host_e2e_ms": 1.43765,
+      "gpu_kernel_ms": 0.234128,
+      "gpu_host_e2e_ms": 0.28955,
       "gpu_e2e_statistics": {
         "n": 90,
-        "median_ms": 1.43765,
-        "mean_ms": 1.607813,
-        "std_ms": 1.581286,
-        "min_ms": 0.2929,
-        "max_ms": 8.276,
-        "ci95_low_ms": 0.4863,
-        "ci95_high_ms": 1.6442,
+        "median_ms": 0.28955,
+        "mean_ms": 0.339887,
+        "std_ms": 0.241577,
+        "min_ms": 0.2819,
+        "max_ms": 2.4071,
+        "ci95_low_ms": 0.2875,
+        "ci95_high_ms": 0.3017,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "pooled_across_runs": 3,
         "raw_available": true
       },
-      "cpu_ms": 0.5994,
+      "cpu_ms": 0.32645,
       "cpu_statistics": {
         "n": 90,
-        "median_ms": 0.5994,
-        "mean_ms": 0.577964,
-        "std_ms": 0.122554,
-        "min_ms": 0.3068,
-        "max_ms": 0.8938,
-        "ci95_low_ms": 0.5731,
-        "ci95_high_ms": 0.6196,
+        "median_ms": 0.32645,
+        "mean_ms": 0.358799,
+        "std_ms": 0.057092,
+        "min_ms": 0.3065,
+        "max_ms": 0.4996,
+        "ci95_low_ms": 0.3243,
+        "ci95_high_ms": 0.3312,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
-      "R_t_gpu_kernel_over_cpu": 0.392659,
-      "S_cpu_over_gpu_kernel": 2.546737,
-      "R_t_gpu_e2e_over_cpu": 2.398482,
-      "S_cpu_over_gpu_e2e": 0.41693,
+      "R_t_gpu_kernel_over_cpu": 0.717194,
+      "S_cpu_over_gpu_kernel": 1.394323,
+      "R_t_gpu_e2e_over_cpu": 0.886966,
+      "S_cpu_over_gpu_e2e": 1.127439,
       "gpu_faster_kernel": true,
-      "gpu_faster_e2e": false,
+      "gpu_faster_e2e": true,
       "note": "NYXO GPU (OpenCL device event time / host e2e) vs NYXO CPU (host wall time) on the identical workload; informational, not an external reference win/loss"
     },
     {
       "gpu_id": "gpu.attention.4x4x128x64_f32",
       "cpu_id": "tensor.attention.4x4x128x64_f32",
-      "gpu_kernel_ms": 40.083792,
-      "gpu_host_e2e_ms": 41.2563,
+      "gpu_kernel_ms": 40.284208,
+      "gpu_host_e2e_ms": 42.24425,
       "gpu_e2e_statistics": {
         "n": 90,
-        "median_ms": 41.2563,
-        "mean_ms": 41.676283,
-        "std_ms": 3.400991,
-        "min_ms": 40.1952,
-        "max_ms": 71.3576,
-        "ci95_low_ms": 40.4263,
-        "ci95_high_ms": 41.4646,
+        "median_ms": 42.24425,
+        "mean_ms": 41.762494,
+        "std_ms": 1.464589,
+        "min_ms": 40.1297,
+        "max_ms": 45.6173,
+        "ci95_low_ms": 40.6412,
+        "ci95_high_ms": 42.3101,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "pooled_across_runs": 3,
         "raw_available": true
       },
-      "cpu_ms": 5.4327,
+      "cpu_ms": 5.07875,
       "cpu_statistics": {
         "n": 90,
-        "median_ms": 5.4327,
-        "mean_ms": 6.852161,
-        "std_ms": 2.217075,
-        "min_ms": 4.8878,
-        "max_ms": 11.8732,
-        "ci95_low_ms": 5.3427,
-        "ci95_high_ms": 6.0656,
+        "median_ms": 5.07875,
+        "mean_ms": 5.1083,
+        "std_ms": 0.230685,
+        "min_ms": 4.7585,
+        "max_ms": 5.7448,
+        "ci95_low_ms": 4.9947,
+        "ci95_high_ms": 5.2081,
         "ci95_method": "order_statistic_binomial_exact_95pct",
         "raw_available": true,
         "pooled_across_runs": 3
       },
-      "R_t_gpu_kernel_over_cpu": 7.378245,
-      "S_cpu_over_gpu_kernel": 0.135534,
-      "R_t_gpu_e2e_over_cpu": 7.594069,
-      "S_cpu_over_gpu_e2e": 0.131682,
+      "R_t_gpu_kernel_over_cpu": 7.931914,
+      "S_cpu_over_gpu_kernel": 0.126073,
+      "R_t_gpu_e2e_over_cpu": 8.317844,
+      "S_cpu_over_gpu_e2e": 0.120223,
       "gpu_faster_kernel": false,
       "gpu_faster_e2e": false,
       "note": "NYXO GPU (OpenCL device event time / host e2e) vs NYXO CPU (host wall time) on the identical workload; informational, not an external reference win/loss"
     }
   ],
   "all_verified": true,
+  "manifest_ok": true,
   "manifest": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\AI_BENCHMARK_MANIFEST.json",
-  "manifest_benchmarks": 44,
+  "manifest_benchmarks": 53,
   "manifest_missing_measured_rows": [],
+  "manifest_missing_reference_rows": [],
+  "self_check_failures": [],
   "manifest_skipped_gpu_rows": []
 }

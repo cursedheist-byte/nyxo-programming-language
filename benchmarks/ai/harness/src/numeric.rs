@@ -1,12 +1,15 @@
 //! CPU tensor-kernel and transformer-block benchmarks.
 
 use nyx_json::Json;
+use nyx_nn::attention::fused_attention;
+use nyx_nn::quant::{quantize, quantized_matmul, QuantConfig};
 use nyx_nn::tokenizer::Tokenizer;
 use nyx_tensor::{DType, Tensor};
 
 use crate::common::*;
 
-fn tensor_bench<F>(
+#[allow(clippy::too_many_arguments)]
+fn kernel_bench<F>(
     name: &str,
     category: &str,
     shape: &str,
@@ -16,6 +19,7 @@ fn tensor_bench<F>(
     flops: Option<f64>,
     rate_unit: &str,
     memory_bytes: i64,
+    mut extra: Vec<(String, Json)>,
     notes: &str,
     mut f: F,
 ) -> Result<BenchRow, String>
@@ -32,13 +36,11 @@ where
     } else {
         0.0
     };
-    let extra = vec![
-        (
-            "working_set_bytes_estimate".to_string(),
-            Json::int(memory_bytes),
-        ),
-        ("reps".to_string(), Json::int(reps as i64)),
-    ];
+    extra.push((
+        "working_set_bytes_estimate".to_string(),
+        Json::int(memory_bytes),
+    ));
+    extra.push(("reps".to_string(), Json::int(reps as i64)));
     Ok(row_from_timing(
         name,
         category,
@@ -53,6 +55,81 @@ where
         extra,
         notes,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tensor_bench<F>(
+    name: &str,
+    category: &str,
+    shape: &str,
+    dtype: &str,
+    warmup: usize,
+    reps: usize,
+    flops: Option<f64>,
+    rate_unit: &str,
+    memory_bytes: i64,
+    notes: &str,
+    f: F,
+) -> Result<BenchRow, String>
+where
+    F: FnMut() -> Result<Tensor, String>,
+{
+    kernel_bench(
+        name,
+        category,
+        shape,
+        dtype,
+        warmup,
+        reps,
+        flops,
+        rate_unit,
+        memory_bytes,
+        Vec::new(),
+        notes,
+        f,
+    )
+}
+
+/// Weight-only quantized matmul row: `x[256,512] f32 @ W[256,512]^T + bias`.
+/// The Python mirror quantizes/dequantizes the identical weight with the same
+/// rounding rules and calls OpenBLAS SGEMM on the dequantized f32 weight.
+fn quant_matmul_row(name: &str, cfg: QuantConfig) -> Result<BenchRow, String> {
+    let (m, k, n) = (256usize, 512usize, 256usize);
+    let x = det_tensor(&[m, k], 101, 0.5, DType::F32)?;
+    let w = det_tensor(&[n, k], 102, 0.25, DType::F32)?;
+    let bias = det_tensor(&[n], 103, 0.1, DType::F32)?;
+    let q = quantize(&w, cfg).map_err(|e| e.to_string())?;
+    let weight_bytes_quantized = q.memory_bytes() as i64;
+    let weight_bytes_f32 = q.original_f32_bytes() as i64;
+    let compression_ratio = q.compression_ratio();
+    let memory_bytes = (m * k * 4 + n * k * 4 + m * n * 4 + n * 4) as i64 + weight_bytes_quantized;
+    let flops = 2.0 * (m * k * n) as f64;
+    let extra = vec![
+        ("quantization".to_string(), Json::str(cfg.label())),
+        (
+            "weight_bytes_quantized".to_string(),
+            Json::int(weight_bytes_quantized),
+        ),
+        ("weight_bytes_f32".to_string(), Json::int(weight_bytes_f32)),
+        (
+            "weight_compression_ratio".to_string(),
+            Json::float(round6(compression_ratio)),
+        ),
+    ];
+    kernel_bench(
+        name,
+        "quantized_kernel",
+        "x[256,512] f32 @ quantized W[256,512]^T + bias[256] -> [256,256]",
+        "float32 activations, weight-only quantized",
+        2,
+        30,
+        Some(flops),
+        "ops/s",
+        memory_bytes,
+        extra,
+        "fused weight-only quantized matmul directly from packed weights (scales applied per group in the accumulator); no f32 weight copy is materialised",
+        || quantized_matmul(&x, &q, Some(&bias)).map_err(|e| e.to_string()),
+    )
 }
 
 /// Compact table of (row name, metric, value) used for per-benchmark extras.
@@ -266,7 +343,59 @@ pub fn run_numeric() -> Result<Vec<BenchRow>, String> {
         rows.push(row);
     }
 
-    // 9. Tokenization: byte-level encode + decode round trip.
+    // 9-11. Weight-only quantized matmul (INT8 per-channel, INT8 affine
+    // per-tensor, INT4 group-32).  Matched against independent Python mirrors.
+    for (name, cfg) in [
+        (
+            "quant.matmul.int8_per_channel.256x512x256",
+            QuantConfig::int8_per_channel(),
+        ),
+        (
+            "quant.matmul.int8_affine_per_tensor.256x512x256",
+            QuantConfig::new(
+                nyx_nn::quant::QuantBits::Int8,
+                nyx_nn::quant::QuantGranularity::PerTensor,
+                false,
+            ),
+        ),
+        (
+            "quant.matmul.int4_group32.256x512x256",
+            QuantConfig::int4_group(32),
+        ),
+    ] {
+        let row = quant_matmul_row(name, cfg)?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 12. Fused causal GQA attention (single-pass online softmax) vs Python's
+    // materialised reference attention.  Not FlashAttention: plain CPU kernel.
+    {
+        let (b, hq, hkv, s, d) = (4usize, 4usize, 2usize, 128usize, 64usize);
+        let q = det_tensor(&[b, hq, s, d], 151, 0.5, f)?;
+        let k = det_tensor(&[b, hkv, s, d], 152, 0.5, f)?;
+        let v = det_tensor(&[b, hkv, s, d], 153, 0.5, f)?;
+        let causal_pairs = (s * (s + 1) / 2) as f64;
+        let flops = 2.0 * 2.0 * (b * hq) as f64 * causal_pairs * d as f64;
+        let memory_bytes = ((b * hq * s * d) + 2 * (b * hkv * s * d) + (b * hq * s * d)) as i64 * 4;
+        let row = tensor_bench(
+            "attention.fused.causal_gqa.4x4x128x64_f32",
+            "attention_kernel",
+            "B=4, Hq=4, Hkv=2, S=128, D=64, causal, start_pos=0",
+            "float32",
+            2,
+            30,
+            Some(flops),
+            "ops/s",
+            memory_bytes,
+            "fused online-softmax CPU attention (single pass, GQA, causal, row-parallel via thread pool); FLOPs count the causal lower triangle only",
+            || fused_attention(&q, &k, &v, true, 0).map_err(|e| e.to_string()),
+        )?;
+        print_row(&row);
+        rows.push(row);
+    }
+
+    // 13. Tokenization: byte-level encode + decode round trip.
     {
         let tok = Tokenizer::byte_level();
         let unit = "the quick brown fox jumps over the lazy dog 0123456789 nyxo ";

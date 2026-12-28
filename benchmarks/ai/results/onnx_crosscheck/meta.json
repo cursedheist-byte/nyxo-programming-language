@@ -1,0 +1,1 @@
+{"model":"nyxo_mlp.onnx","input_name":"input","input_shape":[8,4],"input_file":"input.bin","output_name":"output","output_shape":[8,6],"expected_file":"expected.bin","expected_fingerprint":{"numel":48,"first":0.49351412057876587,"sum":23.91072142124176,"abs_sum":23.91072142124176},"producer":"nyx_nn::formats::onnx::OnnxModel::mlp (dependency-free writer)"}

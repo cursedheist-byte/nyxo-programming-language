@@ -1,34 +1,39 @@
 # NYXO AI Benchmark Results (Mission 2)
 
-Measured on 2026-12-27 for Mission 2 on top of commit `8335acc`
-(`bench(ai): manifest-backed protocol, pooled raw timings, domains and CIs`)
-with the P2 real GPU backend (OpenCL) and GPU benchmark section from this
-commit.
+Measured on 2026-12-28 for the P4 inference / quantization / interoperability
+milestone (benchmark protocol 2.1, manifest 2.1) on the reference host. The
+frozen 0.1.0 language baseline (`release/nyxo.exe`,
+`benchmarks/NYXO_PERFORMANCE_REPORT.md`) is untouched and not part of these
+numbers.
 
-Three independent runs per harness were recorded in interleaved order
-(NYXO, Python, NYXO, Python, NYXO, Python). Every measured iteration was timed
+Three independent runs per harness were recorded in the same window, **all
+three NYXO runs followed by all three Python runs** (not interleaved; runs 1-3
+for each harness are fresh processes). Every measured iteration was timed
 individually; the raw per-rep timings of all runs are pooled (n = 90 samples
-for most rows). Raw runs are in `results/raw/run{1..3}_{nyxo,python}.json`,
-pooled data in `results/nyxo_ai_bench.json` and
-`results/python_numpy_bench.json`, verification/comparison output in
-`results/comparison.md` and `results/comparison.json`, and the full protocol +
-measured manifest in `AI_BENCHMARK_MANIFEST.json` (44 benchmark IDs: 32 CPU/NYXO
-rows + 12 real GPU rows).
+for most matched rows). Raw runs are in
+`results/raw/run{1..3}_{nyxo,python}.json`, pooled data in
+`results/nyxo_ai_bench.json` and `results/python_numpy_bench.json`,
+verification/comparison output in `results/comparison.md` and
+`results/comparison.json`, and the full protocol + measured manifest in
+`AI_BENCHMARK_MANIFEST.json` (manifest 2.1, 53 benchmark IDs: 41 CPU rows =
+29 matched against a reference + 12 NYXO-only, plus 12 real GPU rows; 24 rows
+in total are NYXO-only and never counted as wins or losses).
 
 ## Environment
 
 | Item | Value |
 |---|---|
-| Host OS / arch | Windows, x86_64 |
-| Logical CPUs | 8 |
+| Host OS / arch | Windows 10 (10.0.19045), x86_64, 8 logical CPUs |
 | CPU features detected by `nyx_tensor::cpu::detect_cpu` | SSE2, SSE4.1, SSE4.2, AVX; **no AVX2, no FMA** (runtime backend `avx1-runtime`) |
 | NYXO build | `cargo build --release --offline -p nyx_ai_bench` (thin LTO, 1 codegen unit), rustc 1.101.0 (4fe83d837 2026-12-22), cargo 1.101.0 |
 | NYXO thread settings | `NYXO_NUM_THREADS` unset; `nyx_tensor::cpu::configured_threads()` = 8 |
 | Python baseline | Python 3.14.7, NumPy 2.5.2, scipy-openblas 0.3.34.0.0 (`DYNAMIC_ARCH Haswell MAX_THREADS=24`) |
 | Python thread settings | `OPENBLAS_NUM_THREADS=8`, `OMP_NUM_THREADS=8` |
+| ONNX Runtime reference | `onnxruntime` 1.30.0, provider `CPUExecutionProvider` (available: AzureExecutionProvider, CPUExecutionProvider), session threads = ORT defaults (`intra_op_num_threads=0`, `inter_op_num_threads=0`) |
+| ONNX model reference | ONNX IR 7, opset 17 graph hand-encoded by `benchmarks/ai/onnx_graph.py` from `results/model_export/` (`config.json` + `model.safetensors`), 1,468,511 bytes, SHA-256 `a6e3fcf807cd0efa36df582b4c17b98b1ae9d572374549003aea308185256fed`; exported checkpoint `model.safetensors` 1,183,832 bytes, 17 tensors, SHA-256 `F273BF72F544C3AB051A54C60FBD7CD3FDC964B809123C528315E90E05CA6696` |
 | CUDA | `cuda_available=false`: CUDA driver 9.1 is loaded and reports 1 device (GeForce GT 730, 4096 MiB, compute capability 2.1), but no CUDA kernels are compiled into this build; CUDA requests fail explicitly |
 | GPU used (OpenCL) | `GeForce GT 730` on platform `NVIDIA CUDA`, vendor `NVIDIA Corporation`, driver `391.35`, device version `OpenCL 1.1 CUDA`, `OpenCL C 1.1`, 2 compute units, 1400 MHz max clock, max work-group 1024, 48 KiB local memory, 4096 MiB global memory, 64-bit addresses |
-| OpenCL runtime | dynamically loaded OpenCL runtime (zero Rust dependencies); kernels compiled at context open via `clBuildProgram` (`program_build_ms` recorded) |
+| OpenCL runtime | dynamically loaded OpenCL runtime (zero Rust dependencies); 18 kernels compiled at context open via `clBuildProgram` (`program_build_ms` recorded) |
 | Excluded OpenCL CPU device | `Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [platform Intel(R) OpenCL]` — filtered out by `CL_DEVICE_TYPE_GPU` and never used |
 
 The GPU backend is real and executed on the device above. Before any GPU row
@@ -38,19 +43,20 @@ and compared against the native CPU kernel (`result_verified=true` in the
 manifest). CUDA has no compiled backend (driver probed, explicit error if
 requested). CPU rows never include GPU numbers and are never labelled GPU.
 
-Host load note: this benchmark window ran on a shared desktop with concurrent
-background processes (two Unity processes plus other desktop apps). Run 1 was
-the quietest, runs 2 and 3 were more loaded: for example GEMM device event time
-stayed at 9.218-9.219 ms in all three runs while its host e2e time rose from
-9.33 ms (run 1) to 10.74 ms (run 2) and 10.59 ms (run 3); matmul 512x512 was
-2.68 / 2.65 / 3.17 ms for NYXO and 2.07 / 2.28 / 4.46 ms for NumPy in runs 1 /
-2 / 3. Both harnesses were interleaved across the same window, the pooled
-tables below use all 90 samples with distribution-free 95% CIs, and
-Mann-Whitney U + Welch p-values are reported so the reader can judge
-differences. Absolute times from this window are not directly comparable with
-earlier windows (the earlier P1 window reported matmul 3.66 ms NYXO vs 4.37 ms
-NumPy; this window reports 2.70 ms vs 2.34 ms, which flips that row from a
-NYXO win to a NYXO loss). The pooled table of this window is authoritative.
+Host-load note: this is the same shared desktop host, which is noisy and
+bimodal (background desktop processes; occasional multi-millisecond pauses
+visible in individual reps, e.g. softmax p95-style tails up to 2.25 ms against
+a 0.356 ms median). In this window the three NYXO runs were internally stable
+(e.g. NYXO matmul 2.365 / 2.333 / 2.371 ms, engine forward 1.632 / 1.632 /
+1.684 ms), while the Python runs showed more variance on some rows (engine
+forward 1.053 / 0.826 / 1.104 ms; model forward 1.042 / 1.032 / 0.769 ms).
+Because the harnesses were run sequentially rather than interleaved, absolute
+times from this window are not directly comparable with earlier windows (the
+P2 window reported 44 rows and e.g. matmul 2.70 ms NYXO vs 2.34 ms NumPy and
+embedding as a loss; this window reports matmul 2.352 vs 2.097 ms and
+embedding as a narrow win 2.163 vs 2.307 ms). The pooled protocol-2.1 table in
+this file is authoritative for this milestone; CIs and Mann-Whitney U / Welch
+p-values are given per row so the reader can judge differences.
 
 ## Metric definitions (unambiguous)
 
@@ -65,258 +71,323 @@ NYXO win to a NYXO loss). The pooled table of this window is authoritative.
   and `S_cpu/gpu_e2e = T_CPU / T_GPU_e2e` as an informational NYXO-internal
   comparison (never an external win/loss).
 
-Earlier Mission 1 tables used `NumPy/NYXO time` for `S`; this report always names
-the ratio explicitly.
-
 ## Verification
 
 - Both harnesses use identical deterministic inputs, float32 inputs/outputs,
-  shapes, warmup and iteration counts (>= 30 reps per run on every matched row:
-  30 for tensor/tokenizer, 60 for JSON, 400 for vector search). GPU kernel rows
-  use 30 reps per run (3 warmups for GEMM/attention, 5 for the rest) and 2
-  warmups for transfers; startup rows use 0 warmup + 1 sample (cold) and 1 + 5
-  (warm) per run.
-- Tensor outputs are summarized as `(numel, first, sum, abs_sum)` with sums in
-  float64 and must agree within `2e-4 * max(1, |a|, |b|) + 1e-5`.
-  Observed largest differences: softmax sum 2.27e-5, layernorm abs-sum 5.21e-3
-  (of ~1,203), attention abs-sum 1.83e-4, MLP sum 2.39e-3 (of ~662),
-  transformer block sum 2.48e-3 / abs-sum 4.13e-2 (of ~808).
-  All 12 matched CPU rows PASS.
-- Fingerprints are deterministic across all three runs (0.0 absolute drift on
-  every fingerprinted row and both harnesses, including all GPU output rows).
-- Tokenizer round trip and 240,000-byte length verified on both sides; JSON
-  serialized length 71,967 bytes and round-trip equality verified on both sides;
-  vector top-1 ids match (`doc-00001` unfiltered, `doc-00011` filtered) with
-  scores within 1e-5.
+  shapes, warmup and iteration counts. Outputs are summarized as
+  `(numel, first, sum, abs_sum)` (sums in float64) and compared using the
+  pre-registered tolerance from `benchmark_protocol.json`:
+  - default f32 fingerprint tolerance `2e-4 * max(1, |a|, |b|) + 1e-5`;
+  - model logits fingerprints vs ONNX Runtime: same `2e-4` relative + `1e-5`
+    absolute floor (NYXO's GELU uses the Abramowitz-Stegun 7.1.26 erf
+    approximation; ORT uses exact erf);
+  - greedy generation rows: exact equality of the 24 `generated_token_ids` and
+    of `finish_reason` (`length`);
+  - NYXO-only quantized model rows: protocol-declared `self_check` against the
+    NYXO f32 engine on identical inputs plus `self_verified == true`.
+- **All 29 matched rows PASS** (12 domain A, 13 domain C, 4 domain D);
+  `compare_results.py` exits 0 only if every verification passes and the
+  manifest covers all 53 protocol rows. Fingerprints are deterministic across
+  all three runs (worst absolute drift 0.0; `nyxo_fingerprint_drift` and
+  `python_fingerprint_drift` in `comparison.json`).
+- Domain A verification: tensor fingerprints all PASS (largest differences:
+  softmax sum 2.27e-5, layernorm abs-sum 5.21e-3 of ~1,203, attention abs-sum
+  1.83e-4, MLP sum 2.39e-3 of ~662, transformer block sum 2.48e-3 / abs-sum
+  4.13e-2 of ~808). Quantized matmul fingerprints match the NumPy mirror
+  (max `|d_sum|` 2.76e-2 / 3.54e-2 / 8.93e-3 for INT8 per-channel, INT8 affine
+  per-tensor and INT4 group-32; within the protocol tolerance). Fused causal
+  GQA attention matches the materialised reference (`|d_sum|` 1.63e-6,
+  `|d_abs_sum|` 8.82e-5).
+- Domain C verification: all 10 f32 `model.*` rows match ONNX Runtime logits
+  (largest `|d_sum|` 9.74e-5, `|d_abs_sum|` 1.33e-4, well inside `2e-4`
+  relative + `1e-5` floor). `model.generate.greedy_24tok_f32` matches exactly:
+  24 tokens, `finish_reason=length`; the 3 `model.engine.*` rows also PASS
+  (`engine.forward` fp; `engine.decode_step` fp; `engine.generate` 24 exact
+  tokens + `finish_reason=length`).
+- Quantized model self-checks (NYXO-only, 2/2 PASS, never counted as
+  wins/losses): INT8 per-channel engine max abs logit diff vs f32 engine
+  0.00964 <= 0.05; INT4 group-32 engine 0.14421 <= 0.5; both
+  `self_verified=true`.
+- Domain D verification: tokenizer round trip and 240,000-byte length on both
+  sides; JSON serialized length 71,967 bytes and round-trip equality on both
+  sides; vector top-1 ids match (`doc-00001` unfiltered, `doc-00011` filtered)
+  with scores within 1e-5.
 - Throughput consistency (`R_throughput == 1/R_t` within 1e-3) is checked as a
   PASS condition for every matched row.
-- GPU rows (12/12 PASS): every kernel row was downloaded and compared against
-  the native CPU implementation: GEMM `max_abs_diff = 0.0` (tolerance 5e-3),
-  softmax 0.0 (1e-5), LayerNorm 1e-6 (1e-3), attention 0.0 (2e-3), GEMV 1.5e-5
-  (5e-3), add 0.0 (1e-6), SiLU 0.0 (1e-5), reduction sum 0.0 (0.25); H2D and
-  D2H 4 MiB transfers round-tripped bit-exactly (`roundtrip_exact=true`).
+- GPU rows (12/12 output-verified + device self-test): GEMM `max_abs_diff=0.0`
+  (tolerance 5e-3), softmax 0.0 (1e-5), LayerNorm 1e-6 (1e-3), attention 0.0
+  (2e-3), GEMV 1.5e-5 (5e-3), add 0.0 (1e-6), SiLU 0.0 (1e-5), reduction sum
+  0.0 (0.25); H2D/D2H 4 MiB transfers round-trip bit-exactly.
+- No row failed, no protocol row is missing from the manifest, and no
+  reference is missing for a matched row (`manifest_missing_measured_rows=[]`,
+  `manifest_missing_reference_rows=[]`, `self_check_failures=[]`).
 
 ## Per-domain summary (no combined score)
 
 | Domain | Matched rows | NYXO wins | NYXO losses | Geomean S (matched) | Geomean R_t | NYXO-only rows (no ratio) |
 |---|---:|---:|---:|---:|---:|---:|
-| A numerical computing (CPU) | 8 | 4 | 4 | 1.108 | 0.902 | 0 |
-| A numerical computing (GPU, OpenCL) | 0 | 0 | 0 | n/a | n/a | 12 |
-| B ML training | 0 | 0 | 0 | n/a | n/a | 4 |
-| C model inference | 0 | 0 | 0 | n/a | n/a | 10 |
-| D AI data infrastructure | 4 | 0 | 4 | 0.077 | 12.963 | 2 |
-| E agents | 0 | 0 | 0 | n/a | n/a | 4 |
+| `A_numerical_computing` | 12 | 6 | 6 | 0.657 | 1.523 | 0 |
+| `B_machine_learning_training` | 0 | 0 | 0 | n/a | n/a | 4 |
+| `C_model_inference` | 13 | 2 | 11 | 0.312 | 3.208 | 2 |
+| `D_ai_data_infrastructure` | 4 | 0 | 4 | 0.084 | 11.902 | 2 |
+| `E_agents_orchestration` | 0 | 0 | 0 | n/a | n/a | 4 |
 
-Domains are scored separately and never combined into one score. Wins/losses
-count only rows with a reference implementation on this host; NYXO-only rows
-(including all GPU rows) are never reported as wins. Geomeans are computed
-inside one domain only. GPU rows are listed separately and never enter the CPU
-domain-A geomean.
+Wins/losses count only matched rows with a reference implementation on this
+host; NYXO-only rows are never counted as wins. Geomeans are computed only
+inside a domain, never across domains. Total: **8 wins / 21 losses** out of 29
+matched rows. Domain A breakdown:
 
-## Domain A - matched NYXO CPU vs NumPy/OpenBLAS
+- Tensor kernel rows: 5/8 wins, geomean S = 1.165, geomean R_t = 0.859
+  (wins: bmm, softmax, LayerNorm, embedding, attention core; losses: matmul,
+  MLP, transformer block).
+- Quantized matmul rows: 0/3 wins, geomean S = 0.080, geomean R_t = 12.554
+  (losses S = 0.114 / 0.080 / 0.055; not equal work, see notes).
+- Fused attention row: 1/1 win, S = 3.764 vs a materialised NumPy reference
+  (explicitly not FlashAttention).
+- Domain C: module `CausalLM` rows 0/10 (S = 0.167..0.295); plain-tensor
+  engine rows 2/3 (forward S = 0.640 loss; decode step ctx32 S = 1.183 win;
+  greedy generate S = 1.198 win); 2 NYXO-only quantized model rows self-checked.
+- Domain D: 0/4 wins (tokenizer S = 0.009, JSON S = 0.056, vector search
+  S = 0.197, filtered vector search S = 0.512).
 
-| Benchmark | NYXO ms [95% CI] | NumPy ms [95% CI] | R_t | S | R_throughput | p (Mann-Whitney) | p (Welch) | Verdict |
-|---|---|---:|---:|---:|---:|---:|---:|---|
-| `tensor.matmul.512x512_f32` | 2.702 [2.634, 2.765] | 2.342 [2.139, 2.650] | 1.154 | 0.867 | 0.867 | 0.0057 | 0.1877 | NumPy faster (MW significant; Welch n.s.) |
-| `tensor.bmm.8x128x128_f32` | 0.5067 [0.4704, 0.5970] | 0.9059 [0.8745, 0.9318] | 0.559 | 1.788 | 1.788 | <0.0001 | <0.0001 | NYXO faster (significant) |
-| `tensor.softmax.256x1024_f32` | 2.718 [2.455, 2.882] | 3.299 [3.220, 3.461] | 0.824 | 1.214 | 1.214 | <0.0001 | <0.0001 | NYXO faster (significant) |
-| `tensor.layernorm.256x512_f32` | 0.5994 [0.5731, 0.6196] | 1.020 [0.9969, 1.081] | 0.587 | 1.702 | 1.702 | <0.0001 | <0.0001 | NYXO faster (significant) |
-| `tensor.embedding.8192x256_idx128x64_f32` | 2.826 [2.688, 2.918] | 2.647 [2.578, 2.717] | 1.068 | 0.937 | 0.937 | 0.0088 | 0.0002 | NumPy faster (significant) |
-| `tensor.attention.4x4x128x64_f32` | 5.433 [5.342, 6.065] | 5.949 [5.880, 6.080] | 0.913 | 1.095 | 1.095 | 0.0187 | 0.0106 | NYXO faster (significant) |
-| `tensor.mlp.128x512_2048_relu_f32` | 10.85 [9.375, 11.85] | 8.284 [7.048, 9.007] | 1.309 | 0.764 | 0.764 | 0.0334 | 0.0096 | NumPy faster (significant) |
-| `tensor.transformer_block.2x128x256_f32` | 14.65 [13.43, 16.55] | 13.32 [10.51, 16.27] | 1.100 | 0.909 | 0.909 | 0.0008 | 0.0145 | NumPy faster (significant) |
+## Domain A — matched NYXO CPU vs NumPy/OpenBLAS
 
-- **Wins (4/8)**: batched matmul 8x128x128 (S = 1.788), softmax 256x1024
-  (S = 1.214), LayerNorm 256x512 (S = 1.702), attention core 4x4x128x64
-  (S = 1.095).
-- **Losses (4/8)**: matmul 512x512 (R_t = 1.154; Mann-Whitney p = 0.0057 but
-  Welch p = 0.188 and CIs nearly touch, so the 15% gap is only weakly
-  resolved under host load), embedding gather 8192x256 (S = 0.937, a 6.8%
-  loss), MLP 128x512->2048->512 (S = 0.764), pre-norm transformer block
-  2x128x256 (S = 0.909; CIs overlap broadly, Mann-Whitney p = 0.0008, Welch
-  p = 0.0145).
-- Geometric mean within domain A: `S = 1.108`, `R_t = 0.902` (median-based,
-  pooled samples). This is a domain-level summary of the 8 matched rows, not a
-  combined score with other domains.
-- Derived NYXO kernel rates (median, pooled): matmul 100.0 GFLOP/s, batched
-  matmul 70.5 GFLOP/s, attention core 12.5 GFLOP/s, MLP 49.5 GFLOP/s,
-  transformer block 29.8 GFLOP/s, softmax 367.9 ops/s, LayerNorm 1,668.3 ops/s,
-  embedding 353.8 ops/s.
-- Run-to-run sensitivity: run 1 medians (NYXO / NumPy): matmul 2.684 / 2.074,
-  bmm 0.476 / 0.751, softmax 2.082 / 3.077, LayerNorm 0.443 / 0.982, embedding
-  2.674 / 2.573, attention 5.353 / 5.868, MLP 7.563 / 8.500, transformer block
-  11.99 / 8.91 ms. Run 3 (most loaded) was slower for both sides: 3.169 / 4.464,
-  0.672 / 1.242, 3.026 / 3.593, 0.643 / 0.974, 4.185 / 2.735, 9.816 / 6.071,
-  15.15 / 12.89, 25.57 / 21.21 ms. Only the pooled table above is authoritative.
+Release `nyx_ai_bench` vs Python 3.14.7 / NumPy 2.5.2 linked against
+scipy-openblas 0.3.34.0.0 with `OPENBLAS_NUM_THREADS=8`; NYXO persistent pool
+8 threads, AVX1 kernels. `R_t = T_NYXO / T_ref`; `S = T_ref / T_NYXO`.
 
-## Domain D - matched NYXO vs Python reference
+| Benchmark | NYXO ms (95% CI) | Ref ms (95% CI) | R_t | S | Verdict |
+|---|---:|---:|---:|---:|---|
+| `tensor.matmul.512x512_f32` | 2.352 [2.286, 2.430] | 2.097 [2.073, 2.143] | 1.121 | 0.892 | loss |
+| `tensor.bmm.8x128x128_f32` | 0.2789 [0.2507, 0.4023] | 0.7354 [0.7240, 0.7471] | 0.379 | 2.636 | **win** |
+| `tensor.softmax.256x1024_f32` | 2.081 [2.056, 2.098] | 3.019 [2.971, 3.086] | 0.689 | 1.451 | **win** |
+| `tensor.layernorm.256x512_f32` | 0.3265 [0.3243, 0.3312] | 0.5053 [0.5004, 0.5092] | 0.646 | 1.548 | **win** |
+| `tensor.embedding.8192x256_idx128x64_f32` | 2.163 [2.135, 2.171] | 2.307 [2.271, 2.340] | 0.937 | 1.067 | **win** |
+| `tensor.attention.4x4x128x64_f32` | 5.079 [4.995, 5.208] | 5.566 [5.489, 5.686] | 0.912 | 1.096 | **win** |
+| `tensor.mlp.128x512_2048_relu_f32` | 7.711 [7.578, 7.923] | 5.966 [5.814, 6.128] | 1.292 | 0.774 | loss |
+| `tensor.transformer_block.2x128x256_f32` | 13.02 [12.75, 13.29] | 9.232 [9.138, 9.344] | 1.410 | 0.709 | loss |
+| `quant.matmul.int8_per_channel.256x512x256` | 5.391 [5.349, 5.439] | 0.6172 [0.6136, 0.6237] | 8.735 | 0.114 | loss |
+| `quant.matmul.int8_affine_per_tensor.256x512x256` | 7.677 [7.623, 7.725] | 0.6150 [0.6097, 0.6259] | 12.482 | 0.080 | loss |
+| `quant.matmul.int4_group32.256x512x256` | 11.33 [11.29, 11.38] | 0.6245 [0.6210, 0.6439] | 18.150 | 0.055 | loss |
+| `attention.fused.causal_gqa.4x4x128x64_f32` | 3.452 [3.426, 3.537] | 12.99 [12.84, 13.14] | 0.266 | 3.764 | **win** |
 
-| Benchmark | NYXO ms [95% CI] | Ref ms [95% CI] | R_t | S | R_throughput | p (Mann-Whitney) | Verdict |
-|---|---|---:|---:|---:|---:|---:|---|
-| `tokenizer.byte_level_encode_decode_240k` | 368.66 [364.24, 371.69] | 3.387 [3.171, 3.704] | 108.847 | 0.009 | 0.009 | <0.0001 | Python reference faster |
-| `agent.json.stringify_parse_512records` | 50.65 [50.23, 51.44] | 2.680 [2.660, 2.707] | 18.898 | 0.053 | 0.053 | <0.0001 | CPython json faster |
-| `agent.vector_index.cosine_2048x128_top10` | 1.312 [1.305, 1.315] | 0.2167 [0.2149, 0.2200] | 6.051 | 0.165 | 0.165 | <0.0001 | NumPy faster (lower bound) |
-| `agent.vector_index.cosine_2048x128_top10_filtered` | 0.1956 [0.1778, 0.1998] | 0.0862 [0.0850, 0.0892] | 2.268 | 0.441 | 0.441 | <0.0001 | NumPy faster (lower bound) |
+Mann-Whitney U p for every row above is `< 0.0001` (all comparisons are
+statistically significant in the direction shown).
 
-- **Losses (4/4)**: NYXO is slower than the Python reference on all four
-  matched domain D rows. Geometric mean within domain D: `S = 0.077`.
-- The Python tokenizer row is a pure-Python UTF-8 byte-list round trip (no
-  HuggingFace tokenizers/SentencePiece installed offline); the NYXO tokenizer
-  runs at 656,866 tokens/s but is 109x slower than that Python loop and is
-  reported as a loss.
-- The Python JSON row uses CPython's C-accelerated stdlib `json`; NYXO's
-  dependency-free `nyx_json` is 18.9x slower (1.42 MB/s round trip).
-- Python vector rows use prebuilt float64 matrices and no JSON metadata;
-  NYXO rows clone metadata per hit. Even so, NYXO is 2.3x-6.1x slower; the
-  Python numbers are a lower bound for a metadata-aware implementation.
+Workload details for the new P4 rows:
+
+- **Quantized matmul (3 rows, 256x512 @ 512x256 + bias, f32 activations,
+  weight-only):** NYXO runs the fused `nyx_nn::quant::quantized_matmul` kernel
+  that dequantizes packed weights inside every timed call (INT8 per-channel
+  symmetric: 132,096 weight bytes = 3.97x vs 524,288 f32 bytes; INT8
+  per-tensor affine: 131,080 bytes = 4.00x; INT4 group-32 symmetric: 81,920
+  bytes = 6.40x). The NumPy reference mirrors the exact quantization rules
+  once before timing and then runs OpenBLAS SGEMM on the pre-dequantized f32
+  weight. This is **not equal work**: the Python side does 8x-18x better
+  because it is a tuned SGEMM on already-dequantized weights while NYXO's
+  scalar fused kernel has no integer GEMM or SIMD packing. The losses are
+  reported as measured (geomean S = 0.080, R_t = 12.554); the fingerprint check
+  verifies the quantization+matmul result numerically (not the speed).
+- **Fused causal GQA attention (1 row):** B=4, Hq=4, Hkv=2, S=128, D=64, causal,
+  `start_pos=0`. NYXO runs the real single-pass CPU online-softmax GQA kernel
+  (`nyx_nn::attention::fused_attention`, row-parallel over the persistent
+  pool, f32 only); it is **explicitly NOT FlashAttention** (no GPU, no tiling
+  into SRAM, no vectorised exp, no backward). The reference materialises the
+  `S x S` score matrix, applies the causal mask, softmaxes and runs batched
+  OpenBLAS GEMMs. The 3.764x gap includes the reference's score-matrix
+  materialisation and is not a claim against FlashAttention.
+
+## Domain C — matched NYXO CPU vs ONNX Runtime 1.30.0 (model inference)
+
+Both harnesses execute the same deterministic tiny `CausalLM` (295,552
+parameters, seed 7: 2 layers, hidden 128, FF 256, 4 query heads, 2 KV heads,
+head dim 32, vocab 512, max seq 64, RMSNorm, RoPE, GELU, tied embeddings, f32)
+with identical token ids and greedy loop. NYXO runs `nyx_nn::CausalLM` under
+`no_grad` (the existing module rows) or the plain-tensor `CausalLMEngine`
+(`model.engine.*`, no autograd tape, fused attention). The reference is ONNX
+Runtime 1.30.0 `CPUExecutionProvider` on the ONNX IR 7 / opset 17 graph
+hand-encoded from the exported Safetensors checkpoint by
+`benchmarks/ai/onnx_graph.py` (PyTorch/transformers and the `onnx` Python
+package are not installed). ORT session threads are its defaults (0/0 =
+all physical cores).
+
+| Benchmark | NYXO ms (95% CI) | ORT ms (95% CI) | R_t | S | Verdict |
+|---|---:|---:|---:|---:|---|
+| `model.forward.b1x32_f32` | 4.697 [4.621, 4.778] | 0.8099 [0.7633, 0.9622] | 5.799 | 0.172 | loss |
+| `model.forward.b4x32_f32` | 12.76 [12.62, 12.89] | 2.192 [2.075, 2.457] | 5.821 | 0.172 | loss |
+| `model.kv_cache_decode.24steps_f32` | 33.60 [33.48, 33.78] | 9.915 [9.589, 10.98] | 3.389 | 0.295 | loss |
+| `model.generate.greedy_24tok_f32` | 39.23 [38.93, 39.60] | 10.78 [10.21, 11.47] | 3.640 | 0.275 | loss |
+| `model.prefill.t8_f32` | 2.272 [2.248, 2.296] | 0.4900 [0.4738, 0.5314] | 4.637 | 0.216 | loss |
+| `model.prefill.t32_f32` | 4.624 [4.525, 4.752] | 1.033 [1.026, 1.044] | 4.475 | 0.223 | loss |
+| `model.prefill.t64_f32` | 7.870 [7.789, 8.219] | 1.318 [1.278, 1.440] | 5.971 | 0.167 | loss |
+| `model.decode_step.ctx8_f32` | 1.366 [1.354, 1.395] | 0.3841 [0.3688, 0.4951] | 3.557 | 0.281 | loss |
+| `model.decode_step.ctx32_f32` | 1.749 [1.721, 1.798] | 0.3849 [0.3781, 0.3918] | 4.546 | 0.220 | loss |
+| `model.decode_step.ctx60_f32` | 1.926 [1.837, 1.982] | 0.4652 [0.4280, 0.5414] | 4.141 | 0.241 | loss |
+| `model.engine.forward.b1x32_f32` | 1.640 [1.621, 1.692] | 1.049 [1.043, 1.056] | 1.563 | 0.640 | loss |
+| `model.engine.decode_step.ctx32_f32` | 0.3426 [0.3370, 0.3580] | 0.4053 [0.3912, 0.4193] | 0.845 | 1.183 | **win** |
+| `model.engine.generate.greedy_24tok_f32` | 9.423 [9.298, 9.545] | 11.29 [10.45, 11.83] | 0.835 | 1.198 | **win** |
+
+(All Mann-Whitney U p-values are `< 0.0001`.)
+
+Reading these honestly:
+
+- The existing module-level `CausalLM` loses every row to ONNX Runtime
+  (S = 0.167..0.295, 3.4x-6.0x slower). This is the authoritative P4 result
+  and is not hidden.
+- The plain-tensor engine removes most of that overhead — forward 1.640 vs
+  4.697 ms for the module — but still loses `engine.forward` to ORT
+  (S = 0.640, 1.56x slower). It wins on single decode step at cached context
+  32 (0.3426 vs 0.4053 ms, S = 1.183) and on end-to-end greedy generation of
+  24 tokens (9.423 vs 11.29 ms, S = 1.198, 2.55x faster than NYXO's own module
+  path). Both are statistically significant (p < 0.0001) and verified by
+  exact token equality against ORT.
+- The ONNX graph runs with exact erf GELU and NYXO uses the A&S 7.1.26 erf
+  approximation; all logit fingerprints pass at the 2e-4 relative + 1e-5
+  absolute protocol tolerance, and the 24 generated token ids and
+  `finish_reason=length` are identical.
+
+### NYXO-only quantized model rows (self-checked, never wins/losses)
+
+| Benchmark | NYXO ms (95% CI) | Engine | Weight bytes (ratio vs f32 linear) | Max abs logit diff vs f32 engine | Bound | Self-check |
+|---|---:|---|---:|---:|---:|---|
+| `model.quant.int8_per_channel.forward.b1x32` | 2.636 [2.601, 2.704] | INT8 per-channel symmetric | 762,368 (1.895x) | 0.00964 | 0.05 | PASS |
+| `model.quant.int4_group32.forward.b1x32` | 3.966 [3.892, 4.088] | INT4 group-32 symmetric | 670,208 (2.155x) | 0.14421 | 0.5 | PASS |
+
+f32 linear weight bytes = 1,444,352 (229,376 of 295,552 parameters are in the
+7 quantized linear layers; embeddings, tied LM head and norms remain f32, so
+the whole-model ratio is smaller than the linear-only ratio). Throughput:
+12,138 tokens/s (INT8) and 8,069 tokens/s (INT4) at B=1, S=32. The f32 engine
+runs this workload in ~1.640 ms; quantization here is slower on this CPU
+because the scalar packed dequantize-and-FMA kernel is not vectorised, and it
+is not compared against an external quantized runtime because none is
+installed. The measured value is accuracy/memory compression and a verified
+numerical self-check, not a speed claim.
+
+## Domain D — matched NYXO vs Python reference
+
+| Benchmark | NYXO ms (95% CI) | Python ms (95% CI) | R_t | S | Verdict |
+|---|---:|---:|---:|---:|---|
+| `tokenizer.byte_level_encode_decode_240k` | 332.81 [332.49, 333.44] | 2.915 [2.880, 2.944] | 114.159 | 0.009 | loss |
+| `agent.json.stringify_parse_512records` | 48.12 [48.07, 48.19] | 2.712 [2.699, 2.729] | 17.740 | 0.056 | loss |
+| `agent.vector_index.cosine_2048x128_top10` | 1.023 [1.020, 1.025] | 0.2017 [0.2011, 0.2023] | 5.070 | 0.197 | loss |
+| `agent.vector_index.cosine_2048x128_top10_filtered` | 0.1634 [0.1633, 0.1635] | 0.0836 [0.0834, 0.0845] | 1.955 | 0.512 | loss |
+
+All four lose (geomean S = 0.084, R_t = 11.902), as measured. Disclosures:
+Python tokenization is a pure-Python UTF-8 byte-list round trip (no tokenizer
+library installed); Python JSON uses CPython's C-accelerated stdlib `json`;
+Python vector search uses NumPy float64 dot/norm over prebuilt arrays with no
+metadata handling while NYXO clones JSON metadata per hit. `nyx_json` and
+the tokenizer are pure-Rust dependency-free implementations, and `nyx_agents`
+is an in-crate, zero-dependency implementation of the same protocol.
+
+## Domains B and E — NYXO-only rows (no reference on this host)
+
+| Benchmark | Domain | NYXO ms (95% CI) | Key metrics |
+|---|---|---:|---|
+| `mlp.train_step.b128_512_512_10_adamw_f32` | B | 17.84 [17.70, 18.06] | 56.07 steps/s, 267,786 params, loss 1.975 → 1.607 |
+| `mlp.forward_backward.b128_512_512_10_f32` | B | 8.436 [8.337, 8.592] | 118.54 steps/s |
+| `mlp.optimizer_step.adamw_512x512_f32` | B | 9.210 [9.155, 9.239] | 108.58 steps/s |
+| `causal_lm.train_step.b1x32_f32` | B | 25.60 [25.21, 25.78] | 39.07 steps/s, 295,552 params, loss 5.535 → 1.028 |
+| `agent.tool_dispatch.add_sequential` | E | 0.0019 [0.0019, 0.0019] | 526,316 calls/s |
+| `agent.tool_dispatch.add_concurrent_8threads` | E | 5.175 [5.106, 5.273] | 1,545,924 calls/s (8 threads × 1,000 calls/iter) |
+| `agent.streaming.mock_text_315bytes` | E | 0.0137 [0.0137, 0.0137] | 72,993 runs/s (27 events) |
+| `agent.workflow.parallel8_plus1` | E | 0.7575 [0.7525, 0.7635] | 1,320 workflows/s |
+
+No PyTorch/transformers/JAX training baseline exists on this host, so Domain B
+rows are single-host NYXO measurements without win/loss ratios. Domain E has
+no external agent framework baseline. Also in the NYXO-only CPU set:
+`agent.retriever.hashing256_search_top5` 0.2404 ms (4,159 queries/s, top doc
+`doc-004`) and `agent.retriever.build_context_900chars` 0.2447 ms (4,087
+contexts/s, 624 chars of 900 budget returned).
 
 ## Real GPU results (OpenCL 1.1, domain A, NYXO-only rows)
 
-Pooled across the three interleaved runs. `Device ms` is OpenCL event profiling
-time (n = 90 for kernel/transfer rows); `Host e2e ms` is the host wall time
-from enqueue to event completion (also n = 90). Startup rows are host wall
-clock: cold is n = 3 (one per run, cannot be repeated in-process), warm is
-n = 15 (5 per run after 1 warmup). No reference GPU framework is installed, so
-there is no GPU-vs-GPU ratio and no win/loss is claimed.
+These rows ran on the real OpenCL GPU device after `GpuContext::verify_execution()`
+passed; every kernel/transfer output was downloaded and compared against the
+native CPU result (`result_verified=true` in the manifest). No reference GPU
+framework (PyTorch/CuPy) is installed, so GPU rows are reported without any
+win/loss ratio against an external reference. `Device ms` is the OpenCL event
+profiling duration of the kernel/transfer; `Host e2e ms` is host wall time
+from enqueue to completion of the same command.
 
-| Benchmark | Device ms [95% CI] | Host e2e ms [95% CI] | Rate (device) | Verified | Key extras |
-|---|---:|---:|---:|---|---|
-| `gpu.startup.open_context_cold` | 100.71 [41.42, 117.54] | same (host wall clock) | 9.93 opens/s | self-test PASS | `program_build_ms` median 7.63 (raw 3.54, 34.92, 7.63); 18 kernels |
-| `gpu.startup.open_context_warm` | 90.55 [32.17, 112.31] | same (host wall clock) | 11.04 opens/s | self-test PASS | `program_build_ms` median 3.39 (raw 1.29..33.55); 1 warmup + 5 reps/run |
-| `gpu.transfer.h2d_4MB_f32` | 1.445 [1.436, 1.464] | 1.765 [1.747, 1.807] | 2.90 GB/s | exact round trip | 4,194,304 bytes blocking write |
-| `gpu.transfer.d2h_4MB_f32` | 1.441 [1.434, 1.448] | 1.657 [1.644, 1.673] | 2.91 GB/s | exact round trip | 4,194,304 bytes blocking read |
-| `gpu.elementwise.add_1M_f32` | 0.9684 [0.9677, 0.9690] | 2.162 [1.323, 2.283] | 1,032.7 ops/s (1.08 GFLOP/s) | PASS diff 0.0 | 1,048,576 f32 |
-| `gpu.elementwise.silu_1M_f32` | 0.7688 [0.7685, 0.7696] | 1.993 [1.069, 2.234] | 1,300.7 ops/s | PASS diff 0.0 | 1,048,576 f32 |
-| `gpu.gemv.1024x1024_f32` | 0.4089 [0.4082, 0.4096] | 1.634 [0.6707, 1.854] | 2,445.6 ops/s (5.12 GFLOP/s) | PASS diff 1.5e-5 | 1024x1024 @ 1024 |
-| `gpu.gemm.512x512_f32` | 9.218 [9.216, 9.220] | 10.36 [9.553, 10.49] | 108.5 ops/s (29.1 GFLOP/s) | PASS diff 0.0 | 2*512^3 FLOPs |
-| `gpu.reduction.sum_1M_f32` | 1.402 [0.5974, 1.680] | same (complete op) | 713.3 ops/s | PASS diff 0.0 | two launches; last-stage event median 0.0060 ms |
-| `gpu.softmax.256x1024_f32` | 0.3004 [0.2998, 0.3007] | 1.488 [0.5928, 1.694] | 3,328.7 ops/s | PASS diff 0.0 | 256 rows x 1024 cols |
-| `gpu.layernorm.256x512_f32` | 0.2354 [0.2351, 0.2356] | 1.438 [0.4863, 1.644] | 4,248.8 ops/s | PASS diff 1e-6 | eps=1e-5, affine |
-| `gpu.attention.4x4x128x64_f32` | 40.08 [40.08, 40.09] | 41.26 [40.43, 41.46] | 24.95 ops/s (1.67 GFLOP/s) | PASS diff 0.0 | fused online softmax (not FlashAttention) |
-
-Notes on GPU rows:
-
-- `gpu.startup.open_context_cold` is the first `GpuContext::open_default()` in
-  a fresh process: context + profiling queue + `clCreateProgramWithSource` +
-  `clBuildProgram` of the full 18-kernel OpenCL C source. The NVIDIA driver's
-  on-disk shader cache was not cleared, so a truly cache-cold compile may be
-  slower. The 3 cold samples span 41.4-117.5 ms, while the measured
-  `program_build_ms` portion was 3.5-34.9 ms; the remainder is driver
-  context/queue/program creation plus host scheduling under desktop load.
-- Warm context opens include the same program build (driver-served from its
-  cache): build median 3.39 ms, total open 32-112 ms under host load. The
-  Linux-like "startup" split is explicit: driver/runtime + program build are
-  both inside `open_default`, and `program_build_ms_raw` is recorded per open.
-- `gpu.reduction.sum_1M_f32` performs two in-order kernel launches
-  (1,048,576 -> 1,024 partials -> 1 scalar). Its headline is therefore the
-  host wall time of the complete `sum_all` op (enqueue -> last kernel complete),
-  with the tiny final-stage event duration reported separately
-  (`last_stage_kernel_event_ms_median` = 0.0060 ms).
-- Host e2e time is strongly affected by desktop load (runs 2-3): e.g. softmax
-  device event time is 0.3004 ms in all runs, while its pooled host e2e median
-  is 1.49 ms (run-1 median 0.348 ms). Device event times are the stable kernel
-  metric; the host e2e column is the honest end-to-end cost observed on this
-  loaded host.
-- The attention kernel is a simple fused online-softmax kernel (one 64-thread
-  work-group per head/query row, four dim accumulators per work-item,
-  head_dim <= 256) compiled with OpenCL C 1.1. It is **not** FlashAttention.
-- GEMM uses 16x16 local-memory tiles with one work-item per output element and
-  no register blocking: 29.1 GFLOP/s on the 2-compute-unit GeForce GT 730.
+| Benchmark | Device ms (95% CI) | Host e2e ms | Rate | Verified |
+|---|---:|---:|---:|---|
+| `gpu.startup.open_context_cold` | 62.95 [41.78, 63.44] | same (host wall clock) | 15.89 opens/s | device self-test (`program_build_ms` median 3.66) |
+| `gpu.startup.open_context_warm` | 33.35 [28.88, 40.14] | same (host wall clock) | 29.98 opens/s | device self-test (build median 1.38) |
+| `gpu.transfer.h2d_4MB_f32` | 1.439 [1.430, 1.451] | 1.741 | 695.2 ops/s | bit-exact round trip |
+| `gpu.transfer.d2h_4MB_f32` | 1.445 [1.439, 1.451] | 1.650 | 692.1 ops/s | bit-exact round trip |
+| `gpu.elementwise.add_1M_f32` | 1.006 [1.005, 1.007] | 1.112 | 993.8 ops/s | max abs diff 0.0 (tol 1e-6) |
+| `gpu.elementwise.silu_1M_f32` | 0.7775 [0.7755, 0.7938] | 0.8566 | 1,286.2 ops/s | 0.0 (1e-5) |
+| `gpu.gemv.1024x1024_f32` | 0.4148 [0.4136, 0.4154] | 0.4733 | 2,410.9 ops/s | 1.5e-5 (5e-3) |
+| `gpu.gemm.512x512_f32` | 9.237 [9.232, 9.247] | 9.614 | 108.3 ops/s | 0.0 (5e-3) |
+| `gpu.reduction.sum_1M_f32` | 0.4462 [0.4405, 0.4512] | same (host wall clock, 2 launches) | 2,241.1 ops/s | 0.0 (0.25) |
+| `gpu.softmax.256x1024_f32` | 0.2959 [0.2955, 0.2979] | 0.3560 | 3,379.3 ops/s | 0.0 (1e-5) |
+| `gpu.layernorm.256x512_f32` | 0.2341 [0.2338, 0.2344] | 0.2895 | 4,271.2 ops/s | 1e-6 (1e-3) |
+| `gpu.attention.4x4x128x64_f32` | 40.28 [40.26, 40.96] | 42.24 | 24.82 ops/s | 0.0 (2e-3) |
 
 ### NYXO GPU vs NYXO CPU on identical workloads (informational, not an external win/loss)
 
-CPU rows are the pooled medians from the same three runs (identical shapes,
-inputs and seeds). `S_cpu/gpu_kernel = T_CPU / T_GPU_kernel`,
-`S_cpu/gpu_e2e = T_CPU / T_GPU_e2e`; `> 1` means the GPU is faster.
+| GPU row | CPU row | GPU kernel ms | GPU e2e ms | NYXO CPU ms | S_cpu/gpu_kernel | S_cpu/gpu_e2e | GPU faster (kernel / e2e) |
+|---|---|---:|---:|---:|---:|---:|---|
+| `gpu.gemm.512x512_f32` | `tensor.matmul.512x512_f32` | 9.237 | 9.614 | 2.352 | 0.255 | 0.245 | no / no |
+| `gpu.softmax.256x1024_f32` | `tensor.softmax.256x1024_f32` | 0.2959 | 0.3560 | 2.081 | 7.033 | 5.845 | yes / yes |
+| `gpu.layernorm.256x512_f32` | `tensor.layernorm.256x512_f32` | 0.2341 | 0.2895 | 0.3265 | 1.394 | 1.127 | yes / yes |
+| `gpu.attention.4x4x128x64_f32` | `tensor.attention.4x4x128x64_f32` | 40.28 | 42.24 | 5.079 | 0.126 | 0.120 | no / no |
 
-| GPU row | CPU row | GPU kernel ms | GPU host e2e ms | NYXO CPU ms | S_cpu/gpu_kernel | S_cpu/gpu_e2e | GPU faster (kernel) | GPU faster (e2e) |
-|---|---|---:|---:|---:|---:|---:|---|---|
-| `gpu.gemm.512x512_f32` | `tensor.matmul.512x512_f32` | 9.218 | 10.36 | 2.702 | 0.293 | 0.261 | no | no |
-| `gpu.softmax.256x1024_f32` | `tensor.softmax.256x1024_f32` | 0.3004 | 1.488 | 2.718 | 9.048 | 1.827 | yes | yes |
-| `gpu.layernorm.256x512_f32` | `tensor.layernorm.256x512_f32` | 0.2354 | 1.438 | 0.5994 | 2.547 | 0.417 | yes | no |
-| `gpu.attention.4x4x128x64_f32` | `tensor.attention.4x4x128x64_f32` | 40.08 | 41.26 | 5.433 | 0.136 | 0.132 | no | no |
-
-This table is honest about where the GPU loses: on this 2-compute-unit
-GeForce GT 730 the simple tiled OpenCL GEMM (29.1 GFLOP/s device) and the
-fused attention kernel (1.67 GFLOP/s device) are much slower than the AVX1
-multi-threaded CPU engine (99.3 GFLOP/s matmul; 12.4 GFLOP/s attention), while
-memory-bound row softmax and LayerNorm are faster on the GPU at kernel level.
-Because host e2e time includes per-call enqueue/wait overhead, only softmax is
-faster end-to-end on the GPU in this window; LayerNorm is faster at kernel
-level (2.55x) but slower end-to-end (0.42x) under host load.
-
-## Domains B, C, E and NYXO-only CPU rows (no reference on this host)
-
-PyTorch, TensorFlow, ONNX Runtime Python model runtimes, FAISS, hnswlib and
-llama.cpp are not installed in this offline environment, so these rows are
-single-host NYXO measurements and are **not** compared or counted as wins.
-
-| Benchmark | Domain | NYXO ms [95% CI] | Key metrics |
-|---|---|---:|---|
-| `model.forward.b1x32_f32` | C | 5.492 [5.076, 5.740] | 5,827 tokens/s, 295,552 params |
-| `model.forward.b4x32_f32` | C | 13.54 [13.31, 13.73] | 9,451 tokens/s |
-| `model.prefill.t8_f32` | C | 2.538 [2.451, 2.617] | 3,151 tokens/s prefill |
-| `model.prefill.t32_f32` | C | 5.821 [5.499, 6.108] | 5,497 tokens/s prefill |
-| `model.prefill.t64_f32` | C | 8.403 [8.132, 8.935] | 7,616 tokens/s prefill |
-| `model.decode_step.ctx8_f32` | C | 1.470 [1.442, 1.502] | 680 steps/s (1.453 ms/token) |
-| `model.decode_step.ctx32_f32` | C | 1.850 [1.794, 1.882] | 541 steps/s (1.850 ms/token) |
-| `model.decode_step.ctx60_f32` | C | 2.040 [1.989, 2.069] | 490 steps/s (2.030 ms/token) |
-| `model.kv_cache_decode.24steps_f32` | C | 36.40 [35.83, 37.73] | 659 tokens/s decode, 1.524 ms/token, prefill avg 1.804 ms |
-| `model.generate.greedy_24tok_f32` | C | 42.82 [42.17, 43.33] | 546 tokens/s e2e, TTFT avg 4.193 ms, decode 602 tokens/s, KV peak 43,008 B |
-| `mlp.train_step.b128_512_512_10_adamw_f32` | B | 19.51 [19.29, 20.02] | 51.26 steps/s, loss 1.9748 -> 1.6067 |
-| `mlp.forward_backward.b128_512_512_10_f32` | B | 9.739 [9.462, 9.930] | 102.68 steps/s, loss 2.3025 |
-| `mlp.optimizer_step.adamw_512x512_f32` | B | 10.03 [9.905, 10.25] | 99.67 steps/s, 267,786 params |
-| `causal_lm.train_step.b1x32_f32` | B | 29.76 [29.12, 29.97] | 33.60 steps/s, loss 5.5353 -> 1.0280 |
-| `agent.tool_dispatch.add_sequential` | E | 0.0024 [0.0024, 0.0025] | 416,667 calls/s (2.4 us/call) |
-| `agent.tool_dispatch.add_concurrent_8threads` | E | 6.738 [6.335, 7.172] | 1,187,243 calls/s (8,000 calls/rep) |
-| `agent.streaming.mock_text_315bytes` | E | 0.0185 [0.0184, 0.0185] | 54,201 runs/s, 27 events/run |
-| `agent.workflow.parallel8_plus1` | E | 0.9032 [0.8799, 0.9306] | 1,107 workflows/s (9 tool steps) |
-| `agent.retriever.hashing256_search_top5` | D | 0.2811 [0.2782, 0.2817] | 3,558 queries/s, top_doc `doc-004` |
-| `agent.retriever.build_context_900chars` | D | 0.2933 [0.2906, 0.2938] | 3,409 contexts/s, 624 chars |
-
-Model configuration: `CausalLM`, 295,552 parameters, 2 layers, D=128, FF=256,
-4 query heads / 2 KV heads, head dim 32, vocab 512, max_seq_len 64, RoPE,
-RMSNorm, GELU, tied embeddings, f32, seed 7. Training rows use `nyx_autograd`
-reverse-mode autograd and `nyx_nn::optim::AdamW`. Agent rows measure in-process
-orchestration overhead (`MockProvider`) and exclude provider network latency.
-All rows carry pooled raw timings, statistics and process memory in
-`AI_BENCHMARK_MANIFEST.json`.
+Interpretation: on this entry-level GT 730 (2 compute units, OpenCL 1.1) the
+GPU beats NYXO's own CPU on softmax (7.03x kernel) and LayerNorm (1.39x kernel)
+but is much slower on GEMM (0.255x) and on the fused attention kernel
+(0.126x) — the latter is a straightforward per-query kernel and is not
+FlashAttention. No external GPU baseline was run, so none of these are
+external wins.
 
 ## Files
 
-- `AI_BENCHMARK_MANIFEST.json` - 44 protocol entries (32 CPU/NYXO + 12 real GPU)
-  merged with measured pooled raw timings, statistics, checksums, memory,
-  threads, compiler/hardware/GPU config, `gpu_execution` verification block and
-  `gpu_vs_cpu_nyxo` informational comparison.
-- `benchmark_protocol.json` - static protocol (IDs, domains, workloads, dims,
-  dtype, precision, batch, algorithms, expected outputs, tolerances,
-  `requires_gpu`/`execution_backend`/`cpu_counterpart` for GPU rows).
-- `results/comparison.md`, `results/comparison.json` - generated comparison
-  including the real GPU section and NYXO GPU vs NYXO CPU table.
-- `results/nyxo_ai_bench.json`, `results/python_numpy_bench.json` - pooled rows.
-- `results/raw/run{1..3}_{nyxo,python}.json` - unmodified per-run records.
+- `benchmarks/ai/benchmark_protocol.json` — static 53-row protocol 2.1.
+- `benchmarks/ai/AI_BENCHMARK_MANIFEST.json` — generated manifest 2.1 (protocol
+  + measured rows + pooled raw timings + statistics + checksums + environment
+  + ORT model SHA-256).
+- `benchmarks/ai/results/nyxo_ai_bench.json`,
+  `benchmarks/ai/results/python_numpy_bench.json` — pooled rows.
+- `benchmarks/ai/results/raw/run{1..3}_{nyxo,python}.json` — pooled source runs.
+- `benchmarks/ai/results/comparison.md`, `comparison.json` — generated
+  comparison tables, per-domain summary, verification details, CIs, p-values,
+  GPU-vs-CPU information table.
+- `benchmarks/ai/results/model_export/` — `config.json` + `model.safetensors`
+  (seed-7 checkpoint exported by `nyx_ai_bench --export-model`).
+- `benchmarks/ai/results/onnx_crosscheck/` — NYXO MLP export + inputs/expected
+  for `onnx_crosscheck.py` (ONNX Runtime executes the NYXO-written ONNX file).
 
 ## Honest limitations
 
-- GPU execution is real but limited: OpenCL 1.1 on an NVIDIA GeForce GT 730
-  (Fermi-class, 2 compute units, 4096 MiB, driver 391.35, OpenCL C 1.1). CUDA
-  driver/device is probed (`nvcuda.dll`, driver 9.1, compute capability 2.1)
-  but no CUDA kernels are compiled, so `Device::Cuda`/CUDA requests fail
-  explicitly; there is no CUDA performance claim.
-- No reference GPU framework (PyTorch/CuPy/OpenCL reference) is installed, so
-  GPU rows are NYXO-only; the NYXO-GPU vs NYXO-CPU table is informational and
-  never counted as an external win. On this GPU the simple tiled GEMM and
-  online-softmax attention kernels are slower than NYXO's CPU engine (see the
-  table above); the GPU backend is not integrated into `Tensor`/`Device`,
-  autograd or `nyx_nn` placement.
-- No PyTorch/TensorFlow/FAISS/hnswlib/HF tokenizers/llama.cpp comparisons; rows
-  without a reference are NYXO-only.
-- Absolute timings are affected by concurrent desktop load (two Unity
-  processes active; runs 2-3 more loaded than run 1); CIs, per-run medians and
-  interleaved collection are reported instead of quiet-host best cases.
-- Compilation time is reported only for the OpenCL program build
-  (`program_build_ms`); there is no separate "cold disk-cache" compile
-  measurement because the NVIDIA driver's shader cache was not cleared.
-- The transformer block, attention, embedding gather, tokenizer, JSON and
-  vector search losses are real measured losses and must not be hidden behind
-  the domain-A geomean.
+- **Not equal work on quantized matmul and fused attention rows.** The
+  quantized-matmul reference pre-dequantizes once and runs OpenBLAS SGEMM
+  (8x-18x faster); the fused-attention reference materialises the score matrix
+  and runs batched OpenBLAS GEMMs (NYXO's online-softmax kernel is 3.76x
+  faster there, but is not FlashAttention). Both are disclosed in the
+  protocol and in the notes above.
+- **No PyTorch/transformers/HF/llama.cpp/FAISS/hnswlib comparison.** Those
+  packages are not installed offline. Model rows are vs ONNX Runtime 1.30.0
+  CPU on a hand-encoded ONNX graph built from NYXO's own exported weights (the
+  `onnx` Python package is absent; `onnx_graph.py` encodes IR 7/opset 17
+  protobuf directly and ORT executes it). Quantized model rows are NYXO-only
+  self-checks. Training, agent and retriever rows are NYXO-only. No GPU
+  framework baseline exists.
+- **Tiny random model.** All model rows use a 295,552-parameter seed-7
+  CausalLM for numerical verification and timing only; these numbers say
+  nothing about language quality or large-model behaviour.
+- **Sequential (not interleaved) runs and a noisy host.** Three NYXO runs
+  then three Python runs in one window on a shared desktop with background
+  processes. Per-row CIs and significance tests are reported, but absolute
+  times are not window-independent.
+- **Measurement scope.** Only in-process library timing (plus host e2e for
+  GPU), no process RSS/peak memory (weight bytes, KV-cache bytes and parameter
+  counts are recorded), no cold CLI latency, numba/GPU external baselines, or
+  long contexts (>64 tokens).
+- **CUDA is not compiled.** The driver reports a GT 730, but `cuda_available`
+  is false and CUDA requests fail explicitly; OpenCL is the only GPU backend
+  executed. CPU rows never include GPU numbers.
+- **Deterministic fingerprints do not replace full tensors.** Matched rows are
+  verified with `(numel, first, sum64, abs_sum64)` fingerprints (plus semantic
+  fields such as token ids, top-1 ids, byte lengths, weight bytes) within the
+  pre-registered tolerances; they are not per-element tensor comparisons.

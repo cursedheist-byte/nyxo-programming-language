@@ -11,6 +11,7 @@
 
 mod agents;
 mod common;
+mod export;
 mod gpu;
 mod models;
 mod numeric;
@@ -204,6 +205,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut out_path = "benchmarks/ai/results/nyxo_ai_bench.json".to_string();
     let mut only: Option<Vec<String>> = None;
+    let mut export_model: Option<String> = None;
+    let mut export_onnx: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -219,12 +222,38 @@ fn main() {
                     only = Some(args[i].split(',').map(|s| s.trim().to_string()).collect());
                 }
             }
+            "--export-model" => {
+                i += 1;
+                if i < args.len() {
+                    export_model = Some(args[i].clone());
+                }
+            }
+            "--export-onnx" => {
+                i += 1;
+                if i < args.len() {
+                    export_onnx = Some(args[i].clone());
+                }
+            }
             other => {
                 eprintln!("unknown argument: {}", other);
                 std::process::exit(2);
             }
         }
         i += 1;
+    }
+    if let Some(dir) = export_model {
+        if let Err(e) = export::export_model(&dir) {
+            eprintln!("model export failed: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(dir) = export_onnx {
+        if let Err(e) = export::export_onnx(&dir) {
+            eprintln!("ONNX export failed: {}", e);
+            std::process::exit(1);
+        }
+        return;
     }
     let want = |name: &str| match &only {
         None => true,

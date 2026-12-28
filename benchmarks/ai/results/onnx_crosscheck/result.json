@@ -1,0 +1,31 @@
+{
+  "model": "nyxo_mlp.onnx",
+  "onnxruntime_version": "1.30.0",
+  "providers": [
+    "CPUExecutionProvider"
+  ],
+  "input_shape": [
+    8,
+    4
+  ],
+  "output_shape": [
+    8,
+    6
+  ],
+  "expected_fingerprint": {
+    "numel": 48,
+    "first": 0.49351412057876587,
+    "sum": 23.91072142124176,
+    "abs_sum": 23.91072142124176
+  },
+  "ort_fingerprint": {
+    "numel": 48,
+    "first": 0.49351412057876587,
+    "sum": 23.910721719264984,
+    "abs_sum": 23.910721719264984
+  },
+  "max_abs_diff": 5.960464477539063e-08,
+  "max_rel_diff": 5.960464477539063e-08,
+  "tolerance": "abs(got-expected) <= 1e-05 * max(1,|got|,|expected|)",
+  "passed": true
+}

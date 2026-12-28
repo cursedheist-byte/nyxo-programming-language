@@ -115,6 +115,129 @@ def block_forward(x, w):
     return x1 + ff2
 
 
+# --- P4 quantization mirror (nyx_nn::quant) --------------------------------
+
+def round_half_away_f32(x) -> np.ndarray:
+    """f32 round-to-nearest with ties away from zero (matches Rust f32::round).
+
+    The rounding decision is made on the exact f64 value of each f32 input so
+    no intermediate f32 add can flip a tie (e.g. 0.49999997 + 0.5).
+    """
+    xd = np.asarray(x, dtype=F32).astype(np.float64)
+    r = np.floor(np.abs(xd) + 0.5)
+    return np.copysign(r, xd).astype(F32)
+
+
+def quantize_weight(w: np.ndarray, bits: int, granularity: str, symmetric: bool,
+                    group_size=None) -> dict:
+    """Mirror of nyx_nn::quant::QuantizedTensor::quantize for a 2-D f32 weight.
+
+    All arithmetic is float32 in the same operation order as the Rust code and
+    rounding is half-away-from-zero.  Returns the dequantized f32 weight plus
+    the packed-size accounting (values + f32 scales + f32 zero points).
+    """
+    w = np.ascontiguousarray(w, dtype=F32)
+    if w.ndim != 2:
+        raise ValueError("expected a 2-D weight")
+    rows, cols = w.shape
+    qmin, qmax = (-128, 127) if bits == 8 else (-8, 7)
+    if granularity == "per_tensor":
+        groups_per_row = 1
+        gsize = rows * cols
+        groups = w.reshape(1, gsize)
+        label_gran = "per_tensor"
+    elif granularity == "per_channel":
+        groups_per_row = 1
+        gsize = cols
+        groups = w.reshape(rows, cols)
+        label_gran = "per_channel"
+    else:
+        if group_size is None or cols % group_size != 0:
+            raise ValueError("group size must divide the last dimension")
+        groups_per_row = cols // group_size
+        gsize = group_size
+        groups = w.reshape(rows * groups_per_row, gsize)
+        label_gran = "group%d" % group_size
+    ng = groups.shape[0]
+    lo = groups.min(axis=1)
+    hi = groups.max(axis=1)
+    max_abs = np.abs(groups).max(axis=1)
+    if symmetric:
+        scales = (max_abs / F32(qmax)).astype(F32)
+        scales = np.where(scales > 0, scales, F32(1.0)).astype(F32)
+        zps = None
+    else:
+        const = hi == lo
+        raw_scale = ((hi - lo) / F32(qmax - qmin)).astype(F32)
+        safe_scale = np.where(raw_scale > 0, raw_scale, F32(1.0)).astype(F32)
+        qc = round_half_away_f32(np.clip(lo, F32(qmin), F32(qmax)))
+        zp_const = (qc - lo).astype(F32)
+        zp_aff = round_half_away_f32(F32(qmin) - lo / safe_scale)
+        zp_aff = np.clip(zp_aff, F32(qmin), F32(qmax)).astype(F32)
+        scales = np.where(const, F32(1.0), safe_scale).astype(F32)
+        zps = np.where(const, zp_const, zp_aff).astype(F32)
+    if granularity == "per_tensor":
+        sg = scales.reshape(1, 1)
+        zpg = None if symmetric else zps.reshape(1, 1)
+    else:
+        sg = np.repeat(scales.reshape(rows, groups_per_row), gsize, axis=1)
+        zpg = None if symmetric else np.repeat(zps.reshape(rows, groups_per_row), gsize, axis=1)
+    if symmetric:
+        qf = round_half_away_f32(w / sg)
+    else:
+        qf = round_half_away_f32(w / sg + zpg)
+    q = np.clip(qf, F32(qmin), F32(qmax)).astype(np.int32)
+    numel = rows * cols
+    if symmetric:
+        dq = (q.astype(F32) * sg).astype(F32)
+    else:
+        dq = ((q.astype(F32) - zpg) * sg).astype(F32)
+    q_bytes = numel if bits == 8 else (numel + 1) // 2
+    memory_bytes = q_bytes + ng * 4 + (0 if symmetric else ng * 4)
+    label = "%s_%s_%s" % ("int8" if bits == 8 else "int4", label_gran,
+                          "sym" if symmetric else "affine")
+    return {
+        "dq": dq,
+        "memory_bytes": int(memory_bytes),
+        "original_f32_bytes": int(numel * 4),
+        "compression_ratio": float(numel * 4) / float(max(memory_bytes, 1)),
+        "label": label,
+    }
+
+
+def quantized_matmul_ref(x, qw, bias):
+    """Independent reference for the quantized matmul row: dequantized f32
+    weight (same rounding rules as nyx_nn::quant) times OpenBLAS SGEMM + bias."""
+    y = (x.astype(F32) @ qw["dq"].T).astype(F32)
+    return (y + bias.astype(F32)).astype(F32)
+
+
+# --- P4 attention reference mirror (nyx_nn::attention::reference_attention) --
+
+def gqa_causal_reference(q, k, v, start_pos=0):
+    """Materialised causal grouped-query attention in float32.
+
+    q [B, Hq, Tq, D], k/v [B, Hkv, S, D]; query head h reads KV head
+    h // (Hq / Hkv).  Scores/paddings are materialised (the naive reference,
+    not an online-softmax kernel).
+    """
+    b, hq, tq, d = q.shape
+    bk, hkv, s, dk = k.shape
+    if bk != b or dk != d or hq % hkv != 0 or start_pos + tq > s:
+        raise ValueError("invalid attention shapes")
+    group = hq // hkv
+    scale = F32(1.0 / math.sqrt(float(d)))
+    k_exp = np.repeat(k, group, axis=1)
+    v_exp = np.repeat(v, group, axis=1)
+    scores = (q.astype(F32) @ k_exp.transpose(0, 1, 3, 2).astype(F32)).astype(F32) * scale
+    qi = np.arange(tq)[:, None] + start_pos
+    kj = np.arange(s)[None, :]
+    masked = kj > qi
+    scores = np.where(masked[None, None, :, :], F32(-1e9), scores).astype(F32)
+    probs = softmax(scores, axis=-1)
+    return (probs @ v_exp.astype(F32)).astype(F32)
+
+
 def build_json_doc(records: int) -> list:
     tags = ["alpha", "beta", "gamma", "delta"]
     items = []
@@ -225,24 +348,12 @@ class Runner:
     def __init__(self):
         self.rows = []
 
-    def run(self, name, category, shape, dtype, warmup, iters, fn, rate_unit,
-            notes, flops=None, fp=True, extras=None):
-        """Run `warmup` untimed iterations, then `iters` individually timed reps.
-
-        `per_iter_ms` is the median of the per-rep samples; the full raw
-        timing list and a distribution-free 95% CI for the median are emitted
-        with the same schema as the Rust harness (`harness/src/common.rs`).
-        """
-        out = None
-        for _ in range(warmup):
-            out = fn()
-        raw_ms = []
-        for _ in range(iters):
-            t0 = time.perf_counter()
-            out = fn()
-            raw_ms.append((time.perf_counter() - t0) * 1000.0)
+    def _finish(self, name, category, shape, dtype, warmup, iters, raw_ms, out,
+                rate_unit, notes, flops=None, fp=True, extras=None, rate_scale=1.0):
         total_ms = sum(raw_ms)
         per_iter_ms = median_of(raw_ms)
+        if callable(extras):
+            extras = extras(out)
         byte_field = None
         if extras:
             for key in ("bytes_per_iter", "bytes"):
@@ -252,7 +363,7 @@ class Runner:
         if rate_unit.startswith("MB/s") and byte_field is not None:
             rate = byte_field / (per_iter_ms / 1000.0) / 1e6
         else:
-            rate = 1000.0 / per_iter_ms
+            rate = rate_scale * 1000.0 / per_iter_ms
         row = {
             "name": name,
             "id": name,
@@ -283,11 +394,233 @@ class Runner:
         print("%-44s %9.3f ms  %12.2f %s" % (name, per_iter_ms, row["rate"], rate_unit), flush=True)
         return out
 
+    def run(self, name, category, shape, dtype, warmup, iters, fn, rate_unit,
+            notes, flops=None, fp=True, extras=None, rate_scale=1.0):
+        """Run `warmup` untimed iterations, then `iters` individually timed reps.
+
+        `per_iter_ms` is the median of the per-rep samples; the full raw
+        timing list and a distribution-free 95% CI for the median are emitted
+        with the same schema as the Rust harness (`harness/src/common.rs`).
+        `rate = rate_scale * 1000 / per_iter_ms` unless the row is byte-based
+        (MB/s rows derive rate from `bytes_per_iter`/`bytes` in extras).
+        """
+        out = None
+        for _ in range(warmup):
+            out = fn()
+        raw_ms = []
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            out = fn()
+            raw_ms.append((time.perf_counter() - t0) * 1000.0)
+        return self._finish(name, category, shape, dtype, warmup, iters, raw_ms, out,
+                            rate_unit, notes, flops, fp, extras, rate_scale)
+
+    def run_measured(self, name, category, shape, dtype, warmup, iters, fn, rate_unit,
+                     notes, flops=None, fp=True, extras=None, rate_scale=1.0):
+        """Like `run`, but `fn()` returns `(elapsed_ms, out)` and the caller
+        times only the measured region inside each rep (e.g. decode loop after
+        an untimed prefill), matching the Rust harness rows."""
+        out = None
+        for _ in range(warmup):
+            _, out = fn()
+        raw_ms = []
+        for _ in range(iters):
+            ms, out = fn()
+            raw_ms.append(float(ms))
+        return self._finish(name, category, shape, dtype, warmup, iters, raw_ms, out,
+                            rate_unit, notes, flops, fp, extras, rate_scale)
+
+
+def run_models_section(r, env, model_dir):
+    """ONNX Runtime reference rows for the CausalLM benchmark model.
+
+    The ONNX graph is encoded by `benchmarks/ai/onnx_graph.py` from the exact
+    Safetensors checkpoint exported by `nyx_ai_bench --export-model` (same
+    weights, shapes, token ids and control flow as the NYXO model rows).
+    """
+    import hashlib
+    import onnxruntime as ort
+
+    from onnx_graph import OnnxCausalLM, prompt_byte_ids
+
+    model = OnnxCausalLM(model_dir)
+    env["onnxruntime_reference_provider"] = "CPUExecutionProvider"
+    env["onnxruntime_session_providers"] = list(model.providers)
+    env["onnxruntime_model_sha256"] = hashlib.sha256(model.model_bytes).hexdigest()
+    env["onnxruntime_model_bytes"] = len(model.model_bytes)
+    env["onnxruntime_graph"] = (
+        "ONNX IR 7, opset 17; hand-encoded protobuf in benchmarks/ai/onnx_graph.py "
+        "(PyTorch/transformers/onnx Python packages not installed offline)"
+    )
+    env["onnxruntime_model_source"] = (
+        "benchmarks/ai/results/model_export (config.json + model.safetensors, 17 tensors, "
+        "exported by nyx_ai_bench --export-model from nyx_nn::transformer::CausalLM::new(cfg, 7))"
+    )
+    env["onnxruntime_session_threads"] = (
+        "intra_op_num_threads=0, inter_op_num_threads=0 (ONNX Runtime defaults)"
+    )
+    print("== ONNX Runtime model reference ==")
+    print("  onnxruntime %s providers=%s model_bytes=%d sha256=%s"
+          % (ort.__version__, model.providers, len(model.model_bytes),
+             env["onnxruntime_model_sha256"][:16]), flush=True)
+
+    V = int(model.vocab)
+    params = 295552
+    ort_note = ("ONNX Runtime %s CPUExecutionProvider on the hand-encoded ONNX graph of the "
+                "exported Safetensors checkpoint" % ort.__version__)
+    dtype_logits = "float32 weights/activations, int64 tokens"
+
+    def token_batch(batch, seq):
+        return np.array([[(bi * 131 + t * 17 + 5) % V for t in range(seq)] for bi in range(batch)],
+                        dtype=np.int64)
+
+    shape_b1x32 = "B=1, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256"
+    inp_b1x32 = token_batch(1, 32)
+    inp_b4x32 = token_batch(4, 32)
+
+    def model_extras(tokens_per_iter, input_bytes):
+        return {"parameters": params, "tokens_per_iter": tokens_per_iter,
+                "input_bytes": input_bytes}
+
+    # 1-2. Full forward B=1x32 and B=4x32.
+    r.run("model.forward.b1x32_f32", "model_inference", shape_b1x32, dtype_logits,
+          2, 30, lambda: model.forward(inp_b1x32),
+          "tokens/s (batch*seq per forward)",
+          ort_note + "; full forward -> logits [1,32,512]",
+          rate_scale=32.0, extras=model_extras(32, 256))
+    r.run("model.forward.b4x32_f32", "model_inference",
+          "B=4, S=32, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256",
+          dtype_logits, 2, 30, lambda: model.forward(inp_b4x32),
+          "tokens/s (batch*seq per forward)",
+          ort_note + "; batched forward -> logits [4,32,512]",
+          rate_scale=128.0, extras=model_extras(128, 1024))
+
+    # 3. KV-cache decode: untimed 4-token prefill, timed 24 single-token steps.
+    prefill4 = np.array([[1, 7, 42, 100]], dtype=np.int64)
+
+    def kv_decode_once():
+        _logits, past, _ = model.run(prefill4, None, 0)
+        plen = 4
+        last = None
+        t0 = time.perf_counter()
+        for i in range(24):
+            tok = (i * 19 + 3) % V
+            last, past, _ = model.decode_last(tok, past, plen)
+            plen += 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        return ms, last
+
+    r.run_measured("model.kv_cache_decode.24steps_f32", "model_inference",
+                   "B=1, 4-token prefill + 24 single-token steps, D=128, layers=2",
+                   "float32 KV cache / logits, int64 token", 2, 30, kv_decode_once,
+                   "tokens/s (decode steps)",
+                   ort_note + "; prefill is re-run untimed before each measured 24-step decode loop",
+                   rate_scale=24.0,
+                   extras={"steps_per_iter": 24, "kv_cache_bytes_final": 2 * 2 * 28 * 2 * 32 * 4})
+
+    # 4. End-to-end greedy generation.
+    prompt_ids = prompt_byte_ids("the quick brown fox")
+
+    def generate_once():
+        t0 = time.perf_counter()
+        toks, finish = model.generate_greedy(prompt_ids, 24)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return ms, (toks, finish)
+
+    def gen_extras(out):
+        toks, finish = out
+        return {"parameters": params, "generated_tokens_avg": float(len(toks)),
+                "finish_reason": finish,
+                "generated_token_ids": [int(t) for t in toks],
+                "prompt_tokens": len(prompt_ids)}
+
+    r.run_measured("model.generate.greedy_24tok_f32", "model_inference",
+                   "prompt='the quick brown fox' (19 bytes), max_new_tokens=24, D=128, layers=2",
+                   "float32 weights/KV cache, byte-level tokenizer", 1, 30, generate_once,
+                   "tokens/s (end-to-end incl. prompt)",
+                   ort_note + "; greedy decoding (temperature=0), prefill + cached decode steps",
+                   fp=False, rate_scale=24.0, extras=gen_extras)
+
+    # 5. Prefill latency for T=8/32/64.
+    for seq in (8, 32, 64):
+        ids = token_batch(1, seq)
+
+        def prefill_extras(out, seq=seq):
+            return {"parameters": params, "prompt_tokens": seq,
+                    "logits_numel": int(out.size), "input_bytes": seq * 8}
+
+        r.run("model.prefill.t%d_f32" % seq, "model_inference",
+              "B=1, prompt T=%d tokens, vocab=512, D=128, layers=2, heads=4, kv_heads=2, FF=256" % seq,
+              dtype_logits, 2, 30, lambda ids=ids: model.forward(ids),
+              "tokens/s (prefill)",
+              ort_note + "; prompt processing -> logits [1,%d,512]" % seq,
+              rate_scale=float(seq), extras=prefill_extras)
+
+    # 6. Single cached decode step at context 8/32/60.
+    for ctx in (8, 32, 60):
+        prefill_ids = np.array([[(i * 17 + 3) % V for i in range(ctx)]], dtype=np.int64)
+
+        def decode_once(prefill_ids=prefill_ids, ctx=ctx):
+            _logits, past, _ = model.run(prefill_ids, None, 0)
+            t0 = time.perf_counter()
+            out, _past2, _ = model.decode_last(7, past, ctx)
+            ms = (time.perf_counter() - t0) * 1000.0
+            return ms, out
+
+        r.run_measured("model.decode_step.ctx%d_f32" % ctx, "model_inference",
+                       "B=1, cached context %d tokens + 1 decode step, D=128, layers=2, kv_heads=2" % ctx,
+                       "float32 KV cache/logits, int64 token", 2, 30, decode_once,
+                       "decode steps/s",
+                       ort_note + "; one cached decode step after an untimed prefill of %d tokens; logits [1,1,512]" % ctx,
+                       extras={"context_tokens": ctx,
+                               "kv_cache_bytes_final": 2 * 2 * (ctx + 1) * 2 * 32 * 4})
+
+    # 7-9. Inference-engine rows: same numerical reference as the module rows.
+    r.run("model.engine.forward.b1x32_f32", "model_inference", shape_b1x32,
+          "float32 weights/activations (plain tensors, no autograd tape), int64 tokens",
+          2, 30, lambda: model.forward(inp_b1x32), "tokens/s (batch*seq per forward)",
+          ort_note + "; reference for the plain-tensor NYXO inference engine forward",
+          rate_scale=32.0,
+          extras={"parameters": params, "tokens_per_iter": 32, "input_bytes": 256,
+                  "engine_quantization": "none_f32"})
+
+    ctx32 = 32
+    prefill32 = np.array([[(i * 17 + 3) % V for i in range(ctx32)]], dtype=np.int64)
+
+    def engine_decode_once():
+        _logits, past, _ = model.run(prefill32, None, 0)
+        t0 = time.perf_counter()
+        out, _past2, _ = model.decode_last(7, past, ctx32)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return ms, out
+
+    r.run_measured("model.engine.decode_step.ctx32_f32", "model_inference",
+                   "B=1, cached context 32 tokens + 1 decode step, D=128, layers=2, kv_heads=2",
+                   "float32 KV cache/logits, plain-tensor inference engine", 2, 30,
+                   engine_decode_once, "decode steps/s",
+                   ort_note + "; reference for the plain-tensor inference engine decode step",
+                   extras={"context_tokens": 32, "kv_cache_bytes_final": 2 * 2 * 33 * 2 * 32 * 4,
+                           "engine_quantization": "none_f32"})
+
+    def engine_gen_extras(out):
+        ex = gen_extras(out)
+        ex["engine_quantization"] = "none_f32"
+        return ex
+
+    r.run_measured("model.engine.generate.greedy_24tok_f32", "model_inference",
+                   "prompt='the quick brown fox' (19 bytes), max_new_tokens=24, D=128, layers=2",
+                   "float32 weights/KV cache, plain-tensor inference engine", 1, 30, generate_once,
+                   "tokens/s (end-to-end incl. prompt)",
+                   ort_note + "; reference for the plain-tensor inference engine greedy generation",
+                   fp=False, rate_scale=24.0, extras=engine_gen_extras)
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="benchmarks/ai/results/python_numpy_bench.json")
-    ap.add_argument("--only", default=None, help="comma list: numeric,tokenizer,json,vector")
+    ap.add_argument("--only", default=None,
+                    help="comma list: numeric,quant,attention,tokenizer,json,vector,models")
+    ap.add_argument("--model-dir", default=str(Path(__file__).resolve().parent / "results" / "model_export"))
     args = ap.parse_args()
     only = set(args.only.split(",")) if args.only else None
     want = lambda s: only is None or s in only
@@ -308,6 +641,13 @@ def main():
         "omp_num_threads_env": os.environ.get("OMP_NUM_THREADS"),
         "float_precision": "float32 inputs/outputs (fingerprints summed in float64)",
     }
+    try:
+        import onnxruntime as _ort
+        env["onnxruntime_version"] = _ort.__version__
+        env["onnxruntime_providers_available"] = _ort.get_available_providers()
+    except Exception as exc:  # pragma: no cover - optional reference runtime
+        env["onnxruntime_version"] = None
+        env["onnxruntime_import_error"] = str(exc)
     print("== Python/NumPy baseline ==")
     for k in ("python_version", "numpy_version", "blas_name", "blas_version",
               "blas_configuration", "openblas_num_threads_env", "logical_cpus"):
@@ -402,6 +742,53 @@ def main():
               lambda: block_forward(x, w), "ops/s",
               "NumPy pre-norm transformer block: LN, QKV, attention, O proj, residual, LN, ReLU MLP, residual",
               flops=flops)
+
+    if want("quant"):
+        m, k, n = 256, 512, 256
+        xq = det_f32(101, m * k, 0.5).reshape(m, k)
+        wq = det_f32(102, n * k, 0.25).reshape(n, k)
+        bq = det_f32(103, n, 0.1)
+        for name, bits, gran, sym, gsize in [
+            ("quant.matmul.int8_per_channel.256x512x256", 8, "per_channel", True, None),
+            ("quant.matmul.int8_affine_per_tensor.256x512x256", 8, "per_tensor", False, None),
+            ("quant.matmul.int4_group32.256x512x256", 4, "group", True, 32),
+        ]:
+            qw = quantize_weight(wq, bits, gran, sym, gsize)
+            out = quantized_matmul_ref(xq, qw, bq)
+            r.run(name, "quantized_kernel",
+                  "x[256,512] f32 @ quantized W[256,512]^T + bias[256] -> [256,256]",
+                  "float32 activations, weight-only quantized (%s)" % qw["label"],
+                  2, 30, lambda qw=qw: quantized_matmul_ref(xq, qw, bq), "ops/s",
+                  "NumPy mirror of nyx_nn::quant quantize+dequantize (f32 arithmetic, half-away-from-zero rounding) "
+                  "then OpenBLAS SGEMM on the dequantized weight + bias; quantization happens once before timing",
+                  flops=2.0 * m * k * n,
+                  extras={"quantization": qw["label"],
+                          "weight_bytes_quantized": qw["memory_bytes"],
+                          "weight_bytes_f32": qw["original_f32_bytes"],
+                          "weight_compression_ratio": round(qw["compression_ratio"], 6),
+                          "working_set_bytes_estimate": int(
+                              xq.nbytes + wq.nbytes + qw["memory_bytes"] + xq.shape[0] * wq.shape[0] * 4 + bq.nbytes)})
+            print("   quant ref fingerprint:", fingerprint(out), flush=True)
+
+    if want("attention"):
+        b, hq, hkv, s, d = 4, 4, 2, 128, 64
+        qa = det_f32(151, b * hq * s * d, 0.5).reshape(b, hq, s, d)
+        ka = det_f32(152, b * hkv * s * d, 0.5).reshape(b, hkv, s, d)
+        va = det_f32(153, b * hkv * s * d, 0.5).reshape(b, hkv, s, d)
+        out = gqa_causal_reference(qa, ka, va, start_pos=0)
+        # Useful causal FLOPs = 2 (QK^T) + 2 (PV) over the S*(S+1)/2 allowed pairs
+        # for each (batch, query head), matching the NYXO harness counter.
+        causal_flops = 2.0 * 2.0 * b * hq * (s * (s + 1) / 2.0) * d
+        r.run("attention.fused.causal_gqa.4x4x128x64_f32", "attention_kernel",
+              "B=4, Hq=4, Hkv=2, S=128, D=64, causal, start_pos=0",
+              "float32", 2, 30, lambda: gqa_causal_reference(qa, ka, va, 0), "ops/s",
+              "NumPy materialised causal GQA reference attention: Q@K^T * 1/sqrt(64), causal mask, "
+              "softmax(-1), P@V; flops = useful causal 2*2*B*Hq*(S*(S+1)/2)*D",
+              flops=causal_flops)
+        print("   attention ref fingerprint:", fingerprint(out), flush=True)
+
+    if want("models"):
+        run_models_section(r, env, args.model_dir)
 
     if want("tokenizer"):
         unit = b"the quick brown fox jumps over the lazy dog 0123456789 nyxo "
