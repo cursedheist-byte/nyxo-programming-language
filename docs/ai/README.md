@@ -44,9 +44,11 @@ compiled-out boundary that fails loudly and is never substituted with CPU;
 NYXO loses most kernel/model rows to OpenBLAS and ONNX Runtime and wins a
 minority honestly reported; the fused CPU attention kernel is not
 FlashAttention; HF/ONNX support is a validated subset.
-See [STATUS.md](STATUS.md) for the component-by-component matrix and
-[NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the protocol-2.3
-ecosystem report.
+See [STATUS.md](STATUS.md) for the component-by-component matrix,
+[NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md](NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md) for the
+current final 20-topic report (P1-P13, protocol 2.5), and
+[NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) for the superseded
+protocol-2.3 Mission-2 ecosystem report.
 
 ## Quick start
 
@@ -58,7 +60,7 @@ cargo build --offline -p nyxo_cli
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_basics.nyx
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\04_transformer_lm.nyx
 
-# run the AI test corpus (9 .nyx cases compared byte-for-byte)
+# run the AI test corpus (10 .nyx cases compared byte-for-byte)
 cargo test --offline -p nyx_runtime --test ai_runtime
 ```
 
@@ -87,7 +89,8 @@ Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
 | [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) | Agent loop, providers, tools and security policies, workflows, memory, RAG pipeline, vector search |
 | [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX (own executor + ONNX Runtime reference), tokenizer JSON, Hugging Face Llama subset: supported subsets, independent fixtures, and remaining gaps |
 | [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers |
-| [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Final 22-section ecosystem report with measured results and limitations |
+| [NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md](NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md) | Current final 20-topic Omniversal report (P1-P13, protocol 2.5): architecture, capabilities, complete benchmark tables, verification, limitations and next priorities |
+| [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Earlier 22-section Mission-2 ecosystem report (protocol 2.3, superseded by the Omniversal report) |
 
 Related: [ADR-0011](../adr/0011-ai-hardware-backend.md) (hardware strategy),
 [ADR-0012](../adr/0012-native-ai-stack.md) (native AI stack and runtime
