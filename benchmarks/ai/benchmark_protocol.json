@@ -1,5 +1,5 @@
 {
-  "protocol_version": "2.1",
+  "protocol_version": "2.2",
   "suite": "nyxo_ai_bench",
   "domains": {
     "A_numerical_computing": {
@@ -28,7 +28,8 @@
     "attention.fused.causal_gqa.4x4x128x64_f32 compares NYXO's single-pass online-softmax CPU kernel (explicitly NOT FlashAttention) against a materialised NumPy/OpenBLAS causal GQA reference; the reference materialises the S x S score matrix, so the timing gap includes that algorithmic difference.",
     "Model rows compare against ONNX Runtime 1.30.0 CPUExecutionProvider running an ONNX graph (IR 7, opset 17) hand-encoded in benchmarks/ai/onnx_graph.py from the Safetensors checkpoint exported by nyx_ai_bench --export-model, because PyTorch/transformers/onnx Python packages are not available offline. NYXO's GELU uses the A&S 7.1.26 erf approximation while ORT uses exact erf; logit fingerprints are checked at 2e-4 relative + 1e-5 absolute floor and greedy generated token ids/finish_reason are checked for exact equality.",
     "All model rows use the same tiny randomly initialised CausalLM (295,552 parameters, seed 7) for numerical verification and timing only; this is not a language-quality benchmark.",
-    "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and are verified by pre-registered self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 for INT8 per-channel, <= 0.5 for INT4 group-32); they are never counted as wins or losses. Embeddings, tied LM head and norms stay f32; only linear-layer weights are quantized."
+    "Weight-only quantized model rows (model.quant.*) are NYXO-only (reference_available=false) and are verified by pre-registered self-checks against the NYXO f32 engine (max_abs_diff <= 0.05 for INT8 per-channel, <= 0.5 for INT4 group-32); they are never counted as wins or losses. Embeddings, tied LM head and norms stay f32; only linear-layer weights are quantized.",
+    "P5 training rows (gradcheck.*, causal_lm.lora_train_step.*, trainer.grad_accum.*, trainer.checkpoint_roundtrip.*) are NYXO-only on this host (PyTorch/PEFT unavailable) and are verified by protocol-declared self-checks: finite-difference gradient verification with explicit f64 tolerances, trainer partial-group accumulation equivalence to a manual full-batch-mean reference, and exact checkpoint roundtrip including dropout seed/counter state. They never count as wins or losses."
   ],
   "benchmarks": [
     {
@@ -637,6 +638,227 @@
         "rule": "loss_last_measured < loss_first_measured"
       },
       "memory_bytes_estimate": 6000000,
+      "reference_available": false
+    },
+    {
+      "id": "gradcheck.mlp.b4x8_8_12_4_f64",
+      "domain": "B_machine_learning_training",
+      "workload": "Finite-difference gradient verification of a float64 2-layer MLP (all 192 input/parameter elements)",
+      "framework_nyxo": "nyx_autograd::gradcheck (public API) + nyx_nn::layers::Linear + nyx_autograd::ops",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "PyTorch autograd.gradcheck is unavailable on this host (PyTorch not installed); NYXO-only correctness/tooling row, not a cross-framework ratio",
+      "dims": {
+        "B": 4,
+        "in": 8,
+        "hidden": 12,
+        "out": 4,
+        "checked_elements": 192,
+        "total_elements": 192,
+        "inputs": 5
+      },
+      "dtype": "float64 inputs/parameters/target/finite differences",
+      "precision": "float64 analytic gradients vs central finite differences (eps=1e-6), element criterion |analytic - numeric| <= atol(1e-5) + rtol(1e-4) * max(|analytic|, |numeric|)",
+      "batch": 4,
+      "algorithm": "x[4,8] -> Linear(8->12) -> GELU -> Linear(12->4) -> MSE(mean) vs target[4,4]; analytic reverse-mode gradients for x, W1, b1, W2, b2 compared against central differences under no_grad; every element checked; original inputs restored",
+      "threads_nyxo": "single-threaded scalar f64 ops in nyx_autograd/nyx_tensor",
+      "threads_reference": null,
+      "warmup": 1,
+      "reps": 10,
+      "expected_output": "passed=true, failed_elements=0, checked_elements=192/192; max_abs_error and max_rel_error reported; max_abs_error must be <= 1e-5 (pre-registered self-check)",
+      "tolerance": {
+        "kind": "finite_difference",
+        "rule": "every checked element satisfies |analytic - numeric| <= atol + rtol*max(|analytic|,|numeric|) with eps=1e-6, atol=1e-5, rtol=1e-4; reported max_abs_error must be <= 1e-5"
+      },
+      "self_check": {
+        "metric": "gradcheck_max_abs_error",
+        "bound": 1e-05,
+        "require_self_verified": true,
+        "method": "protocol-declared finite-difference gradient check: self_verified=true only when the gradcheck report passed with zero failures; max_abs_error bound 1e-5 matches the f64 atol (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 32768,
+      "reference_available": false
+    },
+    {
+      "id": "gradcheck.causal_lm.b1x5_f64_sampled",
+      "domain": "B_machine_learning_training",
+      "workload": "Finite-difference gradient verification through a float64 CausalLM graph (8 sampled parameter elements across 4 tensors)",
+      "framework_nyxo": "nyx_autograd::gradcheck + nyx_nn::transformer::CausalLM (f64) + nyx_nn::losses::cross_entropy_loss",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "PyTorch autograd.gradcheck is unavailable on this host (PyTorch not installed); NYXO-only correctness/tooling row, not a cross-framework ratio",
+      "dims": {
+        "vocab": 32,
+        "D": 16,
+        "layers": 1,
+        "heads": 2,
+        "kv_heads": 1,
+        "FF": 32,
+        "B": 1,
+        "S": 5,
+        "checked_elements": 8,
+        "total_elements": 1296,
+        "max_elements_per_input": 2,
+        "checked_tensors": "token_emb.weight, blocks.0.attn.q_proj.weight, blocks.0.mlp.gate.weight, norm_f.weight"
+      },
+      "dtype": "float64 parameters/activations, int64 tokens, central differences",
+      "precision": "float64 analytic gradients vs central finite differences (eps=1e-6), element criterion |analytic - numeric| <= atol(1e-5) + rtol(1e-4) * max(|analytic|, |numeric|)",
+      "batch": 1,
+      "algorithm": "tokens [1,3,5,7,9] -> embeddings -> 1 x (RMSNorm, RoPE GQA attention, residual, RMSNorm, SwiGLU MLP, residual) -> RMSNorm -> tied LM head -> cross-entropy(mean) vs targets [3,5,7,9,11]; deterministic sampling of 2 evenly spread elements per chosen parameter tensor (8 checked of 1296 total)",
+      "threads_nyxo": "single-threaded scalar f64 ops in nyx_autograd/nyx_tensor",
+      "threads_reference": null,
+      "warmup": 1,
+      "reps": 10,
+      "expected_output": "passed=true, failed_elements=0, checked_elements=8/1296; max_abs_error and max_rel_error reported; max_abs_error must be <= 1e-5 (pre-registered self-check)",
+      "tolerance": {
+        "kind": "finite_difference",
+        "rule": "every sampled element satisfies |analytic - numeric| <= atol + rtol*max(|analytic|,|numeric|) with eps=1e-6, atol=1e-5, rtol=1e-4; reported max_abs_error must be <= 1e-5"
+      },
+      "self_check": {
+        "metric": "gradcheck_max_abs_error",
+        "bound": 1e-05,
+        "require_self_verified": true,
+        "method": "protocol-declared finite-difference gradient check: self_verified=true only when the gradcheck report passed with zero failures; max_abs_error bound 1e-5 matches the f64 atol (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 262144,
+      "reference_available": false
+    },
+    {
+      "id": "causal_lm.lora_train_step.b1x32_f32",
+      "domain": "B_machine_learning_training",
+      "workload": "LoRA training step on the small CausalLM (adapters trainable, base weights frozen)",
+      "framework_nyxo": "nyx_nn::transformer::CausalLM::apply_lora + nyx_autograd + nyx_nn::optim::AdamW",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "PyTorch/PEFT not installed on this host; NYXO-only result, not a cross-framework ratio",
+      "dims": {
+        "B": 1,
+        "S": 32,
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "FF": 256,
+        "lora_rank": 8,
+        "lora_alpha": 16.0,
+        "lora_modules": 12,
+        "lora_parameters": 26624,
+        "parameters_total": 322176,
+        "lr": 0.003,
+        "weight_decay": 0.01
+      },
+      "dtype": "float32 base weights (frozen) and LoRA adapter weights (trainable), int64 tokens",
+      "precision": "float32 throughout (autograd gradients float32)",
+      "batch": 1,
+      "algorithm": "apply_lora(rank=8, alpha=16, seed=11) attaches adapters to 12 attention/MLP projections and freezes embeddings/norms/LM head; each step: zero_grad, forward_tokens, reshape logits, cross-entropy(mean), backward, AdamW(lr=3e-3, wd=0.01) over trainable adapter parameters only; 30 sequential measured steps",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "loss strictly decreases across measured steps; loss_first_measured and loss_last_measured reported; lora_parameters and lora_modules reported",
+      "tolerance": {
+        "kind": "inequality",
+        "rule": "loss_last_measured < loss_first_measured"
+      },
+      "memory_bytes_estimate": 6500000,
+      "reference_available": false
+    },
+    {
+      "id": "trainer.grad_accum.b7x8_accum3_f32",
+      "domain": "B_machine_learning_training",
+      "workload": "Trainer gradient accumulation with a partial final group (4 micro-batches, accum=3 => groups 3+1) verified against a full-batch reference",
+      "framework_nyxo": "nyx_nn::train::Trainer + nyx_nn::transformer::CausalLM + nyx_nn::optim::AdamW",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No reference framework installed; equivalence is verified against NYXO's own manual full-batch-mean steps (NYXO-only row)",
+      "dims": {
+        "vocab": 16,
+        "D": 16,
+        "layers": 1,
+        "heads": 2,
+        "kv_heads": 1,
+        "FF": 24,
+        "parameters": 2224,
+        "tokens": 36,
+        "seq": 8,
+        "windows": 28,
+        "batch": 7,
+        "micro_batches": 4,
+        "grad_accum_steps": 3,
+        "optimizer_steps": 2,
+        "lr": 0.01,
+        "weight_decay": 0.0,
+        "max_grad_norm": 100.0
+      },
+      "dtype": "float32 parameters/activations, int64 tokens",
+      "precision": "float32; results compared after timing against a manual two-step reference (21-window batch mean + 7-window batch mean): loss <= 1e-4, final grad norm <= 2e-3, all weights <= 2e-4",
+      "batch": 7,
+      "algorithm": "fresh tiny CausalLM + Trainer per rep (model construction untimed); Trainer::train one epoch over 4 micro-batches: two optimizer steps (first accumulates 3 micro-batches scaled 1/3 each; final group has 1 micro-batch scaled 1/1); verified once after timing against manual full-batch-mean steps with AdamW(lr=0.01, wd=0.0, clip=100.0)",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); small shapes stay serial",
+      "threads_reference": null,
+      "warmup": 1,
+      "reps": 15,
+      "expected_output": "optimizer_steps=2; loss_abs_diff_vs_reference <= 1e-4; grad_norm_abs_diff_vs_reference <= 2e-3; max_abs_weight_diff_vs_reference <= 2e-4 (pre-registered self-check)",
+      "tolerance": {
+        "kind": "equivalence_to_reference",
+        "rule": "trainer weights/loss/grad norm match the manual full-batch-mean reference within 2e-4 / 1e-4 / 2e-3"
+      },
+      "self_check": {
+        "metric": "max_abs_weight_diff_vs_reference",
+        "bound": 0.0002,
+        "require_self_verified": true,
+        "method": "protocol-declared self-check: Trainer partial-group gradient accumulation vs manual full-batch-mean reference on identical model/data/seed; self_verified=true only when loss, grad norm and all weights are within the disclosed tolerances (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 262144,
+      "reference_available": false
+    },
+    {
+      "id": "trainer.checkpoint_roundtrip.b1x8_f32",
+      "domain": "B_machine_learning_training",
+      "workload": "Trainer checkpoint save + load roundtrip (weights, optimizer state, trainer state, dropout seed/counter state)",
+      "framework_nyxo": "nyx_nn::train::Trainer::{save_checkpoint, load_checkpoint} + Safetensors + JSON trainer state",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No reference framework installed; roundtrip exactness is verified against the in-memory NYXO trainer state (NYXO-only row)",
+      "dims": {
+        "vocab": 512,
+        "D": 128,
+        "layers": 2,
+        "heads": 4,
+        "kv_heads": 2,
+        "FF": 256,
+        "dropout": 0.1,
+        "parameters": 295552,
+        "train_tokens": 32,
+        "seq": 8,
+        "batch": 4,
+        "micro_batches": 6,
+        "grad_accum_steps": 2,
+        "optimizer_steps_setup": 3,
+        "dropout_sites": 4,
+        "checkpoint_bytes": 3552383
+      },
+      "dtype": "float32 weights and optimizer moments (Safetensors), JSON train_config/train_state",
+      "precision": "exact persistence: reloaded weights and optimizer tensors must have max abs diff 0.0; dropout seed/counter pairs restored",
+      "batch": 4,
+      "algorithm": "untimed setup: CausalLM (dropout=0.1, seed 7) trained one epoch through Trainer::train (6 micro-batches, accum=2 => 3 optimizer steps); timed per rep: Trainer::save_checkpoint (model.safetensors, optimizer.safetensors, train_config.json, train_state.json with dropout_state seed/counter strings) then Trainer::load_checkpoint; verified once after timing",
+      "threads_nyxo": "single-threaded for the tiny model; file I/O to a local temp directory",
+      "threads_reference": null,
+      "warmup": 1,
+      "reps": 10,
+      "expected_output": "checkpoint_weights_max_abs_diff=0.0; checkpoint_optimizer_max_abs_diff=0.0; dropout_state_restored=true; optimizer step and epoch/token counters equal; checkpoint_bytes reported; self_verified=true",
+      "tolerance": {
+        "kind": "exact_roundtrip",
+        "rule": "reloaded weights and optimizer tensors are identical (max abs diff 0.0), dropout seed/counter state restored, step/epoch counters equal"
+      },
+      "self_check": {
+        "metric": "checkpoint_weights_max_abs_diff",
+        "bound": 0.0,
+        "require_self_verified": true,
+        "method": "protocol-declared self-check: checkpoint save+load roundtrip of weights/optimizer state/dropout state must be exact (max abs diff 0.0, dropout state restored); self_verified=true only when all roundtrip checks pass (NYXO-only row, not an external win/loss)"
+      },
+      "memory_bytes_estimate": 10000000,
       "reference_available": false
     },
     {

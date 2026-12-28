@@ -737,7 +737,13 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
                     "engine_quantization", "weight_bytes", "f32_weight_bytes",
                     "weight_compression_ratio", "linear_parameters",
                     "max_abs_diff_vs_f32_engine", "self_check_max_abs_diff_bound",
-                    "self_verified", "max_abs_diff_vs_module_forward"):
+                    "self_verified", "max_abs_diff_vs_module_forward",
+                    "gradcheck_checked_elements", "gradcheck_max_abs_error",
+                    "gradcheck_failed_elements", "lora_parameters", "lora_modules",
+                    "loss_abs_diff_vs_reference", "grad_norm_abs_diff_vs_reference",
+                    "max_abs_weight_diff_vs_reference", "checkpoint_weights_max_abs_diff",
+                    "checkpoint_optimizer_max_abs_diff", "dropout_state_restored",
+                    "checkpoint_bytes", "optimizer_steps", "training_loss"):
             val = extra(r, key)
             if val is not None:
                 extras.append("%s=%s" % (key, fmt_val(val) if not isinstance(val, bool) else str(val).lower()))
@@ -831,6 +837,13 @@ def write_markdown(path: Path, nyxo_env, py_env, matched, unmatched, nyxo_only, 
     lines.append("  The Python reference is a materialised causal GQA implementation (scores, mask, softmax, P@V via")
     lines.append("  batched OpenBLAS GEMMs). The timing gap includes the reference's score-matrix materialisation and")
     lines.append("  is not a claim of beating FlashAttention.")
+    lines.append("- P5 training rows (domain B, NYXO-only): `gradcheck.*` run the public finite-difference checker")
+    lines.append("  (`nyx_autograd::gradcheck`) with explicit f64 tolerances; `trainer.grad_accum.*` verifies the partial")
+    lines.append("  final accumulation group against a manual full-batch-mean reference; `trainer.checkpoint_roundtrip.*`")
+    lines.append("  verifies exact weight/optimizer state and dropout seed/counter restore; LoRA training step reports")
+    lines.append("  adapter-only optimization. All are self-checked by protocol-declared bounds and never count as wins.")
+    lines.append("- Mixed-precision training (AMP, fp16/bf16 compute, loss scaling) is NOT implemented or verified; the")
+    lines.append("  Trainer rejects non-F32 models explicitly and no mixed-precision row is reported.")
     lines.append("- Model rows (domain C): ONNX Runtime 1.30.0 CPUExecutionProvider executes an ONNX graph (IR 7,")
     lines.append("  opset 17) hand-encoded by `benchmarks/ai/onnx_graph.py` from the Safetensors checkpoint exported by")
     lines.append("  `nyx_ai_bench --export-model` (PyTorch, transformers and `onnx` Python packages are not installed).")
@@ -994,6 +1007,15 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
         "prefill_ms_avg", "first_token_ms_avg", "decode_ms_avg", "decode_tokens_per_sec",
         "end_to_end_tokens_per_sec", "kv_cache_bytes_final", "kv_cache_peak_bytes",
         "generated_token_ids", "finish_reason",
+        "gradcheck_checked_elements", "gradcheck_total_elements", "gradcheck_failed_elements",
+        "gradcheck_max_abs_error", "gradcheck_max_rel_error", "gradcheck_eps",
+        "gradcheck_atol", "gradcheck_rtol", "gradcheck_max_elements_per_input",
+        "lora_parameters", "lora_modules", "lora_rank",
+        "micro_batches", "optimizer_steps", "training_loss",
+        "loss_abs_diff_vs_reference", "grad_norm_abs_diff_vs_reference",
+        "max_abs_weight_diff_vs_reference",
+        "checkpoint_weights_max_abs_diff", "checkpoint_optimizer_max_abs_diff",
+        "dropout_state_restored", "dropout_sites", "checkpoint_bytes",
     )
     for row_id, proto in protocol_map.items():
         nx = nyxo_map.get(row_id)
@@ -1041,7 +1063,8 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "reported_bound": reported_bound,
                 "self_verified": flag,
                 "passed": passed,
-                "method": "pre-registered self-check against the NYXO f32 engine on identical inputs (NYXO-only row, not an external win/loss)",
+                "method": sc.get("method")
+                or "pre-registered self-check against the NYXO f32 engine on identical inputs (NYXO-only row, not an external win/loss)",
             }
             if not passed:
                 self_check_failures.append({"id": row_id, "detail": self_check_result})
@@ -1200,6 +1223,15 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
                 "linear_parameters", "quantization", "weight_bytes_quantized",
                 "weight_bytes_f32", "parameters", "prompt_tokens", "generated_tokens_avg",
                 "tokens_per_iter", "max_abs_diff_vs_module_forward",
+                "gradcheck_checked_elements", "gradcheck_total_elements",
+                "gradcheck_failed_elements", "gradcheck_max_abs_error",
+                "gradcheck_max_rel_error", "gradcheck_eps", "gradcheck_atol",
+                "gradcheck_rtol", "gradcheck_max_elements_per_input",
+                "lora_parameters", "lora_modules", "lora_rank", "micro_batches",
+                "optimizer_steps", "training_loss", "loss_abs_diff_vs_reference",
+                "grad_norm_abs_diff_vs_reference", "max_abs_weight_diff_vs_reference",
+                "checkpoint_weights_max_abs_diff", "checkpoint_optimizer_max_abs_diff",
+                "dropout_state_restored", "dropout_sites", "checkpoint_bytes",
             )
             structural = {k: extra(nx, k) for k in structural_keys if extra(nx, k) is not None}
             if structural:
@@ -1215,7 +1247,7 @@ def build_manifest(protocol_doc, protocol_map, matched, nyxo_rows, py_rows, nyxo
         entries.append(entry)
 
     manifest = {
-        "manifest_version": "2.1",
+        "manifest_version": "2.2",
         "protocol_version": protocol_doc.get("protocol_version"),
         "suite": protocol_doc["suite"],
         "title": "NYXO AI benchmark manifest (Mission 2)",

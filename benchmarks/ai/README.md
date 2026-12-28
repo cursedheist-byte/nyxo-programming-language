@@ -1,7 +1,8 @@
 # benchmarks/ai
 
 Permanent AI benchmark suite for NYXO's native AI stack (Mission 2, protocol
-2.1: 53 protocol rows = 41 CPU/NYXO rows + 12 real OpenCL GPU rows).
+2.2: 58 protocol rows = 46 CPU/NYXO rows [29 matched + 17 NYXO-only] + 12 real
+OpenCL GPU rows NYXO-only).
 
 ## Layout
 
@@ -28,7 +29,7 @@ Permanent AI benchmark suite for NYXO's native AI stack (Mission 2, protocol
   `OnnxCausalLM` wrapper that executes it with ONNX Runtime 1.30.0
   (`CPUExecutionProvider`). Used for all `model.*` and `model.engine.*`
   matched rows; never used by NYXO itself.
-- `benchmark_protocol.json` - static per-benchmark protocol (version 2.1, 53
+- `benchmark_protocol.json` - static per-benchmark protocol (version 2.2, 58
   rows): ID, domain, workload, framework, backend, dims, dtype, precision,
   batch, algorithm, thread policy, warmup, reps, expected output, per-row
   tolerance/self_check and memory estimate.
@@ -43,7 +44,7 @@ Permanent AI benchmark suite for NYXO's native AI stack (Mission 2, protocol
   - `results/comparison.md` and `results/comparison.json`
   - `AI_BENCHMARK_MANIFEST.json` (protocol + measured data + raw timings +
     statistics + checksums + memory + compiler/hardware/ONNX Runtime config;
-    manifest 2.1, 53 IDs: 41 CPU/NYXO + 12 real GPU rows)
+    manifest 2.2, 58 IDs: 46 CPU/NYXO + 12 real GPU rows)
   It exits non-zero if any verification, self-check, missing-reference or
   manifest coverage check fails.
 - `interop_fixtures.py` - generates the 101 independently produced format
@@ -135,7 +136,19 @@ Domains are reported separately and never combined into one score.
     materialised NumPy/OpenBLAS reference.
 - **B ML training** (`train` section, NYXO-only): MLP full training step
   (zero_grad/forward/cross-entropy/backward/AdamW), MLP forward+backward,
-  AdamW step only, small CausalLM training step; loss decrease verified.
+  AdamW step only, small CausalLM training step; loss decrease verified. P5
+  adds: `gradcheck.mlp.b4x8_8_12_4_f64` (public `nyx_autograd::gradcheck` over
+  a f64 MLP, all 192 elements, self-check `gradcheck_max_abs_error <= 1e-5`);
+  `gradcheck.causal_lm.b1x5_f64_sampled` (f64 CausalLM graph, 2 sampled
+  elements on each of 4 parameter tensors = 8 of 1296); `causal_lm.lora_train_step.b1x32_f32`
+  (LoRA rank 8 on 12 projections, adapters only, 30 steps, loss strictly
+  decreases); `trainer.grad_accum.b7x8_accum3_f32` (4 micro-batches, accum=3,
+  groups 3+1, weights/loss/grad-norm verified against manual full-batch-mean
+  reference); `trainer.checkpoint_roundtrip.b1x8_f32` (dropout=0.1 model after
+  3 optimizer steps; save+load roundtrip must restore weights, optimizer state
+  and dropout seed/counter pairs exactly). The four self-checked rows carry
+  protocol-declared bounds; the LoRA row checks loss inequality. All Domain-B
+  rows are NYXO-only because PyTorch/PEFT are unavailable offline.
 - **C model inference** (`models` section): `nyx_nn::CausalLM` (295,552
   parameters, 2 layers, D=128, 4 query heads, 2 KV heads, FF=256, vocab 512,
   max_seq_len 64, RoPE, RMSNorm, tied embeddings, seed 7) under `no_grad`:
@@ -188,6 +201,12 @@ Domains are reported separately and never combined into one score.
   and greedy loop are identical). ONNX Runtime environment/providers/model
   SHA-256 are recorded in results and the manifest. Quantized model rows and
   training/agent/retriever rows are NYXO-only and never counted as wins.
+- Domain-B P5 rows measure float64 or float32 as declared in each protocol
+  row; the gradcheck rows are verified by explicit finite-difference
+  tolerances (eps 1e-6, atol 1e-5, rtol 1e-4; max_abs_error <= 1e-5), the
+  accumulation and checkpoint rows by equivalence/exactness self-checks
+  declared in the protocol. Mixed-precision training is not implemented and
+  no mixed-precision row exists.
 - Python tokenization is a pure-Python UTF-8 byte-list round trip because no
   external tokenizer library is installed offline; Python JSON uses the CPython
   stdlib C `json` module.
