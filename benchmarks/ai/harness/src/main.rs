@@ -10,7 +10,7 @@
 //! `agents` (JSON, tool dispatch, workflows, streaming, vector search, RAG),
 //! `media` (PNG/WAV preprocessing), `data` (columnar CSV parse, filter,
 //! group-by, sort and join) and `m4` (Mission 4 integrated layers + native
-//! AVI video encode).
+//! AVI video encode) and `m5` (Mission 5 unified UIR scalar/AIG/training rows).
 
 mod agents;
 mod common;
@@ -18,6 +18,7 @@ mod data;
 mod export;
 mod gpu;
 mod m4;
+mod m5;
 mod media;
 mod models;
 mod numeric;
@@ -56,10 +57,7 @@ fn opencl_devices_json() -> Json {
                 "global_memory_bytes",
                 Json::int(d.global_memory_bytes as i64),
             );
-            o.set(
-                "local_memory_bytes",
-                Json::int(d.local_memory_bytes as i64),
-            );
+            o.set("local_memory_bytes", Json::int(d.local_memory_bytes as i64));
             o
         })
         .collect();
@@ -295,7 +293,10 @@ fn main() {
         cuda.devices.len()
     );
     let opencl = probe_opencl();
-    println!("opencl gpu: available={} reason={}", opencl.available, opencl.reason);
+    println!(
+        "opencl gpu: available={} reason={}",
+        opencl.available, opencl.reason
+    );
     for d in &opencl.devices {
         println!(
             "  gpu[{}]: {} | platform {} | driver {} | {} | {} compute units | {} MiB global | {} KiB local",
@@ -307,7 +308,9 @@ fn main() {
         println!("note: the GPU section will be skipped (explicit reason above); CPU rows are never labelled GPU.");
     }
     if !cuda.available {
-        println!("note: CUDA backend is not compiled into this build; CUDA requests fail explicitly.");
+        println!(
+            "note: CUDA backend is not compiled into this build; CUDA requests fail explicitly."
+        );
     }
     println!();
 
@@ -351,6 +354,11 @@ fn main() {
         println!();
         println!("-- m4 (Mission 4 integrated layers + native AVI encode) --");
         sections.push(("m4", m4::run_m4()));
+    }
+    if want("m5") {
+        println!();
+        println!("-- m5 (unified UIR engines, AIG legacy/UIR pairs, training) --");
+        sections.push(("m5", m5::run_m5()));
     }
 
     let mut failed = false;
