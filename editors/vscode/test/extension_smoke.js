@@ -88,6 +88,7 @@ const configValues = { executablePath: '', runtimeWorkspace: '', checkOnSave: tr
 let workspaceFolders = [];
 let activeEditor;
 let quickPickChoice;
+let inputBoxValue;
 let appliedEdits = 0;
 
 const vscode = {
@@ -136,6 +137,7 @@ const vscode = {
     showErrorMessage(msg) { messages.error.push(msg); return Promise.resolve(undefined); },
     showWarningMessage(msg) { messages.warning.push(msg); return Promise.resolve(undefined); },
     showQuickPick() { return Promise.resolve(quickPickChoice); },
+    showInputBox() { return Promise.resolve(inputBoxValue); },
     showOpenDialog() { return Promise.resolve(undefined); },
     createTerminal() { return { show() {} }; },
   },
@@ -217,6 +219,7 @@ async function main() {
     'nyxo.runFile', 'nyxo.stopExecution', 'nyxo.selectRuntime', 'nyxo.buildCli',
     'nyxo.openTerminal', 'nyxo.checkFile', 'nyxo.formatDocument', 'nyxo.profileFile',
     'nyxo.runTests', 'nyxo.deployBundle', 'nyxo.runDoctor',
+    'nyxo.aiInit', 'nyxo.aiCheck', 'nyxo.aiDoctor', 'nyxo.aiDevices', 'nyxo.aiBenchmark',
   ]) {
     assert.ok(commands.has(name), 'missing command ' + name);
   }
@@ -227,8 +230,13 @@ async function main() {
 
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   const contributed = pkg.contributes.commands.map(c => c.command);
-  for (const name of ['nyxo.formatDocument', 'nyxo.profileFile', 'nyxo.runTests', 'nyxo.deployBundle', 'nyxo.runDoctor']) {
+  for (const name of ['nyxo.formatDocument', 'nyxo.profileFile', 'nyxo.runTests', 'nyxo.deployBundle', 'nyxo.runDoctor',
+    'nyxo.aiInit', 'nyxo.aiCheck', 'nyxo.aiDoctor', 'nyxo.aiDevices', 'nyxo.aiBenchmark']) {
     assert.ok(contributed.includes(name), 'package.json does not contribute ' + name);
+  }
+  const snippets = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'snippets', 'nyxo.json'), 'utf8'));
+  for (const prefix of ['importai', 'nyxoai4', 'nyxoaitransformer', 'nyxoaitext', 'nyxoaiimages', 'nyxoailora', 'nyxoaiinfer', 'nyxoaicustom', 'nyxoaimedia', 'nyxoaisave']) {
+    assert.ok(Object.values(snippets).some(s => s.prefix === prefix), 'missing snippet ' + prefix);
   }
 
   // 2. Completions and GPU graph hover.
@@ -243,6 +251,32 @@ async function main() {
   assert.ok(h2 && h2.contents.value.includes('check_gpu_supported'), JSON.stringify(h2));
   const h3 = hoverProviders[0].provideHover(hoverDoc, new Position(2, 6));
   assert.ok(h3 && h3.contents.value.includes('run_graph_gpu'));
+
+  // 2b. Mission 4 nyxo.ai completions and hovers.
+  const aiImportDoc = new FakeDocument('C:\\tmp\\ai_a.nyx', 'from nyxo.ai import \n');
+  const aiImportItems = completionProviders[0].provideCompletionItems(aiImportDoc, new Position(0, 20));
+  for (const name of ['Sequential', 'Dense', 'TransformerBlock', 'BatchNorm1d', 'Dataset', 'AdamW', 'CrossEntropy', 'load_model', 'device', 'vision', 'audio', 'video']) {
+    assert.ok(aiImportItems.some(i => i.label === name), 'nyxo.ai import completion missing ' + name);
+  }
+  const aiAttrDoc = new FakeDocument('C:\\tmp\\ai_b.nyx', 'import nyxo.ai as ai\nmodel = ai.Seq\n');
+  const aiAttrItems = completionProviders[0].provideCompletionItems(aiAttrDoc, new Position(1, 15));
+  assert.ok(aiAttrItems.some(i => i.label === 'Sequential'));
+  const visionImportDoc = new FakeDocument('C:\\tmp\\ai_c.nyx', 'from nyxo.ai.vision import \n');
+  const visionItems = completionProviders[0].provideCompletionItems(visionImportDoc, new Position(0, 27));
+  assert.ok(visionItems.some(i => i.label === 'Image'));
+  const visionAttrDoc = new FakeDocument('C:\\tmp\\ai_d.nyx', 'import nyxo.ai as ai\nim = ai.vision.Im\n');
+  const visionAttrItems = completionProviders[0].provideCompletionItems(visionAttrDoc, new Position(1, 18));
+  assert.ok(visionAttrItems.some(i => i.label === 'Image'));
+  const aiHoverDoc = new FakeDocument('C:\\tmp\\ai_e.nyx',
+    'import nyxo.ai as ai\nm = ai.Sequential([ai.Dense(2, 2), ai.GELU()])\nloss = ai.CrossEntropy(label_smoothing=0.1)\nd = ai.Dataset.from_text("x.txt", seq_len=8)\nd2 = ai.Dataset.from_arrays([], [])\nft.layers[2].attach_lora(4)\nbr = ai.MultiHeadAttention(16, 2, n_kv_heads=1)\nblock = ai.TransformerBlock(16, 2)\ncn = ai.BatchNorm1d(4)\n');
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(1, 6)).contents.value.includes('Sequential'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(2, 21)).contents.value.includes('label_smoothing'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(3, 18)).contents.value.includes('from_text'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(4, 8)).contents.value.includes('Dataset'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(5, 20)).contents.value.includes('attach_lora'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(6, 6)).contents.value.includes('MultiHeadAttention'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(7, 9)).contents.value.includes('TransformerBlock'));
+  assert.ok(hoverProviders[0].provideHover(aiHoverDoc, new Position(8, 8)).contents.value.includes('BatchNorm1d'));
 
   // 3. Format diagnostics on an invalid file (valid files are checked for syntax only).
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nyxo_vscode_smoke_'));
@@ -300,8 +334,62 @@ async function main() {
   await waitFor(() => outputText.includes('[process exited with code 0]') && outputText.includes('profile: tier=3'), 'profileFile completion');
   assert.ok(outputText.includes('Hello, world!'), outputText);
 
+  // 5. Mission 4: `nyxo ai ...` commands, AI-aware diagnostics, profiling
+  // stays available for examples/ai/mission4 scripts.
+  const aiOkFile = path.join(proj, 'ai_ok.nyx');
+  const aiOkText = 'import nyxo.ai as ai\nm = ai.Sequential([ai.Dense(2, 2, seed=1)])\nprint(m.kind)\n';
+  fs.writeFileSync(aiOkFile, aiOkText);
+  const aiOkDoc = new FakeDocument(aiOkFile, aiOkText);
+  activeEditor = { document: aiOkDoc };
+  messages.info.length = 0;
+  messages.error.length = 0;
+  await commands.get('nyxo.aiCheck')();
+  await waitFor(() => messages.info.some(m => m.includes('NYXO AI check passed')), 'aiCheck completion');
+  assert.ok(messages.info.some(m => m.includes('uses nyxo.ai')), JSON.stringify(messages.info));
+  await commands.get('nyxo.checkFile')();
+  assert.deepStrictEqual(diagnosticsMap.get(aiOkFile) || [], [], 'valid AI file should have no diagnostics');
+
+  const aiBadFile = path.join(proj, 'ai_bad.nyx');
+  const aiBadText = 'import nyxo.ai as ai\ndef broken(:\n';
+  fs.writeFileSync(aiBadFile, aiBadText);
+  activeEditor = { document: new FakeDocument(aiBadFile, aiBadText) };
+  messages.error.length = 0;
+  await commands.get('nyxo.aiCheck')();
+  await waitFor(() => messages.error.some(m => m.includes('NYXO AI check failed')), 'aiCheck failure');
+  await commands.get('nyxo.checkFile')();
+  assert.ok((diagnosticsMap.get(aiBadFile) || []).length > 0, 'expected diagnostics for invalid AI file');
+
+  activeEditor = { document: aiOkDoc };
+  messages.error.length = 0;
+  await commands.get('nyxo.profileFile')();
+  await waitFor(() => outputText.includes('profile: tier=3'), 'profileFile on AI example');
+
+  workspaceFolders = [{ uri: { fsPath: tmp } }];
+  inputBoxValue = 'nyxo-ai-app';
+  messages.info.length = 0;
+  await commands.get('nyxo.aiInit')();
+  await waitFor(() => messages.info.some(m => m.includes('NYXO AI project created')), 'aiInit completion');
+  assert.ok(fs.existsSync(path.join(tmp, 'nyxo-ai-app', 'main.nyx')) || fs.existsSync(path.join(tmp, 'nyxo-ai-app', 'nyxo.json')) ||
+    fs.readdirSync(path.join(tmp, 'nyxo-ai-app')).length > 0, 'nyxo ai init did not create project files');
+
+  messages.info.length = 0;
+  await commands.get('nyxo.aiDevices')();
+  await waitFor(() => messages.info.some(m => m.includes('NYXO AI device report complete')), 'aiDevices completion');
+  assert.ok(outputText.includes('cpu'), outputText);
+
+  messages.info.length = 0;
+  await commands.get('nyxo.aiBenchmark')();
+  await waitFor(() => messages.info.some(m => m.includes('NYXO AI quick benchmark complete')), 'aiBenchmark completion');
+  assert.ok(outputText.includes('matmul.f32'), outputText);
+
+  workspaceFolders = [{ uri: { fsPath: proj } }];
+  messages.info.length = 0;
+  await commands.get('nyxo.aiDoctor')();
+  await waitFor(() => messages.info.some(m => m.includes('NYXO AI doctor report complete')), 'aiDoctor completion');
+  assert.ok(outputText.includes('runtime') || outputText.includes('nyxo.ai'), outputText);
+
   fs.rmSync(tmp, { recursive: true, force: true });
-  console.log('extension smoke: OK (commands=11, CLI=' + nyxoExe + ')');
+  console.log('extension smoke: OK (commands=16, CLI=' + nyxoExe + ')');
 }
 
 main().catch(error => {

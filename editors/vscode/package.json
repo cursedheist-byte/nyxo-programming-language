@@ -27,13 +27,19 @@
       { "command": "nyxo.profileFile", "title": "NYXO: Profile File" },
       { "command": "nyxo.runTests", "title": "NYXO: Run Tests" },
       { "command": "nyxo.deployBundle", "title": "NYXO: Deploy Bundle" },
-      { "command": "nyxo.runDoctor", "title": "NYXO: Run Doctor" }
+      { "command": "nyxo.runDoctor", "title": "NYXO: Run Doctor" },
+      { "command": "nyxo.aiInit", "title": "NYXO AI: New AI Project (nyxo ai init)" },
+      { "command": "nyxo.aiCheck", "title": "NYXO AI: Check File with nyxo ai check" },
+      { "command": "nyxo.aiDoctor", "title": "NYXO AI: Run AI Doctor" },
+      { "command": "nyxo.aiDevices", "title": "NYXO AI: Show Training Devices" },
+      { "command": "nyxo.aiBenchmark", "title": "NYXO AI: Quick Benchmark" }
     ],
     "menus": {
       "editor/title": [{ "command": "nyxo.runFile", "when": "resourceExtname == .nyx", "group": "navigation@1" }],
       "editor/context": [
         { "command": "nyxo.runFile", "when": "resourceExtname == .nyx", "group": "navigation@1" },
         { "command": "nyxo.checkFile", "when": "resourceExtname == .nyx", "group": "navigation@2" },
+        { "command": "nyxo.aiCheck", "when": "resourceExtname == .nyx", "group": "navigation@2" },
         { "command": "nyxo.profileFile", "when": "resourceExtname == .nyx", "group": "navigation@3" },
         { "command": "nyxo.formatDocument", "when": "resourceExtname == .nyx", "group": "1_modification@1" }
       ]

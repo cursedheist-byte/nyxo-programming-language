@@ -101,6 +101,24 @@ The native AI stack is available to `.nyx` programs through `import nyx_ai` / `f
 - Snippets (`nyxai`, `tensor`, `aistep`, `causallm`, `nyxagents`) insert working API shapes based on the executable examples in `examples/ai/`.
 - Running an AI example works through the normal **NYXO: Run File** command, e.g. `examples/ai/01_tensor_basics.nyx`. Output appears in the NYXO Output channel. Full AI documentation is in `docs/ai/` in the NYXO repository.
 
+## Mission 4 AI support (`nyxo.ai`)
+
+The Mission 4 high-level API (`import nyxo.ai as ai`) gets first-class editor support, backed only by symbols that exist in the runtime:
+
+- **Completions**: `import nyxo` / `from nyxo` module names; `from nyxo.ai import ...` offers the high-level exports (`Sequential`, `Dense`, `Linear`, `Embedding`, `LayerNorm`, `RmsNorm`, `BatchNorm1d`, `Dropout`, `Flatten`, `Conv2D`, `MaxPool2D`, `AvgPool2D`, activation layers, `MultiHeadAttention`, `MHA`, `GQA`, `TransformerBlock`, `Model`, `Dataset`, losses, optimizers, `load_model`, `save_model`, ...) plus the submodules (`tensor`, `autograd`, `nn`, `optim`, `losses`, `data`, `models`, `inference`, `agents`, `vector`, `train`, `device`, `graph`, `formats`, `vision`, `audio`, `video`). `from nyxo.ai.vision import ...`, `ai.<symbol>` and `ai.<submodule>.<item>` complete the corresponding items.
+- **Hovers**: signatures and behavior notes for the four-line workflow (`Sequential`, `Dense`, `compile`, `fit`, `evaluate`, `predict*`, `save`, `summary`), `Dataset.from_csv/from_json/from_jsonl/from_text/from_images/from_arrays/from_tensor` and `split`, LoRA (`attach_lora`, `merge_lora`, `set_requires_grad`), `BatchNorm1d`, `label_smoothing`, `TransformerBlock`/`MultiHeadAttention`/`GQA`, `Model`, checkpoint I/O, media (`Image`, `Wav`, `Video`) and `device` helpers. Notes state real limits (e.g. custom `ai.Model` and unmerged LoRA adapters cannot be saved, CUDA is not compiled in).
+- **Snippets**: `importai`, `nyxoai4` (complete four-line workflow), `nyxoaitransformer`, `nyxoaitext`, `nyxoaiimages`, `nyxoailora`, `nyxoaiinfer`, `nyxoaicustom`, `nyxoaimedia`, `nyxoaisave`.
+- **Commands** (all call the real CLI and stream output to the **NYXO** Output channel):
+  - **NYXO AI: New AI Project** — `nyxo ai init <name>` (prompts for a project directory name).
+  - **NYXO AI: Check File with nyxo ai check** — `nyxo ai check <file> --json`.
+  - **NYXO AI: Run AI Doctor** — `nyxo ai doctor [workspace]` (runtime, CPU/RAM, GPU/driver, backend and dependency report; exits 1 when `nyxo ai check` fails for a project).
+  - **NYXO AI: Show Training Devices** — `nyxo ai devices`.
+  - **NYXO AI: Quick Benchmark** — `nyxo ai benchmark --quick`.
+  - **NYXO: Profile File** continues to work for AI scripts (`nyxo profile <file>`).
+- **Diagnostics**: `nyxo check` stays the primary parser diagnostic source. For files that import `nyxo.ai` or `nyxo`, saving, opening or running **Check File** also runs `nyxo ai check <file> --json`; if it reports a problem not already shown by the syntax check, a warning diagnostic is added so the Problems panel is not silent.
+
+The extension still does not bundle an AI runtime or GPU backend; it drives the selected `nyxo` executable. The smoke test (`npm run smoke`) verifies the new commands, completions, hovers, snippets and AI diagnostics headlessly against a real `nyxo` binary.
+
 ## Examples
 
 See the sample files `examples/hello.nyx` and `examples/display.nyx`. These use syntax and runtime behavior verified against the current NYXO CLI. AI programs from the repository's `examples/ai/` directory (tensors, autograd, neural networks, transformer LM, agents, RAG, compiled graph, formats) can be run the same way.
