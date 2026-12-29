@@ -1,0 +1,21 @@
+== Python/NumPy Protocol 4.0 baseline (Mission 4 rows) ==
+  python_version: 3.14.7
+  numpy_version: 2.5.2
+  blas_name: scipy-openblas
+  blas_version: 0.3.34.0.0
+  openblas_num_threads_env: 8
+  omp_num_threads_env: 8
+  logical_cpus: 8
+
+m4.native.batch_norm_forward.b128x64_f32         0.123 ms       8116.88 ops/s
+m4.bn1d.forward_train.b128x64_f32                0.126 ms       7945.97 ops/s
+m4.bn1d.train_step.b128x64_f32                   0.189 ms       5292.41 steps/s
+m4.ce.label_smoothing.forward.b64x1000_f32       0.909 ms       1100.47 ops/s
+m4.ce.label_smoothing.backward.b64x1000_f32      1.621 ms        616.94 ops/s
+m4.mha.forward.b2x64x256_h8_f32                  3.702 ms        270.12 ops/s
+m4.gqa.forward.b2x64x256_h8_kv2_f32              3.569 ms        280.21 ops/s
+m4.block.forward.b2x32x128_h4_kv2_f32            9.713 ms        102.95 ops/s
+m4.block.train_step.b2x32x128_h4_kv2_f32         6.141 ms        162.84 steps/s
+m4.lora.linear_forward.b64x256_to512_r8_f32      0.695 ms       1439.47 ops/s
+
+wrote 10 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m4\block1_python_m4.json

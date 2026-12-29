@@ -1,0 +1,1042 @@
+{
+  "protocol_version": "4.0",
+  "suite": "nyxo_ai_bench_m4",
+  "title": "NYXO AI Benchmark Protocol 4.0 — Mission 4: AI-First Language Completion",
+  "status": "frozen_for_mission4_campaign",
+  "supersedes": "3.0",
+  "historical_protocols": {
+    "protocol_2_5": {
+      "path": "benchmarks/ai/benchmark_protocol.json",
+      "sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+      "immutable": true
+    },
+    "protocol_3_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m3.json",
+      "sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+      "immutable": true,
+      "note": "Protocol 3.0 raw data, comparison, manifest, scorecard and report remain authoritative for the 75 Mission 3 rows and are never rewritten by Protocol 4.0 tooling."
+    },
+    "note": "Protocol 4.0 writes only new *_m4 files (benchmark_protocol_m4.json, results/raw_m4/, results/comparison_m4.json/.md, results/methodology_audit_m4.json, mission4_manifest.json, MISSION_4_SCORECARD.md, AI_BENCHMARK_PROTOCOL_4.md)."
+  },
+  "domains": {
+    "A_numerical_computing": {
+      "code": "A"
+    },
+    "B_machine_learning_training": {
+      "code": "B"
+    },
+    "C_model_inference": {
+      "code": "C"
+    },
+    "D_ai_data_infrastructure": {
+      "code": "D"
+    },
+    "E_agents_orchestration": {
+      "code": "E"
+    },
+    "F_data_engineering": {
+      "code": "F"
+    }
+  },
+  "tiers": {
+    "native": "Direct call into a native NYXO kernel or codec (nyx_tensor kernel or nyx_media encoder) without autograd graph construction or higher-level module orchestration. Rows: m4.native.batch_norm_forward, m4.video.avi_encode.",
+    "integrated": "NYXO integrated AI stdlib module path (nyx_nn layer/loss/attention/block/LoRA with nyx_autograd awareness where applicable); no external library is linked or called inside the NYXO row. Rows: m4.bn1d.forward_train, m4.ce.label_smoothing.forward, m4.ce.label_smoothing.backward, m4.mha.forward, m4.gqa.forward, m4.block.forward, m4.lora.linear_forward.",
+    "direct": "Direct execution of the strongest available external reference runtime on this host: NumPy 2.5.2 / OpenBLAS 0.3.34 (manual float32 implementations in python_baseline_m4.py). This is the reference side of every matched row and is reported as a separate direct-reference table; external-library performance is never attributed to NYXO. PyTorch/TensorFlow/JAX/PEFT are not installed (see blocked_external_references).",
+    "end_to_end": "Complete optimization step executed sequentially: zero_grad + forward + loss + reverse-mode backward + optimizer update (m4.bn1d.train_step, m4.block.train_step). Whole-workflow process timings for the Mission 4 examples are supplementary, reported separately, and never mixed into matched verdicts."
+  },
+  "tier_reporting_policy": "Verdicts are computed per row and summarized separately per tier (native, integrated, end-to-end) and per domain; the direct reference side has its own table. No cross-tier pooled score or single combined headline is produced. Ties are never reported as wins. NYXO-only rows (reference_available=false) are never wins or losses.",
+  "hardware": {
+    "host": "single physical Windows workstation (shared, no CPU pinning)",
+    "os": "Microsoft Windows 10 Pro 10.0.19045 (x86_64)",
+    "cpu": "Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz",
+    "cpu_cores": 4,
+    "logical_cpus": 8,
+    "cpu_isa": {
+      "sse2": true,
+      "sse4_1": true,
+      "sse4_2": true,
+      "avx": true,
+      "avx2": false,
+      "fma": false,
+      "neon": false
+    },
+    "ram_bytes": 17133076480,
+    "gpu": {
+      "name": "GeForce GT 730",
+      "vendor": "NVIDIA Corporation",
+      "platform": "NVIDIA CUDA (OpenCL 1.2 CUDA 9.1.84)",
+      "driver_version": "391.35",
+      "device_version": "OpenCL 1.1 CUDA",
+      "opencl_c_version": "OpenCL C 1.1",
+      "compute_units": 2,
+      "max_clock_mhz": 1400,
+      "max_work_group_size": 1024,
+      "global_memory_bytes": 4294967296,
+      "local_memory_bytes": 49152,
+      "cuda_compute_capability": "2.1",
+      "cuda_available": false,
+      "cuda_reason": "CUDA backend is not compiled into this build (no CUDA kernels); CUDA driver 9.1 reports the GeForce GT 730 device, used only through OpenCL 1.1.",
+      "opencl_cpu_device_excluded": "Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [Intel(R) OpenCL] (excluded; never used for GPU rows)",
+      "execution_verification": "GpuContext::verify_execution() device self-test must pass before any GPU row is emitted; every GPU row downloads and checks its result against the native CPU result."
+    },
+    "hardware_matching_policy": "Both implementations in every matched row run on the same host, same OS, same logical CPUs (8) and same input tensors in the same campaign block. GPU rows are never mixed with CPU rows in comparative claims."
+  },
+  "software": {
+    "nyxo_harness": "nyx_ai_bench 0.1.0 (benchmarks/ai/harness), release build including the m4 section (Mission 4 rows)",
+    "rustc": "rustc 1.101.0 (4fe83d837, 2026-12-22), LLVM 23.1.8",
+    "cargo": "cargo 1.101.0 (6b5fa4792, 2026-12-16)",
+    "target_triple": "x86_64-pc-windows-gnu",
+    "python": "CPython 3.14.7",
+    "numpy": "2.5.2",
+    "numpy_blas": "scipy-openblas 0.3.34.0.0 (OpenBLAS 0.3.34.0.0 USE64BITINT DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24)",
+    "onnxruntime": "1.30.0 (CPUExecutionProvider)",
+    "pandas": "3.0.5",
+    "pillow": "12.3.0",
+    "m4_reference": "manual NumPy 2.5.2 float32 implementations in benchmarks/ai/python_baseline_m4.py (BatchNorm, label-smoothed CE, MHA/GQA, RMSNorm+GQA+SwiGLU block forward/backward, LoRA Linear)",
+    "absent_frameworks": [
+      "torch",
+      "tensorflow",
+      "jax",
+      "peft",
+      "transformers",
+      "onnx",
+      "faiss-cpu / faiss-gpu",
+      "hnswlib",
+      "langgraph",
+      "langchain",
+      "llama.cpp",
+      "cupy",
+      "pyopencl",
+      "scipy"
+    ]
+  },
+  "backend_versions": {
+    "nyxo_cpu": "nyx_tensor native CPU kernels (runtime-dispatched x86 AVX1 + scalar fallback, persistent 8-thread pool); no external BLAS/MKL/OpenBLAS library linked",
+    "nyxo_autograd": "nyx_autograd reverse-mode tape (float32 Mission 4 rows)",
+    "nyxo_nn_m4": "nyx_nn BatchNorm1d, label-smoothed cross-entropy, MultiHeadAttention (MHA/GQA), TransformerBlock (RMSNorm + GQA + SwiGLU), LoRA Linear, SGD/AdamW (native Rust)",
+    "nyxo_media": "nyx_media video AVI encoder/decoder (native Rust, uncompressed BI_RGB 24-bit with idx1 index)",
+    "reference_cpu": "NumPy 2.5.2 (scipy-openblas 0.3.34.0.0) float32 vectorized/GEMM kernels; Python 3.14.7"
+  },
+  "compiler_config": {
+    "nyxo_rust": {
+      "command": "cargo build --release --offline -p nyx_ai_bench",
+      "profile": "release (workspace Cargo.toml: lto=\"thin\", codegen-units=1, default opt-level=3, debug-assertions off, overflow-checks off)",
+      "target": "x86_64-pc-windows-gnu",
+      "rustflags_env": null,
+      "cargo_target_dir": "E:\\nyxo-target (external target directory, no source effect)",
+      "notes": "No external BLAS/CUDA linked. SIMD selection is runtime CPUID dispatch (AVX1 on this host; AVX2/FMA not available on i7-3770)."
+    },
+    "reference_python_m4": {
+      "command": "python benchmarks/ai/python_baseline_m4.py --out <file>",
+      "flags": "CPython 3.14.7 default build; bytecode caches warmed before runs; no -O; NumPy wheel compiled with OpenBLAS dynamic arch",
+      "env": {
+        "PYTHONUTF8": "1",
+        "OPENBLAS_NUM_THREADS": "8",
+        "OMP_NUM_THREADS": "8"
+      }
+    },
+    "env_hygiene": "NYXO_NUM_THREADS, RUSTFLAGS and RAYON_NUM_THREADS unset; PYTHONUTF8=1; Python reference children get OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8."
+  },
+  "thread_policy": {
+    "nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on this host); nyx_tensor CPU thread pool for parallel matmul/reductions; small shapes stay serial as declared",
+    "reference": "OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 for NumPy/OpenBLAS rows; NumPy elementwise kernels single-threaded; Python manual references use vectorized NumPy ops (OpenBLAS threads=8 for SGEMM)",
+    "row_specific": "each row declares threads_nyxo and threads_reference (null for NYXO-only rows)"
+  },
+  "timing_methodology": {
+    "clock": "monotonic wall clock: Rust std::time::Instant::now() per rep (nanosecond resolution); Python time.perf_counter() per rep (nanosecond resolution)",
+    "unit": "milliseconds (ms) for time; throughput = work_per_iter / median_seconds in the row's declared rate unit",
+    "per_rep": "every measured repetition is timed individually and its raw sample is stored in raw_timings_ms; warmup reps are not timed",
+    "headline": "T_NYXO / T_ref = median of pooled per-rep samples (single rep per iteration); rate = work_per_iter / (per_iter_ms / 1000)",
+    "in_process_scope": "NYXO rows time only the in-process workload region (no CLI startup, no dataset loading, no file I/O except the AVI row which returns the encoded byte stream); Python reference rows time the equivalent in-process NumPy workload.",
+    "training_step_scope": "for m4.bn1d.train_step and m4.block.train_step each repetition is one complete sequential training step (zero_grad, forward, loss, backward, optimizer step); samples are consecutive steps after the declared warmup steps; loss_first_measured and loss_last_measured record the first and last measured step losses.",
+    "phase_separation": "Protocol 4.0 measures single-phase in-process workloads only; no GPU, I/O, model-load or phase-separated extras are emitted. Whole-workflow examples are supplementary and excluded from matched classification.",
+    "notes": "No batched averaging, no outlier trimming, no winsorising; all raw per-rep samples are retained in the manifest and audit."
+  },
+  "warmup_and_reps": {
+    "warmup_policy": "per-row warmup declared in the protocol row (2-3 unmeasured iterations before timing); warmup excluded from statistics",
+    "reps_policy": "30 measured repetitions per run for all 11 rows (warmup 2 or 3 per row); 4 ABBA blocks give 120 pooled samples per side for every matched row",
+    "close_comparison_policy": "4 blocks x 30 reps/run = 120 pooled samples per side (>=101 paired/interleaved rule) for every matched row",
+    "sequential_step_policy": "train_step rows run 3 (BN) or 2 (block) warmup steps and 30 measured steps in sequence within each process; all blocks start from bit-identical initial weights and data"
+  },
+  "statistics": {
+    "primary_location": "median of pooled per-rep samples (robust to right-skewed timing and host load)",
+    "median_ci": "distribution-free 95% CI of the median via order statistics (exact binomial lower quantile for n <= 1024, normal approximation above 1024), as in compare_results.py::describe_samples",
+    "bootstrap_ratio_ci": "seeded percentile bootstrap 95% CI for S = median(T_ref*)/median(T_NYXO*) with 2,000 resamples per side per row (resampling with replacement within each side), seed = first 64 bits of SHA-256(row id) as uint64 (numpy.random.default_rng), 2.5%/97.5% linear-interpolated percentiles",
+    "significance_tests": {
+      "mann_whitney_u": "two-sided tie- and continuity-corrected normal-approximation Mann-Whitney U on pooled per-rep samples (primary; p reported and thresholded at 0.01 for WIN/LOSS)",
+      "welch_t": "two-sided Welch t statistic with normal-approximation p (diagnostic; reported alongside)",
+      "alpha": 0.01
+    },
+    "close_comparison_flag": "0.95 <= S <= 1.05 (flagged; must satisfy >=101 pooled reps/side, which all matched rows do)",
+    "pooling": "raw per-rep samples from all 4 blocks concatenated in campaign order per side; pooled statistics recomputed from samples; block-level medians also stored in the manifest for audit",
+    "geomean_policy": "geometric mean S only per domain/category for context; never a single combined score across domains and never used to hide individual losses"
+  },
+  "ratio_definitions": {
+    "T_NYXO": "pooled median per-rep wall time of the NYXO implementation in ms",
+    "T_ref": "pooled median per-rep wall time of the external reference implementation in ms",
+    "P_NYXO": "NYXO throughput in the row's declared rate unit (work_per_iter / T_NYXO)",
+    "P_ref": "reference throughput in the same rate unit (work_per_iter / T_ref)",
+    "R_t": "T_NYXO / T_ref (time ratio; <1 means NYXO faster, >1 slower)",
+    "S": "T_ref / T_NYXO = 1 / R_t (speedup of NYXO; >1 means NYXO faster)",
+    "R_throughput": "P_NYXO / P_ref (throughput ratio; >1 means NYXO has higher throughput; equals 1/R_t when work per iteration is identical and throughput is reciprocal of time)",
+    "consistency_check": "R_throughput must equal 1/R_t within 1e-3 relative (both computed from the same work_per_iter/median time); any mismatch fails validation"
+  },
+  "correctness_policy": {
+    "general": "every matched row must pass output correctness checks (fingerprints or structural/self-check metrics) before its timing is eligible for any WIN or LOSS classification; correctness failure => INVALID",
+    "numeric_fingerprint": "float64 reduction fingerprint (numel, first, sum, abs_sum) compared between NYXO and reference with per-row rel tolerance and absolute floor: |diff| <= rel * max(1, |nyxo|, |ref|) + abs_floor; numel exact",
+    "tolerance_table": "per-row tolerance object is authoritative (rel=2e-4, abs_floor=1e-5 for all fingerprint rows); compare_results_m4.py enforces it independently",
+    "training_step_rows": "m4.bn1d.train_step and m4.block.train_step carry validation objects: deterministic_equal ['parameters'], numeric_equal {loss_first_measured, loss_last_measured} within 1e-4, flags_true ['loss_decreased'], special loss_decreased_and_last_lt_first; no output fingerprint (stateful sequential steps, Protocol 3.0 precedent)",
+    "nyxo_only_row": "m4.video.avi_encode is checked by roundtrip self-check (byte-exact frames/dimensions, fps within 0.01) before timing and by fingerprint determinism across blocks; no external reference exists",
+    "determinism": "fingerprints and non-timing deterministic extras must be identical across all 4 blocks on each side; deterministic fields (name, category, shape, dtype, warmup, iters, rate_unit) must match across blocks and matched sides",
+    "arithmetic_audit": "raw sample count equals iters (30), all samples finite positive, pooled median equals recomputed median within 1e-6 ms, statistics fields match describe_samples within rounding, total_ms equals sum of raw within rounding, rate equals work_per_iter/median time, flops_per_iter/gflops consistent, rate_unit equal across sides, R_throughput consistent with 1/R_t within 1e-3 relative"
+  },
+  "classification_rules": {
+    "precedence": [
+      "NOT YET TESTED: protocol row has no measured data",
+      "INVALID: measured data exists but any validation check fails (correctness, tolerance, parameter match, loss decrease, iterations/warmup mismatch, missing reference for a reference_available row, deterministic drift, arithmetic audit failure, missing raw samples, roundtrip failure)",
+      "NYXO-ONLY: reference_available=false row with verified NYXO-only self-check (never counted as a win or loss)",
+      "matched rows (reference_available=true and all checks pass):",
+      "  NYXO WIN: S > 1.0 AND bootstrap_ci95_low(S) > 1.0 AND mann_whitney_p < 0.01",
+      "  NYXO LOSS: S < 1.0 AND bootstrap_ci95_high(S) < 1.0 AND mann_whitney_p < 0.01",
+      "  STATISTICAL TIE: otherwise (includes S within noise, CI spanning 1.0, or p >= 0.01)"
+    ],
+    "no_uncertain_wins": "a result that does not satisfy both the bootstrap CI and p<0.01 criteria is reported as STATISTICAL TIE, never as a win or loss",
+    "tie_never_win": "ties are never merged into win counts; summaries show WIN / LOSS / TIE / NYXO-ONLY counts separately",
+    "tier_separation": "verdicts and summaries are reported per tier and per domain; no pooled cross-tier claim; direct reference side timed separately; whole-workflow example timings (if reported) are supplementary NYXO-only and excluded from matched verdicts"
+  },
+  "campaign_design": {
+    "blocks": 4,
+    "order": [
+      "block1: NYXO -> Python m4 reference",
+      "block2: Python m4 reference -> NYXO",
+      "block3: NYXO -> Python m4 reference",
+      "block4: Python m4 reference -> NYXO"
+    ],
+    "interleaving": "ABBA at process level: N-P, P-N, N-P, P-N; each block runs the release harness with --only m4 (11 rows) and the Python m4 reference (10 rows); a short pause separates steps/blocks",
+    "raw_files": {
+      "nyxo": "benchmarks/ai/results/raw_m4/block{1..4}_nyxo.json",
+      "python_m4": "benchmarks/ai/results/raw_m4/block{1..4}_python_m4.json",
+      "logs": "benchmarks/ai/results/raw_m4/logs/",
+      "run_record": "benchmarks/ai/results/raw_m4/campaign_run.json"
+    },
+    "environment": "NYXO harness: PYTHONUTF8=1, OPENBLAS_NUM_THREADS/OMP_NUM_THREADS/NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed; Python m4 child: PYTHONUTF8=1, OPENBLAS_NUM_THREADS=8, OMP_NUM_THREADS=8, NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed",
+    "host_load_disclosure": "host is a shared Windows workstation (no CPU pinning, no VM isolation); interleaved ABBA blocks, pooled medians, distribution-free median CIs, seeded bootstrap ratio CIs and nonparametric significance tests avoid over-claiming; close or noisy results are reported as ties",
+    "validation": "compare_results_m4.py re-reads all 8 raw block files, validates schema/sample counts/side agreement/deterministic extras/fingerprints/tolerances/arithmetic, pools samples and emits manifest + scorecard + comparison artifacts; non-zero exit on any validation failure"
+  },
+  "audit": {
+    "script": "benchmarks/ai/compare_results_m4.py",
+    "output_artifacts": [
+      "benchmarks/ai/results/comparison_m4.json",
+      "benchmarks/ai/results/comparison_m4.md",
+      "benchmarks/ai/results/methodology_audit_m4.json",
+      "benchmarks/ai/mission4_manifest.json",
+      "benchmarks/ai/MISSION_4_SCORECARD.md"
+    ],
+    "checks": [
+      "raw block files parse as UTF-8 JSON and declare expected suites/protocols; each side has exactly 4 blocks with the expected row set (11 NYXO rows, 10 Python m4 rows in protocol order)",
+      "raw arithmetic, statistics recomputed from samples, and schedule: sample count equals iters=30 and warmup matches protocol on both sides/blocks; finite positive samples; total_ms, per_iter_ms, rate and statistics match recomputation; gflops/flops consistent",
+      "deterministic fields and extras: name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides; non-timing extras constant across blocks",
+      "numeric-fingerprint rows: fingerprints constant across 4 blocks on both sides; numel exact per protocol; first/sum/abs_sum within 2e-4*max(1,|nyxo|,|ref|)+1e-5; declared numeric extras (loss_value) match within 1e-4",
+      "training-step rows: exactly 128 (BatchNorm1d) and 147712 (TransformerBlock) parameters; loss_decreased true and loss_last_measured < loss_first_measured on both sides; first/last measured losses match across sides within 1e-4; no output fingerprint expected",
+      "NYXO-only AVI row: roundtrip_verified true; encoded_bytes=921928; frames=4; 320x240; fps=30.0; byte fingerprint deterministic across 4 blocks; never classified WIN or LOSS",
+      "work_per_iter/flops constant across blocks and sides; R_throughput consistent with 1/R_t within 1e-3 relative; close comparisons (0.95<=S<=1.05) have >=101 pooled reps per side",
+      "classification rules applied strictly and cross-checked from metrics; counts by tier/domain match; manifest, comparison and scorecard regenerated from the same in-memory data; SHA-256 hashes of protocol, sources, raw block files and outputs recorded in methodology_audit_m4.json and mission4_manifest.json"
+    ]
+  },
+  "reference_attribution": {
+    "native_nyxo": "All NYXO rows execute NYXO-native Rust code from this repository (nyx_tensor, nyx_autograd, nyx_nn, nyx_media). No external BLAS, CUDA, ONNX Runtime, Python library or NumPy is called inside NYXO rows.",
+    "integrated_external_libraries": "None in the NYXO benchmark path; integrated tier refers to NYXO's own integrated AI stdlib layers, not external libraries.",
+    "direct_external_reference": "Reference side executes NumPy 2.5.2 / OpenBLAS 0.3.34 directly via manual float32 reference code authored for this protocol (benchmarks/ai/python_baseline_m4.py). This is the strongest executable equivalent available offline; PyTorch, TensorFlow, JAX, PEFT and video codec libraries are not installed.",
+    "no_misattribution": "Performance of external reference libraries is never attributed to NYXO-native code; manual NumPy references are never described as PyTorch/TensorFlow/JAX/PEFT/OpenCV results."
+  },
+  "blocked_external_references": [
+    {
+      "framework": "PyTorch",
+      "status": "not installed (offline environment)",
+      "affected_rows": "all m4 layer/training rows (strongest DL framework equivalent unavailable)"
+    },
+    {
+      "framework": "TensorFlow",
+      "status": "not installed",
+      "affected_rows": "all m4 layer/training rows"
+    },
+    {
+      "framework": "JAX",
+      "status": "not installed",
+      "affected_rows": "all m4 layer/training rows"
+    },
+    {
+      "framework": "PEFT / Hugging Face transformers",
+      "status": "not installed",
+      "affected_rows": "m4.lora.linear_forward, fine-tuning equivalence"
+    },
+    {
+      "framework": "OpenCV / PyAV / ffmpeg / imageio-ffmpeg",
+      "status": "not installed; no C/C++ compiler to build a codec wrapper",
+      "affected_rows": "m4.video.avi_encode (NYXO-ONLY)"
+    },
+    {
+      "framework": "CUDA toolkit / nvcc / usable CUDA GPU",
+      "status": "not installed / GT 730 compute capability 2.1 unusable; CUDA not compiled into NYXO",
+      "affected_rows": "no GPU rows in Protocol 4.0"
+    },
+    {
+      "framework": "PyTorch-class end-to-end workflow baseline",
+      "status": "not installed; manual NumPy workflow equivalents are not a complete drop-in for four-line high-level training frameworks",
+      "affected_rows": "supplementary end-to-end workflow timings (NYXO-only, not matched)"
+    }
+  ],
+  "notes": [
+    "Protocol 4.0 is a new, focused Mission 4 protocol for the 11 new m4 rows; Protocol 2.5 and Protocol 3.0 artifacts, raw data, manifests, scorecards and reports remain byte-identical and authoritative for their own rows. No Protocol 3.0 row is re-run or re-labelled here.",
+    "Rows total 11: 10 matched comparisons against manual NumPy float32 references and 1 NYXO-only native AVI encoder row with no external codec reference.",
+    "Tiers are separated: native (2 rows: 1 matched BatchNorm kernel + 1 NYXO-only AVI encoder), integrated (7 matched rows), end-to-end (2 matched training-step rows); the direct reference side (NumPy/OpenBLAS) is timed and reported in its own table; whole-workflow example timings are supplementary and NYXO-only.",
+    "Every row uses 30 measured repetitions per run and 4 ABBA blocks (120 pooled samples per side for matched rows); each raw sample is stored and audited. Strict verdict rule: WIN iff S>1 and bootstrap CI low(S)>1 and Mann-Whitney p<0.01; LOSS iff S<1 and bootstrap CI high(S)<1 and p<0.01; otherwise STATISTICAL TIE; validation failure => INVALID; no reference => NYXO-ONLY. Ties are never wins and NYXO-ONLY rows are never wins or losses.",
+    "Deterministic inputs/weights use row-wise decorrelated generation shared bit-for-bit by m4.rs::det_m4 and python_baseline_m4.py::_det_rows: each row r (a vector along the last dimension of length W) is generated by det_f32(seed + r*7919, W, scale) with optional constant add. This avoids the 2048-element period of det_f32, which would otherwise make every 8th row of a [256,256] matrix identical, every 8th token of a [2,64,256] activation identical, and collapse all attention heads to the same values. Seeds, scales and shapes are recorded in each row's algorithm/dims and in mission4_manifest.json.",
+    "Tier disclosure: integrated forward rows execute the real NYXO stdlib call including autograd graph bookkeeping where the layer builds one; manual NumPy reference rows execute equivalent forward math without autograd bookkeeping (and without BatchNorm running-stat state). These rows measure the user-facing integrated call path, not an isolated kernel, and must be read together with the native and end-to-end rows. End-to-end training-step rows compare complete forward + loss + reverse-mode backward + optimizer update sequences on both sides; NYXO optimizer/autograd bookkeeping is part of the measured step on the NYXO side and manual analytic backward + optimizer arithmetic is part of the Python side.",
+    "Manual NumPy reference implementations in python_baseline_m4.py are independent code authored for this protocol, not PyTorch/TensorFlow/JAX/PEFT; no external framework is installed. Performance of NumPy/OpenBLAS is never attributed to NYXO and comparisons must never be described as comparisons against those frameworks.",
+    "PyTorch, TensorFlow, JAX, PEFT, transformers, OpenCV/PyAV/ffmpeg, FAISS, hnswlib and CUDA are not installed; comparisons are against manual NumPy float32 code authored for this protocol.",
+    "Dims, warmup/reps, tolerances, validation objects and tier labels are authoritative in benchmark_protocol_m4.json; compare_results_m4.py independently enforces them and exits non-zero on any validation failure.",
+    "Host is a shared Windows workstation; results are specific to this host and campaign window and carry no claim about other hardware, BLAS implementations or GPU backends. No pooled cross-tier score or single combined headline is produced."
+  ],
+  "benchmarks": [
+    {
+      "id": "m4.native.batch_norm_forward.b128x64_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "native",
+      "workload": "BatchNorm train-mode forward over [128,64] with affine weight/bias (eps=1e-5); direct native kernel call without autograd graph or running-stat update",
+      "framework_nyxo": "nyx_tensor::nn_ops::batch_norm",
+      "framework_reference": "NumPy manual train-mode BatchNorm (f64 mean/biased variance, affine, f32 output)",
+      "backend_reference": "CPU / NumPy 2.5.2 vectorized arrays (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "batch": 128,
+        "features": 64,
+        "eps": 1e-05,
+        "training": true
+      },
+      "dtype": "float32",
+      "precision": "float32 input/weight/bias/output; batch mean and biased variance accumulated in float64 as in NYXO kernel; fingerprint reduced in float64",
+      "batch": 128,
+      "algorithm": "direct native f32 kernel: per-channel mean/biased variance accumulated in f64 from f32 input, inverse std = 1/sqrt(var+eps), affine scale/shift, output stored f32",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "Y[128,64] float32; numel=8192; float64 fingerprint (numel, first, sum, abs_sum)",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 65792,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::bn_forward_np",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 8192
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.bn1d.forward_train.b128x64_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "workload": "Integrated BatchNorm1d forward in training mode ([128,64], eps=1e-5, momentum=0.1): running-stat EMA update + autograd-aware normalized output",
+      "framework_nyxo": "nyx_nn::layers::BatchNorm1d::forward",
+      "framework_reference": "NumPy manual train-mode BatchNorm forward (same normalization math; no running-stat state)",
+      "backend_reference": "CPU / NumPy 2.5.2 vectorized arrays (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references). The integrated row also performs the training-mode running-stat EMA update (real BatchNorm1d semantics) that the native kernel row omits.",
+      "dims": {
+        "batch": 128,
+        "features": 64,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "training": true
+      },
+      "dtype": "float32",
+      "precision": "float32 input/weight/bias/output and running stats; batch mean/biased variance in float64; running variance uses unbiased estimate count/(count-1); fingerprint reduced in float64",
+      "batch": 128,
+      "algorithm": "integrated BatchNorm1d: shape validation, running mean/var EMA update (momentum 0.1, biased batch var, unbiased running var), f64 batch statistics, autograd batch_norm op with running-stat buffers, f32 output",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "Y[128,64] float32; numel=8192; float64 fingerprint (identical expected output to m4.native.batch_norm_forward)",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 66304,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::bn_forward_np",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 8192
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.bn1d.train_step.b128x64_f32",
+      "domain": "B_machine_learning_training",
+      "category": "ml_train",
+      "tier": "end-to-end",
+      "workload": "BatchNorm1d end-to-end training step: zero_grad, forward (training), MSE loss to deterministic target, reverse-mode autograd backward, SGD(lr=0.01) update; 3 warmup + 30 measured sequential steps",
+      "framework_nyxo": "nyx_nn::layers::BatchNorm1d + nyx_autograd + nyx_nn::optim::Sgd",
+      "framework_reference": "NumPy manual BatchNorm forward + MSE + analytic backward + SGD(lr=0.01)",
+      "backend_reference": "CPU / NumPy 2.5.2 vectorized arrays (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "batch": 128,
+        "features": 64,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "objective": "mse",
+        "lr": 0.01,
+        "steps": 30,
+        "warmup_steps": 3
+      },
+      "dtype": "float32 parameters/activations/targets",
+      "precision": "float32 parameters/activations/targets; BatchNorm statistics and kernel accumulation f64; scalar loss f32",
+      "batch": 128,
+      "algorithm": "forward: BatchNorm1d training path; loss: mean squared error over [128,64] to deterministic target; backward: reverse-mode autograd through MSE and batch_norm (dx, dweight, dbias; f64 accumulation, f32 grads); optimizer: SGD without momentum/weight decay (lr=0.01); parameters: weight[64] + bias[64] = 128",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "loss strictly decreases across measured steps from loss_first_measured to loss_last_measured; parameters=128; no output fingerprint (stateful sequential steps, Protocol 3.0 precedent)",
+      "tolerance": {
+        "kind": "inequality",
+        "rule": "loss_last_measured < loss_first_measured and loss_decreased == true on both sides"
+      },
+      "memory_bytes_estimate": 262144,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::make_bn_step",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "training_step",
+        "deterministic_equal": [
+          "parameters"
+        ],
+        "numeric_equal": {
+          "loss_first_measured": 0.0001,
+          "loss_last_measured": 0.0001
+        },
+        "flags_true": [
+          "loss_decreased"
+        ],
+        "special": [
+          "loss_decreased_and_last_lt_first"
+        ],
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [
+          "parameters",
+          "loss_first_measured",
+          "loss_last_measured",
+          "loss_decreased"
+        ],
+        "rule": "identical parameter count (128); loss strictly decreases and loss_decreased is true on both sides; loss_first_measured and loss_last_measured match across NYXO and reference within 0.0001; extras constant across 4 blocks"
+      },
+      "rate_unit": "steps/s"
+    },
+    {
+      "id": "m4.ce.label_smoothing.forward.b64x1000_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_loss",
+      "tier": "integrated",
+      "workload": "Label-smoothed cross-entropy forward: logits [64,1000], targets [64], label_smoothing=0.1, mean reduction",
+      "framework_nyxo": "nyx_nn::losses::cross_entropy_loss_smoothed",
+      "framework_reference": "NumPy manual label-smoothed CE (stable f32 log-softmax, 0.9*NLL + 0.1*uniform, mean)",
+      "backend_reference": "CPU / NumPy 2.5.2 vectorized arrays (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "n": 64,
+        "classes": 1000,
+        "label_smoothing": 0.1,
+        "reduction": "mean"
+      },
+      "dtype": "float32 logits, int64 targets",
+      "precision": "float32 logits/log-softmax/loss; targets int64; scalar loss and fingerprint reduced in float64",
+      "batch": 64,
+      "algorithm": "stable log-softmax along C=1000; per-sample loss = (1-eps)*NLL(target) + eps*mean_k(-log p_k); mean over 64 samples; output scalar f32",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "scalar mean loss float32; numel=1; float64 fingerprint (numel, first=value, sum=value, abs_sum=|value|)",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 520192,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::smoothed_ce_forward",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 1
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.ce.label_smoothing.backward.b64x1000_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_loss",
+      "tier": "integrated",
+      "workload": "Label-smoothed cross-entropy forward+backward: logits [64,1000], targets [64], label_smoothing=0.1, mean reduction; gradient w.r.t. logits",
+      "framework_nyxo": "nyx_nn::losses::cross_entropy_loss_smoothed + nyx_autograd reverse-mode backward",
+      "framework_reference": "NumPy manual label-smoothed CE forward + analytic gradient ((1-eps)*(p-onehot)+eps*(p-1/C))/N",
+      "backend_reference": "CPU / NumPy 2.5.2 vectorized arrays (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "n": 64,
+        "classes": 1000,
+        "label_smoothing": 0.1,
+        "reduction": "mean",
+        "backward": true
+      },
+      "dtype": "float32 logits/gradient, int64 targets",
+      "precision": "float32 logits/log-softmax/gradient; scalar loss and fingerprint reduced in float64",
+      "batch": 64,
+      "algorithm": "autograd graph built from log_softmax/nll/mean ops; reverse-mode backward produces dL/dlogits [64,1000]; gradient fingerprint; loss_value extra records the forward scalar",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "gradient dL/dlogits [64,1000] float32; numel=64000; float64 fingerprint; extras.loss_value scalar",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1040384,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::smoothed_ce_backward",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 64000
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks",
+        "numeric_equal_extras": {
+          "loss_value": 0.0001
+        }
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.mha.forward.b2x64x256_h8_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "workload": "Multi-head causal self-attention forward [2,64,256], H=8 heads (head_dim 32), no bias, no RoPE, no dropout, additive causal mask",
+      "framework_nyxo": "nyx_nn::transformer::MultiHeadAttention::forward_attn",
+      "framework_reference": "NumPy manual MHA forward (Q/K/V/O projections, 1/sqrt(hd) scale, -1e9 causal mask, softmax)",
+      "backend_reference": "CPU / NumPy 2.5.2 (OpenBLAS SGEMM) (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "batch": 2,
+        "seq": 64,
+        "hidden": 256,
+        "heads": 8,
+        "kv_heads": 8,
+        "head_dim": 32,
+        "kv_dim": 256,
+        "causal": true,
+        "rope": false,
+        "dropout": 0.0,
+        "bias": false
+      },
+      "dtype": "float32",
+      "precision": "float32 projections, scores, softmax, context and output; fingerprint reduced in float64",
+      "batch": 2,
+      "algorithm": "Q=xWq^T, K=xWk^T, V=xWv^T; reshape [B,T,H,hd] -> transpose [B,H,T,hd]; scores = Q K^T * (1/sqrt(32)) + additive causal mask (-1e9 strictly above diagonal); softmax over keys; context = probs V; merge heads [B,T,256]; output = context Wo^T",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "output [2,64,256] float32; numel=32768; float64 fingerprint",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 2359296,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::attention_fwd",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 32768
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.gqa.forward.b2x64x256_h8_kv2_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "workload": "Grouped-query causal attention forward [2,64,256], H=8 query heads, Hkv=2 KV heads (group 4, kv_dim 64), no bias, no RoPE, no dropout",
+      "framework_nyxo": "nyx_nn::transformer::MultiHeadAttention::forward_attn (GQA)",
+      "framework_reference": "NumPy manual GQA forward (2 KV heads repeated 4x along head axis, causal mask, softmax)",
+      "backend_reference": "CPU / NumPy 2.5.2 (OpenBLAS SGEMM) (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "batch": 2,
+        "seq": 64,
+        "hidden": 256,
+        "heads": 8,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "kv_dim": 64,
+        "group_size": 4,
+        "causal": true,
+        "rope": false,
+        "dropout": 0.0,
+        "bias": false
+      },
+      "dtype": "float32",
+      "precision": "float32 projections, scores, softmax, context and output; fingerprint reduced in float64",
+      "batch": 2,
+      "algorithm": "Q [B,H=8,T,32] from Wq[256,256]; K,V [B,Hkv=2,T,32] from Wk,Wv[64,256]; repeat each KV head group=4 times; scores = Q K^T*(1/sqrt(32)) + causal mask; softmax; context; merge heads; output = context Wo^T",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "output [2,64,256] float32; numel=32768; float64 fingerprint",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1835008,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::attention_fwd",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 32768
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.block.forward.b2x32x128_h4_kv2_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "workload": "Pre-norm TransformerBlock forward [2,32,128]: RMSNorm -> causal GQA (H=4, Hkv=2) -> residual -> RMSNorm -> SwiGLU MLP (FF=256) -> residual; no RoPE, no bias, dropout=0",
+      "framework_nyxo": "nyx_nn::transformer::TransformerBlock::forward_block",
+      "framework_reference": "NumPy manual transformer block forward (RMSNorm, causal GQA, SwiGLU, residuals)",
+      "backend_reference": "CPU / NumPy 2.5.2 (OpenBLAS SGEMM) (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "batch": 2,
+        "seq": 32,
+        "hidden": 128,
+        "intermediate": 256,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "kv_dim": 64,
+        "rms_norm": true,
+        "activation": "swiglu",
+        "causal": true,
+        "rope": false,
+        "dropout": 0.0,
+        "eps": 1e-05,
+        "bias": false
+      },
+      "dtype": "float32",
+      "precision": "float32 kernels, RMSNorm, attention, SwiGLU and residuals; fingerprint reduced in float64",
+      "batch": 2,
+      "algorithm": "h1 = RMSNorm(x, w1, eps=1e-5); a = causal GQA(h1, H=4, Hkv=2); x1 = x + a; h2 = RMSNorm(x1, w2); gate = SiLU(h2 Wg^T); up = h2 Wu^T; out = x1 + (gate*up) Wd^T; intermediate 256",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "output [2,32,128] float32; numel=8192; float64 fingerprint",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1245184,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::block_fwd",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 8192
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.block.train_step.b2x32x128_h4_kv2_f32",
+      "domain": "B_machine_learning_training",
+      "category": "ml_train",
+      "tier": "end-to-end",
+      "workload": "TransformerBlock end-to-end training step: zero_grad, forward_block, mean squared output loss, reverse-mode autograd backward through RMSNorm/GQA/SwiGLU/residuals, AdamW(lr=1e-3, betas 0.9/0.999, eps 1e-8, wd=0); 2 warmup + 30 measured sequential steps",
+      "framework_nyxo": "nyx_nn::transformer::TransformerBlock + nyx_autograd + nyx_nn::optim::AdamW",
+      "framework_reference": "NumPy manual transformer block forward + explicit reverse-mode backward (RMSNorm, GQA, SwiGLU, residuals) + AdamW",
+      "backend_reference": "CPU / NumPy 2.5.2 (OpenBLAS SGEMM) (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references).",
+      "dims": {
+        "batch": 2,
+        "seq": 32,
+        "hidden": 128,
+        "intermediate": 256,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 32,
+        "kv_dim": 64,
+        "rms_norm": true,
+        "activation": "swiglu",
+        "causal": true,
+        "lr": 0.001,
+        "beta1": 0.9,
+        "beta2": 0.999,
+        "eps": 1e-08,
+        "weight_decay": 0.0,
+        "steps": 30,
+        "warmup_steps": 2,
+        "parameters": 147712
+      },
+      "dtype": "float32 parameters/activations",
+      "precision": "float32 parameters, activations, gradients and optimizer state; scalar loss tracked in float64 for reporting",
+      "batch": 2,
+      "algorithm": "forward block; loss = mean(out^2) over 8192 outputs; dout = 2*out/8192; reverse-mode backward to all 147,712 parameters (q/k/v/o, norm1/norm2 weights, SwiGLU gate/up/down); AdamW decoupled with weight_decay=0, lr=1e-3, betas 0.9/0.999, eps=1e-8; 30 sequential measured steps after 2 warmup steps",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "loss strictly decreases across measured steps from loss_first_measured to loss_last_measured; parameters=147712; no output fingerprint (stateful sequential steps, Protocol 3.0 precedent)",
+      "tolerance": {
+        "kind": "inequality",
+        "rule": "loss_last_measured < loss_first_measured and loss_decreased == true on both sides"
+      },
+      "memory_bytes_estimate": 3932160,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::make_block_train_step",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "training_step",
+        "deterministic_equal": [
+          "parameters"
+        ],
+        "numeric_equal": {
+          "loss_first_measured": 0.0001,
+          "loss_last_measured": 0.0001
+        },
+        "flags_true": [
+          "loss_decreased"
+        ],
+        "special": [
+          "loss_decreased_and_last_lt_first"
+        ],
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [
+          "parameters",
+          "loss_first_measured",
+          "loss_last_measured",
+          "loss_decreased"
+        ],
+        "rule": "identical parameter count (147712); loss strictly decreases and loss_decreased is true on both sides; loss_first_measured and loss_last_measured match across NYXO and reference within 0.0001; extras constant across 4 blocks"
+      },
+      "rate_unit": "steps/s"
+    },
+    {
+      "id": "m4.lora.linear_forward.b64x256_to512_r8_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "workload": "LoRA-adapted Linear forward [64,256] -> [64,512], rank 8, alpha 16 (scale 2), bias=False; frozen base weight; effective weight W + scale*(B@A) materialized inside forward",
+      "framework_nyxo": "nyx_nn::layers::Linear::forward (LoRA effective_weight)",
+      "framework_reference": "NumPy manual LoRA Linear: W_eff = W + (alpha/rank)*(B@A); y = x @ W_eff^T",
+      "backend_reference": "CPU / NumPy 2.5.2 (OpenBLAS SGEMM) (direct reference execution)",
+      "framework_reference_note": "PyTorch, TensorFlow, JAX and PEFT are not installed in this offline environment; the row compares against a manual independent NumPy float32 implementation authored in benchmarks/ai/python_baseline_m4.py (see blocked_external_references). No PEFT wrapper is installed; the manual NumPy fused effective-weight path is the equivalent.",
+      "dims": {
+        "m": 64,
+        "k": 256,
+        "n": 512,
+        "rank": 8,
+        "alpha": 16.0,
+        "scale": 2.0,
+        "bias": false
+      },
+      "dtype": "float32",
+      "precision": "float32 base weight, adapters, effective weight and output; fingerprint reduced in float64",
+      "batch": 64,
+      "algorithm": "Linear::forward validates last dim; effective_weight computes delta = scale*(B @ A) ([512,256]) via autograd matmul + scalar multiply, adds the frozen base weight W[512,256], then output = x @ W_eff^T. Logical fused LoRA FLOPs used for throughput = 17,563,648 (base GEMM + B@A + X@delta as counted in the protocol row; NYXO materializes W_eff per call).",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": "NumPy 2.5.2 / OpenBLAS 0.3.34 with OPENBLAS_NUM_THREADS=8 and OMP_NUM_THREADS=8 (SGEMM via OpenBLAS; elementwise/reduction kernels single-threaded NumPy)",
+      "warmup": 3,
+      "reps": 30,
+      "expected_output": "output [64,512] float32; numel=32768; float64 fingerprint",
+      "tolerance": {
+        "kind": "numeric_fingerprint",
+        "rule": "f32 vs f64 fingerprint tolerance: |diff| <= 2e-4 * max(1, |nyxo|, |ref|) + 1e-5 on first, sum and abs_sum; numel exact",
+        "rel": 0.0002,
+        "abs_floor": 1e-05
+      },
+      "memory_bytes_estimate": 1441792,
+      "reference_available": true,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::make_lora_forward",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "validation": {
+        "kind": "numeric_fingerprint",
+        "numeric_equal_exact": {
+          "numel": 32768
+        },
+        "fingerprint_fields": [
+          "first",
+          "sum",
+          "abs_sum"
+        ],
+        "rel": 0.0002,
+        "abs_floor": 1e-05,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "deterministic_extras": [],
+        "rule": "numel exact; |diff| <= rel*max(1,|nyxo|,|ref|)+abs_floor for first/sum/abs_sum; fingerprint constant across 4 blocks on both sides; deterministic fields constant across blocks"
+      },
+      "rate_unit": "ops/s"
+    },
+    {
+      "id": "m4.video.avi_encode.4x320x240_rgb24",
+      "domain": "D_ai_data_infrastructure",
+      "category": "media_video",
+      "tier": "native",
+      "workload": "Uncompressed 24-bit AVI encode of 4 RGB24 frames at 320x240 (fps=30) with RIFF/avih/strh/strf/movi/idx1 chunks; encode/decode roundtrip verified before timing",
+      "framework_nyxo": "nyx_media::video::Video::encode_avi",
+      "framework_reference": null,
+      "backend_reference": null,
+      "framework_reference_note": "No external video codec library (OpenCV, PyAV/ffmpeg, imageio-ffmpeg) is installed offline and no C/C++ compiler exists to build one; therefore this row is NYXO-ONLY and can never be classified WIN or LOSS.",
+      "dims": {
+        "frames": 4,
+        "width": 320,
+        "height": 240,
+        "channels": 3,
+        "fps": 30.0,
+        "pixel_format": "RGB24",
+        "container": "AVI (BI_RGB uncompressed, idx1 index)"
+      },
+      "dtype": "u8 RGB frames -> AVI bytes (921,928 bytes for the recorded input)",
+      "precision": "lossless byte-exact container encoding; byte fingerprint reduced in float64",
+      "batch": 4,
+      "algorithm": "build RIFF AVI: hdrl(avih + LIST strl(strh vids/DIB, strf BITMAPINFOHEADER 24-bit BI_RGB)), LIST movi with 4 00db chunks (bottom-up BGR rows, 4-byte alignment), idx1 index; frame interval stored as integer microseconds round(1e6/30)=33333",
+      "threads_nyxo": "auto: NYXO_NUM_THREADS if set else logical CPUs (8 on the recorded host); matrix multiplies run on the nyx_tensor CPU thread pool with runtime AVX1/scalar dispatch; elementwise/reduction loops are serial or row-parallel as implemented in nyx_tensor/nyx_autograd",
+      "threads_reference": null,
+      "warmup": 2,
+      "reps": 30,
+      "expected_output": "AVI byte stream of 921,928 bytes; float64 byte fingerprint (numel, first, sum, abs_sum); roundtrip decode equals input frames/dimensions exactly and fps within 0.01",
+      "tolerance": {
+        "kind": "roundtrip_self_check",
+        "rule": "decode_avi(encode_avi(video)) reproduces width, height and all frames exactly and fps within 0.01; encode is deterministic; no external reference exists so the row is NYXO-ONLY"
+      },
+      "memory_bytes_estimate": 1863000,
+      "reference_available": false,
+      "reference_suite": null,
+      "reference_source": null,
+      "reference_attribution": "Native NYXO only; no external reference available on this host (see blocked_external_references).",
+      "validation": {
+        "kind": "nyxo_only_self_check",
+        "require_roundtrip": true,
+        "require_deterministic": true,
+        "deterministic_fields": [
+          "name",
+          "category",
+          "shape",
+          "dtype",
+          "warmup",
+          "iters",
+          "rate_unit"
+        ],
+        "rule": "NYXO-only native row: roundtrip flag true and fingerprint constant across 4 blocks; never classified WIN or LOSS"
+      },
+      "rate_unit": "MB/s (AVI output)"
+    }
+  ]
+}

@@ -8,14 +8,16 @@
 //! when a GPU executes the self-test), `models` (small CausalLM
 //! forward/decode/generation), `train` (MLP/CausalLM steps, AdamW),
 //! `agents` (JSON, tool dispatch, workflows, streaming, vector search, RAG),
-//! `media` (PNG/WAV preprocessing) and `data` (columnar CSV parse, filter,
-//! group-by, sort and join).
+//! `media` (PNG/WAV preprocessing), `data` (columnar CSV parse, filter,
+//! group-by, sort and join) and `m4` (Mission 4 integrated layers + native
+//! AVI video encode).
 
 mod agents;
 mod common;
 mod data;
 mod export;
 mod gpu;
+mod m4;
 mod media;
 mod models;
 mod numeric;
@@ -344,6 +346,11 @@ fn main() {
         println!();
         println!("-- data (columnar CSV parse, filter, group-by, sort, inner join) --");
         sections.push(("data", data::run_data()));
+    }
+    if want("m4") {
+        println!();
+        println!("-- m4 (Mission 4 integrated layers + native AVI encode) --");
+        sections.push(("m4", m4::run_m4()));
     }
 
     let mut failed = false;

@@ -1,0 +1,23 @@
+== NYXO AI benchmark harness ==
+host: windows x86_64 | cpu: 8 logical, backend avx1-runtime, avx=true avx2=false fma=false
+profile: release
+cuda: available=false reason=CUDA backend is not compiled into this build (no CUDA kernels); CUDA driver 9.1 reports 1 device(s): GeForce GT 730 (4096 MiB, compute capability 2.1). Use the OpenCL GPU backend (nyx_tensor::gpu) or CPU. devices=1
+opencl gpu: available=true reason=1 usable OpenCL GPU device(s) discovered (execution must still be verified per context); CPU OpenCL device(s) excluded: Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [platform Intel(R) OpenCL]
+  gpu[0]: GeForce GT 730 | platform NVIDIA CUDA | driver 391.35 | OpenCL 1.1 CUDA | 2 compute units | 4096 MiB global | 48 KiB local
+note: CUDA backend is not compiled into this build; CUDA requests fail explicitly.
+
+
+-- m4 (Mission 4 integrated layers + native AVI encode) --
+m4.native.batch_norm_forward.b128x64_f32           0.184 ms     5425.94 ops/s
+m4.bn1d.forward_train.b128x64_f32                  0.231 ms     4337.45 ops/s
+m4.bn1d.train_step.b128x64_f32                     0.671 ms     1491.09 steps/s  loss 0.7021 -> 0.6899
+m4.ce.label_smoothing.forward.b64x1000_f32         0.903 ms     1107.85 ops/s
+m4.ce.label_smoothing.backward.b64x1000_f32        3.502 ms      285.53 ops/s
+m4.mha.forward.b2x64x256_h8_f32                    3.628 ms      275.65 ops/s
+m4.gqa.forward.b2x64x256_h8_kv2_f32                3.333 ms      300.04 ops/s
+m4.block.forward.b2x32x128_h4_kv2_f32              1.915 ms      522.23 ops/s
+m4.block.train_step.b2x32x128_h4_kv2_f32           5.931 ms      168.61 steps/s  loss 22.4928 -> 2.1007
+m4.lora.linear_forward.b64x256_to512_r8_f32        0.786 ms     1271.46 ops/s
+m4.video.avi_encode.4x320x240_rgb24                1.174 ms     785.2 MB/s  bytes=921928
+
+wrote 11 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m4\block3_nyxo.json

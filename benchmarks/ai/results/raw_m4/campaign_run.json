@@ -1,0 +1,247 @@
+{
+  "protocol_version": "4.0",
+  "runner": "benchmarks/ai/run_campaign_m4.py",
+  "started_utc": "2026-12-29T10:58:21.716114+00:00",
+  "repo_root": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077",
+  "harness": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+  "harness_sha256": "2299be5578bfa73fd92ba287409526188b32926a740b4b738d2150e23105ae3c",
+  "harness_bytes": 3427859,
+  "raw_dir": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4",
+  "python_executable": "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+  "python_version": "3.14.7",
+  "source_hashes": {
+    "benchmarks/ai/benchmark_protocol_m4.json": "559eec70775c6b7669e768dd0a38c58d06c0329142376c5c08d3f503facf7f40",
+    "benchmarks/ai/harness/src/m4.rs": "0358551e4937f4c11939edd5c719fec6c399106d78d985bde81edf9b53181004",
+    "benchmarks/ai/harness/src/main.rs": "d55416a23ed2c0eec3bf50552e1e9950b14ec1a9177b78e0d74b802e60f8842d",
+    "benchmarks/ai/harness/src/common.rs": "f05c5da70ea6dafe708a560e4bde1b9c3fd2fedbf7a65addfdb9a2cd08eb52ca",
+    "benchmarks/ai/python_baseline_m4.py": "66bb557678f945e8182855958f6093a09886140748551c3349456c8b72351c52",
+    "benchmarks/ai/run_campaign_m4.py": "fa8baa1738eba4a5db76ce86e535219b6ab68fb49e432633abbf5a3403cd6dc9"
+  },
+  "runner_environment_note": "NYXO child: PYTHONUTF8=1, OPENBLAS/OMP/NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed; Python m4 child: PYTHONUTF8=1, OPENBLAS_NUM_THREADS=8, OMP_NUM_THREADS=8, NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed",
+  "block_orders": [
+    "nyxo -> python_m4",
+    "python_m4 -> nyxo",
+    "nyxo -> python_m4",
+    "python_m4 -> nyxo"
+  ],
+  "blocks": [
+    {
+      "block": 1,
+      "steps": [
+        {
+          "step": 1,
+          "kind": "nyxo",
+          "output": "block1_nyxo.json",
+          "log": "logs/block1_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block1_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.054,
+          "written": true,
+          "sha256": "98089218f34dc85506d2d4d253c3d1bf3b11a6e5e223b89773f185d5ac64e229",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "python_m4",
+          "output": "block1_python_m4.json",
+          "log": "logs/block1_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block1_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.389,
+          "written": true,
+          "sha256": "5ec1f5aab1fbb28c8aa16216ce7bbc955035e7df4e5aeda4244a7df77dacd0da",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ]
+    },
+    {
+      "block": 2,
+      "steps": [
+        {
+          "step": 1,
+          "kind": "python_m4",
+          "output": "block2_python_m4.json",
+          "log": "logs/block2_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block2_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.324,
+          "written": true,
+          "sha256": "edbac8dd3ee92ec035e7670b8a5f8aec3c788d2bca882ffa7e40b369385c2bd8",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "nyxo",
+          "output": "block2_nyxo.json",
+          "log": "logs/block2_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block2_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.065,
+          "written": true,
+          "sha256": "2eaa40a43fab1ac79f1a2707e20e8241516aeea00ea8874f7fa54978fb0c0368",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ]
+    },
+    {
+      "block": 3,
+      "steps": [
+        {
+          "step": 1,
+          "kind": "nyxo",
+          "output": "block3_nyxo.json",
+          "log": "logs/block3_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block3_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.085,
+          "written": true,
+          "sha256": "ab63be52f3f6b9d33af0d6fd90d30c5f703ebc1100d51b933a4f6af62c7bcb09",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "python_m4",
+          "output": "block3_python_m4.json",
+          "log": "logs/block3_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block3_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.308,
+          "written": true,
+          "sha256": "bba4a779193b86bc8caed86c415e542aac5425f2af4422ae7cc1bdb5dee9969b",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ]
+    },
+    {
+      "block": 4,
+      "steps": [
+        {
+          "step": 1,
+          "kind": "python_m4",
+          "output": "block4_python_m4.json",
+          "log": "logs/block4_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block4_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.325,
+          "written": true,
+          "sha256": "0613f81bacf0362bfad7a0f4fc8d7bc49e7247f8a27e151f2f2bd550bd2168ce",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "nyxo",
+          "output": "block4_nyxo.json",
+          "log": "logs/block4_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block4_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.071,
+          "written": true,
+          "sha256": "0ad98fe6134ce159fa57ac6a29efd17535c3bbaefa9802d9bb3b0bdd9368de81",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ]
+    }
+  ],
+  "finished_utc": "2026-12-29T10:58:39.779091+00:00",
+  "ok": true
+}

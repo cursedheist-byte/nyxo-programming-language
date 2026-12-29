@@ -1,0 +1,2453 @@
+{
+  "comparison_version": "4.0",
+  "protocol_version": "4.0",
+  "suite": "nyxo_ai_bench_m4",
+  "generated_by": "benchmarks/ai/compare_results_m4.py",
+  "generated_utc": "2026-12-29T10:59:46+00:00",
+  "protocol": {
+    "path": "benchmarks/ai/benchmark_protocol_m4.json",
+    "sha256": "559eec70775c6b7669e768dd0a38c58d06c0329142376c5c08d3f503facf7f40",
+    "title": "NYXO AI Benchmark Protocol 4.0 — Mission 4: AI-First Language Completion",
+    "historical_protocols": {
+      "protocol_2_5": {
+        "path": "benchmarks/ai/benchmark_protocol.json",
+        "expected_sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+        "actual_sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+        "unchanged": true
+      },
+      "protocol_3_0": {
+        "path": "benchmarks/ai/benchmark_protocol_m3.json",
+        "expected_sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+        "actual_sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+        "unchanged": true
+      }
+    }
+  },
+  "campaign": {
+    "design": {
+      "blocks": 4,
+      "order": [
+        "block1: NYXO -> Python m4 reference",
+        "block2: Python m4 reference -> NYXO",
+        "block3: NYXO -> Python m4 reference",
+        "block4: Python m4 reference -> NYXO"
+      ],
+      "interleaving": "ABBA at process level: N-P, P-N, N-P, P-N; each block runs the release harness with --only m4 (11 rows) and the Python m4 reference (10 rows); a short pause separates steps/blocks",
+      "raw_files": {
+        "nyxo": "benchmarks/ai/results/raw_m4/block{1..4}_nyxo.json",
+        "python_m4": "benchmarks/ai/results/raw_m4/block{1..4}_python_m4.json",
+        "logs": "benchmarks/ai/results/raw_m4/logs/",
+        "run_record": "benchmarks/ai/results/raw_m4/campaign_run.json"
+      },
+      "environment": "NYXO harness: PYTHONUTF8=1, OPENBLAS_NUM_THREADS/OMP_NUM_THREADS/NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed; Python m4 child: PYTHONUTF8=1, OPENBLAS_NUM_THREADS=8, OMP_NUM_THREADS=8, NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed",
+      "host_load_disclosure": "host is a shared Windows workstation (no CPU pinning, no VM isolation); interleaved ABBA blocks, pooled medians, distribution-free median CIs, seeded bootstrap ratio CIs and nonparametric significance tests avoid over-claiming; close or noisy results are reported as ties",
+      "validation": "compare_results_m4.py re-reads all 8 raw block files, validates schema/sample counts/side agreement/deterministic extras/fingerprints/tolerances/arithmetic, pools samples and emits manifest + scorecard + comparison artifacts; non-zero exit on any validation failure"
+    },
+    "raw_dir": "benchmarks/ai/results/raw_m4",
+    "raw_files": [
+      {
+        "path": "benchmarks/ai/results/raw_m4/block1_nyxo.json",
+        "sha256": "98089218f34dc85506d2d4d253c3d1bf3b11a6e5e223b89773f185d5ac64e229",
+        "bytes": 15956
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block1_python_m4.json",
+        "sha256": "5ec1f5aab1fbb28c8aa16216ce7bbc955035e7df4e5aeda4244a7df77dacd0da",
+        "bytes": 19337
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block2_nyxo.json",
+        "sha256": "2eaa40a43fab1ac79f1a2707e20e8241516aeea00ea8874f7fa54978fb0c0368",
+        "bytes": 15978
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block2_python_m4.json",
+        "sha256": "edbac8dd3ee92ec035e7670b8a5f8aec3c788d2bca882ffa7e40b369385c2bd8",
+        "bytes": 19321
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block3_nyxo.json",
+        "sha256": "ab63be52f3f6b9d33af0d6fd90d30c5f703ebc1100d51b933a4f6af62c7bcb09",
+        "bytes": 15981
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block3_python_m4.json",
+        "sha256": "bba4a779193b86bc8caed86c415e542aac5425f2af4422ae7cc1bdb5dee9969b",
+        "bytes": 19328
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block4_nyxo.json",
+        "sha256": "0ad98fe6134ce159fa57ac6a29efd17535c3bbaefa9802d9bb3b0bdd9368de81",
+        "bytes": 15960
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m4/block4_python_m4.json",
+        "sha256": "0613f81bacf0362bfad7a0f4fc8d7bc49e7247f8a27e151f2f2bd550bd2168ce",
+        "bytes": 19321
+      }
+    ],
+    "campaign_run": {
+      "path": "benchmarks/ai/results/raw_m4/campaign_run.json",
+      "sha256": "fc82223a20bd17a74ab4db32e0a35ca9a87150cbedff3074f1af644be8b79867",
+      "started_utc": "2026-12-29T10:58:21.716114+00:00",
+      "finished_utc": "2026-12-29T10:58:39.779091+00:00",
+      "ok": true,
+      "harness": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+      "harness_sha256": "2299be5578bfa73fd92ba287409526188b32926a740b4b738d2150e23105ae3c",
+      "block_orders": [
+        "nyxo -> python_m4",
+        "python_m4 -> nyxo",
+        "nyxo -> python_m4",
+        "python_m4 -> nyxo"
+      ],
+      "steps": [
+        {
+          "step": 1,
+          "kind": "nyxo",
+          "output": "block1_nyxo.json",
+          "log": "logs/block1_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block1_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.054,
+          "written": true,
+          "sha256": "98089218f34dc85506d2d4d253c3d1bf3b11a6e5e223b89773f185d5ac64e229",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "python_m4",
+          "output": "block1_python_m4.json",
+          "log": "logs/block1_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block1_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.389,
+          "written": true,
+          "sha256": "5ec1f5aab1fbb28c8aa16216ce7bbc955035e7df4e5aeda4244a7df77dacd0da",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 1,
+          "kind": "python_m4",
+          "output": "block2_python_m4.json",
+          "log": "logs/block2_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block2_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.324,
+          "written": true,
+          "sha256": "edbac8dd3ee92ec035e7670b8a5f8aec3c788d2bca882ffa7e40b369385c2bd8",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "nyxo",
+          "output": "block2_nyxo.json",
+          "log": "logs/block2_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block2_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.065,
+          "written": true,
+          "sha256": "2eaa40a43fab1ac79f1a2707e20e8241516aeea00ea8874f7fa54978fb0c0368",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 1,
+          "kind": "nyxo",
+          "output": "block3_nyxo.json",
+          "log": "logs/block3_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block3_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.085,
+          "written": true,
+          "sha256": "ab63be52f3f6b9d33af0d6fd90d30c5f703ebc1100d51b933a4f6af62c7bcb09",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "python_m4",
+          "output": "block3_python_m4.json",
+          "log": "logs/block3_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block3_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.308,
+          "written": true,
+          "sha256": "bba4a779193b86bc8caed86c415e542aac5425f2af4422ae7cc1bdb5dee9969b",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 1,
+          "kind": "python_m4",
+          "output": "block4_python_m4.json",
+          "log": "logs/block4_python_m4.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m4.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block4_python_m4.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.325,
+          "written": true,
+          "sha256": "0613f81bacf0362bfad7a0f4fc8d7bc49e7247f8a27e151f2f2bd550bd2168ce",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "nyxo",
+          "output": "block4_nyxo.json",
+          "log": "logs/block4_nyxo.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench.exe",
+            "--only",
+            "m4",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m4\\block4_nyxo.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.071,
+          "written": true,
+          "sha256": "0ad98fe6134ce159fa57ac6a29efd17535c3bbaefa9802d9bb3b0bdd9368de81",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ]
+    }
+  },
+  "metric_definitions": {
+    "T_NYXO_ms": "pooled median per-rep wall time of NYXO implementation in ms (4 blocks x 30 reps = 120 samples)",
+    "T_ref_ms": "pooled median per-rep wall time of direct external reference (manual NumPy 2.5.2 / OpenBLAS) in ms",
+    "R_t": "T_NYXO_ms / T_ref_ms (<1 means NYXO faster)",
+    "S": "T_ref_ms / T_NYXO_ms (>1 means NYXO faster); S_exact is unrounded",
+    "P_NYXO": "NYXO throughput in row rate_unit: 1000/median_ms for ops/s and steps/s; encoded_bytes/median_ms/1000 MB/s for AVI",
+    "P_ref": "reference throughput in same rate_unit",
+    "R_throughput": "P_NYXO / P_ref; equals S when both sides use identical work definition",
+    "tier": "native / integrated / end-to-end (NYXO workload tier); direct = external reference tier"
+  },
+  "ratio_definitions": {
+    "T_NYXO": "pooled median per-rep wall time of the NYXO implementation in ms",
+    "T_ref": "pooled median per-rep wall time of the external reference implementation in ms",
+    "P_NYXO": "NYXO throughput in the row's declared rate unit (work_per_iter / T_NYXO)",
+    "P_ref": "reference throughput in the same rate unit (work_per_iter / T_ref)",
+    "R_t": "T_NYXO / T_ref (time ratio; <1 means NYXO faster, >1 slower)",
+    "S": "T_ref / T_NYXO = 1 / R_t (speedup of NYXO; >1 means NYXO faster)",
+    "R_throughput": "P_NYXO / P_ref (throughput ratio; >1 means NYXO has higher throughput; equals 1/R_t when work per iteration is identical and throughput is reciprocal of time)",
+    "consistency_check": "R_throughput must equal 1/R_t within 1e-3 relative (both computed from the same work_per_iter/median time); any mismatch fails validation"
+  },
+  "classification_rules": {
+    "precedence": [
+      "NOT YET TESTED: protocol row has no measured data",
+      "INVALID: measured data exists but any validation check fails (correctness, tolerance, parameter match, loss decrease, iterations/warmup mismatch, missing reference for a reference_available row, deterministic drift, arithmetic audit failure, missing raw samples, roundtrip failure)",
+      "NYXO-ONLY: reference_available=false row with verified NYXO-only self-check (never counted as a win or loss)",
+      "matched rows (reference_available=true and all checks pass):",
+      "  NYXO WIN: S > 1.0 AND bootstrap_ci95_low(S) > 1.0 AND mann_whitney_p < 0.01",
+      "  NYXO LOSS: S < 1.0 AND bootstrap_ci95_high(S) < 1.0 AND mann_whitney_p < 0.01",
+      "  STATISTICAL TIE: otherwise (includes S within noise, CI spanning 1.0, or p >= 0.01)"
+    ],
+    "no_uncertain_wins": "a result that does not satisfy both the bootstrap CI and p<0.01 criteria is reported as STATISTICAL TIE, never as a win or loss",
+    "tie_never_win": "ties are never merged into win counts; summaries show WIN / LOSS / TIE / NYXO-ONLY counts separately",
+    "tier_separation": "verdicts and summaries are reported per tier and per domain; no pooled cross-tier claim; direct reference side timed separately; whole-workflow example timings (if reported) are supplementary NYXO-only and excluded from matched verdicts"
+  },
+  "summary": {
+    "total_rows": 11,
+    "matched_rows": 10,
+    "nyxo_only_rows": 1,
+    "by_tier": {
+      "native": {
+        "rows": 2,
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 1,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 1,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 0.673558,
+        "n_matched_verified": 1
+      },
+      "integrated": {
+        "rows": 7,
+        "counts": {
+          "NYXO WIN": 3,
+          "NYXO LOSS": 2,
+          "STATISTICAL TIE": 2,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 0.945019,
+        "n_matched_verified": 7
+      },
+      "end-to-end": {
+        "rows": 2,
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 1,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 0.541353,
+        "n_matched_verified": 2
+      }
+    },
+    "by_domain": {
+      "A_numerical_computing": {
+        "rows": 8,
+        "counts": {
+          "NYXO WIN": 3,
+          "NYXO LOSS": 3,
+          "STATISTICAL TIE": 2,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 0.905852,
+        "n_matched_verified": 8
+      },
+      "B_machine_learning_training": {
+        "rows": 2,
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 1,
+          "STATISTICAL TIE": 1,
+          "NYXO-ONLY": 0,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": 0.541353,
+        "n_matched_verified": 2
+      },
+      "D_ai_data_infrastructure": {
+        "rows": 1,
+        "counts": {
+          "NYXO WIN": 0,
+          "NYXO LOSS": 0,
+          "STATISTICAL TIE": 0,
+          "NYXO-ONLY": 1,
+          "INVALID": 0,
+          "NOT YET TESTED": 0
+        },
+        "geomean_S_matched_verified": null,
+        "n_matched_verified": 0
+      }
+    },
+    "tier_policy": "No cross-tier pooled score or single combined headline is produced. Verdicts are reported separately per tier and per domain; the direct reference side (external NumPy/OpenBLAS) is reported as its own table and never credited to NYXO."
+  },
+  "rows_total": 11,
+  "rows_matched": 10,
+  "rows_nyxo_only": 1,
+  "tier_reporting_policy": "Verdicts are computed per row and summarized separately per tier (native, integrated, end-to-end) and per domain; the direct reference side has its own table. No cross-tier pooled score or single combined headline is produced. Ties are never reported as wins. NYXO-only rows (reference_available=false) are never wins or losses.",
+  "validation": {
+    "all_rows_passed": true,
+    "rows_passed": 11,
+    "rows_total": 11,
+    "total_checks": 125,
+    "failed_check_count": 0,
+    "failed_checks": [],
+    "global_checks_passed": true
+  },
+  "results": [
+    {
+      "index": 0,
+      "id": "m4.native.batch_norm_forward.b128x64_f32",
+      "name": "m4.native.batch_norm_forward.b128x64_f32",
+      "benchmark_id": "m4.native.batch_norm_forward.b128x64_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "native",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::bn_forward_np",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "batch=128, features=64, eps=1e-5, training=True (direct nyx_tensor kernel; no autograd graph, no running-stat update)",
+      "dtype": "float32",
+      "precision": "float32 input/weight/bias/output; batch mean and biased variance accumulated in float64 as in NYXO kernel; fingerprint reduced in float64",
+      "batch": 128,
+      "workload": "BatchNorm train-mode forward over [128,64] with affine weight/bias (eps=1e-5); direct native kernel call without autograd graph or running-stat update",
+      "T_NYXO_ms": 0.1838,
+      "nyxo_ms": 0.1838,
+      "T_ref_ms": 0.1238,
+      "reference_ms": 0.1238,
+      "R_t": 1.484653,
+      "S": 0.673558,
+      "P_NYXO": 5440.696409,
+      "P_ref": 8077.544426,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.673558,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 0.1838,
+        "mean_ms": 0.185783,
+        "std_ms": 0.011098,
+        "min_ms": 0.1772,
+        "max_ms": 0.2795,
+        "ci95_low_ms": 0.1826,
+        "ci95_high_ms": 0.1859,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 0.1238,
+        "mean_ms": 0.125944,
+        "std_ms": 0.007685,
+        "min_ms": 0.1205,
+        "max_ms": 0.1838,
+        "ci95_low_ms": 0.1235,
+        "ci95_high_ms": 0.1244,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        0.1875,
+        0.1824,
+        0.1843,
+        0.1774
+      ],
+      "reference_block_medians_ms": [
+        0.1232,
+        0.1235,
+        0.1258,
+        0.1237
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 8192,
+        "first": -1.7229647636413574,
+        "sum": 81.00000200874274,
+        "abs_sum": 7173.742577279565
+      },
+      "reference_fingerprint": {
+        "numel": 8192,
+        "first": -1.7229647636413574,
+        "sum": 81.00000200874274,
+        "abs_sum": 7173.742577279565
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 8484710495151123816,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 0.666667,
+        "ci95_high_S": 0.680175,
+        "ci95_low_S_exact": 0.6666666666666667,
+        "ci95_high_S_exact": 0.6801752464403067
+      },
+      "mann_whitney": {
+        "u_a": 14340.0,
+        "z": 13.2787,
+        "p_value": 0.0,
+        "rank_biserial": 0.9917,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 48.56,
+        "df": 211.79,
+        "p_value": 0.0,
+        "mean_diff_ms": 0.059838,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO LOSS",
+      "verdict": "reference_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=3 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=49152.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=8192; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.673558215, 1/R_t=0.673558215, relative diff=0.000e+00 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 0.6735582154515777,
+      "p_value": 0.0
+    },
+    {
+      "index": 1,
+      "id": "m4.bn1d.forward_train.b128x64_f32",
+      "name": "m4.bn1d.forward_train.b128x64_f32",
+      "benchmark_id": "m4.bn1d.forward_train.b128x64_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::bn_forward_np",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "batch=128, features=64, eps=1e-5, momentum=0.1, training=True",
+      "dtype": "float32",
+      "precision": "float32 input/weight/bias/output and running stats; batch mean/biased variance in float64; running variance uses unbiased estimate count/(count-1); fingerprint reduced in float64",
+      "batch": 128,
+      "workload": "Integrated BatchNorm1d forward in training mode ([128,64], eps=1e-5, momentum=0.1): running-stat EMA update + autograd-aware normalized output",
+      "T_NYXO_ms": 0.23005,
+      "nyxo_ms": 0.23005,
+      "T_ref_ms": 0.123,
+      "reference_ms": 0.123,
+      "R_t": 1.870325,
+      "S": 0.534666,
+      "P_NYXO": 4346.881113,
+      "P_ref": 8130.081301,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.534666,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 0.23005,
+        "mean_ms": 0.236568,
+        "std_ms": 0.018632,
+        "min_ms": 0.2228,
+        "max_ms": 0.3409,
+        "ci95_low_ms": 0.2297,
+        "ci95_high_ms": 0.2308,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 0.123,
+        "mean_ms": 0.124898,
+        "std_ms": 0.008683,
+        "min_ms": 0.1172,
+        "max_ms": 0.18,
+        "ci95_low_ms": 0.1226,
+        "ci95_high_ms": 0.1235,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        0.2361,
+        0.22705,
+        0.23055,
+        0.2297
+      ],
+      "reference_block_medians_ms": [
+        0.12585,
+        0.12,
+        0.12255,
+        0.1237
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 8192,
+        "first": -1.7229647636413574,
+        "sum": 81.00000200874274,
+        "abs_sum": 7173.742577279565
+      },
+      "reference_fingerprint": {
+        "numel": 8192,
+        "first": -1.7229647636413574,
+        "sum": 81.00000200874274,
+        "abs_sum": 7173.742577279565
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 16701078860450490789,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 0.532206,
+        "ci95_high_S": 0.536771,
+        "ci95_low_S_exact": 0.5322055953155498,
+        "ci95_high_S_exact": 0.5367711053089643
+      },
+      "mann_whitney": {
+        "u_a": 14400.0,
+        "z": 13.3884,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 59.5099,
+        "df": 168.36,
+        "p_value": 0.0,
+        "mean_diff_ms": 0.111671,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO LOSS",
+      "verdict": "reference_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=3 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=49152.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=8192; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.534666377, 1/R_t=0.534666377, relative diff=0.000e+00 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 0.5346663768745925,
+      "p_value": 0.0
+    },
+    {
+      "index": 2,
+      "id": "m4.bn1d.train_step.b128x64_f32",
+      "name": "m4.bn1d.train_step.b128x64_f32",
+      "benchmark_id": "m4.bn1d.train_step.b128x64_f32",
+      "domain": "B_machine_learning_training",
+      "category": "ml_train",
+      "tier": "end-to-end",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::make_bn_step",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "batch=128, features=64, MSE loss, SGD(lr=0.01), 30 sequential steps",
+      "dtype": "float32 parameters/activations/targets",
+      "precision": "float32 parameters/activations/targets; BatchNorm statistics and kernel accumulation f64; scalar loss f32",
+      "batch": 128,
+      "workload": "BatchNorm1d end-to-end training step: zero_grad, forward (training), MSE loss to deterministic target, reverse-mode autograd backward, SGD(lr=0.01) update; 3 warmup + 30 measured sequential steps",
+      "T_NYXO_ms": 0.67525,
+      "nyxo_ms": 0.67525,
+      "T_ref_ms": 0.1944,
+      "reference_ms": 0.1944,
+      "R_t": 3.473508,
+      "S": 0.287893,
+      "P_NYXO": 1480.932988,
+      "P_ref": 5144.032922,
+      "rate_unit": "steps/s",
+      "R_throughput": 0.287893,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 0.67525,
+        "mean_ms": 0.687865,
+        "std_ms": 0.045649,
+        "min_ms": 0.6414,
+        "max_ms": 0.9117,
+        "ci95_low_ms": 0.6683,
+        "ci95_high_ms": 0.681,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 0.1944,
+        "mean_ms": 0.202829,
+        "std_ms": 0.028397,
+        "min_ms": 0.1825,
+        "max_ms": 0.3307,
+        "ci95_low_ms": 0.1925,
+        "ci95_high_ms": 0.195,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        0.68275,
+        0.66805,
+        0.67065,
+        0.67575
+      ],
+      "reference_block_medians_ms": [
+        0.18895,
+        0.1949,
+        0.19405,
+        0.1949
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": null,
+      "reference_fingerprint": null,
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 11746465363060345414,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 0.284344,
+        "ci95_high_S": 0.290744,
+        "ci95_low_S_exact": 0.2843440696429775,
+        "ci95_high_S_exact": 0.29074364138136793
+      },
+      "mann_whitney": {
+        "u_a": 14400.0,
+        "z": 13.3877,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 98.8317,
+        "df": 199.1,
+        "p_value": 0.0,
+        "mean_diff_ms": 0.485036,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO LOSS",
+      "verdict": "reference_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=3 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=147456.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "no_output_fingerprint_expected",
+          "passed": true,
+          "detail": "training-step rows carry no output fingerprint (Protocol 3.0 precedent)"
+        },
+        {
+          "kind": "training_parameters_match",
+          "passed": true,
+          "detail": "parameters=128 identical across blocks/sides and protocol rule"
+        },
+        {
+          "kind": "training_loss_decreased",
+          "passed": true,
+          "detail": "loss_last_measured < loss_first_measured and loss_decreased=true on both sides"
+        },
+        {
+          "kind": "training_losses_match_reference",
+          "passed": true,
+          "detail": "loss_first/loss_last match across sides within {'loss_first_measured': 0.0001, 'loss_last_measured': 0.0001}: nyxo=(0.702104, 0.689927) ref=(0.702104, 0.689927)"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.287893373, 1/R_t=0.287893373, relative diff=0.000e+00 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {
+        "parameters": 128,
+        "loss_first_measured": 0.702104,
+        "loss_last_measured": 0.689927,
+        "loss_decreased": true
+      },
+      "reference_extra": {
+        "parameters": 128,
+        "loss_first_measured": 0.702104,
+        "loss_last_measured": 0.689927,
+        "loss_decreased": true
+      },
+      "S_exact": 0.2878933728248797,
+      "p_value": 0.0
+    },
+    {
+      "index": 3,
+      "id": "m4.ce.label_smoothing.forward.b64x1000_f32",
+      "name": "m4.ce.label_smoothing.forward.b64x1000_f32",
+      "benchmark_id": "m4.ce.label_smoothing.forward.b64x1000_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_loss",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::smoothed_ce_forward",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "N=64, C=1000, label_smoothing=0.1, mean reduction",
+      "dtype": "float32 logits, int64 targets",
+      "precision": "float32 logits/log-softmax/loss; targets int64; scalar loss and fingerprint reduced in float64",
+      "batch": 64,
+      "workload": "Label-smoothed cross-entropy forward: logits [64,1000], targets [64], label_smoothing=0.1, mean reduction",
+      "T_NYXO_ms": 0.90165,
+      "nyxo_ms": 0.90165,
+      "T_ref_ms": 0.9131,
+      "reference_ms": 0.9131,
+      "R_t": 0.98746,
+      "S": 1.012699,
+      "P_NYXO": 1109.077802,
+      "P_ref": 1095.170299,
+      "rate_unit": "ops/s",
+      "R_throughput": 1.012699,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": true,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 0.90165,
+        "mean_ms": 0.909591,
+        "std_ms": 0.059769,
+        "min_ms": 0.8078,
+        "max_ms": 1.0606,
+        "ci95_low_ms": 0.8965,
+        "ci95_high_ms": 0.912,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 0.9131,
+        "mean_ms": 0.935115,
+        "std_ms": 0.06304,
+        "min_ms": 0.8576,
+        "max_ms": 1.1385,
+        "ci95_low_ms": 0.9082,
+        "ci95_high_ms": 0.9265,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        0.89695,
+        0.90805,
+        0.90265,
+        0.90045
+      ],
+      "reference_block_medians_ms": [
+        0.9087,
+        0.91265,
+        0.9092,
+        0.935
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 1,
+        "first": 7.477846622467041,
+        "sum": 7.477846622467041,
+        "abs_sum": 7.477846622467041
+      },
+      "reference_fingerprint": {
+        "numel": 1,
+        "first": 7.477846145629883,
+        "sum": 7.477846145629883,
+        "abs_sum": 7.477846145629883
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 14683174239929058623,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 1.001819,
+        "ci95_high_S": 1.028017,
+        "ci95_low_S_exact": 1.001818660292049,
+        "ci95_high_S_exact": 1.0280167915425562
+      },
+      "mann_whitney": {
+        "u_a": 5681.0,
+        "z": -2.8237,
+        "p_value": 0.004747,
+        "rank_biserial": -0.211,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -3.2186,
+        "df": 237.33,
+        "p_value": 0.001288,
+        "mean_diff_ms": -0.025524,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO WIN",
+      "verdict": "NYXO_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=3 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=320000.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=1; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=1.012698941, 1/R_t=1.012698941, relative diff=0.000e+00 (limit 1e-3)"
+        },
+        {
+          "kind": "close_comparison_min_101_pooled_reps",
+          "passed": true,
+          "detail": "pooled nyxo=120 reference=120 (need >=101 each)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 1.0126989408306994,
+      "p_value": 0.004747
+    },
+    {
+      "index": 4,
+      "id": "m4.ce.label_smoothing.backward.b64x1000_f32",
+      "name": "m4.ce.label_smoothing.backward.b64x1000_f32",
+      "benchmark_id": "m4.ce.label_smoothing.backward.b64x1000_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_loss",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::smoothed_ce_backward",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "N=64, C=1000, label_smoothing=0.1, mean reduction, forward+backward",
+      "dtype": "float32 logits/gradient, int64 targets",
+      "precision": "float32 logits/log-softmax/gradient; scalar loss and fingerprint reduced in float64",
+      "batch": 64,
+      "workload": "Label-smoothed cross-entropy forward+backward: logits [64,1000], targets [64], label_smoothing=0.1, mean reduction; gradient w.r.t. logits",
+      "T_NYXO_ms": 3.53095,
+      "nyxo_ms": 3.53095,
+      "T_ref_ms": 1.68625,
+      "reference_ms": 1.68625,
+      "R_t": 2.093966,
+      "S": 0.477563,
+      "P_NYXO": 283.209901,
+      "P_ref": 593.031875,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.477563,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 3.53095,
+        "mean_ms": 3.569092,
+        "std_ms": 0.170115,
+        "min_ms": 3.3216,
+        "max_ms": 4.3629,
+        "ci95_low_ms": 3.4994,
+        "ci95_high_ms": 3.5699,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 1.68625,
+        "mean_ms": 1.704634,
+        "std_ms": 0.106839,
+        "min_ms": 1.5333,
+        "max_ms": 2.1254,
+        "ci95_low_ms": 1.6685,
+        "ci95_high_ms": 1.7066,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        3.5974,
+        3.5069,
+        3.5023,
+        3.5475
+      ],
+      "reference_block_medians_ms": [
+        1.6209,
+        1.7534,
+        1.69975,
+        1.63495
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 64000,
+        "first": 1.6097033039841335e-06,
+        "sum": -2.544879862398375e-09,
+        "abs_sum": 1.799940800348736
+      },
+      "reference_fingerprint": {
+        "numel": 64000,
+        "first": 1.6097000070658396e-06,
+        "sum": -3.873219611705281e-08,
+        "abs_sum": 1.7999407376039471
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 6857353694276505696,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 0.470642,
+        "ci95_high_S": 0.483628,
+        "ci95_low_S_exact": 0.47064218613519027,
+        "ci95_high_S_exact": 0.4836284923377205
+      },
+      "mann_whitney": {
+        "u_a": 14400.0,
+        "z": 13.3876,
+        "p_value": 0.0,
+        "rank_biserial": 1.0,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 101.6721,
+        "df": 200.24,
+        "p_value": 0.0,
+        "mean_diff_ms": 1.864457,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO LOSS",
+      "verdict": "reference_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=3 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=960000.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=64000; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {'loss_value': 0.0001}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.477562696, 1/R_t=0.477562696, relative diff=5.551e-17 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {
+        "loss_value": 7.477847
+      },
+      "reference_extra": {
+        "loss_value": 7.477846
+      },
+      "S_exact": 0.47756269559183795,
+      "p_value": 0.0
+    },
+    {
+      "index": 5,
+      "id": "m4.mha.forward.b2x64x256_h8_f32",
+      "name": "m4.mha.forward.b2x64x256_h8_f32",
+      "benchmark_id": "m4.mha.forward.b2x64x256_h8_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::attention_fwd",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "B=2, T=64, D=256, H=8, Hkv=8, causal, no RoPE",
+      "dtype": "float32",
+      "precision": "float32 projections, scores, softmax, context and output; fingerprint reduced in float64",
+      "batch": 2,
+      "workload": "Multi-head causal self-attention forward [2,64,256], H=8 heads (head_dim 32), no bias, no RoPE, no dropout, additive causal mask",
+      "T_NYXO_ms": 3.6466,
+      "nyxo_ms": 3.6466,
+      "T_ref_ms": 3.62965,
+      "reference_ms": 3.62965,
+      "R_t": 1.00467,
+      "S": 0.995352,
+      "P_NYXO": 274.228048,
+      "P_ref": 275.508658,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.995352,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": true,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 3.6466,
+        "mean_ms": 3.696228,
+        "std_ms": 0.193412,
+        "min_ms": 3.4422,
+        "max_ms": 4.6662,
+        "ci95_low_ms": 3.6153,
+        "ci95_high_ms": 3.7004,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 3.62965,
+        "mean_ms": 3.663364,
+        "std_ms": 0.144449,
+        "min_ms": 3.4663,
+        "max_ms": 4.2898,
+        "ci95_low_ms": 3.6031,
+        "ci95_high_ms": 3.6556,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        3.635,
+        3.6591,
+        3.62775,
+        3.6588
+      ],
+      "reference_block_medians_ms": [
+        3.70205,
+        3.61215,
+        3.55615,
+        3.64335
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 32768,
+        "first": -3.7951242923736572,
+        "sum": -82.32956722378731,
+        "abs_sum": 167048.05542300642
+      },
+      "reference_fingerprint": {
+        "numel": 32768,
+        "first": -3.7951242923736572,
+        "sum": -82.32964844396338,
+        "abs_sum": 167048.05527855968
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 15754691633518223723,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 0.980134,
+        "ci95_high_S": 1.006985,
+        "ci95_low_S_exact": 0.9801341876941886,
+        "ci95_high_S_exact": 1.0069852991829817
+      },
+      "mann_whitney": {
+        "u_a": 7596.0,
+        "z": 0.7354,
+        "p_value": 0.462071,
+        "rank_biserial": 0.055,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": 1.4913,
+        "df": 220.25,
+        "p_value": 0.135872,
+        "mean_diff_ms": 0.032864,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "STATISTICAL TIE",
+      "verdict": "statistically_indistinguishable_or_inconclusive",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=2 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=75497472.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=32768; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.995351835, 1/R_t=0.995351835, relative diff=0.000e+00 (limit 1e-3)"
+        },
+        {
+          "kind": "close_comparison_min_101_pooled_reps",
+          "passed": true,
+          "detail": "pooled nyxo=120 reference=120 (need >=101 each)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 0.9953518345856414,
+      "p_value": 0.462071
+    },
+    {
+      "index": 6,
+      "id": "m4.gqa.forward.b2x64x256_h8_kv2_f32",
+      "name": "m4.gqa.forward.b2x64x256_h8_kv2_f32",
+      "benchmark_id": "m4.gqa.forward.b2x64x256_h8_kv2_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::attention_fwd",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "B=2, T=64, D=256, H=8, Hkv=2, causal, no RoPE",
+      "dtype": "float32",
+      "precision": "float32 projections, scores, softmax, context and output; fingerprint reduced in float64",
+      "batch": 2,
+      "workload": "Grouped-query causal attention forward [2,64,256], H=8 query heads, Hkv=2 KV heads (group 4, kv_dim 64), no bias, no RoPE, no dropout",
+      "T_NYXO_ms": 3.0606,
+      "nyxo_ms": 3.0606,
+      "T_ref_ms": 3.6845,
+      "reference_ms": 3.6845,
+      "R_t": 0.830669,
+      "S": 1.203849,
+      "P_NYXO": 326.73332,
+      "P_ref": 271.407247,
+      "rate_unit": "ops/s",
+      "R_throughput": 1.203849,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 3.0606,
+        "mean_ms": 3.159107,
+        "std_ms": 0.259399,
+        "min_ms": 2.8738,
+        "max_ms": 4.4053,
+        "ci95_low_ms": 3.0123,
+        "ci95_high_ms": 3.1375,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 3.6845,
+        "mean_ms": 3.936175,
+        "std_ms": 1.074357,
+        "min_ms": 3.4487,
+        "max_ms": 12.976,
+        "ci95_low_ms": 3.624,
+        "ci95_high_ms": 3.7632,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        2.9991,
+        2.99085,
+        3.3329,
+        3.02855
+      ],
+      "reference_block_medians_ms": [
+        3.5688,
+        3.99405,
+        3.5455,
+        3.85385
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 32768,
+        "first": 2.083341598510742,
+        "sum": -47.1880739107728,
+        "abs_sum": 150448.47115146182
+      },
+      "reference_fingerprint": {
+        "numel": 32768,
+        "first": 2.083341598510742,
+        "sum": -47.18821124732494,
+        "abs_sum": 150448.47122614644
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 4695317139321567852,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 1.172628,
+        "ci95_high_S": 1.233552,
+        "ci95_low_S_exact": 1.1726278560097634,
+        "ci95_high_S_exact": 1.2335521076062088
+      },
+      "mann_whitney": {
+        "u_a": 639.5,
+        "z": -12.1985,
+        "p_value": 0.0,
+        "rank_biserial": -0.9112,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -7.7019,
+        "df": 132.83,
+        "p_value": 0.0,
+        "mean_diff_ms": -0.777068,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO WIN",
+      "verdict": "NYXO_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=2 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=50331648.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=32768; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=1.203848919, 1/R_t=1.203848919, relative diff=1.844e-16 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 1.20384891851271,
+      "p_value": 0.0
+    },
+    {
+      "index": 7,
+      "id": "m4.block.forward.b2x32x128_h4_kv2_f32",
+      "name": "m4.block.forward.b2x32x128_h4_kv2_f32",
+      "benchmark_id": "m4.block.forward.b2x32x128_h4_kv2_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::block_fwd",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "B=2, T=32, D=128, FF=256, H=4, Hkv=2, RMSNorm, SwiGLU, causal, no RoPE",
+      "dtype": "float32",
+      "precision": "float32 kernels, RMSNorm, attention, SwiGLU and residuals; fingerprint reduced in float64",
+      "batch": 2,
+      "workload": "Pre-norm TransformerBlock forward [2,32,128]: RMSNorm -> causal GQA (H=4, Hkv=2) -> residual -> RMSNorm -> SwiGLU MLP (FF=256) -> residual; no RoPE, no bias, dropout=0",
+      "T_NYXO_ms": 1.86775,
+      "nyxo_ms": 1.86775,
+      "T_ref_ms": 4.50955,
+      "reference_ms": 4.50955,
+      "R_t": 0.414177,
+      "S": 2.414429,
+      "P_NYXO": 535.40356,
+      "P_ref": 221.751616,
+      "rate_unit": "ops/s",
+      "R_throughput": 2.414429,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 1.86775,
+        "mean_ms": 1.884296,
+        "std_ms": 0.108047,
+        "min_ms": 1.7012,
+        "max_ms": 2.322,
+        "ci95_low_ms": 1.8455,
+        "ci95_high_ms": 1.8902,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 4.50955,
+        "mean_ms": 7.461289,
+        "std_ms": 7.77666,
+        "min_ms": 1.5131,
+        "max_ms": 39.5996,
+        "ci95_low_ms": 1.9943,
+        "ci95_high_ms": 5.906,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        1.85445,
+        1.84255,
+        1.91485,
+        1.886
+      ],
+      "reference_block_medians_ms": [
+        9.71315,
+        5.73985,
+        1.5591,
+        5.70535
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 8192,
+        "first": -14.042461395263672,
+        "sum": -48.52602714113891,
+        "abs_sum": 45186.34897213243
+      },
+      "reference_fingerprint": {
+        "numel": 8192,
+        "first": -14.042461395263672,
+        "sum": -48.526015006005764,
+        "abs_sum": 45186.34868200123
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 5422342384895321383,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 1.22451,
+        "ci95_high_S": 3.15195,
+        "ci95_low_S_exact": 1.2245100020790614,
+        "ci95_high_S_exact": 3.1519501152253113
+      },
+      "mann_whitney": {
+        "u_a": 5614.0,
+        "z": -2.9483,
+        "p_value": 0.003196,
+        "rank_biserial": -0.2203,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -7.8552,
+        "df": 119.05,
+        "p_value": 0.0,
+        "mean_diff_ms": -5.576993,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "NYXO WIN",
+      "verdict": "NYXO_faster_statistically_significant",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=2 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=20021248.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=8192; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=2.414429126, 1/R_t=2.414429126, relative diff=1.839e-16 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 2.4144291259536876,
+      "p_value": 0.003196
+    },
+    {
+      "index": 8,
+      "id": "m4.block.train_step.b2x32x128_h4_kv2_f32",
+      "name": "m4.block.train_step.b2x32x128_h4_kv2_f32",
+      "benchmark_id": "m4.block.train_step.b2x32x128_h4_kv2_f32",
+      "domain": "B_machine_learning_training",
+      "category": "ml_train",
+      "tier": "end-to-end",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::make_block_train_step",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "B=2, T=32, D=128, FF=256, H=4, Hkv=2, RMSNorm, SwiGLU, causal, mse loss, AdamW(lr=1e-3, wd=0), 30 sequential steps",
+      "dtype": "float32 parameters/activations",
+      "precision": "float32 parameters, activations, gradients and optimizer state; scalar loss tracked in float64 for reporting",
+      "batch": 2,
+      "workload": "TransformerBlock end-to-end training step: zero_grad, forward_block, mean squared output loss, reverse-mode autograd backward through RMSNorm/GQA/SwiGLU/residuals, AdamW(lr=1e-3, betas 0.9/0.999, eps 1e-8, wd=0); 2 warmup + 30 measured sequential steps",
+      "T_NYXO_ms": 6.0422,
+      "nyxo_ms": 6.0422,
+      "T_ref_ms": 6.1507,
+      "reference_ms": 6.1507,
+      "R_t": 0.98236,
+      "S": 1.017957,
+      "P_NYXO": 165.502631,
+      "P_ref": 162.583121,
+      "rate_unit": "steps/s",
+      "R_throughput": 1.017957,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": true,
+      "close_comparison": true,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 6.0422,
+        "mean_ms": 6.154092,
+        "std_ms": 0.391237,
+        "min_ms": 5.6252,
+        "max_ms": 7.6989,
+        "ci95_low_ms": 5.9828,
+        "ci95_high_ms": 6.1526,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 6.1507,
+        "mean_ms": 7.155637,
+        "std_ms": 3.974764,
+        "min_ms": 5.6196,
+        "max_ms": 30.9044,
+        "ci95_low_ms": 6.0953,
+        "ci95_high_ms": 6.2023,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        6.50375,
+        6.01545,
+        5.93085,
+        5.9665
+      ],
+      "reference_block_medians_ms": [
+        6.141,
+        6.1181,
+        6.24755,
+        6.00765
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": null,
+      "reference_fingerprint": null,
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 182496444112185856,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 1.001361,
+        "ci95_high_S": 1.030359,
+        "ci95_low_S_exact": 1.001360933957494,
+        "ci95_high_S_exact": 1.030359022636251
+      },
+      "mann_whitney": {
+        "u_a": 5942.0,
+        "z": -2.3383,
+        "p_value": 0.019369,
+        "rank_biserial": -0.1747,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -2.747,
+        "df": 121.31,
+        "p_value": 0.006015,
+        "mean_diff_ms": -1.001545,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "STATISTICAL TIE",
+      "verdict": "statistically_indistinguishable_or_inconclusive",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=2 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=60063744.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "no_output_fingerprint_expected",
+          "passed": true,
+          "detail": "training-step rows carry no output fingerprint (Protocol 3.0 precedent)"
+        },
+        {
+          "kind": "training_parameters_match",
+          "passed": true,
+          "detail": "parameters=147712 identical across blocks/sides and protocol rule"
+        },
+        {
+          "kind": "training_loss_decreased",
+          "passed": true,
+          "detail": "loss_last_measured < loss_first_measured and loss_decreased=true on both sides"
+        },
+        {
+          "kind": "training_losses_match_reference",
+          "passed": true,
+          "detail": "loss_first/loss_last match across sides within {'loss_first_measured': 0.0001, 'loss_last_measured': 0.0001}: nyxo=(22.492752, 2.100718) ref=(22.492754, 2.100718)"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=1.017957036, 1/R_t=1.017957036, relative diff=0.000e+00 (limit 1e-3)"
+        },
+        {
+          "kind": "close_comparison_min_101_pooled_reps",
+          "passed": true,
+          "detail": "pooled nyxo=120 reference=120 (need >=101 each)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {
+        "parameters": 147712,
+        "loss_first_measured": 22.492752,
+        "loss_last_measured": 2.100718,
+        "loss_decreased": true
+      },
+      "reference_extra": {
+        "parameters": 147712,
+        "loss_first_measured": 22.492754,
+        "loss_last_measured": 2.100718,
+        "loss_decreased": true
+      },
+      "S_exact": 1.017957035516865,
+      "p_value": 0.019369
+    },
+    {
+      "index": 9,
+      "id": "m4.lora.linear_forward.b64x256_to512_r8_f32",
+      "name": "m4.lora.linear_forward.b64x256_to512_r8_f32",
+      "benchmark_id": "m4.lora.linear_forward.b64x256_to512_r8_f32",
+      "domain": "A_numerical_computing",
+      "category": "ml_layers",
+      "tier": "integrated",
+      "reference_tier": "direct",
+      "matched": true,
+      "reference_available": true,
+      "nyxo_only": false,
+      "reference_suite": "python_baseline_m4.py",
+      "reference_source": "benchmarks/ai/python_baseline_m4.py::make_lora_forward",
+      "reference_attribution": "Independent manual NumPy 2.5.2 float32 reference implementation authored for Protocol 4.0 (benchmarks/ai/python_baseline_m4.py); NOT PyTorch, TensorFlow, JAX or PEFT. Executed directly as an external reference runtime (direct tier).",
+      "shape": "M=64, K=256, N=512, rank=8, alpha=16.0, bias=False",
+      "dtype": "float32",
+      "precision": "float32 base weight, adapters, effective weight and output; fingerprint reduced in float64",
+      "batch": 64,
+      "workload": "LoRA-adapted Linear forward [64,256] -> [64,512], rank 8, alpha 16 (scale 2), bias=False; frozen base weight; effective weight W + scale*(B@A) materialized inside forward",
+      "T_NYXO_ms": 0.7886,
+      "nyxo_ms": 0.7886,
+      "T_ref_ms": 0.70955,
+      "reference_ms": 0.70955,
+      "R_t": 1.111409,
+      "S": 0.899759,
+      "P_NYXO": 1268.069997,
+      "P_ref": 1409.34395,
+      "rate_unit": "ops/s",
+      "R_throughput": 0.899759,
+      "throughput_inverse_consistent": true,
+      "nyxo_faster": false,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 0.7886,
+        "mean_ms": 0.789056,
+        "std_ms": 0.114571,
+        "min_ms": 0.5098,
+        "max_ms": 1.1499,
+        "ci95_low_ms": 0.7604,
+        "ci95_high_ms": 0.8021,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": {
+        "n": 120,
+        "median_ms": 0.70955,
+        "mean_ms": 2.251623,
+        "std_ms": 4.366857,
+        "min_ms": 0.6456,
+        "max_ms": 22.9076,
+        "ci95_low_ms": 0.6975,
+        "ci95_high_ms": 0.7389,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "nyxo_block_medians_ms": [
+        0.7808,
+        0.78205,
+        0.7865,
+        0.80625
+      ],
+      "reference_block_medians_ms": [
+        0.6947,
+        0.69405,
+        4.5691,
+        0.70705
+      ],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 120,
+      "nyxo_fingerprint": {
+        "numel": 32768,
+        "first": -2.2735602855682373,
+        "sum": -4.289247922133654,
+        "abs_sum": 61593.09356701607
+      },
+      "reference_fingerprint": {
+        "numel": 32768,
+        "first": -2.2735602855682373,
+        "sum": -4.289247922133654,
+        "abs_sum": 61593.09356701607
+      },
+      "bootstrap_S": {
+        "resamples": 2000,
+        "seed_uint64": 4834694326003869170,
+        "seed_source": "first 64 bits of SHA-256(row id) big-endian, numpy.random.default_rng",
+        "estimator": "median(T_ref*) / median(T_NYXO*), independent resampling with replacement per side",
+        "percentile_method": "linear interpolation (numpy.percentile default)",
+        "ci95_low_S": 0.88211,
+        "ci95_high_S": 0.944356,
+        "ci95_low_S_exact": 0.8821104192994618,
+        "ci95_high_S_exact": 0.9443561318699127
+      },
+      "mann_whitney": {
+        "u_a": 8459.0,
+        "z": 2.3402,
+        "p_value": 0.019273,
+        "rank_biserial": 0.1749,
+        "method": "mann_whitney_u_normal_approx_tie_corrected"
+      },
+      "welch": {
+        "t": -3.6677,
+        "df": 119.16,
+        "p_value": 0.000245,
+        "mean_diff_ms": -1.462568,
+        "method": "welch_t_normal_approx_p"
+      },
+      "classification": "STATISTICAL TIE",
+      "verdict": "statistically_indistinguishable_or_inconclusive",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=3 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "work_per_iter_consistent",
+          "passed": true,
+          "detail": "flops_per_iter=17563648.0 constant across blocks/sides"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "fingerprint_determinism_and_tolerance",
+          "passed": true,
+          "detail": "fingerprints constant across 4 blocks on both sides; numel=32768; first/sum/abs_sum within 2e-4*max(1,|a|,|b|)+1e-5"
+        },
+        {
+          "kind": "shared_deterministic_extras_equal",
+          "passed": true,
+          "detail": "declared numeric extras match within tolerance: {}"
+        },
+        {
+          "kind": "throughput_ratio_consistency",
+          "passed": true,
+          "detail": "R_throughput=0.899759067, 1/R_t=0.899759067, relative diff=1.110e-16 (limit 1e-3)"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {},
+      "reference_extra": {},
+      "S_exact": 0.8997590667004819,
+      "p_value": 0.019273
+    },
+    {
+      "index": 10,
+      "id": "m4.video.avi_encode.4x320x240_rgb24",
+      "name": "m4.video.avi_encode.4x320x240_rgb24",
+      "benchmark_id": "m4.video.avi_encode.4x320x240_rgb24",
+      "domain": "D_ai_data_infrastructure",
+      "category": "media_video",
+      "tier": "native",
+      "reference_tier": null,
+      "matched": false,
+      "reference_available": false,
+      "nyxo_only": true,
+      "reference_suite": null,
+      "reference_source": null,
+      "reference_attribution": "Native NYXO only; no external reference available on this host (see blocked_external_references).",
+      "shape": "4 frames, 320x240 RGB24, fps=30",
+      "dtype": "u8 RGB frames -> AVI bytes (921,928 bytes for the recorded input)",
+      "precision": "lossless byte-exact container encoding; byte fingerprint reduced in float64",
+      "batch": 4,
+      "workload": "Uncompressed 24-bit AVI encode of 4 RGB24 frames at 320x240 (fps=30) with RIFF/avih/strh/strf/movi/idx1 chunks; encode/decode roundtrip verified before timing",
+      "T_NYXO_ms": 1.2667,
+      "nyxo_ms": 1.2667,
+      "T_ref_ms": null,
+      "reference_ms": null,
+      "R_t": null,
+      "S": null,
+      "P_NYXO": 727.818742,
+      "P_ref": null,
+      "rate_unit": "MB/s (AVI output)",
+      "R_throughput": null,
+      "throughput_inverse_consistent": null,
+      "nyxo_faster": null,
+      "close_comparison": false,
+      "nyxo_statistics": {
+        "n": 120,
+        "median_ms": 1.2667,
+        "mean_ms": 1.486458,
+        "std_ms": 0.403623,
+        "min_ms": 1.0784,
+        "max_ms": 2.7716,
+        "ci95_low_ms": 1.2342,
+        "ci95_high_ms": 1.3256,
+        "ci95_method": "order_statistic_binomial_exact_95pct",
+        "raw_available": true,
+        "pooled_across_blocks": 4
+      },
+      "reference_statistics": null,
+      "nyxo_block_medians_ms": [
+        1.2285,
+        2.01975,
+        1.1742,
+        1.29135
+      ],
+      "reference_block_medians_ms": [],
+      "nyxo_raw_count": 120,
+      "reference_raw_count": 0,
+      "nyxo_fingerprint": {
+        "numel": 921928,
+        "first": 82.0,
+        "sum": 117359293.0,
+        "abs_sum": 117359293.0
+      },
+      "reference_fingerprint": null,
+      "bootstrap_S": null,
+      "mann_whitney": null,
+      "welch": null,
+      "classification": "NYXO-ONLY",
+      "verdict": "nyxo_only_no_external_reference",
+      "verified": true,
+      "checks": [
+        {
+          "kind": "raw_arithmetic",
+          "passed": true,
+          "detail": "per-block total_ms/median/rate/flops/gflops and sample count=30 verified on all blocks"
+        },
+        {
+          "kind": "schedule_and_warmup",
+          "passed": true,
+          "detail": "iters=30 and warmup=2 match protocol on every block and side"
+        },
+        {
+          "kind": "raw_samples_finite_positive",
+          "passed": true,
+          "detail": "all raw per-rep timing samples finite and positive"
+        },
+        {
+          "kind": "statistics_match_raw",
+          "passed": true,
+          "detail": "n/median/mean/std/min/max/ci95/ci95_method match describe_samples within 2e-6 ms"
+        },
+        {
+          "kind": "all_numeric_values_finite",
+          "passed": true,
+          "detail": "all numeric values in raw rows finite"
+        },
+        {
+          "kind": "deterministic_fields",
+          "passed": true,
+          "detail": "name/category/shape/dtype/warmup/iters/rate_unit constant across blocks and matched sides"
+        },
+        {
+          "kind": "deterministic_extras_constant",
+          "passed": true,
+          "detail": "deterministic extras constant across 4 blocks on each side"
+        },
+        {
+          "kind": "nyxo_only_roundtrip_self_check",
+          "passed": true,
+          "detail": "roundtrip_verified=true; encoded_bytes=921928; frames=4; 320x240; fps=30.0; byte fingerprint constant across 4 blocks"
+        }
+      ],
+      "failure_reasons": [],
+      "nyxo_extra": {
+        "encoded_bytes": 921928,
+        "frames": 4,
+        "width": 320,
+        "height": 240,
+        "fps": 30.0,
+        "roundtrip_verified": true
+      },
+      "reference_extra": {}
+    }
+  ],
+  "manifest": {
+    "path": "benchmarks/ai/mission4_manifest.json",
+    "benchmark_count": 11,
+    "sha256_computed_after_write": true,
+    "note": "Full raw per-block samples, protocol row metadata and checks are in mission4_manifest.json."
+  },
+  "methodology_audit": {
+    "script": "benchmarks/ai/compare_results_m4.py",
+    "audit_artifact": "benchmarks/ai/results/methodology_audit_m4.json",
+    "audit_ok": true
+  },
+  "global_checks": [
+    {
+      "id": "historical_protocols_immutable",
+      "passed": true,
+      "detail": "protocol_2_5 unchanged=True; protocol_3_0 unchanged=True"
+    },
+    {
+      "id": "raw_files_parse",
+      "passed": true,
+      "detail": "8/8 raw block files parsed and declared expected suite/protocol"
+    },
+    {
+      "id": "schema_and_row_sets",
+      "passed": true,
+      "detail": "4 blocks x 11 NYXO rows, 4 blocks x 10 Python m4 rows; row order equals protocol order"
+    },
+    {
+      "id": "environment_consistency",
+      "passed": true,
+      "detail": "all 4 blocks per side report identical hardware/software/thread environment; NYXO release build_profile, 8 tensor threads; Python 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34 threads 8"
+    },
+    {
+      "id": "campaign_run_manifest",
+      "passed": true,
+      "detail": "campaign_run.json ok=true, 8/8 steps exit 0, written, SHA-256 match raw block files, source hashes match current sources, harness binary hash matches"
+    },
+    {
+      "id": "reference_sources_present",
+      "passed": true,
+      "detail": "all 8 Protocol 4.0 source/harness files present"
+    },
+    {
+      "id": "strict_classification_crosscheck",
+      "passed": true,
+      "detail": "all 11 row classifications recomputed from strict rules (WIN/LOSS require S, CI and p<0.01; ties never wins)"
+    }
+  ],
+  "protocol_audit_checks": [
+    {
+      "requirement": "raw block files parse; sample counts/iters/warmup match protocol; arithmetic and statistics recomputed",
+      "passed": true,
+      "detail": "33/33 related row checks passed; 8 raw files + campaign_run parsed; 11/11 rows arithmetic ok",
+      "index": 0
+    },
+    {
+      "requirement": "raw samples are finite positive numbers; all numeric values finite",
+      "passed": true,
+      "detail": "22/22 related row checks passed",
+      "index": 1
+    },
+    {
+      "requirement": "deterministic fields and deterministic extras constant across blocks and matched sides",
+      "passed": true,
+      "detail": "22/22 related row checks passed",
+      "index": 2
+    },
+    {
+      "requirement": "numeric fingerprints deterministic across blocks and within 2e-4*max(1,|a|,|b|)+1e-5; shared extras match",
+      "passed": true,
+      "detail": "18/18 related row checks passed",
+      "index": 3
+    },
+    {
+      "requirement": "training-step rows: identical parameter count, loss strictly decreases and first/last losses match within 1e-4",
+      "passed": true,
+      "detail": "6/6 related row checks passed",
+      "index": 4
+    },
+    {
+      "requirement": "NYXO-only AVI row: roundtrip verified, encoded_bytes=921928, fps=30.0, byte fingerprint deterministic",
+      "passed": true,
+      "detail": "1/1 related row checks passed",
+      "index": 5
+    },
+    {
+      "requirement": "work_per_iter and rate_unit constant; R_throughput consistent with 1/R_t; close comparisons have >=101 pooled reps",
+      "passed": true,
+      "detail": "23/23 related row checks passed",
+      "index": 6
+    }
+  ]
+}
