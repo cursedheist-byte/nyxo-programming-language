@@ -452,6 +452,7 @@ pub struct LossSpecObj {
     pub ignore_index: Option<i64>,
     pub eps: f64,
     pub delta: f64,
+    pub label_smoothing: f64,
 }
 
 impl LossSpecObj {
@@ -462,6 +463,7 @@ impl LossSpecObj {
             ignore_index: None,
             eps: 1e-12,
             delta: 1.0,
+            label_smoothing: 0.0,
         }
     }
     pub fn validate(&self) -> Result<(), NyxError> {
@@ -483,6 +485,20 @@ impl LossSpecObj {
                 self.delta
             )));
         }
+        if !(self.label_smoothing.is_finite() && (0.0..=1.0).contains(&self.label_smoothing)) {
+            return Err(NyxError::value_error(format!(
+                "label_smoothing must be in [0, 1], got {}",
+                self.label_smoothing
+            )));
+        }
+        if self.label_smoothing > 0.0
+            && !matches!(self.kind, LossKind::CrossEntropy | LossKind::SoftmaxCrossEntropy)
+        {
+            return Err(NyxError::value_error(format!(
+                "label_smoothing is only supported by CrossEntropy/SoftmaxCrossEntropy, not {}",
+                self.kind.name()
+            )));
+        }
         Ok(())
     }
     pub fn to_json(&self) -> Json {
@@ -494,6 +510,9 @@ impl LossSpecObj {
         }
         o.set("eps", Json::float(self.eps));
         o.set("delta", Json::float(self.delta));
+        if self.label_smoothing > 0.0 {
+            o.set("label_smoothing", Json::float(self.label_smoothing));
+        }
         o
     }
     pub fn from_json(j: &Json) -> Result<Self, NyxError> {
@@ -516,11 +535,23 @@ impl LossSpecObj {
         if let Some(v) = j.get("delta").and_then(|v| v.as_f64()) {
             s.delta = v;
         }
+        if let Some(v) = j.get("label_smoothing").and_then(|v| v.as_f64()) {
+            s.label_smoothing = v;
+        }
         s.validate()?;
         Ok(s)
     }
     pub fn summary(&self) -> String {
-        format!("{}(reduction='{}')", self.kind.name(), self.reduction)
+        if self.label_smoothing > 0.0 {
+            format!(
+                "{}(reduction='{}', label_smoothing={})",
+                self.kind.name(),
+                self.reduction,
+                self.label_smoothing
+            )
+        } else {
+            format!("{}(reduction='{}')", self.kind.name(), self.reduction)
+        }
     }
 }
 
@@ -533,7 +564,7 @@ pub fn construct_loss_spec(
     let mut s = LossSpecObj::new(kind);
     reject_unknown(
         kwargs,
-        &["reduction", "ignore_index", "eps", "delta"],
+        &["reduction", "ignore_index", "eps", "delta", "label_smoothing"],
         fname,
     )?;
     if let Some(v) = opt_arg(args, kwargs, 0, "reduction") {
@@ -548,6 +579,11 @@ pub fn construct_loss_spec(
     }
     s.eps = opt_finite(args, kwargs, 1, "eps", 1e-12)?;
     s.delta = opt_finite(args, kwargs, 2, "delta", 1.0)?;
+    if let Some(v) = kwarg(kwargs, "label_smoothing") {
+        if !matches!(v, Value::None) {
+            s.label_smoothing = as_f64(v, "label_smoothing")?;
+        }
+    }
     s.validate()?;
     let key: &'static str = match kind {
         LossKind::CrossEntropy => "nyxo.CrossEntropy",
@@ -733,8 +769,14 @@ pub fn compute_loss(spec: &LossSpecObj, pred: &Var, y: &Tensor) -> Result<Var, N
                     y.shape()[0]
                 )));
             }
-            nyx_nn::losses::cross_entropy_loss(pred, y, spec.ignore_index, &spec.reduction)
-                .map_err(nerr)?
+            nyx_nn::losses::cross_entropy_loss_smoothed(
+                pred,
+                y,
+                spec.ignore_index,
+                &spec.reduction,
+                spec.label_smoothing,
+            )
+            .map_err(nerr)?
         }
         LossKind::SoftmaxCrossEntropy => {
             if pred.ndim() != 2 || y.ndim() != 1 || !y.dtype().is_int() {
@@ -746,8 +788,14 @@ pub fn compute_loss(spec: &LossSpecObj, pred: &Var, y: &Tensor) -> Result<Var, N
                     y.dtype().name()
                 )));
             }
-            nyx_nn::losses::softmax_cross_entropy_loss(pred, y, spec.ignore_index, &spec.reduction)
-                .map_err(nerr)?
+            nyx_nn::losses::cross_entropy_loss_smoothed(
+                pred,
+                y,
+                spec.ignore_index,
+                &spec.reduction,
+                spec.label_smoothing,
+            )
+            .map_err(nerr)?
         }
         LossKind::NLL => {
             if pred.ndim() != 2 || y.ndim() != 1 || !y.dtype().is_int() {

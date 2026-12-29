@@ -442,10 +442,17 @@ impl MultiHeadAttention {
         }
         let head_dim = hidden_size / n_heads;
         let kv_dim = n_kv_heads * head_dim;
-        let q_proj = Linear::new(hidden_size, hidden_size, bias, dtype, derive_seed(seed, 1))?;
-        let k_proj = Linear::new(hidden_size, kv_dim, bias, dtype, derive_seed(seed, 2))?;
-        let v_proj = Linear::new(hidden_size, kv_dim, bias, dtype, derive_seed(seed, 3))?;
-        let o_proj = Linear::new(hidden_size, hidden_size, bias, dtype, derive_seed(seed, 4))?;
+        let mut q_proj = Linear::new(hidden_size, hidden_size, bias, dtype, derive_seed(seed, 1))?;
+        let mut k_proj = Linear::new(hidden_size, kv_dim, bias, dtype, derive_seed(seed, 2))?;
+        let mut v_proj = Linear::new(hidden_size, kv_dim, bias, dtype, derive_seed(seed, 3))?;
+        let mut o_proj = Linear::new(hidden_size, hidden_size, bias, dtype, derive_seed(seed, 4))?;
+        // Default parameter names so a standalone attention module has a unique
+        // state dict; `TransformerBlock`/`CausalLM` overwrite them with their
+        // hierarchical prefixes.
+        q_proj.name = "q_proj".to_string();
+        k_proj.name = "k_proj".to_string();
+        v_proj.name = "v_proj".to_string();
+        o_proj.name = "o_proj".to_string();
         Ok(MultiHeadAttention {
             q_proj,
             k_proj,
@@ -816,6 +823,7 @@ pub struct TransformerBlock {
     pub norm1: NormLayer,
     pub norm2: NormLayer,
     pub mlp: FeedForward,
+    training: bool,
 }
 
 impl TransformerBlock {
@@ -877,6 +885,7 @@ impl TransformerBlock {
             norm1,
             norm2,
             mlp,
+            training: true,
         })
     }
 
@@ -920,8 +929,13 @@ impl TransformerBlock {
     }
 
     pub fn set_training(&mut self, training: bool) {
+        self.training = training;
         self.attn.set_training(training);
         self.mlp.set_training(training);
+    }
+
+    pub fn is_training(&self) -> bool {
+        self.training
     }
 }
 

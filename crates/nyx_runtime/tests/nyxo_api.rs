@@ -794,3 +794,192 @@ print(s)
     assert!(out.contains("BatchNorm1d"), "summary missing BatchNorm1d: {}", out);
     assert!(out.contains("Total params: 58"), "summary params: {}", out);
 }
+
+#[test]
+fn label_smoothing_loss_spec_and_training() {
+    let out = run_ok(
+        "label_smoothing",
+        r#"
+import nyxo.ai as ai
+
+loss = ai.CrossEntropy(label_smoothing=0.1)
+print(loss.label_smoothing)
+print(str(loss))
+print(loss.to_dict()["label_smoothing"])
+print(ai.CrossEntropy().label_smoothing)
+
+bad = []
+try:
+    ai.CrossEntropy(label_smoothing=1.5)
+    bad.append("range")
+except Exception as e:
+    print("range:", "label_smoothing" in str(e))
+try:
+    ai.MSE(label_smoothing=0.1)
+    bad.append("kind")
+except Exception as e:
+    print("kind:", "label_smoothing" in str(e))
+print(len(bad))
+
+data = ai.Dataset.from_arrays(
+    [[0.0, 0.0], [0.2, 0.1], [0.1, 0.3], [0.3, 0.0],
+     [1.0, 1.0], [1.1, 0.9], [0.9, 1.2], [1.2, 1.0]],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+)
+m = ai.Sequential([ai.Dense(2, 8, seed=3), ai.GELU(), ai.Dense(8, 2, seed=4)])
+m.compile(optimizer=ai.AdamW(lr=0.05), loss=ai.CrossEntropy(label_smoothing=0.1))
+h = m.fit(data, epochs=40, batch_size=4, verbose=False, seed=7)
+print(round(h["loss"][-1], 3) < round(h["loss"][0], 3))
+print(h["accuracy"][-1])
+# Smoothed loss is strictly positive even for confident correct predictions.
+print(m.evaluate(data)["loss"] > 0.0)
+smoothed_loss = m.evaluate(data)["loss"]
+m.save("ls.nyxk")
+loaded = ai.load_model("ls.nyxk")
+# The compile config (including label_smoothing) round-trips through the checkpoint.
+print(loaded.evaluate(data)["accuracy"] == m.evaluate(data)["accuracy"])
+print(loaded.evaluate(data)["loss"] == smoothed_loss)
+# Recompiling with plain cross-entropy lowers the reported loss on the same weights.
+m.compile(optimizer=ai.AdamW(lr=0.05), loss=ai.CrossEntropy())
+print(m.evaluate(data)["loss"] < smoothed_loss)
+"#,
+    );
+    let lines: Vec<&str> = out.trim().lines().collect();
+    assert_eq!(lines[0], "0.1");
+    assert_eq!(lines[1], "ai.CrossEntropy(reduction='mean', label_smoothing=0.1)");
+    assert_eq!(lines[2], "0.1");
+    assert_eq!(lines[3], "0.0");
+    assert_eq!(lines[4], "range: True");
+    assert_eq!(lines[5], "kind: True");
+    assert_eq!(lines[6], "0");
+    assert_eq!(lines[7], "True");
+    assert!(f(lines[8]) >= 0.875, "accuracy with smoothed loss: {}", lines[8]);
+    assert_eq!(lines[9], "True");
+    assert_eq!(lines[10], "True");
+    assert_eq!(lines[11], "True");
+    assert_eq!(lines[12], "True");
+}
+#[test]
+fn attention_gqa_transformer_block_forward_and_checkpoint() {
+    let out = run_ok(
+        "attention",
+        r#"
+import nyxo.ai as ai
+
+x = ai.tensor.randn([2, 3, 8], seed=7)
+mha = ai.MultiHeadAttention(hidden_size=8, n_heads=2, n_kv_heads=2, causal=True, seed=11)
+y = mha(x)
+print(mha.kind, len(y.shape), y.shape[0], y.shape[1], y.shape[2])
+print(str(mha))
+print(len(mha.parameters()))
+gqa = ai.GQA(hidden_size=8, n_heads=4, n_kv_heads=2, seed=12)
+y2 = gqa(x)
+print(gqa.kind, y2.shape[0], y2.shape[1], y2.shape[2])
+print(str(gqa))
+blk = ai.TransformerBlock(hidden_size=8, n_heads=2, n_kv_heads=2, intermediate_size=16, activation="gelu", rms_norm=False, seed=5)
+z = blk(x)
+print(blk.kind, z.shape[0], z.shape[1], z.shape[2], len(blk.parameters()))
+blk.eval()
+print(str(blk))
+
+m = ai.Sequential([
+    ai.TransformerBlock(hidden_size=8, n_heads=4, n_kv_heads=2, intermediate_size=16, activation="gelu", seed=5),
+    ai.TransformerBlock(hidden_size=8, n_heads=4, n_kv_heads=2, intermediate_size=16, activation="silu", rms_norm=True, seed=6),
+])
+out = m(x)
+print(len(m.parameters()), m.count_params() > 0)
+m.save("blocks.nyxk")
+loaded = ai.load_model("blocks.nyxk")
+out2 = loaded(x)
+print(out.tolist() == out2.tolist())
+print(loaded.kind, len(loaded))
+"#,
+    );
+    let lines: Vec<&str> = out.trim().lines().collect();
+    assert_eq!(lines[0], "MultiHeadAttention 3 2 3 8");
+    assert_eq!(
+        lines[1],
+        "MultiHeadAttention(hidden_size=8, n_heads=2, n_kv_heads=2, causal=true, dropout=0)"
+    );
+    assert_eq!(lines[2], "8");
+    assert_eq!(lines[3], "GQA 2 3 8");
+    assert_eq!(
+        lines[4],
+        "GQA(hidden_size=8, n_heads=4, n_kv_heads=2, causal=true, dropout=0)"
+    );
+    assert_eq!(lines[5], "TransformerBlock 2 3 8 16");
+    assert_eq!(
+        lines[6],
+        "TransformerBlock(hidden_size=8, n_heads=2, n_kv_heads=2, training=false)"
+    );
+    assert_eq!(lines[7], "32 True");
+    assert_eq!(lines[8], "True");
+    assert_eq!(lines[9], "Sequential 2");
+}
+
+#[test]
+fn custom_model_forward_fit_evaluate_and_limits() {
+    let out = run_ok(
+        "custom_model",
+        r#"
+import nyxo.ai as ai
+
+fc1 = ai.Linear(1, 8, seed=1)
+act = ai.Tanh()
+fc2 = ai.Linear(8, 1, seed=2)
+
+def forward(x):
+    return fc2(act(fc1(x)))
+
+model = ai.Model(layers=[fc1, act, fc2], forward=forward, name="mlp")
+print(model.kind, model.count_params())
+print(str(model)[0:6])
+
+x = []
+y = []
+for i in range(24):
+    xi = -2.0 + i * 4.0 / 23.0
+    x.append([xi])
+    y.append(2.0 * xi + 1.0)
+data = ai.Dataset.from_arrays(x, y)
+print(model(ai.tensor.Tensor([[0.0]])).shape[1])
+
+seq = ai.Sequential([ai.Linear(1, 8, seed=1), ai.Tanh(), ai.Linear(8, 1, seed=2)])
+model.compile(optimizer=ai.Adam(lr=0.05), loss=ai.MSE())
+seq.compile(optimizer=ai.Adam(lr=0.05), loss=ai.MSE())
+h1 = model.fit(data, epochs=60, batch_size=8, verbose=False, seed=3)
+h2 = seq.fit(data, epochs=60, batch_size=8, verbose=False, seed=3)
+print(h1["loss"][0] > h1["loss"][-1], h1["loss"][-1] < 0.02)
+print(h1["loss"][-1] == h2["loss"][-1])
+ev = model.evaluate(data)
+print(sorted(ev.keys()), ev["loss"] < 0.02)
+p = model.predict(data)
+print(p.shape[0], p.shape[1])
+print(model.eval().kind)
+
+r1 = ai.Linear(2, 6, seed=4)
+r2 = ai.Linear(6, 2, seed=5)
+def res_forward(x):
+    return x + r2(act(r1(x)))
+res = ai.Model(layers=[r1, act, r2], forward=res_forward, name="residual")
+x2 = ai.tensor.randn([4, 2], seed=9)
+print(res.kind, res(x2).shape[0], res(x2).shape[1])
+try:
+    res.save("res.nyxk")
+    print("save: False")
+except NotImplementedError:
+    print("save: True")
+"#,
+    );
+    let lines: Vec<&str> = out.trim().lines().collect();
+    assert_eq!(lines[0], "Model 25");
+    assert_eq!(lines[1], "Model(");
+    assert_eq!(lines[2], "1");
+    assert_eq!(lines[3], "True True");
+    assert_eq!(lines[4], "True");
+    assert_eq!(lines[5], "['loss', 'mae'] True");
+    assert_eq!(lines[6], "24 1");
+    assert_eq!(lines[7], "Model");
+    assert_eq!(lines[8], "Model 4 2");
+    assert_eq!(lines[9], "save: True");
+}

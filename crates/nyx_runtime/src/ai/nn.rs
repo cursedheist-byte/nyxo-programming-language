@@ -23,7 +23,7 @@ use nyx_nn::optim::{self as O, AdamW, LrSchedule, Optimizer, Sgd};
 use nyx_nn::quant::{self as Q, QuantBits, QuantConfig, QuantGranularity, QuantizedTensor};
 use nyx_nn::tokenizer::Tokenizer;
 use nyx_nn::train::{self as tr, EpochMetrics, EvalMetrics, TrainConfig, TrainSummary, Trainer};
-use nyx_nn::transformer::{CausalLM, KvCache, ModelConfig};
+use nyx_nn::transformer::{CausalLM, KvCache, ModelConfig, MultiHeadAttention, TransformerBlock};
 use nyx_tensor::{DType, Tensor};
 
 use super::tensor::{self, wrap_tensor, wrap_var};
@@ -61,10 +61,16 @@ pub enum Layer {
     Pool2d(L::Pool2d),
     Rnn(Rc<RefCell<L::Rnn>>),
     Lstm(Rc<RefCell<L::Lstm>>),
+    /// Multi-head attention (`n_kv_heads == n_heads`) or grouped-query
+    /// attention (`n_kv_heads < n_heads`); both use the same native module.
+    Mha(Rc<RefCell<MultiHeadAttention>>),
+    /// Pre-norm transformer block: attention + feed-forward with residuals.
+    TransformerBlock(Rc<RefCell<TransformerBlock>>),
     Sequential(Rc<RefCell<SeqObj>>),
 }
 
-/// A `Sequential` container over wrapped layers.
+/// A `Sequential` container over wrapped layers, or a custom `ai.Model`
+/// (same container plus a user-supplied `forward` callable).
 #[derive(Clone)]
 pub struct SeqObj {
     pub layers: Vec<Layer>,
@@ -75,6 +81,11 @@ pub struct SeqObj {
     pub optimizer: Option<Rc<RefCell<Box<dyn Optimizer>>>>,
     /// Device the model was placed on (`"cpu"` in this build).
     pub device: String,
+    /// Set for `ai.Model(layers, forward=fn)`: a NYXO callable applied to the
+    /// input tensor instead of running `layers` in order.
+    pub forward_fn: Option<Value>,
+    /// Optional display name for a custom model.
+    pub model_name: Option<String>,
 }
 
 impl Layer {
@@ -97,7 +108,22 @@ impl Layer {
             Layer::Pool2d(_) => ("nn.Pool2d", "Pool2d"),
             Layer::Rnn(_) => ("nn.RNN", "RNN"),
             Layer::Lstm(_) => ("nn.LSTM", "LSTM"),
-            Layer::Sequential(_) => ("nn.Sequential", "Sequential"),
+            Layer::Mha(a) => {
+                let a = a.borrow();
+                if a.n_kv_heads == a.n_heads {
+                    ("nn.MultiHeadAttention", "MultiHeadAttention")
+                } else {
+                    ("nn.GQA", "GQA")
+                }
+            }
+            Layer::TransformerBlock(_) => ("nn.TransformerBlock", "TransformerBlock"),
+            Layer::Sequential(s) => {
+                if s.borrow().forward_fn.is_some() {
+                    ("nn.Model", "Model")
+                } else {
+                    ("nn.Sequential", "Sequential")
+                }
+            }
         }
     }
 }
@@ -122,8 +148,18 @@ impl Module for Layer {
             Layer::Pool2d(p) => p.forward(x),
             Layer::Rnn(r) => r.borrow().forward(x),
             Layer::Lstm(l) => l.borrow().forward(x),
+            Layer::Mha(a) => a.borrow().forward_attn(x, None),
+            Layer::TransformerBlock(b) => b.borrow().forward_block(x, None),
             Layer::Sequential(s) => {
                 let b = s.borrow();
+                if b.forward_fn.is_some() {
+                    return Err(nyx_nn::NnError::Invalid(
+                        "a custom ai.Model must be called through its forward function \
+                         (model(x), fit, evaluate or predict); it cannot be nested inside \
+                         another Sequential"
+                            .to_string(),
+                    ));
+                }
                 let mut cur = x.clone();
                 for layer in &b.layers {
                     cur = layer.forward(&cur)?;
@@ -143,6 +179,8 @@ impl Module for Layer {
             Layer::Conv2d(c) => c.borrow().parameters(),
             Layer::Rnn(r) => r.borrow().parameters(),
             Layer::Lstm(l) => l.borrow().parameters(),
+            Layer::Mha(a) => a.borrow().parameters(),
+            Layer::TransformerBlock(b) => b.borrow().parameters(),
             Layer::Sequential(s) => {
                 let b = s.borrow();
                 let mut out = Vec::new();
@@ -219,6 +257,8 @@ impl Module for Layer {
         match self {
             Layer::Dropout(d) => d.borrow_mut().set_training(training),
             Layer::BatchNorm1d(l) => l.borrow_mut().set_training(training),
+            Layer::Mha(a) => a.borrow_mut().set_training(training),
+            Layer::TransformerBlock(b) => b.borrow_mut().set_training(training),
             Layer::Sequential(s) => {
                 let mut b = s.borrow_mut();
                 b.training = training;
@@ -234,6 +274,8 @@ impl Module for Layer {
         match self {
             Layer::Dropout(d) => d.borrow().training(),
             Layer::BatchNorm1d(l) => l.borrow().training(),
+            Layer::Mha(a) => a.borrow().is_training(),
+            Layer::TransformerBlock(b) => b.borrow().is_training(),
             Layer::Sequential(s) => s.borrow().training,
             _ => true,
         }
@@ -315,10 +357,44 @@ pub(crate) fn fmt_layer(layer: &Layer) -> String {
             let l = l.borrow();
             format!("LSTM({}, {})", l.input_size, l.hidden_size)
         }
+        Layer::Mha(a) => {
+            let a = a.borrow();
+            format!(
+                "{}(hidden_size={}, n_heads={}, n_kv_heads={}, causal={}, dropout={})",
+                if a.n_kv_heads == a.n_heads {
+                    "MultiHeadAttention"
+                } else {
+                    "GQA"
+                },
+                a.n_heads * a.head_dim,
+                a.n_heads,
+                a.n_kv_heads,
+                a.causal,
+                a.dropout_p
+            )
+        }
+        Layer::TransformerBlock(b) => {
+            let b = b.borrow();
+            format!(
+                "TransformerBlock(hidden_size={}, n_heads={}, n_kv_heads={}, training={})",
+                b.attn.n_heads * b.attn.head_dim,
+                b.attn.n_heads,
+                b.attn.n_kv_heads,
+                b.is_training()
+            )
+        }
         Layer::Sequential(s) => {
             let b = s.borrow();
             let parts: Vec<String> = b.layers.iter().map(fmt_layer).collect();
-            format!("Sequential({})", parts.join(", "))
+            if b.forward_fn.is_some() {
+                format!(
+                    "Model(name={:?}, layers=[{}])",
+                    b.model_name.as_deref().unwrap_or("model"),
+                    parts.join(", ")
+                )
+            } else {
+                format!("Sequential({})", parts.join(", "))
+            }
         }
     }
 }
@@ -808,8 +884,196 @@ pub(crate) fn construct_layer(
                     compile: None,
                     optimizer: None,
                     device: "cpu".to_string(),
+                    forward_fn: None,
+                    model_name: None,
                 },
             )))))
+        }
+        "nn.Model" => {
+            let mut layers: Vec<Layer> = Vec::new();
+            if let Some(v) = opt_arg(args, kwargs, 0, "layers") {
+                if !matches!(v, Value::None) {
+                    if let Some(items) = seq_items(v) {
+                        for item in items {
+                            layers.push(layer_of(&item).ok_or_else(|| {
+                                NyxError::type_error(format!(
+                                    "Model(layers=...) expects layer objects, got '{}'",
+                                    item.type_name()
+                                ))
+                            })?);
+                        }
+                    } else {
+                        layers.push(layer_of(v).ok_or_else(|| {
+                            NyxError::type_error(format!(
+                                "Model(layers=...) expects layer objects, got '{}'",
+                                v.type_name()
+                            ))
+                        })?);
+                    }
+                }
+            }
+            let fwd = match kwarg(kwargs, "forward") {
+                Some(v) if !matches!(v, Value::None) => v.clone(),
+                _ => {
+                    return Err(NyxError::type_error(
+                        "Model() missing required argument: 'forward' (a function taking the \
+                         input tensor and returning the output tensor, e.g. \
+                         ai.Model(layers=[...], forward=my_forward))",
+                    ))
+                }
+            };
+            let name = match kwarg(kwargs, "name") {
+                Some(v) if !matches!(v, Value::None) => Some(as_string(v, "name")?),
+                _ => None,
+            };
+            Ok(wrap_layer(Layer::Sequential(Rc::new(RefCell::new(
+                SeqObj {
+                    layers,
+                    training: true,
+                    compile: None,
+                    optimizer: None,
+                    device: "cpu".to_string(),
+                    forward_fn: Some(fwd),
+                    model_name: name,
+                },
+            )))))
+        }
+        "nn.MultiHeadAttention" | "nn.GQA" => {
+            let is_gqa = key == "nn.GQA";
+            let lname = if is_gqa { "GQA" } else { "MultiHeadAttention" };
+            let hidden_v = opt_arg(args, kwargs, 0, "hidden_size")
+                .or_else(|| kwarg(kwargs, "embed_dim"))
+                .or_else(|| kwarg(kwargs, "d_model"));
+            let hidden = match hidden_v {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "hidden_size")?,
+                _ => {
+                    return Err(NyxError::type_error(format!(
+                        "{}() missing required argument: 'hidden_size'",
+                        lname
+                    )))
+                }
+            };
+            let heads_v = opt_arg(args, kwargs, 1, "n_heads").or_else(|| kwarg(kwargs, "num_heads"));
+            let n_heads = match heads_v {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "n_heads")?,
+                _ => {
+                    return Err(NyxError::type_error(format!(
+                        "{}() missing required argument: 'n_heads'",
+                        lname
+                    )))
+                }
+            };
+            let kv_v = opt_arg(args, kwargs, 2, "n_kv_heads")
+                .or_else(|| kwarg(kwargs, "num_kv_heads"));
+            let n_kv_heads = match kv_v {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "n_kv_heads")?,
+                _ => {
+                    if is_gqa {
+                        (n_heads / 2).max(1)
+                    } else {
+                        n_heads
+                    }
+                }
+            };
+            let causal = match kwarg(kwargs, "causal") {
+                Some(v) if !matches!(v, Value::None) => as_bool(v, "causal")?,
+                _ => true,
+            };
+            let bias = match kwarg(kwargs, "bias") {
+                Some(v) if !matches!(v, Value::None) => as_bool(v, "bias")?,
+                _ => true,
+            };
+            let dropout = match kwarg(kwargs, "dropout") {
+                Some(v) if !matches!(v, Value::None) => as_f64(v, "dropout")?,
+                _ => 0.0,
+            };
+            let dtype = opt_dtype(kwarg(kwargs, "dtype"), DType::F32)?;
+            let seed = match kwarg(kwargs, "seed") {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "seed")? as u64,
+                _ => next_seed(),
+            };
+            let attn = MultiHeadAttention::new(
+                hidden, n_heads, n_kv_heads, causal, bias, dropout, dtype, seed,
+            )
+            .map_err(nerr)?;
+            Ok(wrap_layer(Layer::Mha(Rc::new(RefCell::new(attn)))))
+        }
+        "nn.TransformerBlock" => {
+            let hidden = match opt_arg(args, kwargs, 0, "hidden_size")
+                .or_else(|| kwarg(kwargs, "embed_dim"))
+                .or_else(|| kwarg(kwargs, "d_model"))
+            {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "hidden_size")?,
+                _ => {
+                    return Err(NyxError::type_error(
+                        "TransformerBlock() missing required argument: 'hidden_size'",
+                    ))
+                }
+            };
+            let n_heads = match opt_arg(args, kwargs, 1, "n_heads")
+                .or_else(|| kwarg(kwargs, "num_heads"))
+            {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "n_heads")?,
+                _ => {
+                    return Err(NyxError::type_error(
+                        "TransformerBlock() missing required argument: 'n_heads'",
+                    ))
+                }
+            };
+            let n_kv_heads = match opt_arg(args, kwargs, 2, "n_kv_heads")
+                .or_else(|| kwarg(kwargs, "num_kv_heads"))
+            {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "n_kv_heads")?,
+                _ => n_heads,
+            };
+            let intermediate = match kwarg(kwargs, "intermediate_size")
+                .or_else(|| kwarg(kwargs, "d_ff"))
+            {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "intermediate_size")?,
+                _ => hidden * 4,
+            };
+            let activation = match kwarg(kwargs, "activation") {
+                Some(v) if !matches!(v, Value::None) => as_string(v, "activation")?,
+                _ => "gelu".to_string(),
+            };
+            let rms_norm = match kwarg(kwargs, "rms_norm") {
+                Some(v) if !matches!(v, Value::None) => as_bool(v, "rms_norm")?,
+                _ => false,
+            };
+            let eps = match kwarg(kwargs, "eps") {
+                Some(v) if !matches!(v, Value::None) => as_f64(v, "eps")?,
+                _ => 1e-5,
+            };
+            let dropout = match kwarg(kwargs, "dropout") {
+                Some(v) if !matches!(v, Value::None) => as_f64(v, "dropout")?,
+                _ => 0.0,
+            };
+            let bias = match kwarg(kwargs, "bias") {
+                Some(v) if !matches!(v, Value::None) => as_bool(v, "bias")?,
+                _ => true,
+            };
+            let dtype = opt_dtype(kwarg(kwargs, "dtype"), DType::F32)?;
+            let seed = match kwarg(kwargs, "seed") {
+                Some(v) if !matches!(v, Value::None) => as_usize(v, "seed")? as u64,
+                _ => next_seed(),
+            };
+            let mut cfg = ModelConfig::tiny(32);
+            cfg.hidden_size = hidden;
+            cfg.intermediate_size = intermediate;
+            cfg.num_layers = 1;
+            cfg.num_heads = n_heads;
+            cfg.num_kv_heads = n_kv_heads;
+            cfg.use_rope = false;
+            cfg.tie_embeddings = false;
+            cfg.rms_norm = rms_norm;
+            cfg.eps = eps;
+            cfg.dropout = dropout;
+            cfg.bias = bias;
+            cfg.activation = activation;
+            cfg.dtype = dtype;
+            cfg.validate().map_err(nerr)?;
+            let block = TransformerBlock::new(&cfg, 0, seed).map_err(nerr)?;
+            Ok(wrap_layer(Layer::TransformerBlock(Rc::new(RefCell::new(block)))))
         }
         "nn.Parameter" => {
             let data = req_arg(args, kwargs, 0, "data", "Parameter")?;
@@ -1076,6 +1340,19 @@ fn layer_method(
         },
         "forward" | "__call__" | "run" => {
             let x = var_arg(arg(1, name)?, "input")?;
+            if let Layer::Sequential(s) = layer {
+                let fwd = s.borrow().forward_fn.clone();
+                if let Some(f) = fwd {
+                    let out = interp.call_value(&f, vec![wrap_var(x)], Vec::new())?;
+                    return match tensor::as_var(&out) {
+                        Some(v) => Ok(wrap_var(v)),
+                        None => Err(NyxError::type_error(format!(
+                            "custom model forward must return a Tensor or Var, got '{}'",
+                            out.type_name()
+                        ))),
+                    };
+                }
+            }
             layer.forward(&x).map(wrap_var).map_err(nerr)
         }
         "norm" => {
@@ -3933,7 +4210,11 @@ fn is_layer_key(key: &str) -> bool {
             | "nn.Pool2d"
             | "nn.RNN"
             | "nn.LSTM"
+            | "nn.MultiHeadAttention"
+            | "nn.GQA"
+            | "nn.TransformerBlock"
             | "nn.Sequential"
+            | "nn.Model"
             | "nn.Parameter"
     )
 }
@@ -5013,7 +5294,12 @@ pub fn nn_items() -> Vec<(&'static str, &'static str)> {
         ("Pool2d", "@nn.Pool2d"),
         ("RNN", "@nn.RNN"),
         ("LSTM", "@nn.LSTM"),
+        ("MultiHeadAttention", "@nn.MultiHeadAttention"),
+        ("MHA", "@nn.MultiHeadAttention"),
+        ("GQA", "@nn.GQA"),
+        ("TransformerBlock", "@nn.TransformerBlock"),
         ("Sequential", "@nn.Sequential"),
+        ("Model", "@nn.Model"),
         ("Parameter", "@nn.Parameter"),
         ("ModelConfig", "@nn.ModelConfig"),
         ("CausalLM", "@nn.CausalLM"),

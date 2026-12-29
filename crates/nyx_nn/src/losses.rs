@@ -91,6 +91,90 @@ pub fn cross_entropy_loss(
     Ok(A::cross_entropy(logits, targets, ignore_index, reduction)?)
 }
 
+/// Cross-entropy with label smoothing (`eps` in `[0, 1]`).
+///
+/// With `K` classes the smoothed target is `q = (1 - eps) * one_hot(t) + eps / K`,
+/// so the per-sample loss is `(1 - eps) * NLL + eps * mean_k(-log_softmax_k)`.
+/// Ignored samples contribute nothing and are excluded from the `"mean"`
+/// denominator.  `eps == 0.0` delegates to [`cross_entropy_loss`].
+pub fn cross_entropy_loss_smoothed(
+    logits: &Var,
+    targets: &Tensor,
+    ignore_index: Option<i64>,
+    reduction: &str,
+    label_smoothing: f64,
+) -> Result<Var> {
+    if !label_smoothing.is_finite() || !(0.0..=1.0).contains(&label_smoothing) {
+        return Err(NnError::Invalid(format!(
+            "label_smoothing must be in [0, 1], got {}",
+            label_smoothing
+        )));
+    }
+    if label_smoothing == 0.0 {
+        return cross_entropy_loss(logits, targets, ignore_index, reduction);
+    }
+    if !matches!(reduction, "mean" | "sum" | "none") {
+        return Err(NnError::Invalid(format!(
+            "unsupported loss reduction '{}' (expected 'mean', 'sum' or 'none')",
+            reduction
+        )));
+    }
+    let shape = logits.shape();
+    if shape.len() != 2 {
+        return Err(NnError::Shape(format!(
+            "cross_entropy expects [N, C] logits, got {:?}",
+            shape
+        )));
+    }
+    let (n, classes) = (shape[0], shape[1]);
+    if targets.numel() != n {
+        return Err(NnError::Shape(format!(
+            "cross_entropy got {} targets for batch of {}",
+            targets.numel(),
+            n
+        )));
+    }
+    let lp = A::log_softmax(logits, -1)?;
+    let (w, valid) = A::nll_weights(targets, classes, ignore_index)?;
+    let wv = Var::leaf(w.cast(lp.dtype()));
+    // Per-sample -log p[target] and mean_k(-log p_k).
+    let nll = A::mul_scalar(&A::sum_axis(&A::mul(&lp, &wv)?, 1, false)?, -1.0)?;
+    let smooth = A::mul_scalar(
+        &A::sum_axis(&lp, 1, false)?,
+        -1.0 / classes as f64,
+    )?;
+    let mixed = A::add(
+        &A::mul_scalar(&nll, 1.0 - label_smoothing)?,
+        &A::mul_scalar(&smooth, label_smoothing)?,
+    )?;
+    // Drop ignored rows from elementwise/sum/mean reductions alike.
+    let w_host = w.to_vec_f32();
+    let mut keep = vec![0.0f32; n];
+    for i in 0..n {
+        if w_host[i * classes..(i + 1) * classes]
+            .iter()
+            .any(|v| *v != 0.0)
+        {
+            keep[i] = 1.0;
+        }
+    }
+    let keep_t = Tensor::from_slice_f32(&[n], &keep)?.cast(lp.dtype());
+    let masked = A::mul(&mixed, &Var::leaf(keep_t))?;
+    match reduction {
+        "none" => Ok(masked),
+        "sum" => Ok(A::sum_all(&masked)?),
+        "mean" => {
+            if valid == 0 {
+                return Err(NnError::Invalid(
+                    "cross_entropy mean over zero non-ignored targets".to_string(),
+                ));
+            }
+            Ok(A::div_scalar(&A::sum_all(&masked)?, valid as f64)?)
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Negative log-likelihood from log-probabilities `[N, C]`.
 pub fn nll_loss(
     log_probs: &Var,

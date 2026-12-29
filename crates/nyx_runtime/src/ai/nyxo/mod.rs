@@ -84,6 +84,11 @@ pub fn ai_items() -> Vec<(&'static str, &'static str)> {
         ("AvgPool2d", "@nn.AvgPool2d"),
         ("RNN", "@nn.RNN"),
         ("LSTM", "@nn.LSTM"),
+        ("MultiHeadAttention", "@nn.MultiHeadAttention"),
+        ("MHA", "@nn.MultiHeadAttention"),
+        ("GQA", "@nn.GQA"),
+        ("TransformerBlock", "@nn.TransformerBlock"),
+        ("Model", "@nn.Model"),
         ("Parameter", "@nn.Parameter"),
         // Models / inference objects
         ("ModelConfig", "@nn.ModelConfig"),
@@ -146,6 +151,11 @@ pub fn sub_items(name: &str) -> Option<Vec<(&'static str, &'static str)>> {
             ("Sequential", "@nn.Sequential"),
             ("Dense", "@nn.Linear"),
             ("Linear", "@nn.Linear"),
+            ("MultiHeadAttention", "@nn.MultiHeadAttention"),
+            ("MHA", "@nn.MultiHeadAttention"),
+            ("GQA", "@nn.GQA"),
+            ("TransformerBlock", "@nn.TransformerBlock"),
+            ("Model", "@nn.Model"),
             ("CausalLM", "@nn.CausalLM"),
             ("ModelConfig", "@nn.ModelConfig"),
             ("load_model", "nyxo_load_model"),
@@ -324,6 +334,7 @@ pub fn get_attr(value: &Value, name: &str) -> Option<Result<Value, NyxError>> {
             },
             "eps" => Value::Float(s.eps),
             "delta" => Value::Float(s.delta),
+            "label_smoothing" => Value::Float(s.label_smoothing),
             "__repr__" | "__str__" | "to_dict" | "summary" => {
                 return Some(Ok(method_value(value, name)))
             }

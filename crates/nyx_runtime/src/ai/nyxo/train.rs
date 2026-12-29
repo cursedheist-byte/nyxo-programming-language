@@ -9,13 +9,14 @@ use std::rc::Rc;
 use nyx_autograd::ops as A;
 use nyx_autograd::{no_grad, Var};
 use nyx_json::Json;
-use nyx_nn::layers::{self as L, Module};
+use nyx_nn::layers::{self as L, Module, NormLayer};
 use nyx_nn::optim::{clip_grad_norm, LrSchedule};
+use nyx_nn::transformer::{Activation, Mlp as TrMlp};
 use nyx_tensor::ops as T;
 use nyx_tensor::{DType, Tensor};
 
 use super::super::nn::{self, Layer, SeqObj};
-use super::super::tensor::wrap_tensor;
+use super::super::tensor::{self, wrap_tensor, wrap_var};
 use super::super::{
     aerr, as_bool, as_f64, as_string, as_usize, dict_value, kwarg, nerr, opt_arg, terr,
     write_stdout,
@@ -604,8 +605,67 @@ fn layer_arch(layer: &Layer) -> Result<Json, NyxError> {
             o.set("hidden_size", Json::Int(l.hidden_size as i64));
             o.set("dtype", dstr(&l.weight_ih.dtype()));
         }
+        Layer::Mha(a) => {
+            let a = a.borrow();
+            o.set(
+                "type",
+                Json::str(if a.n_kv_heads == a.n_heads {
+                    "MultiHeadAttention"
+                } else {
+                    "GQA"
+                }),
+            );
+            o.set("hidden_size", Json::Int((a.n_heads * a.head_dim) as i64));
+            o.set("n_heads", Json::Int(a.n_heads as i64));
+            o.set("n_kv_heads", Json::Int(a.n_kv_heads as i64));
+            o.set("causal", Json::Bool(a.causal));
+            o.set("bias", Json::Bool(a.q_proj.bias.is_some()));
+            o.set("dropout", Json::float(a.dropout_p));
+            o.set("dtype", dstr(&a.q_proj.weight.dtype()));
+        }
+        Layer::TransformerBlock(b) => {
+            let b = b.borrow();
+            let (intermediate, activation) = match &b.mlp.mlp {
+                TrMlp::Standard { fc1, act, .. } => (
+                    fc1.out_features,
+                    match act {
+                        Activation::Relu => "relu",
+                        Activation::Gelu => "gelu",
+                        Activation::GeluTanh => "gelu_tanh",
+                        Activation::Tanh => "tanh",
+                        Activation::Silu => "silu",
+                    },
+                ),
+                TrMlp::SwiGlu { up, .. } => (up.out_features, "silu"),
+            };
+            let (rms_norm, eps) = match &b.norm1 {
+                NormLayer::Rms(n) => (true, n.eps),
+                NormLayer::Layer(n) => (false, n.eps),
+            };
+            o.set("type", Json::str("TransformerBlock"));
+            o.set("hidden_size", Json::Int((b.attn.n_heads * b.attn.head_dim) as i64));
+            o.set("intermediate_size", Json::Int(intermediate as i64));
+            o.set("n_heads", Json::Int(b.attn.n_heads as i64));
+            o.set("n_kv_heads", Json::Int(b.attn.n_kv_heads as i64));
+            o.set("causal", Json::Bool(b.attn.causal));
+            o.set("bias", Json::Bool(b.attn.q_proj.bias.is_some()));
+            o.set("dropout", Json::float(b.attn.dropout_p));
+            o.set("activation", Json::str(activation));
+            o.set("rms_norm", Json::Bool(rms_norm));
+            o.set("eps", Json::float(eps));
+            o.set("dtype", dstr(&b.attn.q_proj.weight.dtype()));
+            o.set("training", Json::Bool(b.is_training()));
+        }
         Layer::Sequential(s) => {
             let b = s.borrow();
+            if b.forward_fn.is_some() {
+                return Err(NyxError::new(
+                    "NotImplementedError",
+                    "saving a custom ai.Model is not supported yet: its forward function is \
+                     not serialisable; save state_dict() of the layers instead or use a \
+                     Sequential model",
+                ));
+            }
             let mut items = Vec::with_capacity(b.layers.len());
             for child in &b.layers {
                 items.push(layer_arch(child)?);
@@ -823,7 +883,72 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
                 ("seed".to_string(), Value::Int(0)),
             ],
         ),
-        "Sequential" => {
+        "MultiHeadAttention" | "GQA" => wrap(
+            if ty == "GQA" { "nn.GQA" } else { "nn.MultiHeadAttention" },
+            vec![
+                int_kw("hidden_size", jusize(j, "hidden_size")?),
+                int_kw("n_heads", jusize(j, "n_heads")?),
+                int_kw("n_kv_heads", jusize(j, "n_kv_heads")?),
+                ("causal".to_string(), Value::Bool(jbool(j, "causal", true))),
+                ("bias".to_string(), Value::Bool(jbool(j, "bias", true))),
+                (
+                    "dropout".to_string(),
+                    Value::Float(j.get("dropout").and_then(|v| v.as_f64()).unwrap_or(0.0)),
+                ),
+                (
+                    "dtype".to_string(),
+                    Value::str(jdtype(j, "dtype", DType::F32)?.name()),
+                ),
+                ("seed".to_string(), Value::Int(0)),
+            ],
+        ),
+        "TransformerBlock" => {
+            let mut kw = vec![
+                int_kw("hidden_size", jusize(j, "hidden_size")?),
+                int_kw("n_heads", jusize(j, "n_heads")?),
+                int_kw("n_kv_heads", jusize(j, "n_kv_heads").unwrap_or(jusize(j, "n_heads")?)),
+                (
+                    "intermediate_size".to_string(),
+                    Value::Int(jusize(j, "intermediate_size")? as i64),
+                ),
+                (
+                    "activation".to_string(),
+                    Value::str(j.get("activation").and_then(|v| v.as_str()).unwrap_or("gelu")),
+                ),
+                ("rms_norm".to_string(), Value::Bool(jbool(j, "rms_norm", false))),
+                (
+                    "eps".to_string(),
+                    Value::Float(j.get("eps").and_then(|v| v.as_f64()).unwrap_or(1e-5)),
+                ),
+                (
+                    "dropout".to_string(),
+                    Value::Float(j.get("dropout").and_then(|v| v.as_f64()).unwrap_or(0.0)),
+                ),
+                ("bias".to_string(), Value::Bool(jbool(j, "bias", true))),
+                (
+                    "dtype".to_string(),
+                    Value::str(jdtype(j, "dtype", DType::F32)?.name()),
+                ),
+                ("seed".to_string(), Value::Int(0)),
+            ];
+            if j.get("causal").and_then(|v| v.as_bool()) == Some(false) {
+                // TransformerBlock is causal by design; reject a non-causal
+                // checkpoint instead of silently changing its semantics.
+                return Err(NyxError::value_error(
+                    "TransformerBlock checkpoints must be causal (causal=true)",
+                ));
+            }
+            let mut layer = wrap("nn.TransformerBlock", kw)?;
+            layer.set_training(jbool(j, "training", true));
+            Ok(layer)
+        }
+        "Sequential" | "Model" => {
+            if ty == "Model" {
+                return Err(NyxError::value_error(
+                    "cannot load a custom ai.Model from a checkpoint: its forward function is \
+                     not serialisable; rebuild the model and call load_state_dict()",
+                ));
+            }
             let children = j
                 .get("layers")
                 .and_then(|v| v.as_array())
@@ -838,6 +963,8 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
                 compile: None,
                 optimizer: None,
                 device: "cpu".to_string(),
+                forward_fn: None,
+                model_name: None,
             }))))
         }
         other => Err(NyxError::value_error(format!(
@@ -1106,6 +1233,37 @@ fn forward_layers(layers: &[Layer], x: &Var) -> Result<Var, NyxError> {
     Ok(cur)
 }
 
+/// Convert the value returned by a custom `forward` function to a `Var`.
+fn output_to_var(v: Value) -> Result<Var, NyxError> {
+    tensor::as_var(&v).ok_or_else(|| {
+        NyxError::type_error(format!(
+            "custom model forward must return a Tensor or Var, got '{}'",
+            v.type_name()
+        ))
+    })
+}
+
+/// Forward pass of a model: a custom `ai.Model(layers=..., forward=fn)` calls
+/// its NYXO function through the interpreter; a plain `Sequential` runs its
+/// layers in order.
+fn forward_seq(
+    interp: &mut Interp,
+    seq: &Rc<RefCell<SeqObj>>,
+    x: &Var,
+) -> Result<Var, NyxError> {
+    let fwd = seq.borrow().forward_fn.clone();
+    match fwd {
+        Some(f) => {
+            let out = interp.call_value(&f, vec![wrap_var(x.clone())], Vec::new())?;
+            output_to_var(out)
+        }
+        None => {
+            let layers = seq.borrow().layers.clone();
+            forward_layers(&layers, x)
+        }
+    }
+}
+
 fn layer_parameters(layers: &[Layer]) -> Vec<L::Parameter> {
     let mut out = Vec::new();
     for (i, layer) in layers.iter().enumerate() {
@@ -1117,8 +1275,8 @@ fn layer_parameters(layers: &[Layer]) -> Vec<L::Parameter> {
 }
 
 fn eval_with_loss(
-    model: &Layer,
-    layers: &[Layer],
+    interp: &mut Interp,
+    seq: &Rc<RefCell<SeqObj>>,
     ds: &Dataset,
     loss: &LossSpecObj,
     metrics: &[String],
@@ -1129,7 +1287,7 @@ fn eval_with_loss(
     })?;
     let n = ds.n();
     let _guard = no_grad();
-    let mut m = model.clone();
+    let mut m = Layer::Sequential(Rc::clone(seq));
     m.set_training(false);
     let mut total_loss = 0.0f64;
     let mut total_n = 0usize;
@@ -1140,7 +1298,7 @@ fn eval_with_loss(
         let idx: Vec<usize> = (start..end).collect();
         let xb = ds.x_batch(&idx)?;
         let yb = ds.y_batch(&idx)?.unwrap_or_else(|| y_all.clone());
-        let pred = forward_layers(layers, &Var::leaf(xb))?;
+        let pred = forward_seq(interp, seq, &Var::leaf(xb))?;
         let l = compute_loss(loss, &pred, &yb)?;
         let lv = l.data().item_f64().map_err(terr)?;
         if !lv.is_finite() {
@@ -1176,6 +1334,7 @@ fn eval_with_loss(
 }
 
 fn do_evaluate(
+    interp: &mut Interp,
     seq: &Rc<RefCell<SeqObj>>,
     args: &[Value],
     kwargs: &[(String, Value)],
@@ -1205,9 +1364,7 @@ fn do_evaluate(
     let metrics = resolved_metrics(&cfg);
     validate_metrics(&metrics, &cfg.loss)?;
     validate_loss_for_dataset(&cfg.loss, &ds)?;
-    let layer = Layer::Sequential(Rc::clone(seq));
-    let layers = seq.borrow().layers.clone();
-    let (loss, mvals) = eval_with_loss(&layer, &layers, &ds, &cfg.loss, &metrics, bs)?;
+    let (loss, mvals) = eval_with_loss(interp, seq, &ds, &cfg.loss, &metrics, bs)?;
     let mut pairs = vec![("loss".to_string(), Value::Float(loss))];
     for (name, val) in metrics.iter().zip(mvals.iter()) {
         pairs.push((name.clone(), Value::Float(*val)));
@@ -1216,11 +1373,11 @@ fn do_evaluate(
 }
 
 fn predict_tensor(
+    interp: &mut Interp,
     seq: &Rc<RefCell<SeqObj>>,
     x_all: &Tensor,
     batch_size: usize,
 ) -> Result<Tensor, NyxError> {
-    let layers = seq.borrow().layers.clone();
     let n = x_all.shape().first().copied().unwrap_or(0);
     if n == 0 {
         return Err(NyxError::value_error("cannot predict on 0 samples"));
@@ -1234,7 +1391,7 @@ fn predict_tensor(
         let end = (start + batch_size).min(n);
         let idx: Vec<usize> = (start..end).collect();
         let xb = gather_rows(x_all, &idx)?;
-        let pred = forward_layers(&layers, &Var::leaf(xb))?;
+        let pred = forward_seq(interp, seq, &Var::leaf(xb))?;
         outs.push(pred.data());
         start = end;
     }
@@ -1246,6 +1403,7 @@ fn predict_tensor(
 }
 
 fn do_predict(
+    interp: &mut Interp,
     seq: &Rc<RefCell<SeqObj>>,
     name: &str,
     args: &[Value],
@@ -1266,7 +1424,7 @@ fn do_predict(
     } else {
         super::dataset::unsupervised_from_value(data_v)?
     };
-    let raw = predict_tensor(seq, &ds.x, bs)?;
+    let raw = predict_tensor(interp, seq, &ds.x, bs)?;
     match name {
         "predict" => Ok(wrap_tensor(raw)),
         "predict_proba" => {
@@ -1488,6 +1646,59 @@ fn summary_string(layers: &[Layer]) -> Result<String, NyxError> {
                 (
                     "LSTM".to_string(),
                     format!("(None, seq, {})", last.unwrap()),
+                    0,
+                )
+            }
+            Layer::Mha(a) => {
+                let a = a.borrow();
+                let hidden = a.n_heads * a.head_dim;
+                let ok = last.map_or(true, |prev| {
+                    if prev != hidden {
+                        return false;
+                    }
+                    true
+                });
+                if !ok {
+                    return Err(NyxError::value_error(format!(
+                        "shape mismatch at layer {} ({}): expects hidden_size {} but the \
+                         previous layer outputs {}",
+                        i,
+                        if a.n_kv_heads == a.n_heads {
+                            "MultiHeadAttention"
+                        } else {
+                            "GQA"
+                        },
+                        hidden,
+                        last.unwrap_or(0)
+                    )));
+                }
+                last = Some(hidden);
+                (
+                    if a.n_kv_heads == a.n_heads {
+                        "MultiHeadAttention".to_string()
+                    } else {
+                        "GQA".to_string()
+                    },
+                    format!("(None, seq, {})", hidden),
+                    0,
+                )
+            }
+            Layer::TransformerBlock(b) => {
+                let b = b.borrow();
+                let hidden = b.attn.n_heads * b.attn.head_dim;
+                if let Some(prev) = last {
+                    if prev != hidden {
+                        return Err(NyxError::value_error(format!(
+                            "shape mismatch at layer {} (TransformerBlock): expects hidden_size \
+                             {} but the previous layer outputs {}",
+                            i, hidden, prev
+                        )));
+                    }
+                }
+                last = Some(hidden);
+                (
+                    "TransformerBlock".to_string(),
+                    format!("(None, seq, {})", hidden),
                     0,
                 )
             }
@@ -1818,7 +2029,7 @@ fn do_fit(
             for idx in window {
                 let xb = train_ds.x_batch(idx)?;
                 let yb = train_ds.y_batch(idx)?.unwrap();
-                let pred = forward_layers(&layers, &Var::leaf(xb))?;
+                let pred = forward_seq(interp, seq, &Var::leaf(xb))?;
                 let loss = compute_loss(&cfg.loss, &pred, &yb)?;
                 let lv = loss.data().item_f64().map_err(terr)?;
                 if !lv.is_finite() {
@@ -1868,7 +2079,7 @@ fn do_fit(
             .collect();
         let mut val_pair: Option<(f64, Vec<f64>)> = None;
         if let Some(vds) = &val_ds {
-            let (vl, vm) = eval_with_loss(&model, &layers, vds, &cfg.loss, &metrics, batch_size)?;
+            let (vl, vm) = eval_with_loss(interp, seq, vds, &cfg.loss, &metrics, batch_size)?;
             val_pair = Some((vl, vm));
         }
         let cur_lr = opt_rc.borrow().learning_rate();
@@ -2003,9 +2214,9 @@ fn layer_method_inner(
     match name {
         "compile" => do_compile(&seq, &args[1..], kwargs),
         "fit" => do_fit(interp, &seq, &args[1..], kwargs),
-        "evaluate" => do_evaluate(&seq, &args[1..], kwargs),
+        "evaluate" => do_evaluate(interp, &seq, &args[1..], kwargs),
         "predict" | "predict_proba" | "predict_classes" => {
-            do_predict(&seq, name, &args[1..], kwargs)
+            do_predict(interp, &seq, name, &args[1..], kwargs)
         }
         "summary" => {
             reject_unknown(kwargs, &[], "summary")?;
