@@ -10,6 +10,7 @@ members = [
     "crates/nyx_nn",
     "crates/nyx_agents",
     "crates/nyx_aig",
+    "crates/nyx_uir",
     "crates/nyx_media",
     "crates/nyx_data",
     "benchmarks/ai/harness",

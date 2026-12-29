@@ -56,6 +56,7 @@ dependencies = [
  "nyx_media",
  "nyx_nn",
  "nyx_tensor",
+ "nyx_uir",
 ]
 
 [[package]]
@@ -64,6 +65,7 @@ version = "0.1.0"
 dependencies = [
  "nyx_json",
  "nyx_tensor",
+ "nyx_uir",
 ]
 
 [[package]]
@@ -120,6 +122,7 @@ dependencies = [
  "nyx_media",
  "nyx_nn",
  "nyx_tensor",
+ "nyx_uir",
 ]
 
 [[package]]
@@ -127,9 +130,19 @@ name = "nyx_tensor"
 version = "0.1.0"
 
 [[package]]
+name = "nyx_uir"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "num-traits",
+ "nyx_tensor",
+]
+
+[[package]]
 name = "nyxo_cli"
 version = "0.1.0"
 dependencies = [
  "nyx_frontend",
  "nyx_runtime",
+ "nyx_uir",
 ]
