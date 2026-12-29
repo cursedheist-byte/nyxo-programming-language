@@ -625,6 +625,530 @@ pub fn relu_backward_f32(x: &[f32], g: &[f32], out: &mut [f32]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// AVX1/scalar row kernels for softmax and normalisation (f32)
+// ---------------------------------------------------------------------------
+
+/// Pairwise horizontal sum of eight lanes, deterministic for a given input.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn hsum_f32x8(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let s = _mm_add_ps(lo, hi);
+    let shuf = _mm_shuffle_ps(s, s, 0xB1);
+    let sums = _mm_add_ps(s, shuf);
+    let hi2 = _mm_unpackhi_ps(sums, sums);
+    let sums = _mm_add_ss(sums, hi2);
+    _mm_cvtss_f32(sums)
+}
+
+/// Eight-wide `2^k` for integral `kf` lanes already clamped to [-126, 127].
+/// Only 256-bit floating-point ops and 128-bit integer ops are used (256-bit
+/// integer shifts/adds are AVX2 and must never appear in an AVX1 kernel).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn pow2_f32x8(kf: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let ki = _mm256_cvtps_epi32(kf);
+    let kips = _mm256_castsi256_ps(ki);
+    let lo = _mm_castps_si128(_mm256_castps256_ps128(kips));
+    let hi = _mm_castps_si128(_mm256_extractf128_ps(kips, 1));
+    let bias = _mm_set1_epi32(127);
+    let lo = _mm_slli_epi32(_mm_add_epi32(lo, bias), 23);
+    let hi = _mm_slli_epi32(_mm_add_epi32(hi, bias), 23);
+    _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(lo)),
+        _mm_castsi128_ps(hi),
+        1,
+    )
+}
+
+/// Eight-wide f32 exponential with Cody-Waite range reduction and a degree-7
+/// Taylor polynomial.  Matches [`fast_exp_f32`] closely (within a few ULP for
+/// normal outputs and identical saturation to 0/INFINITY outside
+/// [-103.97208, 88.72284]); NaN inputs propagate.  Only AVX1/SSE2 is used and
+/// no FMA contraction is requested.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn exp_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let inf = _mm256_set1_ps(f32::INFINITY);
+    let lo = _mm256_set1_ps(-103.972_08);
+    let hi = _mm256_set1_ps(88.722_84);
+    // NaN propagates because min/max return the second operand when unordered.
+    let xc = _mm256_min_ps(hi, _mm256_max_ps(lo, x));
+    let under = _mm256_cmp_ps::<_CMP_LE_OQ>(x, lo);
+    let over = _mm256_cmp_ps::<_CMP_GE_OQ>(x, hi);
+
+    // 1.5 * 2^23: adding/subtracting the magic constant rounds to nearest
+    // integer for |v| < 2^22 (all our arguments are < 150).
+    let magic = _mm256_set1_ps(12_582_912.0);
+    let kf = _mm256_sub_ps(
+        _mm256_add_ps(
+            _mm256_mul_ps(xc, _mm256_set1_ps(1.442_695_040_888_963_4)),
+            magic,
+        ),
+        magic,
+    );
+    let r = _mm256_sub_ps(
+        _mm256_sub_ps(xc, _mm256_mul_ps(kf, _mm256_set1_ps(0.693_145_751_953_125))),
+        _mm256_mul_ps(kf, _mm256_set1_ps(1.428_606_765_330_187e-6)),
+    );
+    let mut p = _mm256_set1_ps(1.0 / 5040.0);
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 720.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 120.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 24.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 6.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(0.5));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), one);
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), one);
+
+    // Normal outputs: exponent k clamped to [-126, 127].
+    let kn = _mm256_min_ps(
+        _mm256_max_ps(kf, _mm256_set1_ps(-126.0)),
+        _mm256_set1_ps(127.0),
+    );
+    let y_normal = _mm256_mul_ps(p, pow2_f32x8(kn));
+    // Subnormal outputs (k in [-150, -127]): 2^(k+64) * 2^-64.
+    let ks = _mm256_min_ps(
+        _mm256_max_ps(kf, _mm256_set1_ps(-150.0)),
+        _mm256_set1_ps(-127.0),
+    );
+    let k1 = _mm256_add_ps(ks, _mm256_set1_ps(64.0));
+    let scale2 = _mm256_set1_ps(f32::from_bits((63u32) << 23)); // 2^-64
+    let y_sub = _mm256_mul_ps(_mm256_mul_ps(p, pow2_f32x8(k1)), scale2);
+    let is_sub = _mm256_cmp_ps::<_CMP_LT_OQ>(kf, _mm256_set1_ps(-126.0));
+    let mut y = _mm256_blendv_ps(y_normal, y_sub, is_sub);
+    y = _mm256_blendv_ps(y, zero, under);
+    y = _mm256_blendv_ps(y, inf, over);
+    y
+}
+
+/// Scalar fallback for the softmax exp/sum pass; matches the historical
+/// four-accumulator reduction order exactly.
+fn softmax_exp_row_scalar(x: &[f32], dst: &mut [f32], m: f32) -> f32 {
+    let n = x.len();
+    let body = n - n % 4;
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut j = 0usize;
+    while j < body {
+        let e0 = fast_exp_f32(x[j] - m);
+        let e1 = fast_exp_f32(x[j + 1] - m);
+        let e2 = fast_exp_f32(x[j + 2] - m);
+        let e3 = fast_exp_f32(x[j + 3] - m);
+        dst[j] = e0;
+        dst[j + 1] = e1;
+        dst[j + 2] = e2;
+        dst[j + 3] = e3;
+        s0 += e0;
+        s1 += e1;
+        s2 += e2;
+        s3 += e3;
+        j += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while j < n {
+        let e = fast_exp_f32(x[j] - m);
+        dst[j] = e;
+        sum += e;
+        j += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn softmax_exp_row_avx(x: &[f32], dst: &mut [f32], m: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let mvec = _mm256_set1_ps(m);
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let e0 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), mvec));
+        let e1 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), mvec));
+        let e2 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 16)), mvec));
+        let e3 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 24)), mvec));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), e0);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i + 8), e1);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i + 16), e2);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i + 24), e3);
+        s0 = _mm256_add_ps(s0, e0);
+        s1 = _mm256_add_ps(s1, e1);
+        s2 = _mm256_add_ps(s2, e2);
+        s3 = _mm256_add_ps(s3, e3);
+        i += 32;
+    }
+    let mut sum = hsum_f32x8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    while i + 8 <= n {
+        let e = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), mvec));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), e);
+        sum += hsum_f32x8(e);
+        i += 8;
+    }
+    while i < n {
+        let e = fast_exp_f32(x[i] - m);
+        dst[i] = e;
+        sum += e;
+        i += 1;
+    }
+    sum
+}
+
+/// Compute `dst[j] = exp(x[j] - m)` for one softmax row and return the sum.
+/// Uses the AVX1 eight-wide kernel when available and a scalar fallback with
+/// the original reduction order otherwise.
+pub fn softmax_exp_row_f32(x: &[f32], dst: &mut [f32], m: f32) -> f32 {
+    let n = x.len();
+    debug_assert!(dst.len() >= n);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; both slices have at least `n` elements.
+            return unsafe { softmax_exp_row_avx(x, dst, m) };
+        }
+    }
+    softmax_exp_row_scalar(x, dst, m)
+}
+
+fn layer_norm_row_scalar(
+    x: &[f32],
+    dst: &mut [f32],
+    w: Option<&[f32]>,
+    b: Option<&[f32]>,
+    eps: f32,
+    inv_group: f32,
+) {
+    let group = x.len();
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut i = 0usize;
+    while i + 4 <= group {
+        a0 += x[i];
+        a1 += x[i + 1];
+        a2 += x[i + 2];
+        a3 += x[i + 3];
+        i += 4;
+    }
+    let mut mean = (a0 + a1) + (a2 + a3);
+    while i < group {
+        mean += x[i];
+        i += 1;
+    }
+    mean *= inv_group;
+    let mut v0 = 0.0f32;
+    let mut v1 = 0.0f32;
+    let mut v2 = 0.0f32;
+    let mut v3 = 0.0f32;
+    let mut i = 0usize;
+    while i + 4 <= group {
+        let d0 = x[i] - mean;
+        let d1 = x[i + 1] - mean;
+        let d2 = x[i + 2] - mean;
+        let d3 = x[i + 3] - mean;
+        v0 += d0 * d0;
+        v1 += d1 * d1;
+        v2 += d2 * d2;
+        v3 += d3 * d3;
+        i += 4;
+    }
+    let mut var = (v0 + v1) + (v2 + v3);
+    while i < group {
+        let d = x[i] - mean;
+        var += d * d;
+        i += 1;
+    }
+    var *= inv_group;
+    let inv = 1.0f32 / (var + eps).sqrt();
+    match (w, b) {
+        (Some(w), Some(b)) => {
+            for i in 0..group {
+                dst[i] = (x[i] - mean) * inv * w[i] + b[i];
+            }
+        }
+        (Some(w), None) => {
+            for i in 0..group {
+                dst[i] = (x[i] - mean) * inv * w[i];
+            }
+        }
+        (None, Some(b)) => {
+            for i in 0..group {
+                dst[i] = (x[i] - mean) * inv + b[i];
+            }
+        }
+        (None, None) => {
+            for i in 0..group {
+                dst[i] = (x[i] - mean) * inv;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn layer_norm_row_avx(
+    x: &[f32],
+    dst: &mut [f32],
+    w: *const f32,
+    b: *const f32,
+    eps: f32,
+    inv_group: f32,
+) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let dp = dst.as_mut_ptr();
+    // Pass 1: mean with four independent 8-lane accumulators.
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xp.add(i)));
+        s1 = _mm256_add_ps(s1, _mm256_loadu_ps(xp.add(i + 8)));
+        s2 = _mm256_add_ps(s2, _mm256_loadu_ps(xp.add(i + 16)));
+        s3 = _mm256_add_ps(s3, _mm256_loadu_ps(xp.add(i + 24)));
+        i += 32;
+    }
+    let mut sum = hsum_f32x8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    while i + 8 <= n {
+        sum += hsum_f32x8(_mm256_loadu_ps(xp.add(i)));
+        i += 8;
+    }
+    while i < n {
+        sum += *xp.add(i);
+        i += 1;
+    }
+    let mean = sum * inv_group;
+    // Pass 2: biased variance around the computed mean.
+    let mvec = _mm256_set1_ps(mean);
+    let mut v0 = _mm256_setzero_ps();
+    let mut v1 = _mm256_setzero_ps();
+    let mut v2 = _mm256_setzero_ps();
+    let mut v3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), mvec);
+        let d1 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 8)), mvec);
+        let d2 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 16)), mvec);
+        let d3 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 24)), mvec);
+        v0 = _mm256_add_ps(v0, _mm256_mul_ps(d0, d0));
+        v1 = _mm256_add_ps(v1, _mm256_mul_ps(d1, d1));
+        v2 = _mm256_add_ps(v2, _mm256_mul_ps(d2, d2));
+        v3 = _mm256_add_ps(v3, _mm256_mul_ps(d3, d3));
+        i += 32;
+    }
+    let mut var_sum = hsum_f32x8(_mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
+    while i + 8 <= n {
+        let d = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), mvec);
+        var_sum += hsum_f32x8(_mm256_mul_ps(d, d));
+        i += 8;
+    }
+    while i < n {
+        let d = *xp.add(i) - mean;
+        var_sum += d * d;
+        i += 1;
+    }
+    let var = var_sum * inv_group;
+    let inv = 1.0f32 / (var + eps).sqrt();
+    let ivec = _mm256_set1_ps(inv);
+    // Pass 3: normalise, then apply weight and bias in-place from L1.
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), mvec);
+        let d1 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 8)), mvec);
+        let d2 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 16)), mvec);
+        let d3 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 24)), mvec);
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(d0, ivec));
+        _mm256_storeu_ps(dp.add(i + 8), _mm256_mul_ps(d1, ivec));
+        _mm256_storeu_ps(dp.add(i + 16), _mm256_mul_ps(d2, ivec));
+        _mm256_storeu_ps(dp.add(i + 24), _mm256_mul_ps(d3, ivec));
+        i += 32;
+    }
+    while i + 8 <= n {
+        let d = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), mvec);
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(d, ivec));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = (*xp.add(i) - mean) * inv;
+        i += 1;
+    }
+    if !w.is_null() {
+        mul_f32_avx(dp, w, dp, n);
+    }
+    if !b.is_null() {
+        add_f32_avx(dp, b, dp, n);
+    }
+}
+
+/// One f32 LayerNorm row: mean/variance in f32, biased variance, then
+/// `(x - mean) * inv * weight + bias`.  Dispatches to an AVX1 kernel for groups
+/// of at least 32 elements when available and a scalar fallback otherwise.
+pub fn layer_norm_row_f32(
+    x: &[f32],
+    dst: &mut [f32],
+    w: Option<&[f32]>,
+    b: Option<&[f32]>,
+    eps: f32,
+    inv_group: f32,
+) {
+    debug_assert_eq!(x.len(), dst.len());
+    debug_assert!(w.map_or(true, |s| s.len() == x.len()));
+    debug_assert!(b.map_or(true, |s| s.len() == x.len()));
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if x.len() >= 32 && is_x86_feature_detected!("avx") {
+            let wptr = w.map_or(std::ptr::null(), |s| s.as_ptr());
+            let bptr = b.map_or(std::ptr::null(), |s| s.as_ptr());
+            // SAFETY: AVX1 detected; slices are valid for x.len() elements.
+            unsafe {
+                layer_norm_row_avx(x, dst, wptr, bptr, eps, inv_group);
+            }
+            return;
+        }
+    }
+    layer_norm_row_scalar(x, dst, w, b, eps, inv_group);
+}
+
+fn rms_norm_row_scalar(x: &[f32], dst: &mut [f32], w: Option<&[f32]>, eps: f32, inv_group: f32) {
+    let group = x.len();
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut i = 0usize;
+    while i + 4 <= group {
+        let d0 = x[i];
+        let d1 = x[i + 1];
+        let d2 = x[i + 2];
+        let d3 = x[i + 3];
+        a0 += d0 * d0;
+        a1 += d1 * d1;
+        a2 += d2 * d2;
+        a3 += d3 * d3;
+        i += 4;
+    }
+    let mut ss = (a0 + a1) + (a2 + a3);
+    while i < group {
+        ss += x[i] * x[i];
+        i += 1;
+    }
+    let inv = 1.0f32 / (ss * inv_group + eps).sqrt();
+    match w {
+        Some(w) => {
+            for i in 0..group {
+                dst[i] = x[i] * inv * w[i];
+            }
+        }
+        None => {
+            for i in 0..group {
+                dst[i] = x[i] * inv;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn rms_norm_row_avx(x: &[f32], dst: &mut [f32], w: *const f32, eps: f32, inv_group: f32) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm256_loadu_ps(xp.add(i));
+        let d1 = _mm256_loadu_ps(xp.add(i + 8));
+        let d2 = _mm256_loadu_ps(xp.add(i + 16));
+        let d3 = _mm256_loadu_ps(xp.add(i + 24));
+        s0 = _mm256_add_ps(s0, _mm256_mul_ps(d0, d0));
+        s1 = _mm256_add_ps(s1, _mm256_mul_ps(d1, d1));
+        s2 = _mm256_add_ps(s2, _mm256_mul_ps(d2, d2));
+        s3 = _mm256_add_ps(s3, _mm256_mul_ps(d3, d3));
+        i += 32;
+    }
+    let mut ss = hsum_f32x8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    while i + 8 <= n {
+        let d = _mm256_loadu_ps(xp.add(i));
+        ss += hsum_f32x8(_mm256_mul_ps(d, d));
+        i += 8;
+    }
+    while i < n {
+        ss += *xp.add(i) * *xp.add(i);
+        i += 1;
+    }
+    let inv = 1.0f32 / (ss * inv_group + eps).sqrt();
+    let ivec = _mm256_set1_ps(inv);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), ivec));
+        _mm256_storeu_ps(
+            dp.add(i + 8),
+            _mm256_mul_ps(_mm256_loadu_ps(xp.add(i + 8)), ivec),
+        );
+        _mm256_storeu_ps(
+            dp.add(i + 16),
+            _mm256_mul_ps(_mm256_loadu_ps(xp.add(i + 16)), ivec),
+        );
+        _mm256_storeu_ps(
+            dp.add(i + 24),
+            _mm256_mul_ps(_mm256_loadu_ps(xp.add(i + 24)), ivec),
+        );
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), ivec));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = *xp.add(i) * inv;
+        i += 1;
+    }
+    if !w.is_null() {
+        mul_f32_avx(dp, w, dp, n);
+    }
+}
+
+/// One f32 RMSNorm row: sum of squares, then `x * inv * weight`, with AVX1
+/// dispatch and scalar fallback.
+pub fn rms_norm_row_f32(x: &[f32], dst: &mut [f32], w: Option<&[f32]>, eps: f32, inv_group: f32) {
+    debug_assert_eq!(x.len(), dst.len());
+    debug_assert!(w.map_or(true, |s| s.len() == x.len()));
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if x.len() >= 32 && is_x86_feature_detected!("avx") {
+            let wptr = w.map_or(std::ptr::null(), |s| s.as_ptr());
+            // SAFETY: AVX1 detected; slices are valid for x.len() elements.
+            unsafe {
+                rms_norm_row_avx(x, dst, wptr, eps, inv_group);
+            }
+            return;
+        }
+    }
+    rms_norm_row_scalar(x, dst, w, eps, inv_group);
+}
+
 /// Cache-blocked transpose of a compact `[rows, cols]` view with strides
 /// `[1, rows]` (source element `(i, j)` at `src[sbase + i + j*rows]`) into
 /// destination row-major `[rows, cols]` at `dst[dbase + i*cols + j]`.

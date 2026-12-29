@@ -893,7 +893,8 @@ impl<'a, 'r> FnOpt<'a, 'r> {
                             Some(t) => t.clone(),
                             None => continue,
                         };
-                        if let Ok(t) = execute_tensor_inst(&inst, &args, &tt.shape, tt.dtype) {
+                        let arg_refs: Vec<&Tensor> = args.iter().collect();
+                        if let Ok(t) = execute_tensor_inst(&inst, &arg_refs, &tt.shape, tt.dtype) {
                             let cand = Inst::TensorConst(t);
                             if let Ok(cty) = infer_inst_type(self.module, &self.func, &cand) {
                                 if cty == self.func.values[v as usize].ty {

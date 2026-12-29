@@ -972,7 +972,243 @@ fn fused_evaluator_handles_borrowed_scalar_broadcast_and_f32_leaves() {
         let expected = ((x.to_vec_f64()[i].tanh() * 0.375 + 0.5) + f32_vals[i])
             .max(-1.0)
             .min(1.5);
-        assert_eq!(got[i].to_bits(), expected.to_bits(), "element {i}");
+        // All arithmetic and the f32 widening are exact IEEE operations; the
+        // only approximation is the fused evaluator's vectorized f64 tanh,
+        // which this crate documents as accurate to a few ulp (the AVX1 and
+        // scalar `nyx_tensor::vecmath` paths have their own ULP tests).
+        let tol = 4.0 * f64::EPSILON * expected.abs().max(1.0);
+        assert!(
+            (got[i] - expected).abs() <= tol,
+            "element {i}: got {got:?} expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn fused_evaluator_broadcast_batches_cover_every_op() {
+    use nyx_uir::eval::eval_fused;
+    use nyx_uir::types::{apply_elem_bin, apply_elem_scalar, apply_elem_unary};
+    // a: [2,1,2] and b: [1,3,1] broadcast to [2,3,2].
+    let a = Tensor::from_slice_f64(&[2, 1, 2], &[0.25, 4.0, 1.5, 2.25]).unwrap();
+    let b = Tensor::from_slice_f64(&[1, 3, 1], &[0.5, 2.0, 1.5]).unwrap();
+    let av = [0.25f64, 4.0, 1.5, 2.25];
+    let bv = [0.5f64, 2.0, 1.5];
+    let out_shape = [2usize, 3, 2];
+    let n = 12usize;
+    let mut expanded_a = Vec::with_capacity(n);
+    let mut expanded_b = Vec::with_capacity(n);
+    for i in 0..2 {
+        for j in 0..3 {
+            for k in 0..2 {
+                expanded_a.push(av[i * 2 + k]);
+                expanded_b.push(bv[j]);
+            }
+        }
+    }
+    let close = |got: f64, want: f64, what: &str| {
+        let tol = 1.0e-12 * want.abs().max(1.0);
+        assert!(
+            (got - want).abs() <= tol || (got.is_nan() && want.is_nan()),
+            "{what}: got {got:?} want {want:?}"
+        );
+    };
+    for out_dtype in [DType::F64, DType::F32] {
+        for &op in &[
+            TensorUnaryOp::Neg,
+            TensorUnaryOp::Abs,
+            TensorUnaryOp::Sqrt,
+            TensorUnaryOp::Exp,
+            TensorUnaryOp::Log,
+            TensorUnaryOp::Tanh,
+            TensorUnaryOp::Sigmoid,
+            TensorUnaryOp::Relu,
+            TensorUnaryOp::Gelu,
+            TensorUnaryOp::Silu,
+        ] {
+            let expr = ElemExpr::Unary(op, Box::new(ElemExpr::Input(0)));
+            let out = eval_fused(&expr, &[a.clone()], &out_shape, out_dtype).unwrap();
+            assert_eq!(out.shape(), &out_shape);
+            assert_eq!(out.dtype(), out_dtype);
+            let got = out.to_vec_f64();
+            for i in 0..n {
+                let want = apply_elem_unary(op, expanded_a[i]);
+                let want = if out_dtype == DType::F32 {
+                    want as f32 as f64
+                } else {
+                    want
+                };
+                close(got[i], want, &format!("unary {op:?} {out_dtype:?}"));
+            }
+        }
+        for &op in &[
+            TensorBinOp::Add,
+            TensorBinOp::Sub,
+            TensorBinOp::Mul,
+            TensorBinOp::Div,
+            TensorBinOp::Pow,
+            TensorBinOp::Max,
+            TensorBinOp::Min,
+        ] {
+            let expr = ElemExpr::Bin(
+                op,
+                Box::new(ElemExpr::Input(0)),
+                Box::new(ElemExpr::Input(1)),
+            );
+            let out = eval_fused(&expr, &[a.clone(), b.clone()], &out_shape, out_dtype).unwrap();
+            assert_eq!(out.shape(), &out_shape);
+            let got = out.to_vec_f64();
+            for i in 0..n {
+                let want = apply_elem_bin(op, expanded_a[i], expanded_b[i]);
+                let want = if out_dtype == DType::F32 {
+                    want as f32 as f64
+                } else {
+                    want
+                };
+                close(got[i], want, &format!("binary {op:?} {out_dtype:?}"));
+            }
+        }
+        for &op in &[
+            TensorScalarOp::Add,
+            TensorScalarOp::Sub,
+            TensorScalarOp::Mul,
+            TensorScalarOp::Div,
+            TensorScalarOp::Pow,
+        ] {
+            let expr = ElemExpr::Scalar(op, 1.5, Box::new(ElemExpr::Input(0)));
+            let out = eval_fused(&expr, &[b.clone()], &out_shape, out_dtype).unwrap();
+            assert_eq!(out.shape(), &out_shape);
+            let got = out.to_vec_f64();
+            for i in 0..n {
+                let want = apply_elem_scalar(&op, expanded_b[i], 1.5);
+                let want = if out_dtype == DType::F32 {
+                    want as f32 as f64
+                } else {
+                    want
+                };
+                close(got[i], want, &format!("scalar {op:?} {out_dtype:?}"));
+            }
+        }
+    }
+    // Clamp with broadcasting, plus constants.
+    let expr = ElemExpr::Clamp(
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Mul,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        )),
+        0.5,
+        4.0,
+    );
+    let out = eval_fused(&expr, &[a.clone(), b.clone()], &out_shape, DType::F64).unwrap();
+    let got = out.to_vec_f64();
+    for i in 0..n {
+        let want = (expanded_a[i] * expanded_b[i]).max(0.5).min(4.0);
+        assert_eq!(got[i], want, "clamp element {i}");
+    }
+}
+
+#[test]
+fn fused_evaluator_rejects_incompatible_broadcasts() {
+    use nyx_uir::eval::eval_fused;
+    let x = Tensor::from_slice_f64(&[2, 4], &[0.0; 8]).unwrap();
+    let expr = ElemExpr::Unary(TensorUnaryOp::Neg, Box::new(ElemExpr::Input(0)));
+    let err = eval_fused(&expr, &[x.clone()], &[2, 3], DType::F64).unwrap_err();
+    assert!(
+        err.to_string().contains("cannot broadcast"),
+        "unexpected error: {err}"
+    );
+    // More input dimensions than the output shape is also rejected.
+    let y = Tensor::from_slice_f64(&[2, 2, 2], &[0.0; 8]).unwrap();
+    let err = eval_fused(&expr, &[y], &[2, 2], DType::F64).unwrap_err();
+    assert!(
+        err.to_string().contains("cannot broadcast"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn fused_evaluator_handles_noncontiguous_and_offset_inputs() {
+    use nyx_uir::eval::eval_fused;
+    let base = Tensor::from_slice_f64(&[4, 3], &[0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.])
+        .unwrap();
+    // Transposed view [3,4] with swapped strides.
+    let t = base.transpose(0, 1).unwrap();
+    assert_eq!(t.shape(), &[3, 4]);
+    let expr = ElemExpr::Scalar(TensorScalarOp::Add, 100.0, Box::new(ElemExpr::Input(0)));
+    let out = eval_fused(&expr, &[t.clone()], &[3, 4], DType::F64).unwrap();
+    let expect: Vec<f64> = t.to_vec_f64().iter().map(|v| v + 100.0).collect();
+    assert_eq!(out.to_vec_f64(), expect);
+    // Sliced view with nonzero offset [2,2].
+    let s = base.slice(&[(1, 3), (1, 3)]).unwrap();
+    assert_eq!(s.shape(), &[2, 2]);
+    let expr = ElemExpr::Unary(TensorUnaryOp::Sqrt, Box::new(ElemExpr::Input(0)));
+    let out = eval_fused(&expr, &[s.clone()], &[2, 2], DType::F64).unwrap();
+    let expect: Vec<f64> = s.to_vec_f64().iter().map(|v| v.sqrt()).collect();
+    assert_eq!(out.to_vec_f64(), expect);
+    // Non-contiguous F32 view with an F32 output.
+    let f32_base = Tensor::from_slice_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]).unwrap();
+    let ft = f32_base.transpose(0, 1).unwrap();
+    let expr = ElemExpr::Unary(TensorUnaryOp::Abs, Box::new(ElemExpr::Input(0)));
+    let out = eval_fused(&expr, &[ft.clone()], &[3, 2], DType::F32).unwrap();
+    assert_eq!(out.to_vec_f32(), ft.to_vec_f32());
+}
+
+#[test]
+fn fused_evaluator_edge_values_and_deep_tree_fallback() {
+    use nyx_uir::eval::eval_fused;
+    // Empty output shape.
+    let empty = Tensor::zeros(&[0, 3], DType::F64);
+    let expr = ElemExpr::Unary(TensorUnaryOp::Exp, Box::new(ElemExpr::Input(0)));
+    let out = eval_fused(&expr, &[empty], &[0, 3], DType::F64).unwrap();
+    assert_eq!(out.shape(), &[0, 3]);
+    assert_eq!(out.numel(), 0);
+
+    // NaN/Inf propagation through the vector path.
+    let special = Tensor::from_slice_f64(
+        &[8],
+        &[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0e-300,
+        ],
+    )
+    .unwrap();
+    let out = eval_fused(
+        &ElemExpr::Scalar(TensorScalarOp::Mul, 2.0, Box::new(ElemExpr::Input(0))),
+        &[special.clone()],
+        &[8],
+        DType::F64,
+    )
+    .unwrap();
+    let got = out.to_vec_f64();
+    assert!(got[0].is_nan());
+    assert_eq!(got[1], f64::INFINITY);
+    assert_eq!(got[2], f64::NEG_INFINITY);
+    assert_eq!(got[4].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(got[5], 2.0);
+
+    // A chain deeper than FUSED_STACK_MAX (64) exercises the recursive tree
+    // fallback, with a broadcast input so the strided tree path is covered.
+    let row = Tensor::from_slice_f64(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let mut expr = ElemExpr::Input(0);
+    for _ in 0..70 {
+        expr = ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(expr),
+            Box::new(ElemExpr::Input(1)),
+        );
+    }
+    let out = eval_fused(&expr, &[row.clone(), row], &[2, 4], DType::F64).unwrap();
+    let got = out.to_vec_f64();
+    for r in 0..2 {
+        for c in 0..4 {
+            assert_eq!(got[r * 4 + c], 71.0 * (c as f64 + 1.0));
+        }
     }
 }
 
@@ -1484,4 +1720,119 @@ fn flatten_of_one_dimensional_tensor_is_identity() {
     assert!(
         matches!(m.funcs[0].blocks[0].term, Term::Return(Some(v)) if v == m.funcs[0].params[0])
     );
+}
+
+#[test]
+fn fused_and_unfused_f64_elementwise_math_are_bit_identical() {
+    use nyx_tensor::{add_scalar, mul_scalar, sigmoid, tanh};
+    use nyx_uir::eval::eval_fused;
+    use nyx_uir::types::{ElemExpr, TensorScalarOp, TensorUnaryOp};
+
+    fn bit_eq(a: &[f64], b: &[f64], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}: length");
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{what}: element {i}: {x:?} vs {y:?}"
+            );
+        }
+    }
+
+    // Shapes cover full 256-element tiles, a final partial tile and a
+    // sub-vector tensor; the last few elements of each tensor are scalar
+    // tails of the vector kernels.
+    for &shape in &[&[64usize, 256][..], &[7, 253][..], &[2, 5][..]] {
+        let n: usize = shape.iter().product();
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut vals = Vec::with_capacity(n);
+        let specials = [
+            -25.0, -5.5, -1.0, -0.5, -0.005, -1.0e-9, 0.0, 1.0e-9, 0.005, 0.5, 1.0, 5.5, 25.0,
+        ];
+        for i in 0..n {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+            vals.push(if i < specials.len() {
+                specials[i]
+            } else {
+                (u * 2.0 - 1.0) * 8.0
+            });
+        }
+        let x = Tensor::from_slice_f64(shape, &vals).unwrap();
+
+        // Unfused chain: tanh -> *0.5 -> +0.75 -> sigmoid -> *1.25 -> +0.1.
+        let h = tanh(&x).unwrap();
+        let h = mul_scalar(&h, 0.5).unwrap();
+        let h = add_scalar(&h, 0.75).unwrap();
+        let s = sigmoid(&h).unwrap();
+        let y = mul_scalar(&s, 1.25).unwrap();
+        let unfused = add_scalar(&y, 0.1).unwrap();
+
+        let expr = ElemExpr::Scalar(
+            TensorScalarOp::Add,
+            0.1,
+            Box::new(ElemExpr::Scalar(
+                TensorScalarOp::Mul,
+                1.25,
+                Box::new(ElemExpr::Unary(
+                    TensorUnaryOp::Sigmoid,
+                    Box::new(ElemExpr::Scalar(
+                        TensorScalarOp::Add,
+                        0.75,
+                        Box::new(ElemExpr::Scalar(
+                            TensorScalarOp::Mul,
+                            0.5,
+                            Box::new(ElemExpr::Unary(
+                                TensorUnaryOp::Tanh,
+                                Box::new(ElemExpr::Input(0)),
+                            )),
+                        )),
+                    )),
+                )),
+            )),
+        );
+        let fused = eval_fused(&expr, &[x.clone()], shape, DType::F64).unwrap();
+        bit_eq(
+            &unfused.to_vec_f64(),
+            &fused.to_vec_f64(),
+            &format!("shape {shape:?}"),
+        );
+
+        // Direct scalar exp/sigmoid/tanh/silu tensor ops must match the
+        // evaluator's vector unary kernels on every vector chunk and tail.
+        for (op, tensor_op) in [
+            (
+                TensorUnaryOp::Exp,
+                nyx_tensor::exp as fn(&Tensor) -> nyx_tensor::Result<Tensor>,
+            ),
+            (
+                TensorUnaryOp::Sigmoid,
+                sigmoid as fn(&Tensor) -> nyx_tensor::Result<Tensor>,
+            ),
+            (
+                TensorUnaryOp::Tanh,
+                tanh as fn(&Tensor) -> nyx_tensor::Result<Tensor>,
+            ),
+            (
+                TensorUnaryOp::Silu,
+                nyx_tensor::silu as fn(&Tensor) -> nyx_tensor::Result<Tensor>,
+            ),
+        ] {
+            let direct = tensor_op(&x).unwrap();
+            let via_fused = eval_fused(
+                &ElemExpr::Unary(op, Box::new(ElemExpr::Input(0))),
+                &[x.clone()],
+                shape,
+                DType::F64,
+            )
+            .unwrap();
+            bit_eq(
+                &direct.to_vec_f64(),
+                &via_fused.to_vec_f64(),
+                &format!("{op:?} {shape:?}"),
+            );
+        }
+    }
 }

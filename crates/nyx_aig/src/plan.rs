@@ -147,7 +147,9 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
 fn implementation_of(class: KernelClass) -> &'static str {
     match class {
         KernelClass::ElementwiseGeneric => "nyx_tensor::ops/unary_map (f64 math, broadcast)",
-        KernelClass::FusedElementwise => "nyx_aig::exec::eval_fused (single-pass f64 expression)",
+        KernelClass::FusedElementwise => {
+            "nyx_uir::eval::eval_fused (shared single-pass f64 expression, AVX1/scalar tile kernels)"
+        }
         KernelClass::MatMulF32Avx => {
             "nyx_tensor::ops::matmul -> cpu::dot_f32 (runtime AVX1, thread pool, scratch pool)"
         }
@@ -447,6 +449,9 @@ pub struct CompiledGraph {
     pub cache: KernelCache,
     pub inputs: Vec<InputSpec>,
     last_stats: Option<ExecutionStats>,
+    /// Execution statistics of this compiled graph, computed once at compile
+    /// time (the UIR path reports the same counters as the legacy executor).
+    exec_stats: ExecutionStats,
     /// Lazily lowered/optimized UIR module for this compiled graph (reused by
     /// `run_uir` and the `NYXO_AIG_BACKEND=uir` path; cleared if compilation
     /// fails and populated on first successful invocation).
@@ -481,6 +486,7 @@ impl CompiledGraph {
                 }
             })
             .collect();
+        let exec_stats = graph_exec_stats(&g);
         Ok(CompiledGraph {
             graph: g,
             report,
@@ -490,6 +496,7 @@ impl CompiledGraph {
             cache: KernelCache::new(),
             inputs,
             last_stats: None,
+            exec_stats,
             uir_module: None,
         })
     }
@@ -505,8 +512,6 @@ impl CompiledGraph {
         self.run_backend(inputs, use_uir)
     }
 
-    /// Run the compiled graph explicitly through the unified UIR pipeline
-    /// (AIG → UIR → verifier → shared optimizer → UIR interpreter).
     /// Run the compiled graph explicitly through the legacy AIG executor,
     /// ignoring `NYXO_AIG_BACKEND`.  This is the explicit counterpart of
     /// `run_uir` used for backend-parity tests and benchmarks.
@@ -514,6 +519,8 @@ impl CompiledGraph {
         self.run_backend(inputs, false)
     }
 
+    /// Run the compiled graph explicitly through the unified UIR pipeline
+    /// (AIG → UIR → verifier → shared optimizer → UIR interpreter).
     pub fn run_uir(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
         self.run_backend(inputs, true)
     }
@@ -528,12 +535,13 @@ impl CompiledGraph {
                 let (module, _opt) = crate::uir_bridge::compile_graph_to_uir(&self.graph)?;
                 self.uir_module = Some(module);
             }
-            let outputs = crate::uir_bridge::run_module_via_uir(
+            let outputs = crate::uir_bridge::run_module_via_uir_compiled(
                 self.uir_module.as_ref().unwrap(),
                 &self.graph,
+                &self.inputs,
                 inputs,
             )?;
-            self.last_stats = Some(graph_exec_stats(&self.graph));
+            self.last_stats = Some(self.exec_stats.clone());
             return Ok(outputs);
         }
         let mut ex = Executor::new();

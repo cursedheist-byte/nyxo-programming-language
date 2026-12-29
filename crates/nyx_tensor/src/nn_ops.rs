@@ -45,18 +45,20 @@ fn map_f32(a: &Tensor, f: impl Fn(f32) -> f32) -> Tensor {
     )
 }
 
-/// Apply a scalar f64 function directly to a contiguous F64 slice.
-fn map_f64(a: &Tensor, f: impl Fn(f64) -> f64) -> Tensor {
+/// Apply a runtime-dispatched `vecmath` kernel to a contiguous F64 tensor.
+///
+/// The fused elementwise evaluator (`nyx_uir::eval`) uses the same kernels, so
+/// an unfused chain of these tensor ops and its fused equivalent produce
+/// bit-identical F64 outputs on every dispatch path.
+fn map_f64_vecmath(a: &Tensor, op: crate::vecmath::MathUnary) -> Tensor {
     let src = a.contiguous();
     let n = src.numel();
     let mut st = Storage::F64(AlignedVec::zeros(n));
     if n > 0 {
         let xs = src.storage.as_f64_slice().expect("F64 storage");
         let out = st.as_f64_slice_mut().expect("F64 output storage");
-        let x = &xs[src.offset..src.offset + n];
-        for i in 0..n {
-            out[i] = f(x[i]);
-        }
+        out[..n].copy_from_slice(&xs[src.offset..src.offset + n]);
+        crate::vecmath::unary_f64(op, &mut out[..n]);
     }
     Tensor::from_storage(
         st,
@@ -83,7 +85,7 @@ pub fn sigmoid(a: &Tensor) -> Result<Tensor> {
         return Ok(map_f32(a, sigmoid_f32));
     }
     if a.dtype() == DType::F64 {
-        return Ok(map_f64(a, sigmoid_f64));
+        return Ok(map_f64_vecmath(a, crate::vecmath::MathUnary::Sigmoid));
     }
     let out = float_out(a);
     let src = a.contiguous();
@@ -110,7 +112,7 @@ pub fn tanh(a: &Tensor) -> Result<Tensor> {
         return Ok(map_f32(a, |x| x.tanh()));
     }
     if a.dtype() == DType::F64 {
-        return Ok(map_f64(a, |x| x.tanh()));
+        return Ok(map_f64_vecmath(a, crate::vecmath::MathUnary::Tanh));
     }
     let out = float_out(a);
     let src = a.contiguous();
@@ -232,6 +234,9 @@ pub fn silu(a: &Tensor) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
         return Ok(map_f32(a, |x| x * sigmoid_f32(x)));
     }
+    if a.dtype() == DType::F64 {
+        return Ok(map_f64_vecmath(a, crate::vecmath::MathUnary::Silu));
+    }
     let out = float_out(a);
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
@@ -245,6 +250,9 @@ pub fn silu(a: &Tensor) -> Result<Tensor> {
 pub fn exp(a: &Tensor) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
         return Ok(map_f32(a, crate::cpu::fast_exp_f32));
+    }
+    if a.dtype() == DType::F64 {
+        return Ok(map_f64_vecmath(a, crate::vecmath::MathUnary::Exp));
     }
     unary_map(a, |x| x.exp())
 }
@@ -308,41 +316,16 @@ fn softmax_last_axis_f32(src: &Tensor, axis_len: usize, outer: usize, log: bool)
                 m = m.max(x[j]);
                 j += 1;
             }
-            let mut sum = 0.0f32;
-            if m == f32::NEG_INFINITY {
+            let sum = if m == f32::NEG_INFINITY {
                 // All -inf (or empty) slice: exp gives 0; normalisation yields NaN.
                 for d in dst.iter_mut() {
                     *d = 0.0;
                 }
+                0.0f32
             } else {
-                let mut s0 = 0.0f32;
-                let mut s1 = 0.0f32;
-                let mut s2 = 0.0f32;
-                let mut s3 = 0.0f32;
-                let mut j = 0usize;
-                while j < body {
-                    let e0 = crate::cpu::fast_exp_f32(x[j] - m);
-                    let e1 = crate::cpu::fast_exp_f32(x[j + 1] - m);
-                    let e2 = crate::cpu::fast_exp_f32(x[j + 2] - m);
-                    let e3 = crate::cpu::fast_exp_f32(x[j + 3] - m);
-                    dst[j] = e0;
-                    dst[j + 1] = e1;
-                    dst[j + 2] = e2;
-                    dst[j + 3] = e3;
-                    s0 += e0;
-                    s1 += e1;
-                    s2 += e2;
-                    s3 += e3;
-                    j += 4;
-                }
-                sum = (s0 + s1) + (s2 + s3);
-                while j < axis_len {
-                    let e = crate::cpu::fast_exp_f32(x[j] - m);
-                    dst[j] = e;
-                    sum += e;
-                    j += 1;
-                }
-            }
+                // AVX1/scalar exp + sum pass (runtime dispatched).
+                crate::cpu::softmax_exp_row_f32(x, dst, m)
+            };
             if log {
                 // Compute (x - max) - log(sum) rather than x - (max + log(sum)):
                 // identical mathematically, but avoids catastrophic cancellation
@@ -540,70 +523,14 @@ pub fn layer_norm(
             let inv_group = 1.0f32 / group as f32;
             crate::cpu::parallel_rows_f32(out, batch, group, |r, dst| {
                 let x = &xs[base + r * group..base + (r + 1) * group];
-                let mut a0 = 0.0f32;
-                let mut a1 = 0.0f32;
-                let mut a2 = 0.0f32;
-                let mut a3 = 0.0f32;
-                let mut i = 0usize;
-                while i + 4 <= group {
-                    a0 += x[i];
-                    a1 += x[i + 1];
-                    a2 += x[i + 2];
-                    a3 += x[i + 3];
-                    i += 4;
-                }
-                let mut mean = (a0 + a1) + (a2 + a3);
-                while i < group {
-                    mean += x[i];
-                    i += 1;
-                }
-                mean *= inv_group;
-                let mut v0 = 0.0f32;
-                let mut v1 = 0.0f32;
-                let mut v2 = 0.0f32;
-                let mut v3 = 0.0f32;
-                let mut i = 0usize;
-                while i + 4 <= group {
-                    let d0 = x[i] - mean;
-                    let d1 = x[i + 1] - mean;
-                    let d2 = x[i + 2] - mean;
-                    let d3 = x[i + 3] - mean;
-                    v0 += d0 * d0;
-                    v1 += d1 * d1;
-                    v2 += d2 * d2;
-                    v3 += d3 * d3;
-                    i += 4;
-                }
-                let mut var = (v0 + v1) + (v2 + v3);
-                while i < group {
-                    let d = x[i] - mean;
-                    var += d * d;
-                    i += 1;
-                }
-                var *= inv_group;
-                let inv = 1.0f32 / (var + eps32).sqrt();
-                match (&wv32, &bv32) {
-                    (Some(w), Some(b)) => {
-                        for i in 0..group {
-                            dst[i] = (x[i] - mean) * inv * w[i] + b[i];
-                        }
-                    }
-                    (Some(w), None) => {
-                        for i in 0..group {
-                            dst[i] = (x[i] - mean) * inv * w[i];
-                        }
-                    }
-                    (None, Some(b)) => {
-                        for i in 0..group {
-                            dst[i] = (x[i] - mean) * inv + b[i];
-                        }
-                    }
-                    (None, None) => {
-                        for i in 0..group {
-                            dst[i] = (x[i] - mean) * inv;
-                        }
-                    }
-                }
+                crate::cpu::layer_norm_row_f32(
+                    x,
+                    dst,
+                    wv32.as_deref(),
+                    bv32.as_deref(),
+                    eps32,
+                    inv_group,
+                );
             });
         }
         return Ok(Tensor::from_storage(
@@ -725,40 +652,7 @@ pub fn rms_norm(
             let inv_group = 1.0f32 / group as f32;
             crate::cpu::parallel_rows_f32(out, batch, group, |r, dst| {
                 let x = &xs[base + r * group..base + (r + 1) * group];
-                let mut a0 = 0.0f32;
-                let mut a1 = 0.0f32;
-                let mut a2 = 0.0f32;
-                let mut a3 = 0.0f32;
-                let mut i = 0usize;
-                while i + 4 <= group {
-                    let d0 = x[i];
-                    let d1 = x[i + 1];
-                    let d2 = x[i + 2];
-                    let d3 = x[i + 3];
-                    a0 += d0 * d0;
-                    a1 += d1 * d1;
-                    a2 += d2 * d2;
-                    a3 += d3 * d3;
-                    i += 4;
-                }
-                let mut ss = (a0 + a1) + (a2 + a3);
-                while i < group {
-                    ss += x[i] * x[i];
-                    i += 1;
-                }
-                let inv = 1.0f32 / (ss * inv_group + eps32).sqrt();
-                match &wv32 {
-                    Some(w) => {
-                        for i in 0..group {
-                            dst[i] = x[i] * inv * w[i];
-                        }
-                    }
-                    None => {
-                        for i in 0..group {
-                            dst[i] = x[i] * inv;
-                        }
-                    }
-                }
+                crate::cpu::rms_norm_row_f32(x, dst, wv32.as_deref(), eps32, inv_group);
             });
         }
         return Ok(Tensor::from_storage(
@@ -942,10 +836,38 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
     out_shape.extend_from_slice(&weight.shape[1..]);
     // Native f32 gather: validate indices, then copy raw row slices.
     if wc.dtype() == DType::F32 && !indices.dtype().is_float() {
-        let ids = indices.to_vec_i64();
+        // Borrow native I64/I32 index storage directly (no per-call Vec
+        // allocation on the common token-id path); other integer/bool dtypes
+        // fall back to the conversion helper.
+        enum Ids<'a> {
+            I64(&'a [i64]),
+            I32(&'a [i32]),
+            Owned(Vec<i64>),
+        }
+        impl Ids<'_> {
+            #[inline]
+            fn get(&self, k: usize) -> i64 {
+                match self {
+                    Ids::I64(s) => s[k],
+                    Ids::I32(s) => s[k] as i64,
+                    Ids::Owned(v) => v[k],
+                }
+            }
+        }
+        let idx_c = indices.contiguous();
+        let ids = match &*idx_c.storage {
+            Storage::I64(v) if idx_c.offset + n <= v.len() => {
+                Ids::I64(&v.as_slice()[idx_c.offset..idx_c.offset + n])
+            }
+            Storage::I32(v) if idx_c.offset + n <= v.len() => {
+                Ids::I32(&v.as_slice()[idx_c.offset..idx_c.offset + n])
+            }
+            _ => Ids::Owned(idx_c.to_vec_i64()),
+        };
         let ws = wc.storage.as_f32_slice().expect("F32 storage");
         let base = wc.offset;
-        for &id in &ids {
+        for k in 0..n {
+            let id = ids.get(k);
             if id < 0 || id as usize >= vocab {
                 return Err(TensorError::IndexOutOfBounds(format!(
                     "embedding index {} out of range for vocab size {}",
@@ -981,7 +903,7 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
                 // bounds-checked above, and both allocations outlive the call.
                 unsafe {
                     for k in k0..k1 {
-                        let src = src_base.add(ids[k] as usize * row);
+                        let src = src_base.add(ids.get(k) as usize * row);
                         let dst = dst_base.add(k * row);
                         std::ptr::copy_nonoverlapping(src, dst, row);
                     }

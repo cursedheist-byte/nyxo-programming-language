@@ -1,0 +1,37 @@
+== NYXO AI benchmark harness (Protocol 7.0, harness_m7) ==
+host: windows x86_64 | cpu: 8 logical, backend avx1-runtime, avx=true avx2=false fma=false
+profile: release
+cuda: available=false reason=CUDA backend is not compiled into this build (no CUDA kernels); CUDA driver 9.1 reports 1 device(s): GeForce GT 730 (4096 MiB, compute capability 2.1). Use the OpenCL GPU backend (nyx_tensor::gpu) or CPU. devices=1
+opencl gpu: available=true reason=1 usable OpenCL GPU device(s) discovered (execution must still be verified per context); CPU OpenCL device(s) excluded: Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz [platform Intel(R) OpenCL]
+  gpu[0]: GeForce GT 730 | platform NVIDIA CUDA | driver 391.35 | OpenCL 1.1 CUDA | 2 compute units | 4096 MiB global | 48 KiB local
+note: CUDA backend is not compiled into this build; CUDA requests fail explicitly.
+
+
+-- m5 rows (Protocol 7.0 timing: correctness checks outside timed closures) --
+m5.uir.scalar.sum_loop.interpreter                     79.4731 ms        12.6 ops/s
+m5.uir.scalar.sum_loop.jit                              1.3596 ms       735.5 ops/s
+m5.uir.scalar.sum_loop.aot                              8.1157 ms       123.2 ops/s
+m5.uir.bigint.factorial50.interpreter                   0.0292 ms     34305.3 ops/s
+m5.uir.scalar.float_loop.jit                            1.9432 ms       514.6 ops/s
+m5.uir.cross_domain.scalar_tensor_mix                   0.0064 ms    156250.0 ops/s
+m5.uir.tensor.elem_chain.unfused                        1.7975 ms       556.3 ops/s
+m5.uir.tensor.elem_chain.fused                          2.1595 ms       463.1 ops/s
+m5.train.linear_mse_step.b32x64_f32                     0.3373 ms      2964.7 steps/s
+m5.aig_legacy.matmul.256x256_f32                                  0.7590 ms      1317.6 ops/s
+m5.aig_uir.matmul.256x256_f32                                     0.8680 ms      1152.1 ops/s
+m5.aig_legacy.softmax.64x512_f32                                  0.6585 ms      1518.6 ops/s
+m5.aig_uir.softmax.64x512_f32                                     0.3675 ms      2721.5 ops/s
+m5.aig_legacy.layernorm.64x256_f32                                0.1102 ms      9074.4 ops/s
+m5.aig_uir.layernorm.64x256_f32                                   0.1160 ms      8620.7 ops/s
+m5.aig_legacy.rmsnorm.64x256_f32                                  0.0686 ms     14577.3 ops/s
+m5.aig_uir.rmsnorm.64x256_f32                                     0.0685 ms     14598.5 ops/s
+m5.aig_legacy.mlp_relu.32x256x512_f32                             2.4909 ms       401.5 ops/s
+m5.aig_uir.mlp_relu.32x256x512_f32                                2.2964 ms       435.5 ops/s
+m5.aig_legacy.embedding.1024x64_idx32x8_f32                       0.0176 ms     56818.2 ops/s
+m5.aig_uir.embedding.1024x64_idx32x8_f32                          0.0207 ms     48309.2 ops/s
+m5.aig_legacy.attention_single_head.64x64_f32                     0.2816 ms      3551.1 ops/s
+m5.aig_uir.attention_single_head.64x64_f32                        0.3312 ms      3018.9 ops/s
+m5.aig_legacy.fused_elementwise.64x256_f32                        2.7177 ms       368.0 ops/s
+m5.aig_uir.fused_elementwise.64x256_f32                           0.7512 ms      1331.1 ops/s
+
+wrote 25 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m7\block2_m7_baseline.json

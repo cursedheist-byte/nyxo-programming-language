@@ -7,11 +7,11 @@
 //! so they can differ from the unfused chain only by intermediate rounding.
 
 use nyx_tensor::{
-    clamp, concat, embedding, erf_approx, gelu, layer_norm, log_softmax, matmul, rms_norm,
-    scalar_op, sigmoid, silu, softmax, tanh, DType, Device, Tensor,
+    clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, rms_norm, scalar_op, sigmoid,
+    silu, softmax, tanh, DType, Device, Tensor,
 };
 
-use crate::ir::{ElemBinary, ElemExpr, ElemUnary, Graph, Op, ReduceOp, ScalarOp};
+use crate::ir::{ElemExpr, ElemUnary, Graph, Op, ReduceOp};
 use crate::{AigError, Result};
 
 /// Counters collected while executing a graph.
@@ -326,156 +326,17 @@ pub(crate) fn execute(
     Ok(t)
 }
 
-fn stable_sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
-pub(crate) fn apply_unary(op: ElemUnary, x: f64) -> f64 {
-    match op {
-        ElemUnary::Neg => -x,
-        ElemUnary::Abs => x.abs(),
-        ElemUnary::Sqrt => x.sqrt(),
-        ElemUnary::Exp => x.exp(),
-        ElemUnary::Log => x.ln(),
-        ElemUnary::Tanh => x.tanh(),
-        ElemUnary::Sigmoid => stable_sigmoid(x),
-        ElemUnary::Relu => {
-            if x > 0.0 {
-                x
-            } else {
-                0.0
-            }
-        }
-        ElemUnary::Gelu => {
-            // Matches `nyx_tensor::gelu(x, false)`: exact erf form.
-            0.5 * x * (1.0 + erf_approx(x / std::f64::consts::SQRT_2))
-        }
-        ElemUnary::Silu => x * stable_sigmoid(x),
-    }
-}
-
-#[inline]
-pub(crate) fn apply_binary(op: ElemBinary, x: f64, y: f64) -> f64 {
-    match op {
-        ElemBinary::Add => x + y,
-        ElemBinary::Sub => x - y,
-        ElemBinary::Mul => x * y,
-        ElemBinary::Div => x / y,
-        ElemBinary::Pow => x.powf(y),
-        ElemBinary::Max => x.max(y),
-        ElemBinary::Min => x.min(y),
-    }
-}
-
-#[inline]
-pub(crate) fn apply_scalar(op: ScalarOp, x: f64, s: f64) -> f64 {
-    match op {
-        ScalarOp::Add => x + s,
-        ScalarOp::Sub => x - s,
-        ScalarOp::Mul => x * s,
-        ScalarOp::Div => x / s,
-        ScalarOp::Pow => x.powf(s),
-    }
-}
-
-#[inline]
-fn eval_expr(e: &ElemExpr, bufs: &[Vec<f64>], offsets: &[usize]) -> f64 {
-    match e {
-        ElemExpr::Input(i) => bufs[*i][offsets[*i]],
-        ElemExpr::Const(v) => *v,
-        ElemExpr::Binary(op, a, b) => apply_binary(
-            *op,
-            eval_expr(a, bufs, offsets),
-            eval_expr(b, bufs, offsets),
-        ),
-        ElemExpr::Unary(op, a) => apply_unary(*op, eval_expr(a, bufs, offsets)),
-        ElemExpr::Scalar(op, s, a) => apply_scalar(*op, eval_expr(a, bufs, offsets), *s),
-        ElemExpr::Clip(a, lo, hi) => eval_expr(a, bufs, offsets).max(*lo).min(*hi),
-    }
-}
-
-/// Evaluate a fused elementwise expression in one pass over the broadcast
-/// output shape, without allocating intermediate buffers.
+/// Evaluate a fused elementwise expression through the shared UIR fused
+/// evaluator (`nyx_uir::eval::eval_fused`).  The legacy AIG executor and the
+/// AIG → UIR pipeline therefore share one implementation and produce
+/// identical results; both evaluate in f64 and round once to the output dtype.
 fn eval_fused(
     expr: &ElemExpr,
     args: &[Tensor],
     out_shape: &[usize],
     out_dtype: DType,
 ) -> Result<Tensor> {
-    let n: usize = out_shape.iter().product();
-    if n == 0 {
-        return Ok(Tensor::zeros(out_shape, out_dtype));
-    }
-    let ndim = out_shape.len();
-    let bufs: Vec<Vec<f64>> = args.iter().map(|t| t.to_vec_f64()).collect();
-
-    enum Access {
-        Direct,
-        Scalar,
-        Strided(Vec<usize>),
-    }
-    let mut access = Vec::with_capacity(args.len());
-    for t in args {
-        if t.shape() == out_shape {
-            access.push(Access::Direct);
-        } else if t.numel() == 1 {
-            access.push(Access::Scalar);
-        } else {
-            let lead = ndim - t.ndim();
-            let in_strides = nyx_tensor::contiguous_strides(t.shape());
-            let mut st = vec![0usize; ndim];
-            for d in 0..t.ndim() {
-                let od = lead + d;
-                st[od] = if t.shape()[d] == out_shape[od] {
-                    in_strides[d]
-                } else {
-                    0
-                };
-            }
-            access.push(Access::Strided(st));
-        }
-    }
-    let all_direct = access.iter().all(|a| matches!(a, Access::Direct));
-
-    let mut out = vec![0.0f64; n];
-    let mut offsets = vec![0usize; args.len()];
-    let mut idx = vec![0usize; ndim];
-    for flat in 0..n {
-        if all_direct {
-            for o in offsets.iter_mut() {
-                *o = flat;
-            }
-        } else {
-            for (i, a) in access.iter().enumerate() {
-                offsets[i] = match a {
-                    Access::Direct => flat,
-                    Access::Scalar => 0,
-                    Access::Strided(st) => {
-                        let mut off = 0usize;
-                        for d in 0..ndim {
-                            off += idx[d] * st[d];
-                        }
-                        off
-                    }
-                };
-            }
-        }
-        out[flat] = eval_expr(expr, &bufs, &offsets);
-        if !all_direct {
-            for d in (0..ndim).rev() {
-                idx[d] += 1;
-                if idx[d] < out_shape[d] {
-                    break;
-                }
-                idx[d] = 0;
-            }
-        }
-    }
-    Ok(Tensor::from_slice_with_dtype(out_shape, &out, out_dtype)?)
+    let lowered = crate::uir_bridge::map_expr(expr);
+    nyx_uir::eval::eval_fused(&lowered, args, out_shape, out_dtype)
+        .map_err(|e| AigError::Invalid(format!("fused elementwise evaluation failed: {}", e)))
 }

@@ -5,6 +5,9 @@
 //! trap at runtime.  Tensor kernels delegate to `nyx_tensor` so the unified
 //! IR has exactly the same numerical behaviour as hand-written tensor code.
 
+use std::cell::RefCell;
+
+use nyx_tensor::vecmath::{self, MathBinary, MathScalar, MathUnary};
 use nyx_tensor::{
     clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, rms_norm, scalar_op, sigmoid,
     silu, softmax, tanh, DType, Tensor,
@@ -705,58 +708,108 @@ fn compile_vec_ops(
 }
 
 #[inline]
-fn unary_in_place(op: TensorUnaryOp, s: &mut [f64]) {
+fn math_unary(op: TensorUnaryOp) -> MathUnary {
     match op {
-        TensorUnaryOp::Neg => s.iter_mut().for_each(|x| *x = -*x),
-        TensorUnaryOp::Abs => s.iter_mut().for_each(|x| *x = x.abs()),
-        TensorUnaryOp::Sqrt => s.iter_mut().for_each(|x| *x = x.sqrt()),
-        TensorUnaryOp::Exp => s.iter_mut().for_each(|x| *x = x.exp()),
-        TensorUnaryOp::Log => s.iter_mut().for_each(|x| *x = x.ln()),
-        TensorUnaryOp::Tanh => s.iter_mut().for_each(|x| *x = x.tanh()),
-        TensorUnaryOp::Sigmoid => s.iter_mut().for_each(|x| *x = stable_sigmoid(*x)),
-        TensorUnaryOp::Relu => s.iter_mut().for_each(|x| {
-            if *x <= 0.0 {
-                *x = 0.0;
-            }
-        }),
-        TensorUnaryOp::Gelu => s.iter_mut().for_each(|x| {
-            *x = 0.5 * *x * (1.0 + nyx_tensor::erf_approx(*x / std::f64::consts::SQRT_2))
-        }),
-        TensorUnaryOp::Silu => s.iter_mut().for_each(|x| *x = *x * stable_sigmoid(*x)),
+        TensorUnaryOp::Neg => MathUnary::Neg,
+        TensorUnaryOp::Abs => MathUnary::Abs,
+        TensorUnaryOp::Sqrt => MathUnary::Sqrt,
+        TensorUnaryOp::Exp => MathUnary::Exp,
+        TensorUnaryOp::Log => MathUnary::Log,
+        TensorUnaryOp::Tanh => MathUnary::Tanh,
+        TensorUnaryOp::Sigmoid => MathUnary::Sigmoid,
+        TensorUnaryOp::Relu => MathUnary::Relu,
+        TensorUnaryOp::Gelu => MathUnary::Gelu,
+        TensorUnaryOp::Silu => MathUnary::Silu,
     }
 }
 
 #[inline]
-fn scalar_in_place(op: TensorScalarOp, scalar: f64, s: &mut [f64]) {
+fn math_binary(op: TensorBinOp) -> MathBinary {
     match op {
-        TensorScalarOp::Add => s.iter_mut().for_each(|x| *x += scalar),
-        TensorScalarOp::Sub => s.iter_mut().for_each(|x| *x -= scalar),
-        TensorScalarOp::Mul => s.iter_mut().for_each(|x| *x *= scalar),
-        TensorScalarOp::Div => s.iter_mut().for_each(|x| *x /= scalar),
-        TensorScalarOp::Pow => s.iter_mut().for_each(|x| *x = x.powf(scalar)),
+        TensorBinOp::Add => MathBinary::Add,
+        TensorBinOp::Sub => MathBinary::Sub,
+        TensorBinOp::Mul => MathBinary::Mul,
+        TensorBinOp::Div => MathBinary::Div,
+        TensorBinOp::Pow => MathBinary::Pow,
+        TensorBinOp::Max => MathBinary::Max,
+        TensorBinOp::Min => MathBinary::Min,
     }
 }
 
 #[inline]
-fn bin_into(op: TensorBinOp, dst: &mut [f64], rhs: &[f64]) {
+fn math_scalar(op: TensorScalarOp) -> MathScalar {
     match op {
-        TensorBinOp::Add => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a += *b),
-        TensorBinOp::Sub => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a -= *b),
-        TensorBinOp::Mul => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a *= *b),
-        TensorBinOp::Div => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a /= *b),
-        TensorBinOp::Pow => dst
-            .iter_mut()
-            .zip(rhs.iter())
-            .for_each(|(a, b)| *a = a.powf(*b)),
-        TensorBinOp::Max => dst
-            .iter_mut()
-            .zip(rhs.iter())
-            .for_each(|(a, b)| *a = a.max(*b)),
-        TensorBinOp::Min => dst
-            .iter_mut()
-            .zip(rhs.iter())
-            .for_each(|(a, b)| *a = a.min(*b)),
+        TensorScalarOp::Add => MathScalar::Add,
+        TensorScalarOp::Sub => MathScalar::Sub,
+        TensorScalarOp::Mul => MathScalar::Mul,
+        TensorScalarOp::Div => MathScalar::Div,
+        TensorScalarOp::Pow => MathScalar::Pow,
     }
+}
+
+/// One fused-expression input prepared for evaluation: contiguous F64/F32
+/// storage is borrowed directly (F32 is widened exactly on load), scalar
+/// broadcasts carry a single value, and every other layout/dtype is converted
+/// once into a logical-order F64 buffer.
+enum FusedLeaf<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+    Owned(Vec<f64>),
+    Scalar(f64),
+}
+
+impl FusedLeaf<'_> {
+    #[inline]
+    fn scalar_at(&self, idx: usize) -> f64 {
+        match self {
+            FusedLeaf::F64(s) => s[idx],
+            FusedLeaf::F32(s) => s[idx] as f64,
+            FusedLeaf::Owned(v) => v[idx],
+            FusedLeaf::Scalar(v) => *v,
+        }
+    }
+
+    /// Materialise `len` logical elements starting at `flat` as f64 into
+    /// `dst` (exact widening for F32, broadcast fill for scalar leaves).
+    #[inline]
+    fn load_tile(&self, flat: usize, dst: &mut [f64]) {
+        let len = dst.len();
+        match self {
+            FusedLeaf::F64(s) => dst.copy_from_slice(&s[flat..flat + len]),
+            FusedLeaf::F32(s) => vecmath::f32_to_f64(&s[flat..flat + len], dst),
+            FusedLeaf::Owned(v) => dst.copy_from_slice(&v[flat..flat + len]),
+            FusedLeaf::Scalar(v) => dst.fill(*v),
+        }
+    }
+}
+
+thread_local! {
+    /// Reusable tile scratch for the fused evaluator.  At most
+    /// `FUSED_SLOTS_MAX * FUSED_TILE` f64 values (128 KiB) are retained per
+    /// thread; buffers are taken by value so re-entrant evaluation is safe.
+    static FUSED_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_fused_scratch(need: usize) -> Vec<f64> {
+    let mut buf = FUSED_SCRATCH.with(|cell| cell.replace(Vec::new()));
+    if buf.len() < need {
+        buf.resize(need, 0.0);
+    }
+    buf
+}
+
+fn release_fused_scratch(buf: Vec<f64>) {
+    FUSED_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    });
+}
+
+#[inline]
+fn slot_mut(scratch: &mut [f64], slot: usize, len: usize) -> &mut [f64] {
+    &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len]
 }
 
 /// Split the scratch buffer into the mutable destination slot `a` and the
@@ -773,128 +826,116 @@ fn split_two_slots(buf: &mut [f64], a: usize, b: usize, len: usize) -> (&mut [f6
     }
 }
 
+/// Run one tile of the compiled vector-slot program.  Every instruction maps
+/// to a runtime-dispatched AVX1/SSE2 kernel or a scalar fallback in
+/// `nyx_tensor::vecmath`.
+fn run_fused_vec_tile(
+    ops: &[VecOp],
+    leaves: &[FusedLeaf<'_>],
+    flat: usize,
+    len: usize,
+    scratch: &mut [f64],
+) {
+    for op in ops {
+        match *op {
+            VecOp::Input { input, dst } => {
+                leaves[input as usize].load_tile(flat, slot_mut(scratch, dst, len));
+            }
+            VecOp::Const { value, dst } => slot_mut(scratch, dst, len).fill(value),
+            VecOp::Unary { op, slot } => {
+                vecmath::unary_f64(math_unary(op), slot_mut(scratch, slot, len));
+            }
+            VecOp::Scalar { op, s, slot } => {
+                vecmath::scalar_f64(math_scalar(op), s, slot_mut(scratch, slot, len));
+            }
+            VecOp::Clamp { lo, hi, slot } => {
+                vecmath::clamp_f64(slot_mut(scratch, slot, len), lo, hi);
+            }
+            VecOp::Bin { op, a, b } => {
+                let (dst, rhs) = split_two_slots(scratch, a, b, len);
+                vecmath::binary_f64(math_binary(op), dst, rhs);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_fused_tiled_slots(
     ops: &[VecOp],
     result_slot: usize,
     nslots: usize,
-    slices: &[&[f64]],
-    access: &[u8],
+    leaves: &[FusedLeaf<'_>],
     out_shape: &[usize],
     out_dtype: DType,
 ) -> Result<Tensor> {
     let n: usize = out_shape.iter().product();
-    let mut scratch = vec![0.0f64; nslots * FUSED_TILE];
-    if out_dtype == DType::F64 {
-        let mut out = Tensor::zeros(out_shape, DType::F64);
-        let out_slice = out.as_f64_slice_mut().expect("contiguous F64 output");
-        let mut flat = 0usize;
-        while flat < n {
-            let len = (n - flat).min(FUSED_TILE);
-            for op in ops {
-                match *op {
-                    VecOp::Input { input, dst } => {
-                        let d = &mut scratch[dst * FUSED_TILE..dst * FUSED_TILE + len];
-                        let src = slices[input as usize];
-                        if access[input as usize] == 0 {
-                            d.copy_from_slice(&src[flat..flat + len]);
-                        } else {
-                            d.fill(src[0]);
-                        }
-                    }
-                    VecOp::Const { value, dst } => {
-                        scratch[dst * FUSED_TILE..dst * FUSED_TILE + len].fill(value);
-                    }
-                    VecOp::Unary { op, slot } => {
-                        unary_in_place(
-                            op,
-                            &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len],
-                        );
-                    }
-                    VecOp::Scalar { op, s, slot } => {
-                        scalar_in_place(
-                            op,
-                            s,
-                            &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len],
-                        );
-                    }
-                    VecOp::Clamp { lo, hi, slot } => {
-                        for x in &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len] {
-                            *x = x.max(lo).min(hi);
-                        }
-                    }
-                    VecOp::Bin { op, a, b } => {
-                        let (dst, rhs) = split_two_slots(&mut scratch, a, b, len);
-                        bin_into(op, dst, rhs);
-                    }
-                }
-            }
-            out_slice[flat..flat + len].copy_from_slice(
-                &scratch[result_slot * FUSED_TILE..result_slot * FUSED_TILE + len],
-            );
-            flat += len;
-        }
-        return Ok(out);
-    }
+    let need = nslots * FUSED_TILE;
+    let mut scratch = take_fused_scratch(need);
 
-    let mut out = vec![0.0f64; n];
+    enum Out {
+        F64(Tensor),
+        F32(Vec<f32>),
+        Wide(Vec<f64>),
+    }
+    let mut out = match out_dtype {
+        DType::F64 => Out::F64(Tensor::zeros(out_shape, DType::F64)),
+        DType::F32 => Out::F32(vec![0.0f32; n]),
+        _ => Out::Wide(vec![0.0f64; n]),
+    };
+
     let mut flat = 0usize;
     while flat < n {
         let len = (n - flat).min(FUSED_TILE);
-        for op in ops {
-            match *op {
-                VecOp::Input { input, dst } => {
-                    let d = &mut scratch[dst * FUSED_TILE..dst * FUSED_TILE + len];
-                    let src = slices[input as usize];
-                    if access[input as usize] == 0 {
-                        d.copy_from_slice(&src[flat..flat + len]);
-                    } else {
-                        d.fill(src[0]);
-                    }
-                }
-                VecOp::Const { value, dst } => {
-                    scratch[dst * FUSED_TILE..dst * FUSED_TILE + len].fill(value);
-                }
-                VecOp::Unary { op, slot } => {
-                    unary_in_place(op, &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len]);
-                }
-                VecOp::Scalar { op, s, slot } => {
-                    scalar_in_place(
-                        op,
-                        s,
-                        &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len],
-                    );
-                }
-                VecOp::Clamp { lo, hi, slot } => {
-                    for x in &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len] {
-                        *x = x.max(lo).min(hi);
-                    }
-                }
-                VecOp::Bin { op, a, b } => {
-                    let (dst, rhs) = split_two_slots(&mut scratch, a, b, len);
-                    bin_into(op, dst, rhs);
-                }
+        run_fused_vec_tile(ops, leaves, flat, len, &mut scratch[..need]);
+        let res = &scratch[result_slot * FUSED_TILE..result_slot * FUSED_TILE + len];
+        match &mut out {
+            Out::F64(t) => {
+                t.as_f64_slice_mut().expect("contiguous F64 output")[flat..flat + len]
+                    .copy_from_slice(res);
             }
+            Out::F32(v) => vecmath::f64_to_f32(res, &mut v[flat..flat + len]),
+            Out::Wide(v) => v[flat..flat + len].copy_from_slice(res),
         }
-        out[flat..flat + len]
-            .copy_from_slice(&scratch[result_slot * FUSED_TILE..result_slot * FUSED_TILE + len]);
         flat += len;
     }
-    Tensor::from_slice_with_dtype(out_shape, &out, out_dtype).map_err(terr)
+
+    let result = match out {
+        Out::F64(t) => Ok(t),
+        Out::F32(v) => Tensor::from_slice_f32(out_shape, &v).map_err(terr),
+        Out::Wide(v) => Tensor::from_slice_with_dtype(out_shape, &v, out_dtype).map_err(terr),
+    };
+    release_fused_scratch(scratch);
+    result
 }
 
 /// Evaluate a fused elementwise expression in one pass over the broadcast
 /// output shape without materialising intermediates.
 ///
-/// F64 inputs are borrowed directly from tensor storage (no per-call f64
-/// copy); non-F64 or non-contiguous leaves are materialised once.  For direct
-/// and scalar-broadcast inputs (the shapes admitted by the cost-aware fusion
-/// pass) the expression runs through a tiled vector-slot evaluator so each
-/// instruction executes a branch-free slice loop over a cache-resident tile.
-/// General strided broadcasts use the postfix tape fallback.
+/// Every operation is evaluated in f64 and the result is rounded once to the
+/// output dtype.  Contiguous F64 and F32 leaves are borrowed directly from
+/// tensor storage (F32 is widened exactly while loading a tile, avoiding a
+/// whole-tensor copy); scalar broadcasts carry a single value; other dtypes
+/// or non-contiguous layouts are materialised once in logical order.  For
+/// direct and scalar-broadcast inputs (the shapes admitted by the cost-aware
+/// fusion pass) the expression runs through a tiled vector-slot evaluator
+/// whose kernels are runtime-dispatched AVX1/SSE2 with scalar fallbacks and
+/// share thread-local scratch between calls.  General strided broadcasts use
+/// the postfix tape fallback.
 pub fn eval_fused(
     expr: &ElemExpr,
     args: &[Tensor],
+    out_shape: &[usize],
+    out_dtype: DType,
+) -> Result<Tensor> {
+    let refs: Vec<&Tensor> = args.iter().collect();
+    eval_fused_refs(expr, &refs, out_shape, out_dtype)
+}
+
+/// Borrowed-input variant of [`eval_fused`] used by the interpreter and AIG
+/// execution paths so tensor operands are not cloned just to call the kernel.
+pub fn eval_fused_refs(
+    expr: &ElemExpr,
+    args: &[&Tensor],
     out_shape: &[usize],
     out_dtype: DType,
 ) -> Result<Tensor> {
@@ -904,62 +945,74 @@ pub fn eval_fused(
     }
     let ndim = out_shape.len();
 
-    // Inputs already backed by contiguous F64 are borrowed in place.  Others
-    // are materialised once into an owned F64 tensor.
-    let mut owned: Vec<Option<Tensor>> = Vec::with_capacity(args.len());
-    for t in args {
-        if t.as_f64_slice().is_some() {
-            owned.push(None);
-        } else {
-            let v = t.to_vec_f64();
-            let c = Tensor::from_slice_with_dtype(t.shape(), &v, DType::F64).map_err(terr)?;
-            owned.push(Some(c));
-        }
-    }
-    let slices: Vec<&[f64]> = args
-        .iter()
-        .zip(owned.iter())
-        .map(|(orig, own)| match own {
-            Some(c) => c.as_f64_slice().expect("materialised F64 tensor"),
-            None => orig.as_f64_slice().expect("borrowed F64 tensor"),
-        })
-        .collect();
-
+    // Prepare one leaf per input: contiguous F64/F32 storage is borrowed,
+    // scalar broadcasts carry one value, and any other layout/dtype is
+    // converted once into a logical-order F64 buffer.
+    let mut leaves: Vec<FusedLeaf<'_>> = Vec::with_capacity(args.len());
     let mut access = Vec::with_capacity(args.len());
     let mut strided: Vec<Option<Vec<usize>>> = Vec::with_capacity(args.len());
     for t in args {
         if t.shape() == out_shape {
             access.push(0u8); // direct
             strided.push(None);
+            if let Some(s) = t.as_f64_slice() {
+                leaves.push(FusedLeaf::F64(s));
+            } else if let Some(s) = t.as_f32_slice() {
+                leaves.push(FusedLeaf::F32(s));
+            } else {
+                leaves.push(FusedLeaf::Owned(t.to_vec_f64()));
+            }
         } else if t.numel() == 1 {
             access.push(1u8); // scalar
             strided.push(None);
+            let v = if let Some(s) = t.as_f64_slice() {
+                s[0]
+            } else if let Some(s) = t.as_f32_slice() {
+                s[0] as f64
+            } else {
+                t.to_vec_f64()[0]
+            };
+            leaves.push(FusedLeaf::Scalar(v));
         } else {
-            let lead = ndim.saturating_sub(t.ndim());
+            if t.ndim() > ndim {
+                return Err(UirError::runtime(format!(
+                    "cannot broadcast input shape {:?} to output shape {:?}",
+                    t.shape(),
+                    out_shape
+                )));
+            }
+            let lead = ndim - t.ndim();
             let in_strides = nyx_tensor::contiguous_strides(t.shape());
             let mut st = vec![0usize; ndim];
             for d in 0..t.ndim() {
                 let od = lead + d;
-                st[od] = if t.shape()[d] == out_shape[od] {
-                    in_strides[d]
+                if t.shape()[d] == out_shape[od] {
+                    st[od] = in_strides[d];
+                } else if t.shape()[d] == 1 {
+                    st[od] = 0;
                 } else {
-                    0
-                };
+                    return Err(UirError::runtime(format!(
+                        "cannot broadcast input shape {:?} to output shape {:?}",
+                        t.shape(),
+                        out_shape
+                    )));
+                }
             }
             access.push(2u8); // broadcast/strided
             strided.push(Some(st));
+            leaves.push(FusedLeaf::Owned(t.to_vec_f64()));
         }
     }
 
     // Fast path: direct or scalar-broadcast leaves run through the tiled
-    // vector-slot evaluator (one branch-free loop per instruction).
+    // vector-slot evaluator (one runtime-dispatched kernel per instruction).
     if access.iter().all(|&k| k <= 1) {
         let mut vops: Vec<VecOp> = Vec::with_capacity(expr.op_count() + 2);
         let mut vstack: Vec<usize> = Vec::with_capacity(8);
         let mut next_slot = 0usize;
         if compile_vec_ops(expr, &mut vops, &mut vstack, &mut next_slot) && vstack.len() == 1 {
             return eval_fused_tiled_slots(
-                &vops, vstack[0], next_slot, &slices, &access, out_shape, out_dtype,
+                &vops, vstack[0], next_slot, &leaves, out_shape, out_dtype,
             );
         }
     }
@@ -978,13 +1031,13 @@ pub fn eval_fused(
             let mut out = Tensor::zeros(out_shape, DType::F64);
             let out_slice = out.as_f64_slice_mut().expect("contiguous F64 output");
             for (flat, slot) in out_slice.iter_mut().enumerate() {
-                *slot = eval_fused_tape(&tape, |i| slices[i as usize][flat], &mut stack);
+                *slot = eval_fused_tape(&tape, |i| leaves[i as usize].scalar_at(flat), &mut stack);
             }
             return Ok(out);
         }
         let mut out = vec![0.0f64; n];
         for (flat, slot) in out.iter_mut().enumerate() {
-            *slot = eval_fused_tape(&tape, |i| slices[i as usize][flat], &mut stack);
+            *slot = eval_fused_tape(&tape, |i| leaves[i as usize].scalar_at(flat), &mut stack);
         }
         return Tensor::from_slice_with_dtype(out_shape, &out, out_dtype).map_err(terr);
     }
@@ -1009,7 +1062,7 @@ pub fn eval_fused(
         }
         *slot = eval_fused_tape(
             &tape,
-            |i| slices[i as usize][offsets[i as usize]],
+            |i| leaves[i as usize].scalar_at(offsets[i as usize]),
             &mut stack,
         );
         for d in (0..ndim).rev() {
@@ -1028,7 +1081,7 @@ pub fn eval_fused(
 /// but kept so hand-built valid modules still execute).
 fn eval_fused_tree(
     expr: &ElemExpr,
-    args: &[Tensor],
+    args: &[&Tensor],
     out_shape: &[usize],
     out_dtype: DType,
 ) -> Result<Tensor> {
@@ -1037,6 +1090,30 @@ fn eval_fused_tree(
         return Ok(Tensor::zeros(out_shape, out_dtype));
     }
     let ndim = out_shape.len();
+    // Validate broadcast compatibility before materialising any leaf buffers.
+    for t in args {
+        if t.shape() == out_shape || t.numel() == 1 {
+            continue;
+        }
+        if t.ndim() > ndim {
+            return Err(UirError::runtime(format!(
+                "cannot broadcast input shape {:?} to output shape {:?}",
+                t.shape(),
+                out_shape
+            )));
+        }
+        let lead = ndim - t.ndim();
+        for d in 0..t.ndim() {
+            let od = lead + d;
+            if t.shape()[d] != out_shape[od] && t.shape()[d] != 1 {
+                return Err(UirError::runtime(format!(
+                    "cannot broadcast input shape {:?} to output shape {:?}",
+                    t.shape(),
+                    out_shape
+                )));
+            }
+        }
+    }
     let bufs: Vec<Vec<f64>> = args.iter().map(|t| t.to_vec_f64()).collect();
     enum Access {
         Direct,
@@ -1050,7 +1127,7 @@ fn eval_fused_tree(
         } else if t.numel() == 1 {
             access.push(Access::Scalar);
         } else {
-            let lead = ndim.saturating_sub(t.ndim());
+            let lead = ndim - t.ndim();
             let in_strides = nyx_tensor::contiguous_strides(t.shape());
             let mut st = vec![0usize; ndim];
             for d in 0..t.ndim() {
@@ -1103,10 +1180,12 @@ fn eval_fused_tree(
 }
 
 /// Apply a single non-constant tensor instruction to already materialised
-/// inputs, checking the declared result shape/dtype.
+/// inputs, checking the declared result shape/dtype.  Operands are borrowed so
+/// callers holding tensors in an interpreter environment do not need to clone
+/// `Tensor` structs (shape/strides `Vec`s) on every instruction.
 pub fn execute_tensor_inst(
     inst: &Inst,
-    args: &[Tensor],
+    args: &[&Tensor],
     out_shape: &[usize],
     out_dtype: DType,
 ) -> Result<Tensor> {
@@ -1119,12 +1198,12 @@ pub fn execute_tensor_inst(
         Inst::TensorToScalar { .. } => {
             return Err(UirError::runtime("TensorToScalar is not a tensor kernel"))
         }
-        Inst::TensorBin { op, .. } => eval_tensor_bin(*op, &args[0], &args[1])?,
-        Inst::TensorUnary { op, .. } => eval_tensor_unary(*op, &args[0])?,
-        Inst::TensorScalar { op, scalar, .. } => eval_tensor_scalar(*op, &args[0], *scalar)?,
-        Inst::Clamp { min, max, .. } => eval_clamp(&args[0], *min, *max)?,
-        Inst::FusedElementwise { expr, .. } => eval_fused(expr, args, out_shape, out_dtype)?,
-        Inst::MatMul { .. } => eval_matmul(&args[0], &args[1])?,
+        Inst::TensorBin { op, .. } => eval_tensor_bin(*op, args[0], args[1])?,
+        Inst::TensorUnary { op, .. } => eval_tensor_unary(*op, args[0])?,
+        Inst::TensorScalar { op, scalar, .. } => eval_tensor_scalar(*op, args[0], *scalar)?,
+        Inst::Clamp { min, max, .. } => eval_clamp(args[0], *min, *max)?,
+        Inst::FusedElementwise { expr, .. } => eval_fused_refs(expr, args, out_shape, out_dtype)?,
+        Inst::MatMul { .. } => eval_matmul(args[0], args[1])?,
         Inst::Reshape { shape, .. } => args[0].reshape(shape).map_err(terr)?,
         Inst::Transpose { dim0, dim1, .. } => args[0].transpose(*dim0, *dim1).map_err(terr)?,
         Inst::Permute { axes, .. } => args[0].permute(axes).map_err(terr)?,
@@ -1133,12 +1212,15 @@ pub fn execute_tensor_inst(
             args[0].reshape(&[n]).map_err(terr)?
         }
         Inst::Broadcast { shape, .. } => args[0].broadcast_to(shape).map_err(terr)?,
-        Inst::Concat { axis, .. } => eval_concat(args, *axis)?,
+        Inst::Concat { axis, .. } => {
+            let owned: Vec<Tensor> = args.iter().map(|t| (*t).clone()).collect();
+            eval_concat(&owned, *axis)?
+        }
         Inst::Reduce {
             op, axis, keepdim, ..
-        } => eval_reduce(*op, &args[0], *axis, *keepdim, out_shape, out_dtype)?,
-        Inst::Softmax { axis, .. } => eval_softmax(&args[0], *axis)?,
-        Inst::LogSoftmax { axis, .. } => eval_log_softmax(&args[0], *axis)?,
+        } => eval_reduce(*op, args[0], *axis, *keepdim, out_shape, out_dtype)?,
+        Inst::Softmax { axis, .. } => eval_softmax(args[0], *axis)?,
+        Inst::LogSoftmax { axis, .. } => eval_log_softmax(args[0], *axis)?,
         Inst::LayerNorm {
             normalized_shape,
             eps,
@@ -1147,16 +1229,16 @@ pub fn execute_tensor_inst(
             ..
         } => {
             let w = if weight.is_some() {
-                Some(&args[1])
+                Some(args[1])
             } else {
                 None
             };
             let b = if bias.is_some() {
-                Some(&args[if weight.is_some() { 2 } else { 1 }])
+                Some(args[if weight.is_some() { 2 } else { 1 }])
             } else {
                 None
             };
-            eval_layer_norm(&args[0], normalized_shape, w, b, *eps)?
+            eval_layer_norm(args[0], normalized_shape, w, b, *eps)?
         }
         Inst::RmsNorm {
             normalized_shape,
@@ -1165,16 +1247,16 @@ pub fn execute_tensor_inst(
             ..
         } => {
             let w = if weight.is_some() {
-                Some(&args[1])
+                Some(args[1])
             } else {
                 None
             };
-            eval_rms_norm(&args[0], normalized_shape, w, *eps)?
+            eval_rms_norm(args[0], normalized_shape, w, *eps)?
         }
-        Inst::Embedding { .. } => eval_embedding(&args[0], &args[1])?,
+        Inst::Embedding { .. } => eval_embedding(args[0], args[1])?,
         Inst::TensorCast { dtype, .. } => args[0].cast(*dtype),
-        Inst::Quantize { dtype, quant, .. } => quantize_tensor(&args[0], *dtype, quant)?,
-        Inst::Dequantize { dtype, .. } => dequantize_tensor(&args[0], *dtype)?,
+        Inst::Quantize { dtype, quant, .. } => quantize_tensor(args[0], *dtype, quant)?,
+        Inst::Dequantize { dtype, .. } => dequantize_tensor(args[0], *dtype)?,
         Inst::DeviceTransfer { to, .. } => {
             if *to != UDevice::Cpu {
                 return Err(UirError::unsupported(format!(

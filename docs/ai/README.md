@@ -12,40 +12,53 @@ also wired into the native compiler pipeline, (Mission 4) a high-level
 (Mission 5) the unified `nyx_uir` typed-SSA compiler/runtime that both the
 native pipeline and `nyx_aig` lower into, with a real MASM x86-64 AOT
 backend, a tiered native JIT, an observable execution-strategy layer and the
-`nyxo coverage`/`nyxo strategy` commands, and (Project Eternity) targeted
+`nyxo coverage`/`nyxo strategy` commands, (Project Eternity) targeted
 UIR fused-elementwise/interpreter optimizations, a frozen Protocol 6.0
-re-measurement and a static public website. Everything is reachable from NYXO
+re-measurement and a static public website, and (Mission 7) a unified
+AIG/UIR fused-elementwise evaluator, runtime-dispatched AVX1/scalar
+`vecmath` and tensor row kernels, compiled AIG input caching and a frozen
+five-side Protocol 7.0 campaign. Everything is reachable from NYXO
 source through the inherited `nyx_ai` package and `nyxo.ai`, and is exercised
 by the executable examples in [`examples/ai/`](../../examples/ai/README.md) and
 [`examples/ai/mission4/`](../../examples/ai/mission4/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU. **Protocol 6.0 (Project Eternity)** is the current protocol:
-it re-measures the 25 Protocol 5.0 rows unchanged (24 matched against the
-pinned executable **manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34**
-reference generator + 1 standalone-AOT row NYXO-ONLY). Official scorecard
-(4 ABBA blocks, 30 reps/run, 8/8 steps exit 0, 25/25 rows valid, 307/307 row
-checks, 9/9 global checks, 9/9 audit checks, `audit_ok=true`): **6 NYXO WIN /
-12 NYXO LOSS / 6 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID** over 24 matched
-rows. The two `mlp_relu` wins are caused by a disclosed bimodal Python
-reference timing anomaly and are **not cited as NYXO performance wins**;
-honest non-anomalous matched record: 4 WIN / 12 LOSS / 6 TIE. Tier geomeans
-(matched verified): runtime 0.5480 (n=5), native 14.2786 (n=2), end-to-end
-1.0627 (n=1), integrated 0.7184 (n=16); no cross-tier pooled headline and no
-GPU row exists in Protocol 6.0. Winners: two UIR JIT scalar loops (17.46x and
-11.68x), cross-domain scalar/tensor (1.5591x), and LayerNorm UIR (1.1629x),
-plus the two contaminated MLP rows not cited. Losses include the UIR scalar
-interpreter, BigInt factorial, fused/unfused `elem_chain`, RMSNorm, embedding,
-matmul, fused elementwise, and 8 integrated rows; training, softmax, legacy
-LayerNorm and attention are statistical ties. The `elem_chain` fusion pair is
-now 27.75% faster with a bit-identical fingerprint; UIR/fused is faster on 3
-of 9 internal pairs and slower on 6; all losses are disclosed. **Protocol 5.0
-(Mission 5)** remains the frozen pre-optimization baseline: 5 WIN / 19 LOSS /
-0 TIE / 1 NYXO-ONLY, tier geomeans runtime 0.2876, native 14.3542, end-to-end
-0.6049, integrated 0.4435. **Protocol 4.0 (Mission 4)** is preserved
-historical: 11 rows = 10 matched manual NumPy float32 references + 1 AVI
-NYXO-ONLY; 3 WIN / 4 LOSS / 3 TIE / 1 NYXO-ONLY / 0 INVALID, 125/125 checks,
-`audit_ok=true`.
+CPU, but the world-leading target is not met. **Protocol 7.0 (Mission 7)** is
+the current protocol: it re-measures the 25 inherited rows unchanged (24
+matched against the pinned executable **manual CPython 3.14.7 / NumPy 2.5.2 /
+OpenBLAS 0.3.34** reference generator + 1 standalone-AOT row NYXO-ONLY) in a
+five-side 2x2 code-vs-timing design (`m7`, `oldmethod`, `m6_frozen`,
+`m7_baseline`, `python_m5`; 4 blocks x 30 reps/run, 20/20 steps exit 0,
+25/25 rows valid, 332/332 row checks, 11/11 global, 9/9 audit,
+`audit_ok=true`). Primary `m7` scorecard: **12 NYXO WIN / 3 NYXO LOSS /
+9 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID** over 24 matched rows. Tier
+geomeans (matched verified): runtime 0.695734 (n=5: 1W/2L/2T), native
+13.962046 (n=2: 2W), end-to-end 0.465432 (n=1: 1L), integrated 1.666976
+(n=16: 9W/0L/7T); domains G 1.639034 (n=7), B 0.465432 (n=1), A 1.666976
+(n=16); no cross-tier pooled headline and no GPU row. Winners: two UIR JIT
+scalar loops (19.27x and 10.12x), fused `elem_chain` (1.77x vs NumPy,
+bit-identical fusion), softmax (2.39x/2.19x), LayerNorm (5.50x/5.48x),
+RMSNorm (3.29x/3.22x), attention (1.57x/1.29x) and UIR fused-elementwise
+(1.31x). Strict losses: interpreter `sum_loop` (0.3919x), BigInt factorial-50
+(0.2423x) and the CPU training step (0.4654x, `lowered_to_uir=false`); the
+AOT row is NYXO-ONLY (7.733 ms). Contrasts (attribution only, never matched
+verdicts): total `m7`/`m6_frozen` 16 FASTER / 3 SLOWER / 6 NSD (geomean
+2.223529); code effect 12/4/9 (1.410204) under new timing and 15/0/10
+(1.559890) under old timing; methodology effect 10/8/7 (1.425439) on new code
+and 11/2/12 (1.576743) on old code. All 36 internal pair rows are
+fingerprint-identical. Disclosures: `m6_frozen` re-measured 2 WIN / 15 LOSS /
+7 TIE + 1 versus the historical Protocol 6.0 campaign (6/12/6 + 1); shared
+host contention (Unity, Wazi Code, Blender installer, Chrome; no CPU pinning)
+produced severe block effects; the methodology contrast is anomalous on JIT
+rows. **Historical Protocol 6.0 (Project Eternity)**: 6 WIN / 12 LOSS / 6 TIE
++ 1 NYXO-ONLY (two `mlp_relu` wins contaminated by a disclosed bimodal Python
+reference anomaly and not cited; honest 4/12/6); tier geomeans runtime
+0.5480, native 14.2786, end-to-end 1.0627, integrated 0.7184. **Historical
+Protocol 5.0 (Mission 5)**: 5 WIN / 19 LOSS / 0 TIE + 1 NYXO-ONLY, tier
+geomeans runtime 0.2876, native 14.3542, end-to-end 0.6049, integrated
+0.4435. **Historical Protocol 4.0 (Mission 4)**: 11 rows = 10 matched manual
+NumPy float32 references + 1 AVI NYXO-ONLY; 3 WIN / 4 LOSS / 3 TIE + 1
+NYXO-ONLY, 125/125 checks, `audit_ok=true`.
 
 **Historical Protocol 3.0 (Mission 3 — Operation Dominance)** remains
 preserved byte-for-byte and is not superseded for its own rows: 75 rows =
@@ -189,8 +202,9 @@ check; recorded outputs/timings are in
 | [TRAINING.md](TRAINING.md) | Datasets, training loop, optimisers, losses, schedules, checkpoints, LoRA/quantisation status |
 | [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) | Agent loop, providers, tools and security policies, workflows, memory, RAG pipeline, vector search |
 | [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX (own executor + ONNX Runtime reference), tokenizer JSON, Hugging Face Llama subset: supported subsets, independent fixtures, and remaining gaps |
-| [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers (Protocol 6.0 rules first; Protocols 5.0, 4.0, 3.0 and 2.5 labelled historical) |
-| [`../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`](../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md) | Current 30-topic Project Eternity final report (Protocol 6.0): optimizations, UIR/AOT/JIT/strategy, scalar/tensor training/inference, agents/RAG/data, website, benchmark methodology, comparisons, numerical correctness, tests, security, docs, limitations, raw evidence and checksums |
+| [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers (Protocol 7.0 rules first; Protocols 6.0, 5.0, 4.0, 3.0 and 2.5 labelled historical) |
+| [`../NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md`](../NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md) | Current Mission 7 final report (Protocol 7.0): exact evidence commit, implemented/partial/unimplemented matrix, unified execution changes, full five-side statistics/matrix/contrasts, hardware/software, tests, benchmarks, limitations, reproduction and unmet-target statement |
+| [`../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`](../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md) | Historical 30-topic Project Eternity final report (Protocol 6.0): optimizations, UIR/AOT/JIT/strategy, scalar/tensor training/inference, agents/RAG/data, website, benchmark methodology, comparisons, numerical correctness, tests, security, docs, limitations, raw evidence and checksums |
 | [NYXO_PROJECT_OMEGA_FINAL_REPORT.md](NYXO_PROJECT_OMEGA_FINAL_REPORT.md) | Historical 27-topic Mission 5 final report (Project Omega, Protocol 5.0 frozen baseline): unified compiler architecture/UIR/optimiser/AOT/JIT/strategy, scalar and tensor execution, CPU/GPU truthfulness, AI graph optimisation, training verification/results, LLM inference, interop, multimodal, agents, vector search, developer experience, benchmark methodology, C++/Rust and framework comparisons, numerical correctness, tests, limitations, compatibility work |
 | [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md) | Historical 25-topic Mission 4 report (Protocol 4.0 + Mission 3 state): four-line workflow, `nyxo.ai`, tensor/CPU/GPU, autograd, NN, training, transformers, inference, multimodal, interop, agents, vector, data, compiler, productivity, benchmarks, language/framework/GPU comparisons, correctness, security, tests, limits |
 | [NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md](NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md) | Historical final 20-topic Mission 3 report (Protocol 3.0, preserved byte-for-byte): starting scorecard, all 24 former losses, optimizations, before/after, 63 matched rows, 12 GPU rows, training/inference/vector/agent results, numerical correctness, statistics, limitations and next priorities |
@@ -229,6 +243,9 @@ native fast paths and Protocol 3.0),
 [ADR-0028](../adr/0028-project-eternity-optimizations-protocol-6.md)
 (Project Eternity UIR/interpreter optimizations, broadcast-aware fusion,
 Protocol 6.0, website),
+[ADR-0029](../adr/0029-unified-native-ai-execution-protocol-7.md)
+(Mission 7 unified fused-elementwise evaluator, AVX1/scalar `vecmath`/row
+kernels, five-side Protocol 7.0),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (historical
 Protocol 3.0 measured results with Protocol 2.5 preserved below; Protocol 4.0
@@ -256,34 +273,51 @@ guards with deopt/invalidate/reprofile, bounded cache, interpreter fallback).
   interpreter while JIT/AOT explicitly reject them.
 - **`nyx_aig` bridge:** all live AIG nodes lower to UIR (`run_uir`,
   `NYXO_AIG_BACKEND=uir|unified`); `run_legacy` stays explicit and is the
-  default without the switch. Protocol 6.0 confirms bit-identical
-  fingerprints for all 8 legacy/UIR pairs (and the 9th `elem_chain` pair);
-  UIR/fused is faster on 3 pairs and slower on 6.
+  default without the switch. Protocol 7.0 confirms bit-identical fingerprints
+  for all 8 legacy/UIR pairs (and all 36 internal pair rows across five sides);
+  on primary `m7`, UIR is faster on 4 pairs (`mlp_relu` -19.56%, softmax
+  -5.96%, LayerNorm -5.53%, `fused_elementwise` -0.64%) and slower on 4
+  (matmul +15.69%, embedding +40.73%, RMSNorm +1.86%, attention +5.05%).
+  Legacy `nyx_aig::exec::eval_fused` now delegates to the shared
+  `nyx_uir::eval::eval_fused` via `map_expr`.
 - **Strategy and CLI:** `nyxo coverage <file> [--json]` and `nyxo strategy
   <file> [--override auto|interpreter|jit|tensor|gpu|aot] [--run] [--json]
   [--specialize] [--hot N] [--no-native] [-o PATH]` report/execute through the
   shared strategy engine. `Gpu` is not faked: UIR execution is CPU-only and
   the override records a fallback note; standalone AOT requires a zero-argument
   scalar entry and otherwise reports explicit unsupported errors.
-- **Project Eternity optimizations (commit `0894692`):** direct F64 tensor
-  slice kernels, a tiled vector-slot fused elementwise evaluator (flat slot
-  ops, tile 256, at most 64 slots, recursive fallback), a broadcast-aware
+- **Project Eternity optimizations (commit `0894692`, historical):** direct F64
+  tensor slice kernels, a tiled vector-slot fused elementwise evaluator (flat
+  slot ops, tile 256, at most 64 slots, recursive fallback), a broadcast-aware
   fusion cost check (declines fusion when any leaf needs multi-dimensional
   broadcasting) and a reusable interpreter phi buffer replacing per-back-edge
-  `HashMap` allocation. Protocol 6.0 re-measured the unchanged 25 rows:
-  6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY (two MLP wins contaminated and not
-  cited); `elem_chain` fusion reversed from +35.69% slower to -27.75% faster;
-  the interpreter `sum_loop` improved from 84.17 ms to 51.24 ms but still
-  loses to CPython (S = 0.4064).
+  `HashMap` allocation. Historical Protocol 6.0: 6 WIN / 12 LOSS / 6 TIE + 1
+  NYXO-ONLY (two MLP wins contaminated and not cited).
+- **Mission 7 additions (ADR-0029):** `nyx_tensor::vecmath` provides
+  runtime-dispatched AVX1/SSE2/SSE4.x FP (no AVX2/FMA, no 256-bit integer
+  intrinsics) plus scalar fallback kernels for elementwise math and F32<->F64
+  conversion; `nyx_uir::eval::eval_fused` borrows contiguous F32/F64 leaves,
+  widens F32 in tiles, reuses thread-local scratch and writes outputs directly;
+  F64 `exp`/`tanh`/`sigmoid`/`silu` tensor ops route through `vecmath`
+  (bit-identical fused vs unfused); AVX1+scalar F32 softmax/LayerNorm/RMSNorm
+  row kernels; embedding borrows native index slices; `CompiledGraph` caches
+  validated input specs/stats with borrowed interpreter operands. Protocol 7.0
+  primary `m7`: 12 WIN / 3 LOSS / 9 TIE + 1 NYXO-ONLY (25/25 rows, 332 checks,
+  11/11 global, 9/9 audit); strict losses remain interpreter `sum_loop`,
+  BigInt factorial-50 and the CPU training step; fused `elem_chain` is 52.45%
+  faster than unfused.
 - **Honest limits:** UIR has no GPU backend; BigInt, tensors, containers,
   closures, exceptions and print/IO are ineligible for JIT/AOT (AOT only
   supports constant-string `Print`); `nyxo.ai` and training do not lower to
   UIR (`lowered_to_uir=false`); the UIR interpreter still loses to CPython on
-  the measured scalar sum and BigInt loops; both `elem_chain` rows lose to
-  NumPy even though fusion now beats unfused; 6 of 9 internal UIR/fused pairs
-  are slower. See
+  the measured scalar sum and BigInt loops; runtime tier geomean is 0.695734;
+  memory planning reports no slot reuse / no peak reduction in the measured
+  fused row; CUDA is not compiled/tested and OpenCL is inference-only; shared
+  host contention, the `m6_frozen` re-measurement discrepancy and the JIT
+  methodology anomaly are disclosed. See
+  [`../NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md`](../NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md),
   [`../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`](../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md),
-  [NYXO_PROJECT_OMEGA_FINAL_REPORT.md](NYXO_PROJECT_OMEGA_FINAL_REPORT.md),
+  `benchmarks/ai/results/comparison_m7.md`,
   `benchmarks/ai/results/comparison_m6.md` and
   `benchmarks/ai/results/comparison_m5.md`.
 
@@ -417,20 +451,33 @@ that do not import `nyx_ai` do not enter that code path.
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`). The Mission 4 `nyxo.ai` stdlib is also interpreter/VM-only and is
   not accepted by AOT.
-- Protocol 6.0 (Project Eternity) matched results on the reference host (see
-  `benchmarks/ai/MISSION_6_SCORECARD.md`, `mission6_manifest.json`,
-  `benchmarks/ai/results/comparison_m6.md`, `benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md`
-  and [`../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`](../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md);
+- Protocol 7.0 (Mission 7) matched results on the reference host (see
+  `benchmarks/ai/MISSION_7_SCORECARD.md`, `mission7_manifest.json`,
+  `benchmarks/ai/results/comparison_m7.md`, `benchmarks/ai/AI_BENCHMARK_PROTOCOL_7.md`
+  and [`../NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md`](../NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md);
   25 rows, 24 matched against the pinned manual CPython 3.14.7/NumPy 2.5.2
-  reference generator, 1 AOT row NYXO-ONLY, 307/307 row checks, 9/9 global,
-  9/9 audit, `audit_ok=true`, 4 ABBA blocks at 30 reps/run): **6 WIN / 12 LOSS
-  / 6 TIE / 1 NYXO-ONLY**; the two `mlp_relu` wins are contaminated by a
-  disclosed Python reference timing anomaly (0.6-39.3 ms samples) and are not
-  cited, leaving an honest non-anomalous record of 4 WIN / 12 LOSS / 6 TIE.
-  Tier geomeans (matched): runtime 0.5480 (n=5), native 14.2786 (n=2),
-  end-to-end 1.0627 (n=1), integrated 0.7184 (n=16). All 12 losses, 6 ties and
-  mixed internal pair deltas (UIR/fused faster on 3 of 9, slower on 6) are
-  disclosed in the report and `comparison_m6.md`.
+  reference generator, 1 AOT row NYXO-ONLY, 332/332 row checks, 11/11 global,
+  9/9 audit, `audit_ok=true`, 4 blocks x 5 sides at 30 reps/run): primary `m7`
+  **12 WIN / 3 LOSS / 9 TIE / 1 NYXO-ONLY / 0 INVALID**; tier geomeans
+  (matched): runtime 0.695734 (n=5), native 13.962046 (n=2), end-to-end
+  0.465432 (n=1), integrated 1.666976 (n=16). Strict losses: interpreter
+  `sum_loop`, BigInt factorial-50 and the CPU training step. Contrasts and
+  host counterfactuals are attribution only: total `m7`/`m6_frozen` 16F/3S/6NSD
+  (geomean 2.223529), code 12/4/9 and 15/0/10, methodology 10/8/7 and 11/2/12;
+  all 36 internal pairs fingerprint-identical. Shared-host contention, the
+  `m6_frozen` re-measurement discrepancy (2/15/7 + 1 vs historical 6/12/6 + 1)
+  and the JIT methodology anomaly are disclosed in `comparison_m7.md` and the
+  protocol.
+- Historical Protocol 6.0 (Project Eternity) matched results on the reference
+  host (`MISSION_6_SCORECARD.md`, `mission6_manifest.json`,
+  `results/comparison_m6.md`, `AI_BENCHMARK_PROTOCOL_6.md`,
+  `../NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`): 25 rows, 24 matched, 1 AOT row
+  NYXO-ONLY, 307/307 row checks, 9/9 global, 9/9 audit, `audit_ok=true`:
+  **6 WIN / 12 LOSS / 6 TIE / 1 NYXO-ONLY**; the two `mlp_relu` wins are
+  contaminated by a disclosed Python reference timing anomaly (0.6-39.3 ms
+  samples) and are not cited, leaving an honest non-anomalous record of 4 WIN
+  / 12 LOSS / 6 TIE. Tier geomeans: runtime 0.5480 (n=5), native 14.2786
+  (n=2), end-to-end 1.0627 (n=1), integrated 0.7184 (n=16).
 - Historical Protocol 5.0 (Mission 5) matched results on the reference host
   (see `benchmarks/ai/MISSION_5_SCORECARD.md`, `mission5_manifest.json`,
   `benchmarks/ai/results/comparison_m5.md`, `benchmarks/ai/AI_BENCHMARK_PROTOCOL_5.md`

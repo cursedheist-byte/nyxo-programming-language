@@ -690,16 +690,18 @@ impl<'a> Interpreter<'a> {
             }
             // Remaining tensor instructions share the kernel dispatcher.
             other if is_tensor_inst(other) => {
-                let mut args = Vec::new();
-                other.for_each_use(&mut |_| {});
+                // Borrow tensor operands directly from the frame environment:
+                // no Value clones and no Tensor struct (shape/strides Vec)
+                // clones per instruction.
+                let mut tensors: Vec<&Tensor> = Vec::new();
                 match other {
                     Inst::TensorBin { lhs, rhs, .. } | Inst::MatMul { lhs, rhs } => {
-                        args.push(get(*lhs)?);
-                        args.push(get(*rhs)?);
+                        tensors.push(get_env(env, *lhs)?.as_tensor()?);
+                        tensors.push(get_env(env, *rhs)?.as_tensor()?);
                     }
                     Inst::Embedding { weight, indices } => {
-                        args.push(get(*weight)?);
-                        args.push(get(*indices)?);
+                        tensors.push(get_env(env, *weight)?.as_tensor()?);
+                        tensors.push(get_env(env, *indices)?.as_tensor()?);
                     }
                     Inst::LayerNorm {
                         value,
@@ -707,40 +709,36 @@ impl<'a> Interpreter<'a> {
                         bias,
                         ..
                     } => {
-                        args.push(get(*value)?);
+                        tensors.push(get_env(env, *value)?.as_tensor()?);
                         if let Some(w) = weight {
-                            args.push(get(*w)?);
+                            tensors.push(get_env(env, *w)?.as_tensor()?);
                         }
                         if let Some(b) = bias {
-                            args.push(get(*b)?);
+                            tensors.push(get_env(env, *b)?.as_tensor()?);
                         }
                     }
                     Inst::RmsNorm { value, weight, .. } => {
-                        args.push(get(*value)?);
+                        tensors.push(get_env(env, *value)?.as_tensor()?);
                         if let Some(w) = weight {
-                            args.push(get(*w)?);
+                            tensors.push(get_env(env, *w)?.as_tensor()?);
                         }
                     }
                     Inst::FusedElementwise { inputs, .. } => {
                         for i in inputs {
-                            args.push(get(*i)?);
+                            tensors.push(get_env(env, *i)?.as_tensor()?);
                         }
                     }
                     Inst::Concat { inputs, .. } => {
                         for i in inputs {
-                            args.push(get(*i)?);
+                            tensors.push(get_env(env, *i)?.as_tensor()?);
                         }
                     }
                     _ => {
                         let uses = other.uses();
                         for u in uses {
-                            args.push(get(u)?);
+                            tensors.push(get_env(env, u)?.as_tensor()?);
                         }
                     }
-                }
-                let mut tensors = Vec::with_capacity(args.len());
-                for a in args {
-                    tensors.push(a.as_tensor()?.clone());
                 }
                 let (out_shape, out_dtype) = match &func.values[cur as usize].ty {
                     Ty::Tensor(tt) => (tt.shape.clone(), tt.dtype),
@@ -751,7 +749,7 @@ impl<'a> Interpreter<'a> {
                         )))
                     }
                 };
-                let t = execute_tensor_inst(inst, &tensors, &out_shape, out_dtype)?;
+                let t = execute_tensor_inst(other, &tensors, &out_shape, out_dtype)?;
                 Ok(self.alloc_tensor(t))
             }
             Inst::Quantize {

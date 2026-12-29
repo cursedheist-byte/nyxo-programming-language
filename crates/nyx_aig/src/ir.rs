@@ -1305,8 +1305,12 @@ impl Graph {
     /// Verify that every live node's device can actually execute.  CPU is
     /// always available; CUDA is reported unavailable with the probe reason.
     pub fn validate_device(&self) -> Result<()> {
-        for id in self.live_ids() {
-            let node = self.nodes[id].as_ref().unwrap();
+        // Walk the node slots directly: hot path of every execution, so avoid
+        // materialising `live_ids()` just to iterate.
+        for (id, node) in self.nodes.iter().enumerate() {
+            let Some(node) = node.as_ref() else {
+                continue;
+            };
             match node.device {
                 Device::Cpu => {}
                 Device::Cuda(i) => {

@@ -1,47 +1,158 @@
 # AI benchmark methodology
 
 The permanent suite is [`benchmarks/ai/`](../../benchmarks/ai/README.md).
-Current **Protocol 6.0 (Project Eternity)** measured numbers for the reference
-host are in `benchmarks/ai/results/comparison_m6.md` / `.json`,
-`benchmarks/ai/MISSION_6_SCORECARD.md` and
-`benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md`. Protocol 5.0 remains the frozen
-pre-optimization baseline (`comparison_m5.md` / `.json`,
-`MISSION_5_SCORECARD.md`); Protocol 4.0 numbers remain in
+Current **Protocol 7.0 (Mission 7)** measured numbers for the reference host
+are in `benchmarks/ai/results/comparison_m7.md` / `.json`,
+`benchmarks/ai/MISSION_7_SCORECARD.md` and
+`benchmarks/ai/AI_BENCHMARK_PROTOCOL_7.md`. Protocol 6.0 (Project Eternity) is
+frozen history (`comparison_m6.md` / `.json`, `MISSION_6_SCORECARD.md`);
+Protocol 5.0 remains the frozen pre-optimization baseline (`comparison_m5.md` /
+`.json`, `MISSION_5_SCORECARD.md`); Protocol 4.0 numbers remain in
 `benchmarks/ai/results/comparison_m4.md` / `.json` and
 `benchmarks/ai/MISSION_4_SCORECARD.md`, and historical matched numbers are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md). Raw runs are
-preserved in `benchmarks/ai/results/raw_m6/` (Protocol 6.0, current),
+preserved in `benchmarks/ai/results/raw_m7/` (Protocol 7.0, current),
+`benchmarks/ai/results/raw_m6/` (Protocol 6.0, historical),
 `benchmarks/ai/results/raw_m5/` (Protocol 5.0, historical),
 `benchmarks/ai/results/raw_m4/` (Protocol 4.0, historical),
 `benchmarks/ai/results/raw_m3/` (Protocol 3.0, historical) and
 `benchmarks/ai/results/raw/` (Protocol 2.5, historical). This page documents
 the rules so results can be interpreted and reproduced honestly.
 
-**Current static protocol: version 6.0 (Project Eternity)**,
-`benchmark_protocol_m6.json` (SHA-256
-`30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79`, 136,525 B)
-and `AI_BENCHMARK_PROTOCOL_6.md` (15,420 B). It re-measures the **25 workload
-rows inherited unchanged from Protocol 5.0**: 24 matched against the pinned
+**Current static protocol: version 7.0 (Mission 7)**,
+`benchmark_protocol_m7.json` (SHA-256
+`9c172ea3add5b5ebdf1830e8fac5c1e93fbbb0e7e69588ea54fba11711c6e1ac`, 151,537 B)
+and `AI_BENCHMARK_PROTOCOL_7.md`. It re-measures the **25 workload rows
+inherited unchanged** from Protocol 5.0: 24 matched against the pinned
 **manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34** reference generator
 `python_baseline_m5.py`, plus 1 standalone-AOT row NYXO-ONLY
-(`m5.uir.scalar.sum_loop.aot`; `m5.` is a stable workload ID, not a claim that
-Protocol 6.0 is Mission 5). Rows cover scalar UIR interpreter/JIT/AOT, BigInt,
-cross-domain scalar/tensor, F64 elementwise unfused/fused, a real
-`nyx_nn`/`nyx_autograd` training step, and 8 `nyx_aig` graphs run both on the
-legacy executor and through UIR (matmul, softmax, LayerNorm, RMSNorm, MLP+ReLU,
-embedding, single-head attention, fused elementwise). Official Protocol 6.0
-scorecard: **6 NYXO WIN / 12 NYXO LOSS / 6 STATISTICAL TIE / 1 NYXO-ONLY / 0
-INVALID** across 24 matched rows; 25/25 rows valid, 307/307 row checks, 9/9
-global checks, 9/9 protocol audit checks, `audit_ok=true`. The two `mlp_relu`
-wins are caused by a disclosed bimodal Python reference timing anomaly and are
-**not cited as NYXO performance wins**; excluding them the defensible matched
-record is 4 WIN / 12 LOSS / 6 TIE. There are no GPU rows and no
-C++/Rust/ML-framework baselines (not installed/not measured; see the
-limitations below). Protocol 2.5, 3.0, 4.0 and 5.0 files, raw data, manifests,
-comparison outputs and reports are byte-for-byte untouched and are documented
-below as labelled historical sections.
+(`m5.uir.scalar.sum_loop.aot`; `m5.` is a stable workload ID). Rows cover
+scalar UIR interpreter/JIT/AOT, BigInt, cross-domain scalar/tensor, F64
+elementwise unfused/fused, a real `nyx_nn`/`nyx_autograd` CPU training step, and
+8 `nyx_aig` graphs run both on the legacy executor and through UIR (matmul,
+softmax, LayerNorm, RMSNorm, MLP+ReLU, embedding, single-head attention, fused
+elementwise). Protocol 7.0 adds a five-side 2x2 code-vs-timing design, a
+disclosed timing-methodology revision (correctness checks moved out of the
+timed closures in the four NYXO sides; the pinned Python reference is
+unchanged and keeps its O(1) in-closure `assert`), and strict internal
+contrasts. Primary `m7` scorecard: **12 NYXO WIN / 3 NYXO LOSS / 9 STATISTICAL
+TIE / 1 NYXO-ONLY / 0 INVALID** across 24 matched rows; 25/25 rows valid,
+332/332 row checks, 11/11 global checks, 9/9 protocol audit checks,
+`audit_ok=true`. There are no GPU rows and no C++/Rust/ML-framework baselines
+(not installed/not measured; see the limitations below). Protocol 6.0 and all
+earlier files, raw data, manifests, comparison outputs and reports are
+byte-for-byte untouched and are documented below as labelled historical
+sections.
 
-## Protocol 6.0 (Project Eternity) - current rules
+## Protocol 7.0 (Mission 7) - current rules
+
+1. **Same rows, same real implementations, pinned reference.** The release
+   harness `nyx_ai_bench_m7` (package `benchmarks/ai/harness_m7`, built with
+   `opt-level=3`, `lto="thin"`, `codegen-units=1`) clones the Workload code of
+   the frozen Protocol 6.0 harness but contains only subject call/launch inside
+   the timed closures; an untimed probe runs correctness/finite/expected-value
+   checks before timing and the final measured output is validated and
+   fingerprint-compared after timing. The Python reference
+   `python_baseline_m5.py` is byte-identical to previous protocols and keeps
+   its O(1) `assert out.size == numel` inside the timed closure; this asymmetry
+   is disclosed and quantified by the methodology contrasts. References are
+   **manual Python/NumPy**, not PyTorch/TensorFlow/JAX.
+2. **Five sides, 2x2 code-vs-timing control + reference.**
+   - `m7`: new working-tree code + Protocol 7.0 timing (primary).
+   - `oldmethod`: new code + frozen Protocol 6.0 harness source/timing.
+   - `m6_frozen`: preserved Protocol 6.0 release binary
+     (`nyx_ai_bench_m6.exe`, SHA-256 `8ad67a85...84636a5`) + old timing.
+   - `m7_baseline`: pristine `bc0b1dc` source + Protocol 7.0 timing.
+   - `python_m5`: fresh pinned reference each block.
+   Tiers are reported separately (runtime 5, native 2, end-to-end 1 matched +
+   1 NYXO-ONLY, integrated 16); no pooled cross-tier headline. The 9
+   NYXO-internal pairs (`elem_chain` unfused/fused, 8 AIG legacy/UIR) remain
+   supplementary timing deltas, never matched verdicts.
+3. **Frozen protocol and 4-block ABBA campaign.** `run_campaign_m7.py` ran 4
+   blocks x 5 sides = 20 steps (20/20 exit 0) in fresh processes, 30 measured
+   reps/run per row and side, from
+   `2026-12-29T21:02:02.576297+00:00` to `2026-12-29T21:05:06.727424+00:00`,
+   writing `results/raw_m7/` and `campaign_run.json` (source hashes, binary
+   hashes/mtimes, per-block host-process snapshots). Block orders were:
+   block 1 `m7, oldmethod, m6_frozen, m7_baseline, python_m5`; block 2
+   `python_m5, m7_baseline, m6_frozen, oldmethod, m7`; block 3 `m7,
+   m7_baseline, m6_frozen, oldmethod, python_m5`; block 4 `python_m5,
+   oldmethod, m6_frozen, m7_baseline, m7`.
+4. **Statistics and strict classification.** 120 pooled samples per matched
+   row/side (30 per block), no outlier trimming. `S = median(T_ref) /
+   median(T_candidate)` (>1 candidate faster). Seeded 2,000-resample
+   percentile bootstrap 95% CI for S (seed = first 64 bits of SHA-256
+   big-endian of `"{rid}|{candidate}|{baseline}"`), two-sided Mann-Whitney U at
+   alpha = 0.01 (Welch diagnostic), flags for close comparisons. Strict
+   verdicts: FASTER iff S > 1, CI low > 1 and p < 0.01; SLOWER iff S < 1, CI
+   high < 1 and p < 0.01; otherwise NO SIGNIFICANT DIFFERENCE; invalid rows
+   rejected. Five strict contrast families for internal attribution only:
+   `total` (`m7` vs `m6_frozen`), `code_new_method` (`m7` vs `m7_baseline`),
+   `code_old_method` (`oldmethod` vs `m6_frozen`), `method_new_code` (`m7` vs
+   `oldmethod`), `method_old_code` (`m7_baseline` vs `m6_frozen`). The
+   multiplicative decomposition identity is checked within 1e-9 relative on
+   all 25 rows; contrasts are never matched verdicts.
+5. **Independent validation and audit.** `compare_results_m7.py` re-parses all
+   20 raw files, recomputes statistics/verdicts/contrasts, checks fingerprints,
+   JIT/AOT metadata, optimizer/memory counters, training loss/parameter count,
+   pair parity, campaign source hashes (15 files), binary hashes and 46 pinned
+   frozen-history hashes, and exits non-zero on failure. Official audit:
+   **25/25 rows valid, 332/332 row checks, 11/11 global checks, 9/9 protocol
+   audit checks, `audit_ok=true`**; outputs `results/comparison_m7.json` /
+   `.md`, `results/methodology_audit_m7.json`, `mission7_manifest.json`,
+   `MISSION_7_SCORECARD.md`.
+6. **Shadow / safe handling of historical artifacts.** Protocol 7.0 writes only
+   new `*_m7` files and `results/raw_m7/`; Protocols 2.5/3.0/4.0/5.0/6.0 files,
+   raw data, manifests, comparisons, scorecards and reports are byte-identical
+   (46 hashes re-verified), and frozen `release/nyxo.exe` was untouched.
+7. **Contamination and discrepancy disclosure.** The host was a shared desktop
+   with no pinning/isolation: per-block snapshots show Unity, Wazi Code, a
+   Blender installer and Chrome present; block 1 ran far slower than blocks
+   2-4. The preserved `m6_frozen` binary re-measured **2 WIN / 15 LOSS / 7 TIE
+   + 1 NYXO-ONLY** (geomean 0.678350) versus the historical Protocol 6.0
+   campaign's 6/12/6 + 1; this is a run/context effect, not a binary change.
+   The JIT rows in `method_new_code` are slower under `m7` than `oldmethod`
+   despite less in-closure validation, reported as an unresolved anomaly.
+8. **What is not in Protocol 7.0.** No GPU rows (UIR is CPU-only; OpenCL is a
+   separate inference-only graph/tensor path; CUDA not compiled/tested); no
+   PyTorch/TensorFlow/JAX/PEFT/transformers/FAISS/hnswlib/Polars/PyArrow/DuckDB/
+   llama.cpp/SciPy/CuPy/pyopencl installed; no C/C++ compiler on PATH and no
+   C++/Rust DL baselines; no hosted LLM API key; no energy/GPU counters; no
+   `nyxo.ai` four-line training row beyond the `nyx_nn` training step (still
+   `lowered_to_uir=false`).
+9. **Reproduction (PowerShell, repo root, `$env:PYTHONUTF8='1'`).**
+   `$env:CARGO_TARGET_DIR='E:/nyxo-target'; cargo build --release --offline -p nyxo_cli -p nyx_ai_bench_m7 -p nyx_ai_bench -j 1`,
+   then `python benchmarks/ai/run_campaign_m7.py`, then
+   `python benchmarks/ai/compare_results_m7.py`. The runner expects the four
+   release binaries at their documented paths (preserved `m6_frozen` and
+   baseline builds included) and fails explicitly if hashes/paths are wrong;
+   rerunning into frozen `results/raw_m7/` overwrites official evidence, so
+   copy to a new versioned directory for new campaigns.
+
+**Official Protocol 7.0 primary `m7` outcome:** 12 WIN / 3 LOSS / 9 TIE /
+1 NYXO-ONLY / 0 INVALID across 24 matched rows. Tier geomeans (matched
+verified): runtime 0.695734 (n=5, 1W/2L/2T), native 13.962046 (n=2, 2W),
+end-to-end 0.465432 (n=1, 1L), integrated 1.666976 (n=16, 9W/0L/7T); domains
+G 1.639034 (n=7), B 0.465432 (n=1), A 1.666976 (n=16). Winners: JIT
+`sum_loop` S = 19.2669 (1.64855 vs 31.7625 ms); JIT `float_loop` S = 10.1178
+(2.78255 vs 28.15325 ms); fused `elem_chain` S = 1.7672 (0.40935 vs 0.7234
+ms); softmax 2.3899/2.1946; LayerNorm 5.4989/5.4842; RMSNorm 3.2926/3.2204;
+attention 1.5661/1.2950; UIR fused_elementwise 1.3053. Losses: interpreter
+`sum_loop` S = 0.391948 (70.76665 vs 27.73685 ms); BigInt factorial50
+interpreter S = 0.242268 (0.0291 vs 0.00705 ms); CPU training step S = 0.465432
+(0.23215 vs 0.10805 ms; loss decreased 0.4343302547931671 ->
+0.3816714882850647; `lowered_to_uir=false`). AOT `sum_loop` NYXO-ONLY
+7.7329 ms. Five contrasts: total 16F/3S/6NSD (geomean 2.223529); code effect
+12F/4S/9NSD (1.410204, new timing) and 15F/0S/10NSD (1.559890, old timing);
+methodology effect 10F/8S/7NSD (1.425439, new code) and 11F/2S/12NSD
+(1.576743, old code). All 36 internal pair rows fingerprint-identical; on `m7`
+fused `elem_chain` is 52.45% faster than unfused; AIG legacy->UIR faster on 4
+(MLP -19.56%, softmax -5.96%, LayerNorm -5.53%, fused_elementwise -0.64%) and
+slower on 4 (matmul +15.69%, embedding +40.73%, RMSNorm +1.86%, attention
++5.05%). See `results/comparison_m7.md` / `.json` for full per-row statistics,
+block medians, CIs and five-side tables.
+
+## Protocol 6.0 (Project Eternity) - historical rules
 
 1. **Same real implementations, same rows, fresh pinned reference.** The
    release harness (`nyx_ai_bench`, built with `opt-level=3`, `lto="thin"`,
@@ -741,10 +852,11 @@ frameworks/hardware are disclosed in `docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPO
 
 ## Reading the results
 
-**Current Protocol 6.0 (Project Eternity)** results are in
-`benchmarks/ai/results/comparison_m6.md` and `MISSION_6_SCORECARD.md`; the
-frozen Protocol 5.0 baseline is in `comparison_m5.md` and
-`MISSION_5_SCORECARD.md`.
+**Current Protocol 7.0 (Mission 7)** results are in
+`benchmarks/ai/results/comparison_m7.md`, `MISSION_7_SCORECARD.md` and
+`benchmarks/ai/AI_BENCHMARK_PROTOCOL_7.md`; historical Protocol 6.0 results are
+in `comparison_m6.md` and `MISSION_6_SCORECARD.md`; the frozen Protocol 5.0
+baseline is in `comparison_m5.md` and `MISSION_5_SCORECARD.md`.
 
 **Historical Protocol 4.0 (Mission 4)** results are in
 `benchmarks/ai/results/comparison_m4.md` and `MISSION_4_SCORECARD.md`: per-tier
@@ -816,19 +928,28 @@ reference.
 
 ## Reproducing
 
-Current Protocol 6.0 (repo root, `$env:PYTHONUTF8='1'`):
+Current Protocol 7.0 (repo root, `$env:PYTHONUTF8='1'`):
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'E:/nyxo-target'
-cargo build --release --offline -p nyx_ai_bench -j 1
-python benchmarks/ai/run_campaign_m6.py --harness E:/nyxo-target/x86_64-pc-windows-gnu/release/nyx_ai_bench.exe
-python benchmarks/ai/compare_results_m6.py
+cargo build --release --offline -p nyxo_cli -p nyx_ai_bench_m7 -p nyx_ai_bench -j 1
+python benchmarks/ai/run_campaign_m7.py
+python benchmarks/ai/compare_results_m7.py
 ```
 
-This writes only `benchmarks/ai/results/raw_m6/`, `comparison_m6.{json,md}`,
-`methodology_audit_m6.json`, `mission6_manifest.json` and
-`MISSION_6_SCORECARD.md`; it never overwrites Protocol 2.5/3.0/4.0/5.0
-artifacts.
+`run_campaign_m7.py` needs the four release binaries documented in the
+protocol (`m7` harness, `oldmethod`, preserved `m6_frozen` binary and
+`m7_baseline` control build); it verifies hashes/paths and writes only new
+`*_m7` outputs (`results/raw_m7/`, `comparison_m7.{json,md}`,
+`methodology_audit_m7.json`, `mission7_manifest.json`,
+`MISSION_7_SCORECARD.md`). Do not rerun into the frozen official outputs; use
+a fresh versioned copy for new campaigns. It never overwrites Protocol
+2.5/3.0/4.0/5.0/6.0 artifacts.
+
+Historical Protocol 6.0 reproduction is
+`python benchmarks/ai/run_campaign_m6.py --harness E:/nyxo-target/x86_64-pc-windows-gnu/release/nyx_ai_bench.exe`
+then `python benchmarks/ai/compare_results_m6.py` (writes only `*_m6`
+artifacts; do not rerun into the frozen outputs).
 
 Historical Protocol 5.0 reproduction is
 `python benchmarks/ai/run_campaign_m5.py --pause-between-blocks 2 --pause-between-steps 0.3`

@@ -21,6 +21,7 @@ pub mod cpu;
 pub mod gpu;
 pub mod nn_ops;
 pub mod ops;
+pub mod vecmath;
 
 pub use nn_ops::{
     allclose, batch_norm, concat, conv2d, dot_flat, embedding, erf_approx, exp, gelu, layer_norm,

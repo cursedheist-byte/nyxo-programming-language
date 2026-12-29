@@ -2,27 +2,56 @@
 
 Permanent AI benchmark suite for NYXO's native AI stack.
 
-**Current campaign: Protocol 6.0 (Project Eternity).** This new frozen
-protocol re-measures the 25 compiler/runtime/tensor/training rows inherited
-unchanged from Protocol 5.0 after the Project Eternity optimizations (commit
-`0894692`): 24 matched against the pinned executable manual CPython 3.14.7 /
+**Current campaign: Protocol 7.0 (Mission 7).** This frozen five-side campaign
+re-measures the same 25 compiler/runtime/tensor/training rows inherited from
+Protocol 5.0: 24 matched against the pinned executable manual CPython 3.14.7 /
 NumPy 2.5.2 / OpenBLAS 0.3.34 reference generator `python_baseline_m5.py`
-(fresh in each block) + 1 standalone-AOT row NYXO-ONLY. Official Protocol 6.0
-scorecard (4 ABBA blocks, 30 reps/run, 8/8 steps exit 0, independent
-comparator/auditor): **6 NYXO WIN / 12 NYXO LOSS / 6 STATISTICAL TIE /
-1 NYXO-ONLY / 0 INVALID** across 24 matched rows; 25/25 rows valid, 307/307
-row checks, 9/9 global checks, 9/9 audit checks, `audit_ok=true`. The two
-`mlp_relu` wins are caused by a disclosed bimodal Python reference timing
-anomaly (0.6-39.3 ms samples) and are **not cited as NYXO performance wins**;
-the honest non-anomalous matched record is 4 WIN / 12 LOSS / 6 TIE. Current
-files: `benchmark_protocol_m6.json` (SHA-256
+(fresh in each block) + 1 standalone-AOT row NYXO-ONLY. Four NYXO sides form a
+2x2 control (new vs `bc0b1dc` baseline code x Protocol 7.0 vs Protocol 6.0
+timing): `m7`, `oldmethod`, `m6_frozen`, `m7_baseline`. Official primary-side
+scorecard (4 blocks x 30 reps/run, 20/20 steps exit 0, independent
+comparator/auditor): **12 NYXO WIN / 3 NYXO LOSS / 9 STATISTICAL TIE /
+1 NYXO-ONLY / 0 INVALID**; 25/25 rows valid, 332/332 row checks, 11/11 global
+checks, 9/9 audit checks, `audit_ok=true`. Primary `m7` tier geomeans:
+runtime 0.6957 (n=5), native 13.9620 (n=2), integrated 1.6670 (n=16),
+end-to-end 0.4654 (n=1); domain geomeans G 1.6390 (n=7), B 0.4654 (n=1),
+A 1.6670 (n=16); no pooled cross-tier headline and no GPU rows. Strict losses
+remain interpreter `sum_loop` (S=0.3919), BigInt factorial-50 (0.2423) and the
+CPU training step (0.4654); the AOT subprocess row is NYXO-ONLY (7.7329 ms).
+The 2x2 controls attribute code vs timing effects separately (all internal
+contrasts are never matched verdicts): total `m7`/`m6_frozen` 16 FASTER /
+3 SLOWER / 6 NSD (geomean 2.2235); code effect under new timing 12/4/9
+(1.4102); code effect under old timing 15/0/10 (1.5599); methodology effects
+10/8/7 (1.4254) and 11/2/12 (1.5767). All 36 internal pair rows have
+bit-identical fingerprints. Disclosures: the preserved `m6_frozen` binary
+re-measured under this campaign as 2 WIN / 15 LOSS / 7 TIE + 1 NYXO-ONLY,
+differing materially from the frozen historical Protocol 6.0 campaign
+(6/12/6 + 1); shared-host contention (Unity, Wazi Code, Blender installer,
+Chrome; no CPU pinning) produced severe block effects, and the methodology
+contrast is anomalous on JIT rows. Current files:
+`benchmark_protocol_m7.json` (SHA-256
+`9c172ea3add5b5ebdf1830e8fac5c1e93fbbb0e7e69588ea54fba11711c6e1ac`),
+`AI_BENCHMARK_PROTOCOL_7.md`, `MISSION_7_SCORECARD.md`,
+`mission7_manifest.json`, `results/comparison_m7.{json,md}`,
+`results/methodology_audit_m7.json`, `results/raw_m7/`, `harness_m7/`,
+`run_campaign_m7.py`, `compare_results_m7.py`, and the narrative
+`docs/NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md`.
+
+**Historical campaign: Protocol 6.0 (Project Eternity).** Frozen
+pre-Protocol-7 campaign of the 25 rows after commit `0894692`: official
+scorecard **6 NYXO WIN / 12 NYXO LOSS / 6 STATISTICAL TIE / 1 NYXO-ONLY /
+0 INVALID**; 307/307 row checks, 9/9 global, 9/9 audit, `audit_ok=true`; the
+two `mlp_relu` wins were caused by a disclosed bimodal Python reference
+anomaly (0.6-39.3 ms samples) and are **not cited as NYXO performance wins**
+(honest non-anomalous record 4/12/6). Files:
+`benchmark_protocol_m6.json` (SHA-256
 `30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79`),
 `AI_BENCHMARK_PROTOCOL_6.md`, `MISSION_6_SCORECARD.md`,
 `mission6_manifest.json`, `results/comparison_m6.{json,md}`,
 `results/methodology_audit_m6.json`, `results/raw_m6/`,
 `run_campaign_m6.py`, `compare_results_m6.py`, and the narrative
-`docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`. Protocol 2.5, 3.0, 4.0 and 5.0
-artifacts, raw data and reports remain byte-for-byte untouched.
+`docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`. Protocols 2.5, 3.0, 4.0, 5.0
+and 6.0 artifacts, raw data and reports remain byte-for-byte untouched.
 
 **Frozen pre-optimization baseline: Protocol 5.0 (Mission 5 — Project
 Omega).** 25 rows = 24 matched against executable manual CPython 3.14.7 /
@@ -163,11 +192,20 @@ historical artifacts: Protocol 2.5 files must not be overwritten.
   `OnnxCausalLM` wrapper that executes it with ONNX Runtime 1.30.0
   (`CPUExecutionProvider`). Used for all `model.*` and `model.engine.*`
   matched rows; never used by NYXO itself.
-- `benchmark_protocol_m6.json` / `AI_BENCHMARK_PROTOCOL_6.md` - current frozen
-  Protocol 6.0 (Project Eternity): 25 inherited `m5.*` rows, 24 matched
-  against the pinned `python_baseline_m5.py` reference + 1 AOT row NYXO-ONLY,
-  strict classification, pair deltas, contamination/rerun disclosure.
-  `run_campaign_m6.py` runs 4 ABBA blocks into `results/raw_m6/`;
+- `benchmark_protocol_m7.json` / `AI_BENCHMARK_PROTOCOL_7.md` - current frozen
+  Protocol 7.0 (Mission 7): 25 inherited `m5.*` rows, 24 matched against the
+  pinned `python_baseline_m5.py` reference + 1 AOT row NYXO-ONLY, five-side
+  2x2+reference design, disclosed timing-methodology revision, side
+  contrasts/decomposition and host-contention disclosure. `harness_m7/` is
+  the new timing harness; `run_campaign_m7.py` runs 20 steps into
+  `results/raw_m7/`; `compare_results_m7.py` audits and writes
+  `results/comparison_m7.{json,md}`, `results/methodology_audit_m7.json`,
+  `mission7_manifest.json` and `MISSION_7_SCORECARD.md`.
+- `benchmark_protocol_m6.json` / `AI_BENCHMARK_PROTOCOL_6.md` - historical
+  frozen Protocol 6.0 (Project Eternity): 25 inherited `m5.*` rows, 24
+  matched against the pinned `python_baseline_m5.py` reference + 1 AOT row
+  NYXO-ONLY, strict classification, pair deltas, contamination/rerun
+  disclosure. `run_campaign_m6.py` runs 4 ABBA blocks into `results/raw_m6/`;
   `compare_results_m6.py` audits and writes `results/comparison_m6.{json,md}`,
   `results/methodology_audit_m6.json`, `mission6_manifest.json` and
   `MISSION_6_SCORECARD.md`.

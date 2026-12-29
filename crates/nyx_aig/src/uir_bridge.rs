@@ -31,6 +31,7 @@ use crate::ir::{
     ElemBinary, ElemExpr as AigElemExpr, ElemUnary, Graph, Node, NodeId, Op,
     ReduceOp as AigReduceOp, ScalarOp as AigScalarOp,
 };
+use crate::plan::InputSpec;
 use crate::{AigError, Result};
 
 /// Summary returned by [`run_graph_via_uir_with_report`].
@@ -114,7 +115,7 @@ fn map_reduce(op: AigReduceOp) -> ReduceOp {
     }
 }
 
-fn map_expr(expr: &AigElemExpr) -> ElemExpr {
+pub(crate) fn map_expr(expr: &AigElemExpr) -> ElemExpr {
     match expr {
         AigElemExpr::Input(i) => ElemExpr::Input(*i as u32),
         AigElemExpr::Const(v) => ElemExpr::Const(*v),
@@ -460,7 +461,10 @@ fn check_inputs(graph: &Graph, inputs: &[Tensor]) -> Result<()> {
 /// report and the optimized module.
 pub fn run_graph_via_uir_with_report(graph: &Graph, inputs: &[Tensor]) -> Result<UirRunReport> {
     let (module, opt) = compile_graph_to_uir(graph)?;
-    let outputs = run_module_via_uir(&module, graph, inputs)?;
+    // `compile_graph_to_uir` already validated device and graph topology; only
+    // the runtime inputs and the output contract remain to be checked.
+    check_inputs(graph, inputs)?;
+    let outputs = execute_module_via_uir(&module, graph, inputs)?;
     let values_after = module.funcs.iter().map(|f| f.values.len()).sum();
     Ok(UirRunReport {
         outputs,
@@ -470,19 +474,63 @@ pub fn run_graph_via_uir_with_report(graph: &Graph, inputs: &[Tensor]) -> Result
     })
 }
 
+/// Validate `inputs` against precomputed input specs (same error taxonomy as
+/// [`check_inputs`]) without walking the graph or allocating its input list.
+fn check_inputs_specs(specs: &[InputSpec], inputs: &[Tensor]) -> Result<()> {
+    if specs.len() != inputs.len() {
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        return Err(AigError::InputMismatch(format!(
+            "graph expects {} input(s) {:?}, got {}",
+            specs.len(),
+            names,
+            inputs.len()
+        )));
+    }
+    for (spec, t) in specs.iter().zip(inputs) {
+        if t.shape() != spec.shape.as_slice() || t.dtype() != spec.dtype {
+            return Err(AigError::InputMismatch(format!(
+                "input '{}' expects shape {:?} dtype {}, got shape {:?} dtype {}",
+                spec.name,
+                spec.shape,
+                spec.dtype,
+                t.shape(),
+                t.dtype()
+            )));
+        }
+        if t.device() != Device::Cpu {
+            return Err(AigError::DeviceUnavailable(format!(
+                "input '{}' lives on {} but this build executes on CPU only",
+                spec.name,
+                t.device().name()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Execute an already compiled/verified/optimized UIR module derived from
-/// `graph` with `inputs`, validating inputs and output shapes/dtypes against
-/// the graph contract.  Used by [`CompiledGraph`](crate::CompiledGraph) to
-/// avoid re-lowering and re-optimizing the graph on every invocation.
-pub(crate) fn run_module_via_uir(
+/// `graph` with `inputs`.  The compiled-graph caller has already validated the
+/// graph at compile time and checked devices on entry; this path only checks
+/// the runtime input contract against cached [`InputSpec`]s and the output
+/// shapes/dtypes, avoiding per-call whole-graph validation and allocation.
+pub(crate) fn run_module_via_uir_compiled(
+    module: &Module,
+    graph: &Graph,
+    input_specs: &[InputSpec],
+    inputs: &[Tensor],
+) -> Result<Vec<Tensor>> {
+    check_inputs_specs(input_specs, inputs)?;
+    execute_module_via_uir(module, graph, inputs)
+}
+
+/// Execute a verified/optimized UIR module whose graph and inputs have already
+/// been validated.  Checks the returned values against the graph's output
+/// shapes/dtypes.
+fn execute_module_via_uir(
     module: &Module,
     graph: &Graph,
     inputs: &[Tensor],
 ) -> Result<Vec<Tensor>> {
-    graph.validate()?;
-    graph.validate_device()?;
-    check_inputs(graph, inputs)?;
-
     let args: Vec<Value> = inputs.iter().cloned().map(Value::Tensor).collect();
     let mut interp = Interpreter::new(module);
     let value = interp

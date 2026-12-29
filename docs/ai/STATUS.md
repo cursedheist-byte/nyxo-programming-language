@@ -1,7 +1,8 @@
 # AI component status matrix
 
-Status is per component as of **Project Eternity** (Protocol 6.0 / ADR-0028,
-building on Mission 5 / Protocol 5.0 / ADR-0027) on the
+Status is per component as of **Mission 7** (Protocol 7.0 / ADR-0029, building
+on Project Eternity / Protocol 6.0 / ADR-0028, Mission 5 / Protocol 5.0 /
+ADR-0027) on the
 reference host (Windows 10 Pro x86_64 build 19045, Intel i7-3770 4 cores / 8
 logical CPUs, AVX1 only, 17,133,076,480 B RAM, no CUDA toolkit, no usable CUDA
 GPU, no C/C++ compiler, offline; MSVC `ml64`, GNU `ld` and the Rust GNU
@@ -11,23 +12,94 @@ with NumPy 2.5.2/OpenBLAS 0.3.34, ONNX Runtime 1.30.0, pandas 3.0.5,
 Pillow 12.3.0, OpenCV 5.0.0, ffmpeg 9.0.1 and RapidOCR 1.2.3; PyTorch,
 TensorFlow, JAX, PEFT, FAISS, hnswlib, llama.cpp and other external DL
 frameworks are not installed). "Tested" means automated tests exist and pass;
-"benchmarked" means measured results are in the current Protocol 6.0 artifacts
-(or the labelled historical Protocol 5.0/4.0/3.0/2.5 artifacts); "externally
-validated" means checked against an independent implementation/tool, which is
-called out where it did not happen. Project Eternity adds targeted UIR
-fused-elementwise/interpreter optimizations (commit `0894692`), a frozen
-Protocol 6.0 re-measurement, a static public website and documentation
-reconciliation; it does not rewrite the inherited AI subsystems or any frozen
-protocol. Mission 5 added the `nyx_uir` crate and bridges from the legacy
-native pipeline and `nyx_aig` into it, plus `nyx_runtime` unified/CLI
-commands. Mission 4, Mission 3 and Protocol 2.5 figures kept below are
+"benchmarked" means measured results are in the current Protocol 7.0 artifacts
+(or the labelled historical Protocol 6.0/5.0/4.0/3.0/2.5 artifacts);
+"externally validated" means checked against an independent
+implementation/tool, which is called out where it did not happen. Mission 7
+unified the legacy and UIR fused-elementwise evaluators, added
+runtime-dispatched AVX1/scalar `vecmath` and tensor row kernels, and freed a
+five-side Protocol 7.0 campaign with a disclosed timing-methodology revision;
+it does not rewrite the inherited AI subsystems or any frozen protocol.
+Mission 5 added the `nyx_uir` crate and bridges from the legacy native
+pipeline and `nyx_aig` into it, plus `nyx_runtime` unified/CLI commands.
+Mission 4, Mission 3, Protocol 2.5 and Project Eternity figures kept below are
 labelled historical and preserved for traceability.
 
 Legend: **Implemented** = real working code with automated tests; **Partial**
 = working subset with documented gaps; **Unavailable** = explicit error or not
 compiled, never silently substituted.
 
-## Current benchmark status (Protocol 6.0, Project Eternity)
+## Current benchmark status (Protocol 7.0, Mission 7)
+
+Official Protocol 7.0 campaign (`benchmarks/ai/results/raw_m7/`, 4 blocks x 5
+sides = 20/20 steps exit 0, 30 measured reps/run, independent
+comparator/auditor `compare_results_m7.py`): **25/25 rows valid, 332/332 row
+checks, 11/11 global checks, 9/9 protocol audit checks, `audit_ok=true`,
+0 INVALID**; 46 frozen-history hashes and 15 campaign source hashes re-verified.
+The 25 rows are inherited unchanged: 24 matched against the pinned executable
+**manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34** reference generator
+plus 1 standalone-AOT row NYXO-ONLY. Five sides: primary `m7` (new code +
+Protocol 7.0 timing), `oldmethod` (new code + Protocol 6.0 timing),
+`m6_frozen` (preserved Protocol 6.0 binary + old timing), `m7_baseline`
+(`bc0b1dc` source + Protocol 7.0 timing) and `python_m5` (unchanged reference,
+including its O(1) in-closure assert). No cross-tier pooled headline and no GPU
+row.
+
+Primary `m7` strict scorecard: **12 WIN / 3 LOSS / 9 TIE**, plus 1 NYXO-ONLY
+over 24 matched rows.
+
+| Tier | Rows | Matched | NYXO-ONLY | WIN | LOSS | TIE | INVALID | Geomean S (matched verified, n) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| runtime | 5 | 5 | 0 | 1 | 2 | 2 | 0 | 0.695734 (n=5) |
+| native | 2 | 2 | 0 | 2 | 0 | 0 | 0 | 13.962046 (n=2) |
+| end-to-end | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 0.465432 (n=1) |
+| integrated | 16 | 16 | 0 | 9 | 0 | 7 | 0 | 1.666976 (n=16) |
+
+Domain geomeans: G unified compiler/runtime 1.639034 (n=7, 3W/2L/2T + ONLY),
+B ML training 0.465432 (n=1, L), A numerical computing 1.666976 (n=16,
+9W/7T).
+
+Winners (S = median T_ref / median T_NYXO): JIT `sum_loop` S = 19.2669
+(1.64855 vs 31.7625 ms); JIT `float_loop` S = 10.1178 (2.78255 vs 28.15325 ms);
+fused `elem_chain` S = 1.7672 (0.40935 vs 0.7234 ms); softmax 2.3899/2.1946;
+LayerNorm 5.4989/5.4842; RMSNorm 3.2926/3.2204; attention 1.5661/1.2950;
+UIR fused_elementwise 1.3053. Losses: interpreter `sum_loop` S = 0.391948
+(70.76665 vs 27.73685 ms); BigInt factorial50 interpreter S = 0.242268
+(0.0291 vs 0.00705 ms); CPU training step S = 0.465432 (0.23215 vs 0.10805 ms;
+loss decreased 0.4343302547931671 -> 0.3816714882850647; `lowered_to_uir=false`).
+Ties: cross-domain scalar/tensor 0.9955, unfused `elem_chain` 0.9758, matmul
+legacy/UIR 0.6631/1.0230, legacy MLP 1.811, UIR MLP 0.5098, embedding
+legacy/UIR 1.423/0.9425, legacy fused_elementwise 0.9531. NYXO-ONLY AOT
+`sum_loop`: 7.7329 ms. All 36 internal pair rows are fingerprint-identical;
+on `m7`, fused `elem_chain` is 52.45% faster than unfused and AIG legacy->UIR
+is faster on 4 pairs (MLP -19.56%, softmax -5.96%, LayerNorm -5.53%,
+fused_elementwise -0.64%) and slower on 4 (matmul +15.69%, embedding +40.73%,
+RMSNorm +1.86%, attention +5.05%).
+
+Five-side contrasts (attribution only, never matched verdicts): total
+`m7`/`m6_frozen` 16 FASTER / 3 SLOWER / 6 NSD, geomean 2.223529; code effect on
+new timing 12F/4S/9NSD, 1.410204; code effect on old timing 15F/0S/10NSD,
+1.559890; methodology effect new code 10F/8S/7NSD, 1.425439; methodology
+effect old code 11F/2S/12NSD, 1.576743; decomposition identity within 1e-9 on
+all 25 rows. Disclosures: the preserved `m6_frozen` binary scored 2 WIN / 15
+LOSS / 7 TIE + 1 NYXO-ONLY versus the historical Protocol 6.0 campaign's
+6/12/6 + 1 (run/context effect); shared-host contention (Unity, Wazi Code,
+Blender installer, Chrome; no CPU pinning) produced severe block effects; the
+methodology contrast is anomalous on JIT scalar rows. Artifacts:
+`benchmarks/ai/benchmark_protocol_m7.json` (SHA-256
+`9c172ea3add5b5ebdf1830e8fac5c1e93fbbb0e7e69588ea54fba11711c6e1ac`),
+`benchmarks/ai/AI_BENCHMARK_PROTOCOL_7.md`,
+`benchmarks/ai/MISSION_7_SCORECARD.md`,
+`benchmarks/ai/results/comparison_m7.md`/`.json`,
+`benchmarks/ai/mission7_manifest.json`,
+`benchmarks/ai/results/methodology_audit_m7.json`,
+`benchmarks/ai/harness_m7/`, `benchmarks/ai/run_campaign_m7.py`,
+`benchmarks/ai/compare_results_m7.py`,
+`docs/NYXO_WORLD_LEADING_AI_LANGUAGE_REPORT.md`. Regression gate:
+`cargo test --offline --workspace -j 1` exits 0 with **522 passed, 0 failed,
+0 ignored** across 73 result lines; `cargo fmt --all -- --check` exits 0.
+
+### Historical Protocol 6.0 (Project Eternity)
 
 Official Protocol 6.0 campaign (`benchmarks/ai/results/raw_m6/`, 4 ABBA blocks
 at 30 measured reps/run, 8/8 steps exit 0, independent comparator/auditor
@@ -180,7 +252,17 @@ intact.
 | Tiled vector-slot fused elementwise evaluator (`nyx_uir::eval`) | Implemented | `fused_evaluator_handles_borrowed_scalar_broadcast_and_f32_leaves` (`uir_core.rs`); Protocol 6.0 rows/pairs | Compiles supported expression trees to flat slot ops, evaluates tiles of 256 elements over at most 64 slots; falls back to recursive tree for unsupported forms |
 | Broadcast-aware fusion cost check (`nyx_uir::opt`) | Implemented | `fusion_cost_model_skips_multi_dim_broadcast_but_keeps_scalar_broadcast` (`uir_core.rs`) | Declines fusion when any leaf requires multi-dimensional broadcasting; keeps same-shape/scalar-broadcast fusion |
 | Reusable interpreter phi buffer (`nyx_uir::interp`) | Implemented | Existing loop/recursion tests exercise phi installation; Protocol 6.0 interpreter row | Replaces per-back-edge `HashMap<ValueId, Value>` allocation with reusable `Vec<Value>` + `prepare_phis`; interpreter `sum_loop` now 51.24 ms vs 84.17 ms in Protocol 5.0 (still loses to CPython at S = 0.4064) |
-| Protocol 6.0 + final report + website | Implemented and verified | 25/25 rows, 307 checks, 9/9 global, 9/9 audit, `audit_ok=true`; 507 workspace tests; website static validator + headless Chromium QA + live byte-identity check | `docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`; `website/`; live at <https://cursedheist-byte.github.io/nyxo-programming-language/> from `gh-pages` (`has_pages=true`; 15/15 checked URLs HTTP 200 and byte-identical to local files; missing path custom 404 with `noindex,follow`) |
+| Protocol 6.0 + final report + website | Implemented and verified | 25/25 rows, 307 checks, 9/9 global, 9/9 audit, `audit_ok=true`; 507 workspace tests; website static validator + headless Chromium QA + live byte-identity check | `docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`; `website/`; live at <https://cursedheist-byte.github.io/nyxo-programming-language/> from `gh-pages` (`has_pages=true`; 15/15 checked URLs HTTP 200 and byte-identical to local files; missing path custom 404 with `noindex,follow`). Website not republished for Protocol 7.0. |
+
+## Mission 7 additions (ADR-0029)
+
+| Component | Status | Tests / evidence | Notes |
+|---|---|---|---|
+| `nyx_tensor::vecmath` runtime AVX1 + scalar kernels | Implemented | 5 module unit tests (ULP bounds, NaN/Inf/signed zero); `cargo test --workspace` 522 total | AVX1/SSE2/SSE4.x FP + 128-bit integer intrinsics only (no AVX2/FMA, no 256-bit integer ops); `is_x86_feature_detected!("avx")` dispatch with scalar fallback; Cody-Waite `exp`, `expm1`-based `tanh` (max 2 ULP dense probe), deterministic maxNum/minNum; F32<->F64 conversion |
+| Unified fused-elementwise evaluator (`nyx_uir::eval`) | Implemented | 5 new `nyx_uir` edge tests; fused-vs-unfused bit-identical tests; Protocol 7.0 36 pair rows fingerprint-identical | Borrowed contiguous F32/F64 leaves, tiled F32 widening without whole-tensor copies, thread-local scratch, pre-materialization broadcast validation, direct outputs; legacy `nyx_aig::exec::eval_fused` delegates via `map_expr`; rmsnorm/silu etc. within documented ULP tolerance |
+| F64 elementwise routing + tensor row kernels (`nyx_tensor`) | Implemented | `tests/simd_row_kernels.rs` 5 tests; F64 fused/unfused bit-identity test | F64 `exp`/`tanh`/`sigmoid`/`silu` tensor ops route through `vecmath`; AVX1+scalar F32 softmax/LayerNorm/RMSNorm row kernels; embedding borrows native index slices |
+| Compiled AIG caching + borrowed interpreter operands (`nyx_aig`, `nyx_uir`) | Implemented | Existing bridge/backend tests; Protocol 7.0 `m7` 332/332 row checks | `CompiledGraph` snapshots/validates inputs at compile time, cached calls check cached specs/stats, fresh calls still validate; `execute_tensor_inst` takes `&[&Tensor]`; `Graph::validate_device` avoids per-call allocation |
+| Protocol 7.0 five-side campaign | Implemented and audited | 25/25 rows, 332 checks, 11/11 global, 9/9 audit, `audit_ok=true`; 20/20 steps exit 0; 46 frozen-history + 15 source + 4 binary hashes verified | Primary `m7` 12 WIN / 3 LOSS / 9 TIE + 1 NYXO-ONLY; tiers runtime 0.695734, native 13.962046, integrated 1.666976, end-to-end 0.465432; contrasts total 16F/3S/6NSD (2.223529), code 12/4/9 & 15/0/10, method 10/8/7 & 11/2/12; disclosed contention, `m6_frozen` re-measurement discrepancy and JIT method anomaly |
 
 Regression gate after Project Eternity: `cargo test --offline --workspace -j 1`
 exits 0 with **507 passed, 0 failed, 0 ignored** across 71 result lines (+2
@@ -560,3 +642,17 @@ loop/recursion tests. The 180-case corpus, 12 AI `.nyx` cases and Mission 4 exam
 (A-F, refreshed with the release binary) pass. `cargo fmt --all -- --check`
 exits 0; release CLI and harness binaries are listed above; frozen
 `release/nyxo.exe` remains untouched.
+
+Total workspace tests after Mission 7 (Protocol 7.0, ADR-0029): **522 passed,
+0 failed, 0 ignored** across 73 result lines (`cargo test --offline --workspace
+-j 1`; +15 over the Project Eternity 507-test gate: 5 `vecmath` unit tests, 5
+`nyx_tensor/tests/simd_row_kernels.rs` tests and 5 new `nyx_uir` fused
+evaluator edge tests). `cargo fmt --all -- --check` exits 0; the release build
+produces `nyxo.exe` 20,414,501 B (SHA-256
+`be4cbcb5bccf1bd46b80add887bbdbdc645d7d66fa2e938b111e0a8f58f0a289`),
+`nyx_ai_bench_m7.exe` 4,537,577 B (SHA-256
+`d0ad90e0f0914f871abdde6cfe1a22dd585052321e108894058ff1852c956a14`) and
+`nyx_ai_bench.exe` 4,518,746 B (SHA-256
+`93149f896963136a12304e76634dfc6b4e6af8be4b1535ebba1cfa58f0c30cd6`) with 80
+pre-existing `nyx_runtime` warnings and 0 errors; frozen `release/nyxo.exe`
+remains untouched.
