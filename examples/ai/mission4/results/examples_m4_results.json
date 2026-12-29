@@ -1,9 +1,9 @@
 {
-  "generated_utc": "2026-12-29T11:04:49Z",
-  "git_head": "25ac62b62ba35de5e3253a833afa7710efc8c8de",
+  "generated_utc": "2026-12-29T11:22:53Z",
+  "git_head": "eea2d3f31739a7ad2d83e8e66e11a408f6145f31",
   "binary": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe",
   "binary_bytes": 19524519,
-  "binary_mtime_utc": "2026-12-29T11:04:44Z",
+  "binary_mtime_utc": "2026-12-29T11:22:36Z",
   "host": {
     "platform": "Windows-10-10.0.19045-SP0",
     "python": "3.14.7",
@@ -18,7 +18,7 @@
         "examples/ai/mission4/a_classification.nyx"
       ],
       "returncode": 0,
-      "seconds": 0.092,
+      "seconds": 0.088,
       "stdout": "data: Dataset(n=48, task=classification, x_shape=[48, 2], features=2, target=label)\nclasses: ['bird', 'cat', 'dog'] split: 36 12 params: 371\ntrain loss: 0.9285 -> 0.0803\ntrain acc: 0.7222 -> 1.0\nval loss: 0.0804 val acc: 1.0\nval labels: [1, 1, 2, 2, 0, 0, 0, 1, 2, 2, 2, 2]\npred labels: [1, 1, 2, 2, 0, 0, 0, 1, 2, 2, 2, 2]\nperfect val: True\nproba sum: (12, 3) 1.0\nreload compiled/device/params: True cpu 371\nreload loss equal: True\nreload preds equal: True\nA_OK True\n",
       "stderr": "",
       "example": "A",
@@ -48,7 +48,7 @@
         "examples/ai/mission4/b_regression.nyx"
       ],
       "returncode": 0,
-      "seconds": 0.357,
+      "seconds": 0.371,
       "stdout": "data: Dataset(n=84, task=regression, x_shape=[84, 2], features=2, target=y)\ntask/shapes: regression (84, 2) (84, 1) split: 67 17\nmse loss: 3.9089 -> 0.00069\nmse val: loss 0.00153 mae 0.03318 mse 0.00153\nreload preds max diff: 0.0\nreload eval equal: True\nfirst 3 preds: [[1.3486], [2.3909], [-2.1408]]\nhuber loss: 1.1941 -> 0.00083 val: 0.00092\nmae loss: 1.6513 -> 0.0419 val: 0.04879\narrays: regression (21, 1) (21, 1) 4.1702 -> 0.00129\nB_OK True\n",
       "stderr": "",
       "example": "B",
@@ -76,7 +76,7 @@
         "examples/ai/mission4/c_image_classification.nyx"
       ],
       "returncode": 0,
-      "seconds": 0.073,
+      "seconds": 0.07,
       "stdout": "probe image: Image(8x8, channels=1) tensor: (1, 8, 8) dtype: float32\ndata: Dataset(n=16, task=classification, x_shape=[16, 1, 8, 8], features=0)\nclasses/shapes: ['bottom_right', 'top_left'] (16, 1, 8, 8) (16,)\nparams: 402 split: 12 4\nloss: 0.6133 -> 0.0\ntrain acc: 1.0 val acc: 1.0 val loss: 0.0\nval labels: [1, 0, 1, 1] pred: [1, 0, 1, 1]\nreload preds equal: True\nreload eval equal: True\nsingle image logits: [-7.934, 8.3039] pred class: [1]\nC_OK True\n",
       "stderr": "",
       "example": "C",
@@ -104,7 +104,7 @@
         "examples/ai/mission4/d_transformer_lm.nyx"
       ],
       "returncode": 0,
-      "seconds": 0.619,
+      "seconds": 0.616,
       "stdout": "data: Dataset(n=56, task=classification, x_shape=[56, 10], features=0) vocab: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']\nshapes: (56, 10) (56, 10) windows: 56\nusing windows: 40\nparams: 2216\nloss: 1.5173 -> 0.0\naccuracy: 0.51 -> 1.0\neval keys: ['accuracy', 'loss'] eval acc: 1.0\ngreedy continuation: ghabcdefghabcdef\nexpected continuation: ghabcdefghabcdef\nreload params: 2216\nreload eval equal: True\nreload logits equal: True\nreload generation equal: True\nD_OK True\n",
       "stderr": "",
       "example": "D",
@@ -166,7 +166,7 @@
         "examples/ai/mission4/f_inference.nyx"
       ],
       "returncode": 0,
-      "seconds": 0.035,
+      "seconds": 0.034,
       "stdout": "loaded: True cpu 62\nshapes: (8, 2) (8, 2) (8,)\npred: [0, 0, 1, 1, 0, 1, 0, 1]\nproba row sums ok: True\nargmax(proba) == predict_classes: True\nbatch vs single max diff: 0.0\nmissing checkpoint: OSError True\ninfer(-1,-1): 0\ninfer(1,1): 1\nF_OK True\n",
       "stderr": "",
       "example": "F",
@@ -223,7 +223,7 @@
         "--quiet"
       ],
       "returncode": 0,
-      "seconds": 0.012,
+      "seconds": 0.013,
       "stdout": "loaded: True cpu 62\nshapes: (8, 2) (8, 2) (8,)\npred: [0, 0, 1, 1, 0, 1, 0, 1]\nproba row sums ok: True\nargmax(proba) == predict_classes: True\nbatch vs single max diff: 0.0\nmissing checkpoint: OSError True\ninfer(-1,-1): 0\ninfer(1,1): 1\nF_OK True\n0\n",
       "stderr": "",
       "label": "negative",

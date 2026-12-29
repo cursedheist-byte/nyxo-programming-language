@@ -1,23 +1,23 @@
 # Mission 4 example run results
 
-- Generated (UTC): 2026-12-29T11:04:49Z
-- Git commit: `25ac62b62ba35de5e3253a833afa7710efc8c8de`
+- Generated (UTC): 2026-12-29T11:22:53Z
+- Git commit: `eea2d3f31739a7ad2d83e8e66e11a408f6145f31`
 - Binary: `E:\nyxo-target\x86_64-pc-windows-gnu\release\nyxo.exe` (19524519 bytes)
 - Host: Windows-10-10.0.19045-SP0 / AMD64
 
 | Example | Script | Exit | Seconds | OK |
 |---|---|---:|---:|---|
-| A | `examples/ai/mission4/a_classification.nyx` | 0 | 0.092 | True |
-| B | `examples/ai/mission4/b_regression.nyx` | 0 | 0.357 | True |
-| C | `examples/ai/mission4/c_image_classification.nyx` | 0 | 0.073 | True |
-| D | `examples/ai/mission4/d_transformer_lm.nyx` | 0 | 0.619 | True |
+| A | `examples/ai/mission4/a_classification.nyx` | 0 | 0.088 | True |
+| B | `examples/ai/mission4/b_regression.nyx` | 0 | 0.371 | True |
+| C | `examples/ai/mission4/c_image_classification.nyx` | 0 | 0.07 | True |
+| D | `examples/ai/mission4/d_transformer_lm.nyx` | 0 | 0.616 | True |
 | E | `examples/ai/mission4/e_finetune_lora.nyx` | 0 | 0.109 | True |
-| F | `examples/ai/mission4/f_inference.nyx` | 0 | 0.035 | True |
+| F | `examples/ai/mission4/f_inference.nyx` | 0 | 0.034 | True |
 
 | CLI infer input | Expected | Result | Exit | Seconds | OK |
 |---|---|---|---:|---:|---|
 | `0.8,0.9` | 1 | 1 | 0 | 0.013 | True |
-| `-0.9,-0.8` | 0 | 0 | 0 | 0.012 | True |
+| `-0.9,-0.8` | 0 | 0 | 0 | 0.013 | True |
 
 Overall: **PASS**
 

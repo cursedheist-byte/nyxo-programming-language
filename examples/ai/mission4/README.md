@@ -59,17 +59,17 @@ Output files refreshed by the runner:
 
 ## Recorded run
 
-The latest recorded run (`results/EXAMPLES_M4_RESULTS.md`) used the release binary `E:\nyxo-target\x86_64-pc-windows-gnu\release\nyxo.exe` (19,524,519 bytes) at git commit `25ac62b` on 2026-12-29T11:04:49Z, Windows 10 x86_64:
+The latest recorded run (`results/EXAMPLES_M4_RESULTS.md`) used the release binary `E:\nyxo-target\x86_64-pc-windows-gnu\release\nyxo.exe` (19,524,519 bytes) at git commit `eea2d3f` on 2026-12-29T11:22:53Z, Windows 10 x86_64:
 
 | Item | Result |
 |---|---|
-| Example A | exit 0, 0.092 s, `ok=True` |
-| Example B | exit 0, 0.357 s, `ok=True` |
-| Example C | exit 0, 0.073 s, `ok=True` |
-| Example D | exit 0, 0.619 s, `ok=True` |
+| Example A | exit 0, 0.088 s, `ok=True` |
+| Example B | exit 0, 0.371 s, `ok=True` |
+| Example C | exit 0, 0.070 s, `ok=True` |
+| Example D | exit 0, 0.616 s, `ok=True` |
 | Example E | exit 0, 0.109 s, `ok=True` |
-| Example F | exit 0, 0.035 s, `ok=True` |
-| CLI `nyxo ai infer` | `0.8,0.9` → `1` (ok), `-0.9,-0.8` → `0` (ok) |
+| Example F | exit 0, 0.034 s, `ok=True` |
+| CLI `nyxo ai infer` | `0.8,0.9` → `1` (ok, 0.013 s), `-0.9,-0.8` → `0` (ok, 0.013 s) |
 | Overall | **PASS** |
 
 The same work is also covered by automated tests outside the runner:
