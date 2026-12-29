@@ -983,3 +983,111 @@ except NotImplementedError:
     assert_eq!(lines[8], "Model 4 2");
     assert_eq!(lines[9], "save: True");
 }
+#[test]
+fn token_level_transformer_training_and_from_text_dataset() {
+    let dir = scratch_dir("token_lm");
+    // A deterministic periodic string: next-character prediction is learnable.
+    let text = "abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc";
+    std::fs::write(dir.join("tiny.txt"), text).unwrap();
+    let out = run_ok_in(
+        &dir,
+        r#"
+import nyxo.ai as ai
+
+data = ai.Dataset.from_text("tiny.txt", seq_len=4, stride=2)
+print(data.x_shape, data.y_shape, len(data.vocab), data.task)
+print(data.x.tolist()[0], data.y.tolist()[0])
+
+m = ai.Sequential([
+    ai.Embedding(3, 16, seed=1),
+    ai.TransformerBlock(hidden_size=16, n_heads=2, n_kv_heads=2, intermediate_size=32, activation="gelu", seed=2),
+    ai.Linear(16, 3, seed=3),
+])
+m.compile(optimizer=ai.AdamW(lr=0.02), loss=ai.CrossEntropy())
+h = m.fit(data, epochs=60, batch_size=4, verbose=False, seed=3)
+print(len(h["loss"]), h["loss"][-1] < h["loss"][0], h["accuracy"][-1] > 0.8)
+p = m.predict_classes(data)
+print(p.shape[0], p.shape[1])
+m.save("lm.nyxk")
+loaded = ai.load_model("lm.nyxk")
+print(loaded.predict_classes(data).tolist() == p.tolist())
+print(round(loaded.evaluate(data)["loss"], 6) == round(m.evaluate(data)["loss"], 6))
+
+# Token-level CE also works with a plain from_arrays sequence dataset.
+x = [[0, 1, 2, 0], [1, 2, 0, 1], [2, 0, 1, 2], [0, 1, 2, 0]]
+y = [[1, 2, 0, 1], [2, 0, 1, 2], [0, 1, 2, 0], [1, 2, 0, 1]]
+d2 = ai.Dataset.from_arrays(x, y)
+print(d2.x_shape, d2.y_shape)
+m2 = ai.Sequential([ai.Embedding(3, 8, seed=4), ai.Linear(8, 3, seed=5)])
+m2.compile(optimizer=ai.Adam(lr=0.05), loss=ai.SoftmaxCrossEntropy())
+h2 = m2.fit(d2, epochs=30, batch_size=2, verbose=False, seed=6)
+print(h2["loss"][-1] < h2["loss"][0], len(h2["loss"]))
+
+# A target that does not match the logits' leading dimensions is rejected.
+try:
+    bad = ai.Dataset.from_arrays([[0, 1, 2, 3], [1, 2, 3, 0]], [[0, 1, 2], [1, 2, 3]])
+    m3 = ai.Sequential([ai.Embedding(4, 8, seed=1), ai.Linear(8, 4, seed=2)])
+    m3.compile(optimizer=ai.Adam(lr=0.01), loss=ai.CrossEntropy())
+    m3.fit(bad, epochs=1, batch_size=2, verbose=False)
+    print("bad: NOT REJECTED")
+except ValueError as e:
+    print("bad:", "leading dimensions" in str(e) or "shape" in str(e))
+"#,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines: Vec<&str> = out.trim().lines().collect();
+    assert_eq!(lines[0], "(31, 4) (31, 4) 3 classification");
+    assert_eq!(lines[1], "[0, 1, 2, 0] [1, 2, 0, 1]");
+    assert_eq!(lines[2], "60 True True");
+    assert_eq!(lines[3], "31 4");
+    assert_eq!(lines[4], "True");
+    assert_eq!(lines[5], "True");
+    assert_eq!(lines[6], "(4, 4) (4, 4)");
+    assert_eq!(lines[7], "True 30");
+    assert_eq!(lines[8], "bad: True");
+}
+
+#[test]
+fn image_folder_dataset_and_classifier() {
+    let dir = scratch_dir("img_folder");
+    let root = dir.join("imgs");
+    for (class, base) in [("dark", 20u8), ("bright", 220u8)] {
+        let cd = root.join(class);
+        std::fs::create_dir_all(&cd).unwrap();
+        for k in 0..4u8 {
+            let data: Vec<u8> = (0..4 * 4 * 3)
+                .map(|i| base.saturating_add(((i as u8) + k * 3) % 20))
+                .collect();
+            let img = nyx_media::Image::rgb(4, 4, data).unwrap();
+            std::fs::write(cd.join(format!("{}.png", k)), img.encode_png()).unwrap();
+        }
+    }
+    let out = run_ok_in(
+        &dir,
+        r#"
+import nyxo.ai as ai
+
+data = ai.Dataset.from_images("imgs", width=4, height=4, grayscale=True)
+print(data.x_shape, data.y_shape, data.classes, data.task)
+m = ai.Sequential([ai.Flatten(), ai.Dense(16, 2, seed=3)])
+m.compile(optimizer=ai.AdamW(lr=0.05), loss=ai.CrossEntropy())
+h = m.fit(data, epochs=30, batch_size=4, verbose=False, seed=4)
+print(h["loss"][-1] < h["loss"][0], h["accuracy"][-1] >= 0.99)
+print(m.predict_classes(data).tolist())
+norm = ai.Dataset.from_images("imgs", width=4, height=4, grayscale=True, normalize=True, max_per_class=2)
+print(norm.x_shape, norm.y_shape, norm.x.tolist()[0][0][0][0] > 0.0)
+try:
+    ai.Dataset.from_images("missing_dir")
+    print("missing: NOT REJECTED")
+except OSError as e:
+    print("missing:", "not found" in str(e))
+"#,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines: Vec<&str> = out.trim().lines().collect();
+    assert_eq!(lines[0], "(8, 1, 4, 4) (8,) ['bright', 'dark'] classification");
+    assert_eq!(lines[1], "True True");
+    assert_eq!(lines[2], "[0, 0, 0, 0, 1, 1, 1, 1]");
+    assert_eq!(lines[3], "(4, 1, 4, 4) (4,) True");
+    assert_eq!(lines[4], "missing: True");
+}

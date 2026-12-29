@@ -6,6 +6,7 @@
 //! columnar engine; array/tensor inputs are converted directly.
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -451,12 +452,8 @@ fn build_supervised(
         }
         (t, None)
     } else {
-        if y.ndim() != 1 {
-            return Err(NyxError::value_error(format!(
-                "classification targets must have shape [n], got {:?}",
-                y.shape()
-            )));
-        }
+        // Class-index targets: `[n]` for ordinary classification, or `[n, t, ...]`
+        // for sequence/token targets (e.g. next-token labels `[n, t]`).
         if y_is_float {
             let vals = y.to_vec_f64();
             let mut ints = Vec::with_capacity(vals.len());
@@ -467,11 +464,17 @@ fn build_supervised(
                          task='regression' for continuous targets",
                     ));
                 }
+                if v < 0.0 {
+                    return Err(NyxError::value_error(
+                        "classification targets must be non-negative class indices",
+                    ));
+                }
                 ints.push(v as i64);
             }
-            (Tensor::from_slice_i64(&[n], &ints).map_err(terr)?, None)
+            let shape = y.shape().to_vec();
+            (Tensor::from_slice_i64(&shape, &ints).map_err(terr)?, None)
         } else {
-            let t = y.cast(DType::I64);
+            let t = y.cast(DType::I64).contiguous();
             for v in t.to_vec_i64() {
                 if v < 0 {
                     return Err(NyxError::value_error(
@@ -979,12 +982,308 @@ fn arrays_from_values(x: &Value, y: Option<&Value>, task: Option<&Value>, kwargs
     }
 }
 
+/// `Dataset.from_text(path, seq_len=32, stride=seq_len, lowercase=False, vocab=None)`:
+/// character-level next-token windows.  `x` is `[n, seq_len]` int64 token ids
+/// and `y` is the same window shifted left by one (`[n, seq_len]`), suitable
+/// for `embedding -> TransformerBlock -> Linear -> CrossEntropy()` training.
+fn dataset_from_text(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dataset, NyxError> {
+    let fname = "Dataset.from_text";
+    reject_unknown(kwargs, &["seq_len", "stride", "lowercase", "vocab"], fname)?;
+    let path = as_string(
+        opt_arg(args, kwargs, 0, "path")
+            .ok_or_else(|| NyxError::type_error(format!("{}() missing required argument: 'path'", fname)))?,
+        "path",
+    )?;
+    let seq_len = match kwarg(kwargs, "seq_len") {
+        Some(v) if !matches!(v, Value::None) => as_usize(v, "seq_len")?,
+        _ => 32,
+    };
+    if seq_len == 0 {
+        return Err(NyxError::value_error("from_text(): seq_len must be > 0"));
+    }
+    let stride = match kwarg(kwargs, "stride") {
+        Some(v) if !matches!(v, Value::None) => as_usize(v, "stride")?,
+        _ => seq_len,
+    };
+    if stride == 0 {
+        return Err(NyxError::value_error("from_text(): stride must be > 0"));
+    }
+    let lowercase = match kwarg(kwargs, "lowercase") {
+        Some(v) if !matches!(v, Value::None) => super::super::as_bool(v, "lowercase")?,
+        _ => false,
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        NyxError::new(
+            "OSError",
+            format!("{}() cannot read '{}': {}", fname, path, e),
+        )
+    })?;
+    let text = if lowercase { raw.to_lowercase() } else { raw };
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= seq_len {
+        return Err(NyxError::value_error(format!(
+            "from_text(): '{}' has {} characters; need more than seq_len={} to build one \
+             next-token window",
+            path,
+            chars.len(),
+            seq_len
+        )));
+    }
+    let vocab: Vec<char> = match kwarg(kwargs, "vocab") {
+        None | Some(Value::None) => {
+            let mut set = BTreeSet::new();
+            for &c in &chars {
+                set.insert(c);
+            }
+            set.into_iter().collect()
+        }
+        Some(Value::Str(s)) => {
+            let mut out = Vec::new();
+            for c in s.chars() {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        Some(v @ (Value::List(_) | Value::Tuple(_))) => {
+            let items = value_to_string_list(v, "vocab")?;
+            let mut out = Vec::new();
+            for item in items {
+                let mut it = item.chars();
+                let c = match (it.next(), it.next()) {
+                    (Some(c), None) => c,
+                    _ => {
+                        return Err(NyxError::value_error(format!(
+                            "from_text(): vocab entries must be single characters, got '{}'",
+                            item
+                        )))
+                    }
+                };
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        Some(other) => {
+            return Err(NyxError::type_error(format!(
+                "from_text(): vocab must be a string or a list of single-character strings, \
+                 got '{}'",
+                other.type_name()
+            )))
+        }
+    };
+    if vocab.is_empty() {
+        return Err(NyxError::value_error("from_text(): vocabulary is empty"));
+    }
+    let mut index: HashMap<char, i64> = HashMap::new();
+    for (i, &c) in vocab.iter().enumerate() {
+        index.insert(c, i as i64);
+    }
+    let mut ids: Vec<i64> = Vec::with_capacity(chars.len());
+    for &c in &chars {
+        match index.get(&c) {
+            Some(&id) => ids.push(id),
+            None => {
+                return Err(NyxError::value_error(format!(
+                    "from_text(): character {:?} is not in the supplied vocabulary",
+                    c
+                )))
+            }
+        }
+    }
+    let mut xs: Vec<i64> = Vec::new();
+    let mut ys: Vec<i64> = Vec::new();
+    let mut s = 0usize;
+    while s + seq_len < ids.len() {
+        xs.extend_from_slice(&ids[s..s + seq_len]);
+        ys.extend_from_slice(&ids[s + 1..s + seq_len + 1]);
+        s += stride;
+    }
+    let n = xs.len() / seq_len;
+    let x = Tensor::from_slice_i64(&[n, seq_len], &xs).map_err(terr)?;
+    let y = Tensor::from_slice_i64(&[n, seq_len], &ys).map_err(terr)?;
+    let ds = Dataset {
+        x,
+        y: Some(y),
+        regression: false,
+        feature_names: Vec::new(),
+        target_name: None,
+        classes: Some(vocab.iter().map(|c| c.to_string()).collect()),
+        mean: None,
+        std: None,
+        source: format!("text:{}", path),
+    };
+    ds.validate()?;
+    Ok(ds)
+}
+
+/// `Dataset.from_images(root, width=8, height=8, grayscale=True, normalize=False,
+/// max_per_class=None)`: image-folder classification dataset.  Each immediate
+/// subdirectory of `root` is one class containing PNG/BMP/PPM images.  `x` is
+/// float32 `[n, C, height, width]` in `[0, 1]` (or `[-1, 1]` when
+/// `normalize=True`) and `y` is int64 `[n]` class indices.
+fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dataset, NyxError> {
+    let fname = "Dataset.from_images";
+    reject_unknown(
+        kwargs,
+        &["width", "height", "grayscale", "normalize", "max_per_class"],
+        fname,
+    )?;
+    let root_v = opt_arg(args, kwargs, 0, "root")
+        .or_else(|| kwarg(kwargs, "path"))
+        .ok_or_else(|| NyxError::type_error(format!("{}() missing required argument: 'root'", fname)))?;
+    let root_s = as_string(root_v, "root")?;
+    let width = match kwarg(kwargs, "width") {
+        Some(v) if !matches!(v, Value::None) => as_usize(v, "width")?,
+        _ => 8,
+    };
+    let height = match kwarg(kwargs, "height") {
+        Some(v) if !matches!(v, Value::None) => as_usize(v, "height")?,
+        _ => 8,
+    };
+    if width == 0 || height == 0 {
+        return Err(NyxError::value_error("from_images(): width and height must be > 0"));
+    }
+    if width > 1024 || height > 1024 {
+        return Err(NyxError::value_error("from_images(): width/height are capped at 1024"));
+    }
+    let grayscale = match kwarg(kwargs, "grayscale") {
+        Some(v) if !matches!(v, Value::None) => super::super::as_bool(v, "grayscale")?,
+        _ => true,
+    };
+    let normalize = match kwarg(kwargs, "normalize") {
+        Some(v) if !matches!(v, Value::None) => super::super::as_bool(v, "normalize")?,
+        _ => false,
+    };
+    let max_per_class = match kwarg(kwargs, "max_per_class") {
+        Some(v) if !matches!(v, Value::None) => {
+            let m = as_usize(v, "max_per_class")?;
+            if m == 0 {
+                return Err(NyxError::value_error("from_images(): max_per_class must be > 0"));
+            }
+            Some(m)
+        }
+        _ => None,
+    };
+    let root = Path::new(&root_s);
+    if !root.is_dir() {
+        return Err(NyxError::new(
+            "OSError",
+            format!("{}() directory not found: '{}'", fname, root_s),
+        ));
+    }
+    let mut class_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let rd = std::fs::read_dir(root).map_err(|e| {
+        NyxError::new("OSError", format!("{}() cannot read '{}': {}", fname, root_s, e))
+    })?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            class_dirs.push((name, p));
+        }
+    }
+    class_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut class_names: Vec<String> = Vec::new();
+    let mut images: Vec<Tensor> = Vec::new();
+    let mut labels: Vec<i64> = Vec::new();
+    for (name, dir) in class_dirs {
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            NyxError::new("OSError", format!("from_images(): cannot read '{}': {}", dir.display(), e))
+        })?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "png" | "bmp" | "ppm") {
+                files.push(p);
+            }
+        }
+        files.sort();
+        if let Some(m) = max_per_class {
+            files.truncate(m);
+        }
+        if files.is_empty() {
+            continue;
+        }
+        let label = class_names.len() as i64;
+        for file in files {
+            let img = nyx_media::Image::decode_file(&file).map_err(|e| {
+                NyxError::value_error(format!(
+                    "from_images(): cannot decode '{}': {}",
+                    file.display(),
+                    e
+                ))
+            })?;
+            let mut img = if grayscale { img.to_grayscale() } else { img.to_rgb() };
+            if img.width() != width || img.height() != height {
+                img = img.resize_bilinear(width, height).map_err(|e| {
+                    NyxError::value_error(format!(
+                        "from_images(): cannot resize '{}': {}",
+                        file.display(),
+                        e
+                    ))
+                })?;
+            }
+            let t = if normalize {
+                let c = img.channels() as usize;
+                let half = vec![0.5f32; c];
+                img.to_tensor_normalized(&half, &half)
+            } else {
+                img.to_tensor()
+            }
+            .map_err(|e| NyxError::value_error(format!("from_images(): {}", e)))?;
+            images.push(t);
+            labels.push(label);
+        }
+        class_names.push(name);
+    }
+    if images.is_empty() {
+        return Err(NyxError::value_error(format!(
+            "from_images(): no PNG/BMP/PPM images found under class subdirectories of '{}'; \
+             expected layout root/<class>/*.png",
+            root_s
+        )));
+    }
+    let n = images.len();
+    let x = nyx_tensor::stack(&images, 0).map_err(terr)?;
+    let y = Tensor::from_slice_i64(&[n], &labels).map_err(terr)?;
+    let ds = Dataset {
+        x,
+        y: Some(y),
+        regression: false,
+        feature_names: Vec::new(),
+        target_name: None,
+        classes: Some(class_names),
+        mean: None,
+        std: None,
+        source: format!("images:{}", root_s),
+    };
+    ds.validate()?;
+    Ok(ds)
+}
+
 pub fn static_dataset(
     name: &str,
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Result<Option<Value>, NyxError> {
     let fname = format!("Dataset.{}", name);
+    if name == "from_text" {
+        return Ok(Some(wrap_dataset(dataset_from_text(args, kwargs)?)));
+    }
+    if name == "from_images" {
+        return Ok(Some(wrap_dataset(dataset_from_images(args, kwargs)?)));
+    }
     let res = match name {
         "from_csv" | "from_json" | "from_jsonl" => {
             reject_unknown(kwargs, &["target", "features", "task", "normalize"], &fname)?;
@@ -1095,7 +1394,7 @@ pub fn dataset_attr(ds: &Dataset, name: &str) -> Option<Value> {
             Some(t) => Value::str(t),
             None => Value::None,
         },
-        "classes" | "class_names" => match &ds.classes {
+        "classes" | "class_names" | "vocab" => match &ds.classes {
             Some(c) => Value::list(c.iter().map(|s| Value::str(s)).collect()),
             None => Value::None,
         },

@@ -732,65 +732,72 @@ fn reduce_result(elem: &Var, reduction: &str) -> Result<Var, NyxError> {
     }
 }
 
+/// Normalise class-loss inputs: `[N, C]` logits with `[N]` targets, or token
+/// logits `[B, T, C]` with `[B, T]` targets (flattened to `[B*T, C]`/`[B*T]`).
+fn flatten_class_loss_inputs(
+    pred: &Var,
+    y: &Tensor,
+    what: &str,
+    expect: &str,
+    y_name: &str,
+) -> Result<(Var, Tensor), NyxError> {
+    if pred.ndim() < 2 {
+        return Err(NyxError::value_error(format!(
+            "{} expects {}; got prediction shape {:?}",
+            what,
+            expect,
+            pred.shape()
+        )));
+    }
+    let ps = pred.shape();
+    let leading: Vec<usize> = ps[..ps.len() - 1].to_vec();
+    if y.shape() != leading.as_slice() {
+        return Err(NyxError::value_error(format!(
+            "{} expects {} matching the logits' leading dimensions {:?}, got {:?}",
+            what, y_name, leading, y.shape()
+        )));
+    }
+    if !y.dtype().is_int() {
+        return Err(NyxError::type_error(format!(
+            "{} expects integer class targets, got {}; cast the labels to int or use a \
+             regression loss",
+            what,
+            y.dtype().name()
+        )));
+    }
+    let rows: usize = leading.iter().product();
+    let classes = ps[ps.len() - 1];
+    let p2 = if pred.ndim() == 2 {
+        pred.clone()
+    } else {
+        pred.reshape(&[rows, classes])
+            .map_err(|e| NyxError::value_error(format!("{}: {}", what, e)))?
+    };
+    let y2 = if y.ndim() == 1 {
+        y.clone()
+    } else {
+        y.reshape(&[rows]).map_err(terr_)?
+    };
+    Ok((p2, y2))
+}
+
 /// Compute the scalar (or per-element, for `reduction="none"`) loss variable
 /// for `pred` against dataset-style target `y`.
 pub fn compute_loss(spec: &LossSpecObj, pred: &Var, y: &Tensor) -> Result<Var, NyxError> {
     let what = spec.kind.name();
     require_float_var(pred, what)?;
     let loss = match spec.kind {
-        LossKind::CrossEntropy => {
-            if pred.ndim() != 2 {
-                return Err(NyxError::value_error(format!(
-                    "{} expects logits with shape [N, C], got {:?}",
-                    what,
-                    pred.shape()
-                )));
-            }
-            if y.ndim() != 1 {
-                return Err(NyxError::value_error(format!(
-                    "{} expects class-index targets with shape [N], got {:?}",
-                    what,
-                    y.shape()
-                )));
-            }
-            if !y.dtype().is_int() {
-                return Err(NyxError::type_error(format!(
-                    "{} expects integer class targets, got {}; cast the labels to int or use a \
-                     regression loss",
-                    what,
-                    y.dtype().name()
-                )));
-            }
-            if y.shape()[0] != pred.shape()[0] {
-                return Err(NyxError::value_error(format!(
-                    "{} batch size mismatch: prediction has {} rows, target has {}",
-                    what,
-                    pred.shape()[0],
-                    y.shape()[0]
-                )));
-            }
-            nyx_nn::losses::cross_entropy_loss_smoothed(
+        LossKind::CrossEntropy | LossKind::SoftmaxCrossEntropy => {
+            let (p2, y2) = flatten_class_loss_inputs(
                 pred,
                 y,
-                spec.ignore_index,
-                &spec.reduction,
-                spec.label_smoothing,
-            )
-            .map_err(nerr)?
-        }
-        LossKind::SoftmaxCrossEntropy => {
-            if pred.ndim() != 2 || y.ndim() != 1 || !y.dtype().is_int() {
-                return Err(NyxError::value_error(format!(
-                    "{} expects logits [N, C] and integer targets [N], got {:?} and {:?} ({})",
-                    what,
-                    pred.shape(),
-                    y.shape(),
-                    y.dtype().name()
-                )));
-            }
+                what,
+                "logits [N, C] (or token logits [B, T, C])",
+                "integer targets [N] (or [B, T])",
+            )?;
             nyx_nn::losses::cross_entropy_loss_smoothed(
-                pred,
-                y,
+                &p2,
+                &y2,
                 spec.ignore_index,
                 &spec.reduction,
                 spec.label_smoothing,
@@ -798,15 +805,14 @@ pub fn compute_loss(spec: &LossSpecObj, pred: &Var, y: &Tensor) -> Result<Var, N
             .map_err(nerr)?
         }
         LossKind::NLL => {
-            if pred.ndim() != 2 || y.ndim() != 1 || !y.dtype().is_int() {
-                return Err(NyxError::value_error(format!(
-                    "{} expects log-probabilities [N, C] and integer targets [N], got {:?} and {:?}",
-                    what,
-                    pred.shape(),
-                    y.shape()
-                )));
-            }
-            nyx_nn::losses::nll_loss(pred, y, spec.ignore_index, &spec.reduction).map_err(nerr)?
+            let (p2, y2) = flatten_class_loss_inputs(
+                pred,
+                y,
+                what,
+                "log-probabilities [N, C] (or [B, T, C])",
+                "integer targets [N] (or [B, T])",
+            )?;
+            nyx_nn::losses::nll_loss(&p2, &y2, spec.ignore_index, &spec.reduction).map_err(nerr)?
         }
         LossKind::MSE => {
             let t = float_target_for(pred, y, what)?;
@@ -863,12 +869,29 @@ pub fn compute_metric(
     match name {
         "accuracy" | "acc" => match loss.kind {
             LossKind::CrossEntropy | LossKind::SoftmaxCrossEntropy | LossKind::NLL => {
-                if pred.ndim() != 2 || y.ndim() != 1 || !y.dtype().is_int() {
+                if pred.ndim() < 2 || !y.dtype().is_int() {
                     return Err(NyxError::value_error(
-                        "accuracy metric expects logits [N, C] and integer targets [N]",
+                        "accuracy metric expects logits [N, C] (or [B, T, C]) and integer \
+                         targets [N] (or [B, T])",
                     ));
                 }
-                Ok(Some(nyx_nn::losses::accuracy(pred, y).map_err(nerr)?))
+                let ps = pred.shape();
+                let leading = &ps[..ps.len() - 1];
+                if y.shape() != leading {
+                    return Err(NyxError::value_error(format!(
+                        "accuracy metric shape mismatch: logits {:?} vs targets {:?}",
+                        pred.shape(),
+                        y.shape()
+                    )));
+                }
+                if pred.ndim() == 2 {
+                    return Ok(Some(nyx_nn::losses::accuracy(pred, y).map_err(nerr)?));
+                }
+                let rows: usize = leading.iter().product();
+                let classes = ps[ps.len() - 1];
+                let p2 = pred.reshape(&[rows, classes]).map_err(terr_)?;
+                let y2 = y.reshape(&[rows]).map_err(terr_)?;
+                Ok(Some(nyx_nn::losses::accuracy(&p2, &y2).map_err(nerr)?))
             }
             LossKind::BCEWithLogits | LossKind::BinaryCrossEntropy => {
                 // Accept [N] or [N, 1] logits/probabilities against [N] targets.
