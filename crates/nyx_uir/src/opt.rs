@@ -989,6 +989,26 @@ impl<'a, 'r> FnOpt<'a, 'r> {
                     continue;
                 }
                 let out_shape = tt.shape.clone();
+                // Cost model: fuse only when every leaf input is either the
+                // same shape as the output (direct contiguous scan) or a
+                // scalar broadcast.  A multi-dimensional broadcast leaf makes
+                // the single fused loop pay per-element index arithmetic that
+                // the dedicated strided tensor kernels avoid, so leave those
+                // chains unfused rather than forcing a slowdown.
+                let direct_inputs = inputs.iter().all(|&u| {
+                    match self
+                        .func
+                        .values
+                        .get(self.resolve(u) as usize)
+                        .map(|v| &v.ty)
+                    {
+                        Some(Ty::Tensor(t)) => t.shape == out_shape || t.numel() == 1,
+                        _ => false,
+                    }
+                });
+                if !direct_inputs {
+                    continue;
+                }
                 let out_dtype = tt.dtype;
                 let fused = Inst::FusedElementwise {
                     inputs,

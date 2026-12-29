@@ -45,6 +45,28 @@ fn map_f32(a: &Tensor, f: impl Fn(f32) -> f32) -> Tensor {
     )
 }
 
+/// Apply a scalar f64 function directly to a contiguous F64 slice.
+fn map_f64(a: &Tensor, f: impl Fn(f64) -> f64) -> Tensor {
+    let src = a.contiguous();
+    let n = src.numel();
+    let mut st = Storage::F64(AlignedVec::zeros(n));
+    if n > 0 {
+        let xs = src.storage.as_f64_slice().expect("F64 storage");
+        let out = st.as_f64_slice_mut().expect("F64 output storage");
+        let x = &xs[src.offset..src.offset + n];
+        for i in 0..n {
+            out[i] = f(x[i]);
+        }
+    }
+    Tensor::from_storage(
+        st,
+        src.shape.clone(),
+        contiguous_strides(&src.shape),
+        0,
+        Device::Cpu,
+    )
+}
+
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
     // Stable logistic: for x >= 0 use 1/(1+e^-x); for x < 0 use e^x/(1+e^x).
@@ -59,6 +81,9 @@ fn sigmoid_f32(x: f32) -> f32 {
 pub fn sigmoid(a: &Tensor) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
         return Ok(map_f32(a, sigmoid_f32));
+    }
+    if a.dtype() == DType::F64 {
+        return Ok(map_f64(a, sigmoid_f64));
     }
     let out = float_out(a);
     let src = a.contiguous();
@@ -83,6 +108,9 @@ fn sigmoid_f64(x: f64) -> f64 {
 pub fn tanh(a: &Tensor) -> Result<Tensor> {
     if a.dtype() == DType::F32 {
         return Ok(map_f32(a, |x| x.tanh()));
+    }
+    if a.dtype() == DType::F64 {
+        return Ok(map_f64(a, |x| x.tanh()));
     }
     let out = float_out(a);
     let src = a.contiguous();

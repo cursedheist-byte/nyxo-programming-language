@@ -479,9 +479,554 @@ pub fn eval_reduce(
     check_out(t, out_shape, out_dtype)
 }
 
+/// One postfix instruction of a compiled elementwise expression.  Compiling
+/// the expression tree once removes per-element recursion and dynamic box
+/// chasing from the fused inner loop.
+#[derive(Clone, Copy)]
+enum FusedTapeOp {
+    Input(u32),
+    Const(f64),
+    Bin(TensorBinOp),
+    Unary(TensorUnaryOp),
+    Scalar(TensorScalarOp, f64),
+    Clamp(f64, f64),
+}
+
+const FUSED_STACK_MAX: usize = 64;
+
+fn compile_fused_tape(
+    expr: &ElemExpr,
+    tape: &mut Vec<FusedTapeOp>,
+    depth: &mut usize,
+    max_depth: &mut usize,
+) -> bool {
+    match expr {
+        ElemExpr::Input(i) => {
+            tape.push(FusedTapeOp::Input(*i));
+            *depth += 1;
+        }
+        ElemExpr::Const(v) => {
+            tape.push(FusedTapeOp::Const(*v));
+            *depth += 1;
+        }
+        ElemExpr::Unary(op, a) => {
+            if !compile_fused_tape(a, tape, depth, max_depth) {
+                return false;
+            }
+            tape.push(FusedTapeOp::Unary(*op));
+        }
+        ElemExpr::Scalar(op, s, a) => {
+            if !compile_fused_tape(a, tape, depth, max_depth) {
+                return false;
+            }
+            tape.push(FusedTapeOp::Scalar(*op, *s));
+        }
+        ElemExpr::Clamp(a, lo, hi) => {
+            if !compile_fused_tape(a, tape, depth, max_depth) {
+                return false;
+            }
+            tape.push(FusedTapeOp::Clamp(*lo, *hi));
+        }
+        ElemExpr::Bin(op, a, b) => {
+            if !compile_fused_tape(a, tape, depth, max_depth) {
+                return false;
+            }
+            if !compile_fused_tape(b, tape, depth, max_depth) {
+                return false;
+            }
+            *depth -= 1;
+            tape.push(FusedTapeOp::Bin(*op));
+        }
+    }
+    *max_depth = (*max_depth).max(*depth);
+    *depth <= FUSED_STACK_MAX
+}
+
+/// Execute the postfix tape for one output element.  `input(i)` resolves leaf
+/// input `i` for the current element.  The tape is tiny (typically < 16 ops).
+#[inline(always)]
+fn eval_fused_tape<F: Fn(u32) -> f64>(
+    tape: &[FusedTapeOp],
+    input: F,
+    stack: &mut [f64; FUSED_STACK_MAX],
+) -> f64 {
+    let mut sp = 0usize;
+    for op in tape {
+        match *op {
+            FusedTapeOp::Input(i) => {
+                stack[sp] = input(i);
+                sp += 1;
+            }
+            FusedTapeOp::Const(v) => {
+                stack[sp] = v;
+                sp += 1;
+            }
+            FusedTapeOp::Bin(op) => {
+                let b = stack[sp - 1];
+                let a = stack[sp - 2];
+                sp -= 1;
+                stack[sp - 1] = apply_elem_bin(op, a, b);
+            }
+            FusedTapeOp::Unary(op) => {
+                let a = stack[sp - 1];
+                stack[sp - 1] = apply_elem_unary(op, a);
+            }
+            FusedTapeOp::Scalar(op, s) => {
+                let a = stack[sp - 1];
+                stack[sp - 1] = apply_elem_scalar(&op, a, s);
+            }
+            FusedTapeOp::Clamp(lo, hi) => {
+                let a = stack[sp - 1];
+                stack[sp - 1] = a.max(lo).min(hi);
+            }
+        }
+    }
+    stack[0]
+}
+
+/// Tile width for the vectorised slot evaluator.  A tile's intermediates fit
+/// in L1/L2 cache, so fusion still eliminates whole-tensor intermediates while
+/// every tape instruction runs branch-free over a tight slice loop.
+const FUSED_TILE: usize = 256;
+const FUSED_SLOTS_MAX: usize = 64;
+
+/// Vector-slot instruction: each op reads/writes tile-sized slices in a small
+/// scratch buffer.  `Bin` writes back to slot `a` (which is always distinct
+/// from `b` because the postfix stack allocates one slot per stack depth).
+#[derive(Clone, Copy)]
+enum VecOp {
+    Input {
+        input: u32,
+        dst: usize,
+    },
+    Const {
+        value: f64,
+        dst: usize,
+    },
+    Bin {
+        op: TensorBinOp,
+        a: usize,
+        b: usize,
+    },
+    Unary {
+        op: TensorUnaryOp,
+        slot: usize,
+    },
+    Scalar {
+        op: TensorScalarOp,
+        s: f64,
+        slot: usize,
+    },
+    Clamp {
+        lo: f64,
+        hi: f64,
+        slot: usize,
+    },
+}
+
+fn compile_vec_ops(
+    expr: &ElemExpr,
+    ops: &mut Vec<VecOp>,
+    stack: &mut Vec<usize>,
+    next_slot: &mut usize,
+) -> bool {
+    match expr {
+        ElemExpr::Input(i) => {
+            if *next_slot >= FUSED_SLOTS_MAX {
+                return false;
+            }
+            let slot = *next_slot;
+            *next_slot += 1;
+            ops.push(VecOp::Input {
+                input: *i,
+                dst: slot,
+            });
+            stack.push(slot);
+        }
+        ElemExpr::Const(v) => {
+            if *next_slot >= FUSED_SLOTS_MAX {
+                return false;
+            }
+            let slot = *next_slot;
+            *next_slot += 1;
+            ops.push(VecOp::Const {
+                value: *v,
+                dst: slot,
+            });
+            stack.push(slot);
+        }
+        ElemExpr::Unary(op, a) => {
+            if !compile_vec_ops(a, ops, stack, next_slot) {
+                return false;
+            }
+            let slot = *stack.last().unwrap();
+            ops.push(VecOp::Unary { op: *op, slot });
+        }
+        ElemExpr::Scalar(op, s, a) => {
+            if !compile_vec_ops(a, ops, stack, next_slot) {
+                return false;
+            }
+            let slot = *stack.last().unwrap();
+            ops.push(VecOp::Scalar {
+                op: *op,
+                s: *s,
+                slot,
+            });
+        }
+        ElemExpr::Clamp(a, lo, hi) => {
+            if !compile_vec_ops(a, ops, stack, next_slot) {
+                return false;
+            }
+            let slot = *stack.last().unwrap();
+            ops.push(VecOp::Clamp {
+                lo: *lo,
+                hi: *hi,
+                slot,
+            });
+        }
+        ElemExpr::Bin(op, a, b) => {
+            if !compile_vec_ops(a, ops, stack, next_slot) {
+                return false;
+            }
+            if !compile_vec_ops(b, ops, stack, next_slot) {
+                return false;
+            }
+            let b_slot = stack.pop().unwrap();
+            let a_slot = stack.pop().unwrap();
+            ops.push(VecOp::Bin {
+                op: *op,
+                a: a_slot,
+                b: b_slot,
+            });
+            stack.push(a_slot);
+        }
+    }
+    true
+}
+
+#[inline]
+fn unary_in_place(op: TensorUnaryOp, s: &mut [f64]) {
+    match op {
+        TensorUnaryOp::Neg => s.iter_mut().for_each(|x| *x = -*x),
+        TensorUnaryOp::Abs => s.iter_mut().for_each(|x| *x = x.abs()),
+        TensorUnaryOp::Sqrt => s.iter_mut().for_each(|x| *x = x.sqrt()),
+        TensorUnaryOp::Exp => s.iter_mut().for_each(|x| *x = x.exp()),
+        TensorUnaryOp::Log => s.iter_mut().for_each(|x| *x = x.ln()),
+        TensorUnaryOp::Tanh => s.iter_mut().for_each(|x| *x = x.tanh()),
+        TensorUnaryOp::Sigmoid => s.iter_mut().for_each(|x| *x = stable_sigmoid(*x)),
+        TensorUnaryOp::Relu => s.iter_mut().for_each(|x| {
+            if *x <= 0.0 {
+                *x = 0.0;
+            }
+        }),
+        TensorUnaryOp::Gelu => s.iter_mut().for_each(|x| {
+            *x = 0.5 * *x * (1.0 + nyx_tensor::erf_approx(*x / std::f64::consts::SQRT_2))
+        }),
+        TensorUnaryOp::Silu => s.iter_mut().for_each(|x| *x = *x * stable_sigmoid(*x)),
+    }
+}
+
+#[inline]
+fn scalar_in_place(op: TensorScalarOp, scalar: f64, s: &mut [f64]) {
+    match op {
+        TensorScalarOp::Add => s.iter_mut().for_each(|x| *x += scalar),
+        TensorScalarOp::Sub => s.iter_mut().for_each(|x| *x -= scalar),
+        TensorScalarOp::Mul => s.iter_mut().for_each(|x| *x *= scalar),
+        TensorScalarOp::Div => s.iter_mut().for_each(|x| *x /= scalar),
+        TensorScalarOp::Pow => s.iter_mut().for_each(|x| *x = x.powf(scalar)),
+    }
+}
+
+#[inline]
+fn bin_into(op: TensorBinOp, dst: &mut [f64], rhs: &[f64]) {
+    match op {
+        TensorBinOp::Add => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a += *b),
+        TensorBinOp::Sub => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a -= *b),
+        TensorBinOp::Mul => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a *= *b),
+        TensorBinOp::Div => dst.iter_mut().zip(rhs.iter()).for_each(|(a, b)| *a /= *b),
+        TensorBinOp::Pow => dst
+            .iter_mut()
+            .zip(rhs.iter())
+            .for_each(|(a, b)| *a = a.powf(*b)),
+        TensorBinOp::Max => dst
+            .iter_mut()
+            .zip(rhs.iter())
+            .for_each(|(a, b)| *a = a.max(*b)),
+        TensorBinOp::Min => dst
+            .iter_mut()
+            .zip(rhs.iter())
+            .for_each(|(a, b)| *a = a.min(*b)),
+    }
+}
+
+/// Split the scratch buffer into the mutable destination slot `a` and the
+/// immutable right-hand slot `b` (always distinct slots).
+#[inline]
+fn split_two_slots(buf: &mut [f64], a: usize, b: usize, len: usize) -> (&mut [f64], &[f64]) {
+    debug_assert_ne!(a, b);
+    if a < b {
+        let (lo, hi) = buf.split_at_mut(b * FUSED_TILE);
+        (&mut lo[a * FUSED_TILE..a * FUSED_TILE + len], &hi[..len])
+    } else {
+        let (lo, hi) = buf.split_at_mut(a * FUSED_TILE);
+        (&mut hi[..len], &lo[b * FUSED_TILE..b * FUSED_TILE + len])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_fused_tiled_slots(
+    ops: &[VecOp],
+    result_slot: usize,
+    nslots: usize,
+    slices: &[&[f64]],
+    access: &[u8],
+    out_shape: &[usize],
+    out_dtype: DType,
+) -> Result<Tensor> {
+    let n: usize = out_shape.iter().product();
+    let mut scratch = vec![0.0f64; nslots * FUSED_TILE];
+    if out_dtype == DType::F64 {
+        let mut out = Tensor::zeros(out_shape, DType::F64);
+        let out_slice = out.as_f64_slice_mut().expect("contiguous F64 output");
+        let mut flat = 0usize;
+        while flat < n {
+            let len = (n - flat).min(FUSED_TILE);
+            for op in ops {
+                match *op {
+                    VecOp::Input { input, dst } => {
+                        let d = &mut scratch[dst * FUSED_TILE..dst * FUSED_TILE + len];
+                        let src = slices[input as usize];
+                        if access[input as usize] == 0 {
+                            d.copy_from_slice(&src[flat..flat + len]);
+                        } else {
+                            d.fill(src[0]);
+                        }
+                    }
+                    VecOp::Const { value, dst } => {
+                        scratch[dst * FUSED_TILE..dst * FUSED_TILE + len].fill(value);
+                    }
+                    VecOp::Unary { op, slot } => {
+                        unary_in_place(
+                            op,
+                            &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len],
+                        );
+                    }
+                    VecOp::Scalar { op, s, slot } => {
+                        scalar_in_place(
+                            op,
+                            s,
+                            &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len],
+                        );
+                    }
+                    VecOp::Clamp { lo, hi, slot } => {
+                        for x in &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len] {
+                            *x = x.max(lo).min(hi);
+                        }
+                    }
+                    VecOp::Bin { op, a, b } => {
+                        let (dst, rhs) = split_two_slots(&mut scratch, a, b, len);
+                        bin_into(op, dst, rhs);
+                    }
+                }
+            }
+            out_slice[flat..flat + len].copy_from_slice(
+                &scratch[result_slot * FUSED_TILE..result_slot * FUSED_TILE + len],
+            );
+            flat += len;
+        }
+        return Ok(out);
+    }
+
+    let mut out = vec![0.0f64; n];
+    let mut flat = 0usize;
+    while flat < n {
+        let len = (n - flat).min(FUSED_TILE);
+        for op in ops {
+            match *op {
+                VecOp::Input { input, dst } => {
+                    let d = &mut scratch[dst * FUSED_TILE..dst * FUSED_TILE + len];
+                    let src = slices[input as usize];
+                    if access[input as usize] == 0 {
+                        d.copy_from_slice(&src[flat..flat + len]);
+                    } else {
+                        d.fill(src[0]);
+                    }
+                }
+                VecOp::Const { value, dst } => {
+                    scratch[dst * FUSED_TILE..dst * FUSED_TILE + len].fill(value);
+                }
+                VecOp::Unary { op, slot } => {
+                    unary_in_place(op, &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len]);
+                }
+                VecOp::Scalar { op, s, slot } => {
+                    scalar_in_place(
+                        op,
+                        s,
+                        &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len],
+                    );
+                }
+                VecOp::Clamp { lo, hi, slot } => {
+                    for x in &mut scratch[slot * FUSED_TILE..slot * FUSED_TILE + len] {
+                        *x = x.max(lo).min(hi);
+                    }
+                }
+                VecOp::Bin { op, a, b } => {
+                    let (dst, rhs) = split_two_slots(&mut scratch, a, b, len);
+                    bin_into(op, dst, rhs);
+                }
+            }
+        }
+        out[flat..flat + len]
+            .copy_from_slice(&scratch[result_slot * FUSED_TILE..result_slot * FUSED_TILE + len]);
+        flat += len;
+    }
+    Tensor::from_slice_with_dtype(out_shape, &out, out_dtype).map_err(terr)
+}
+
 /// Evaluate a fused elementwise expression in one pass over the broadcast
 /// output shape without materialising intermediates.
+///
+/// F64 inputs are borrowed directly from tensor storage (no per-call f64
+/// copy); non-F64 or non-contiguous leaves are materialised once.  For direct
+/// and scalar-broadcast inputs (the shapes admitted by the cost-aware fusion
+/// pass) the expression runs through a tiled vector-slot evaluator so each
+/// instruction executes a branch-free slice loop over a cache-resident tile.
+/// General strided broadcasts use the postfix tape fallback.
 pub fn eval_fused(
+    expr: &ElemExpr,
+    args: &[Tensor],
+    out_shape: &[usize],
+    out_dtype: DType,
+) -> Result<Tensor> {
+    let n: usize = out_shape.iter().product();
+    if n == 0 {
+        return Ok(Tensor::zeros(out_shape, out_dtype));
+    }
+    let ndim = out_shape.len();
+
+    // Inputs already backed by contiguous F64 are borrowed in place.  Others
+    // are materialised once into an owned F64 tensor.
+    let mut owned: Vec<Option<Tensor>> = Vec::with_capacity(args.len());
+    for t in args {
+        if t.as_f64_slice().is_some() {
+            owned.push(None);
+        } else {
+            let v = t.to_vec_f64();
+            let c = Tensor::from_slice_with_dtype(t.shape(), &v, DType::F64).map_err(terr)?;
+            owned.push(Some(c));
+        }
+    }
+    let slices: Vec<&[f64]> = args
+        .iter()
+        .zip(owned.iter())
+        .map(|(orig, own)| match own {
+            Some(c) => c.as_f64_slice().expect("materialised F64 tensor"),
+            None => orig.as_f64_slice().expect("borrowed F64 tensor"),
+        })
+        .collect();
+
+    let mut access = Vec::with_capacity(args.len());
+    let mut strided: Vec<Option<Vec<usize>>> = Vec::with_capacity(args.len());
+    for t in args {
+        if t.shape() == out_shape {
+            access.push(0u8); // direct
+            strided.push(None);
+        } else if t.numel() == 1 {
+            access.push(1u8); // scalar
+            strided.push(None);
+        } else {
+            let lead = ndim.saturating_sub(t.ndim());
+            let in_strides = nyx_tensor::contiguous_strides(t.shape());
+            let mut st = vec![0usize; ndim];
+            for d in 0..t.ndim() {
+                let od = lead + d;
+                st[od] = if t.shape()[d] == out_shape[od] {
+                    in_strides[d]
+                } else {
+                    0
+                };
+            }
+            access.push(2u8); // broadcast/strided
+            strided.push(Some(st));
+        }
+    }
+
+    // Fast path: direct or scalar-broadcast leaves run through the tiled
+    // vector-slot evaluator (one branch-free loop per instruction).
+    if access.iter().all(|&k| k <= 1) {
+        let mut vops: Vec<VecOp> = Vec::with_capacity(expr.op_count() + 2);
+        let mut vstack: Vec<usize> = Vec::with_capacity(8);
+        let mut next_slot = 0usize;
+        if compile_vec_ops(expr, &mut vops, &mut vstack, &mut next_slot) && vstack.len() == 1 {
+            return eval_fused_tiled_slots(
+                &vops, vstack[0], next_slot, &slices, &access, out_shape, out_dtype,
+            );
+        }
+    }
+
+    let mut tape = Vec::with_capacity(expr.op_count() * 2 + 1);
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    if !compile_fused_tape(expr, &mut tape, &mut depth, &mut max_depth) {
+        return eval_fused_tree(expr, args, out_shape, out_dtype);
+    }
+
+    let all_direct = access.iter().all(|&a| a == 0);
+    let mut stack = [0.0f64; FUSED_STACK_MAX];
+    if all_direct {
+        if out_dtype == DType::F64 {
+            let mut out = Tensor::zeros(out_shape, DType::F64);
+            let out_slice = out.as_f64_slice_mut().expect("contiguous F64 output");
+            for (flat, slot) in out_slice.iter_mut().enumerate() {
+                *slot = eval_fused_tape(&tape, |i| slices[i as usize][flat], &mut stack);
+            }
+            return Ok(out);
+        }
+        let mut out = vec![0.0f64; n];
+        for (flat, slot) in out.iter_mut().enumerate() {
+            *slot = eval_fused_tape(&tape, |i| slices[i as usize][flat], &mut stack);
+        }
+        return Tensor::from_slice_with_dtype(out_shape, &out, out_dtype).map_err(terr);
+    }
+
+    let mut out = vec![0.0f64; n];
+    let mut offsets = vec![0usize; args.len()];
+    let mut idx = vec![0usize; ndim];
+    for (flat, slot) in out.iter_mut().enumerate() {
+        for (i, &kind) in access.iter().enumerate() {
+            offsets[i] = match kind {
+                0 => flat,
+                1 => 0,
+                _ => {
+                    let st = strided[i].as_ref().expect("strided access shape");
+                    let mut off = 0usize;
+                    for d in 0..ndim {
+                        off += idx[d] * st[d];
+                    }
+                    off
+                }
+            };
+        }
+        *slot = eval_fused_tape(
+            &tape,
+            |i| slices[i as usize][offsets[i as usize]],
+            &mut stack,
+        );
+        for d in (0..ndim).rev() {
+            idx[d] += 1;
+            if idx[d] < out_shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    Tensor::from_slice_with_dtype(out_shape, &out, out_dtype).map_err(terr)
+}
+
+/// Recursive fallback for expressions whose postfix stack would exceed
+/// `FUSED_STACK_MAX` (never produced by the optimizer's current cost model,
+/// but kept so hand-built valid modules still execute).
+fn eval_fused_tree(
     expr: &ElemExpr,
     args: &[Tensor],
     out_shape: &[usize],

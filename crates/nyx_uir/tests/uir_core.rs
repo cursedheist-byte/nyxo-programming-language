@@ -931,6 +931,145 @@ fn tensor_fusion_matches_reference_and_folds_constants() {
 }
 
 #[test]
+fn fused_evaluator_handles_borrowed_scalar_broadcast_and_f32_leaves() {
+    use nyx_uir::eval::eval_fused;
+    let x = Tensor::from_slice_f64(&[2, 3], &[-1.5, -0.25, 0.0, 0.5, 1.25, 2.0]).unwrap();
+    let s = Tensor::from_slice_f64(&[1], &[0.375]).unwrap();
+    let f32_leaf =
+        Tensor::from_slice_with_dtype(&[2, 3], &[0.5, -1.0, 0.25, 0.75, 1.0, -0.5], DType::F32)
+            .unwrap();
+    // (tanh(x) * s + 0.5) + f32_leaf, clamped to [-1, 1.5].
+    let expr = ElemExpr::Clamp(
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(ElemExpr::Bin(
+                TensorBinOp::Add,
+                Box::new(ElemExpr::Bin(
+                    TensorBinOp::Mul,
+                    Box::new(ElemExpr::Unary(
+                        TensorUnaryOp::Tanh,
+                        Box::new(ElemExpr::Input(0)),
+                    )),
+                    Box::new(ElemExpr::Input(1)),
+                )),
+                Box::new(ElemExpr::Const(0.5)),
+            )),
+            Box::new(ElemExpr::Input(2)),
+        )),
+        -1.0,
+        1.5,
+    );
+    let out = eval_fused(
+        &expr,
+        &[x.clone(), s.clone(), f32_leaf.clone()],
+        &[2, 3],
+        DType::F64,
+    )
+    .unwrap();
+    let got = out.as_f64_slice().expect("contiguous F64 output");
+    let f32_vals: Vec<f64> = f32_leaf.to_vec_f64();
+    for i in 0..6 {
+        let expected = ((x.to_vec_f64()[i].tanh() * 0.375 + 0.5) + f32_vals[i])
+            .max(-1.0)
+            .min(1.5);
+        assert_eq!(got[i].to_bits(), expected.to_bits(), "element {i}");
+    }
+}
+
+#[test]
+fn fusion_cost_model_skips_multi_dim_broadcast_but_keeps_scalar_broadcast() {
+    let elem_ty =
+        |shape: &[usize]| Ty::Tensor(TensorTy::owned(DType::F64, shape.to_vec(), UDevice::Cpu));
+    // x:[2,3] * 2.0 + row:[3] -> broadcast leaf blocks fusion.
+    let mut m = Module::new("broadcast_nofuse");
+    let mut f = Function::new(
+        "main",
+        &[("x", elem_ty(&[2, 3])), ("row", elem_ty(&[3]))],
+        elem_ty(&[2, 3]),
+    );
+    let (x, row) = (f.params[0], f.params[1]);
+    let scaled = f.emit(
+        0,
+        Inst::TensorScalar {
+            op: TensorScalarOp::Mul,
+            value: x,
+            scalar: 2.0,
+        },
+        elem_ty(&[2, 3]),
+    );
+    let added = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: scaled,
+            rhs: row,
+        },
+        elem_ty(&[2, 3]),
+    );
+    f.set_term(0, Term::Return(Some(added)));
+    m.add_function(f);
+    m.entry = Some("main".into());
+    finish(&mut m);
+    verify(&m).unwrap();
+    let rep = optimize(&mut m).unwrap();
+    verify(&m).unwrap();
+    assert_eq!(rep.fused_regions_created, 0, "{rep:?}");
+    let xt = Tensor::from_slice_f64(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    let rt = Tensor::from_slice_f64(&[3], &[10.0, 20.0, 30.0]).unwrap();
+    let Value::Tensor(out) = Interpreter::new(&m)
+        .run_entry(&[Value::Tensor(xt), Value::Tensor(rt)])
+        .unwrap()
+    else {
+        panic!("expected tensor");
+    };
+    assert_eq!(out.to_vec_f64(), vec![12.0, 24.0, 36.0, 18.0, 30.0, 42.0]);
+
+    // x:[2,3] * 2.0 + s:[1] -> scalar broadcast still fuses.
+    let mut m2 = Module::new("scalar_fuse");
+    let mut f2 = Function::new(
+        "main",
+        &[("x", elem_ty(&[2, 3])), ("s", elem_ty(&[1]))],
+        elem_ty(&[2, 3]),
+    );
+    let (x, s) = (f2.params[0], f2.params[1]);
+    let scaled = f2.emit(
+        0,
+        Inst::TensorScalar {
+            op: TensorScalarOp::Mul,
+            value: x,
+            scalar: 2.0,
+        },
+        elem_ty(&[2, 3]),
+    );
+    let added = f2.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: scaled,
+            rhs: s,
+        },
+        elem_ty(&[2, 3]),
+    );
+    f2.set_term(0, Term::Return(Some(added)));
+    m2.add_function(f2);
+    m2.entry = Some("main".into());
+    finish(&mut m2);
+    verify(&m2).unwrap();
+    let rep2 = optimize(&mut m2).unwrap();
+    verify(&m2).unwrap();
+    assert_eq!(rep2.fused_regions_created, 1, "{rep2:?}");
+    let xt = Tensor::from_slice_f64(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    let st = Tensor::from_slice_f64(&[1], &[0.5]).unwrap();
+    let Value::Tensor(out) = Interpreter::new(&m2)
+        .run_entry(&[Value::Tensor(xt), Value::Tensor(st)])
+        .unwrap()
+    else {
+        panic!("expected tensor");
+    };
+    assert_eq!(out.to_vec_f64(), vec![2.5, 4.5, 6.5, 8.5, 10.5, 12.5]);
+}
+
+#[test]
 fn f32_elementwise_is_not_fused_to_preserve_rounding() {
     let mut m = Module::new("f32_nofuse");
     let t = TensorTy::param(DType::F32, vec![4], UDevice::Cpu);

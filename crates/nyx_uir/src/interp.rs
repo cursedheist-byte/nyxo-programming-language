@@ -336,17 +336,23 @@ impl<'a> Interpreter<'a> {
             env[*p as usize] = Some(a.clone());
         }
         let mut block: BlockId = 0;
-        let mut incoming: HashMap<ValueId, Value> = HashMap::new();
+        // Phi values for the block about to execute.  A reusable Vec replaces
+        // the old per-iteration HashMap allocation (the scalar hot loop paid a
+        // fresh heap allocation on every back-edge).
+        let mut phi_values: Vec<Value> = Vec::new();
         loop {
             self.steps += 1;
             let b = &func.blocks[block as usize];
             // Install phi results for this block.
+            let mut phi_idx = 0usize;
             for &v in &b.insts {
                 if matches!(func.values[v as usize].inst, Inst::Phi(_)) {
-                    let val = incoming
-                        .remove(&v)
-                        .ok_or_else(|| UirError::runtime("missing phi incoming value"))?;
-                    env[v as usize] = Some(val);
+                    if phi_idx >= phi_values.len() {
+                        return Err(UirError::runtime("missing phi incoming value"));
+                    }
+                    env[v as usize] =
+                        Some(std::mem::replace(&mut phi_values[phi_idx], Value::None));
+                    phi_idx += 1;
                 } else {
                     break;
                 }
@@ -376,7 +382,7 @@ impl<'a> Interpreter<'a> {
             match &b.term {
                 Term::Br(target) => {
                     let next = *target;
-                    incoming = self.compute_phis(func, next, block, &env)?;
+                    self.prepare_phis(func, next, block, &env, &mut phi_values)?;
                     block = next;
                 }
                 Term::CondBr {
@@ -386,7 +392,7 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let c = get_env(&env, *cond)?.as_bool()?;
                     let next = if c { *then_block } else { *else_block };
-                    incoming = self.compute_phis(func, next, block, &env)?;
+                    self.prepare_phis(func, next, block, &env, &mut phi_values)?;
                     block = next;
                 }
                 Term::Return(opt) => {
@@ -412,14 +418,15 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn compute_phis(
+    fn prepare_phis(
         &self,
         func: &Function,
         target: BlockId,
         from: BlockId,
         env: &[Option<Value>],
-    ) -> Result<HashMap<ValueId, Value>> {
-        let mut out = HashMap::new();
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        out.clear();
         for &v in &func.blocks[target as usize].insts {
             match &func.values[v as usize].inst {
                 Inst::Phi(incoming) => {
@@ -427,12 +434,12 @@ impl<'a> Interpreter<'a> {
                         .iter()
                         .find(|(p, _)| *p == from)
                         .ok_or_else(|| UirError::runtime("phi missing predecessor entry"))?;
-                    out.insert(v, get_env(env, *u)?.clone());
+                    out.push(get_env(env, *u)?.clone());
                 }
                 _ => break,
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn alloc_tensor(&mut self, t: Tensor) -> Value {

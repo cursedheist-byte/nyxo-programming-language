@@ -1155,6 +1155,22 @@ impl Tensor {
         Some(&src[self.offset..self.offset + n])
     }
 
+    /// Borrow the contiguous f64 values of this tensor (respecting a view
+    /// offset) without copying.  Returns `None` for non-f64 or non-contiguous
+    /// tensors.  Callers that need a contiguous layout should materialise a
+    /// copy first and keep it alive.
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        if !self.is_contiguous() {
+            return None;
+        }
+        let n = self.numel();
+        let src = self.storage.as_f64_slice()?;
+        if self.offset > src.len() || self.offset + n > src.len() {
+            return None;
+        }
+        Some(&src[self.offset..self.offset + n])
+    }
+
     /// Whether two tensors point at the same underlying allocation (ignoring
     /// view offsets/shapes).  Useful for cheap cache-invalidation checks:
     /// replacing a parameter's storage (or mutating through `Arc::make_mut`)
@@ -1175,6 +1191,20 @@ impl Tensor {
         }
         let st = Arc::make_mut(&mut self.storage);
         st.as_f32_slice_mut().map(|s| &mut s[..n])
+    }
+
+    /// Writable contiguous f64 slice for a CPU F64 tensor.  Non-compact views
+    /// are first materialised into a private contiguous copy.
+    pub fn as_f64_slice_mut(&mut self) -> Option<&mut [f64]> {
+        if self.dtype() != DType::F64 || self.device != Device::Cpu {
+            return None;
+        }
+        let n = self.numel();
+        if !(self.is_contiguous() && self.offset == 0 && self.storage.len() == n) {
+            *self = self.contiguous();
+        }
+        let st = Arc::make_mut(&mut self.storage);
+        st.as_f64_slice_mut().map(|s| &mut s[..n])
     }
 
     pub fn to_vec_f32(&self) -> Vec<f32> {

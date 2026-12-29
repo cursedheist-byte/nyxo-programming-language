@@ -541,4 +541,35 @@ fn random_determinism_and_misc_ops() {
     let t = Tensor::ones(&[2], DType::F32);
     assert!(t.to_device(Device::Cuda(0)).is_err());
     let _ = pool_stats();
+
+    // Borrowed F64 slices respect view offsets and reject non-contiguous views;
+    // the mutable accessor materialises non-compact views into private storage.
+    let base = Tensor::from_slice_f64(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    assert_eq!(
+        base.as_f64_slice().unwrap(),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+    let row = base.slice(&[(1, 2), (0, 3)]).unwrap();
+    assert_eq!(row.shape(), &[1, 3]);
+    assert_eq!(row.as_f64_slice().unwrap(), &[4.0, 5.0, 6.0]);
+    let transposed = base.transpose(0, 1).unwrap();
+    assert!(transposed.as_f64_slice().is_none());
+    let mut owned = base.clone();
+    let dst = owned.as_f64_slice_mut().unwrap();
+    dst[0] = 42.0;
+    assert_eq!(owned.to_vec_f64()[0], 42.0);
+    assert_eq!(
+        base.to_vec_f64()[0],
+        1.0,
+        "copy-on-write must not mutate base"
+    );
+    let mut noncontig = transposed.clone();
+    let dst2 = noncontig.as_f64_slice_mut().unwrap();
+    assert_eq!(dst2.len(), 6);
+    dst2[0] = -1.0;
+    assert_eq!(
+        noncontig.as_f64_slice().unwrap(),
+        &[-1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+    );
+    assert_eq!(transposed.as_f64_slice(), None);
 }

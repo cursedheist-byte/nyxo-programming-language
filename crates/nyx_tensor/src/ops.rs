@@ -420,6 +420,54 @@ pub fn scalar_op(a: &Tensor, scalar: f64, op: BinaryOp) -> Result<Tensor> {
             device: Device::Cpu,
         });
     }
+    if out_dtype == DType::F64 && src.dtype() == DType::F64 {
+        // Direct f64 slice path: avoids per-element Storage dtype dispatch,
+        // which dominated F64 scalar operations.  Match outside the loop so
+        // each branch is a tight, auto-vectorisable loop.
+        let xs = src.storage.as_f64_slice().expect("F64 storage");
+        let mut st = Storage::F64(AlignedVec::zeros(n));
+        if n > 0 {
+            let out = st.as_f64_slice_mut().expect("F64 output storage");
+            let x = &xs[src.offset..src.offset + n];
+            match op {
+                BinaryOp::Add => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = *v + scalar),
+                BinaryOp::Sub => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = *v - scalar),
+                BinaryOp::Mul => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = *v * scalar),
+                BinaryOp::Div => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = *v / scalar),
+                BinaryOp::Pow => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = v.powf(scalar)),
+                BinaryOp::Max => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = v.max(scalar)),
+                BinaryOp::Min => out
+                    .iter_mut()
+                    .zip(x.iter())
+                    .for_each(|(o, v)| *o = v.min(scalar)),
+            }
+        }
+        return Ok(Tensor {
+            storage: Arc::new(st),
+            shape: src.shape.clone(),
+            strides: contiguous_strides(&src.shape),
+            offset: 0,
+            device: Device::Cpu,
+        });
+    }
     let mut storage = Storage::zeros(out_dtype, n);
     let integer_math = !out_dtype.is_float()
         && out_dtype != DType::Bool
@@ -467,6 +515,24 @@ pub fn pow_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
 pub fn unary_map(a: &Tensor, f: impl Fn(f64) -> f64) -> Result<Tensor> {
     let src = a.contiguous();
     let n = src.numel();
+    if src.dtype() == DType::F64 {
+        let xs = src.storage.as_f64_slice().expect("F64 storage");
+        let mut st = Storage::F64(AlignedVec::zeros(n));
+        if n > 0 {
+            let out = st.as_f64_slice_mut().expect("F64 output storage");
+            let x = &xs[src.offset..src.offset + n];
+            for i in 0..n {
+                out[i] = f(x[i]);
+            }
+        }
+        return Ok(Tensor {
+            storage: Arc::new(st),
+            shape: src.shape.clone(),
+            strides: contiguous_strides(&src.shape),
+            offset: 0,
+            device: Device::Cpu,
+        });
+    }
     let mut out = Tensor::zeros(&src.shape, src.dtype());
     for i in 0..n {
         out.storage_mut().set_f64(i, f(src.storage.get_f64(i)));
