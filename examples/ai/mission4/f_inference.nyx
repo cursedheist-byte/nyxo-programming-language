@@ -1,0 +1,96 @@
+# Example F - inference: reload a saved checkpoint, batch predictions and the
+# `nyxo ai infer` entry point.
+#
+# Run the full demo from the repository root:
+#   nyxo run examples/ai/mission4/f_inference.nyx
+# Call the entry point through the CLI:
+#   nyxo ai infer examples/ai/mission4/f_inference.nyx --input "0.8,0.9" --checkpoint .tmp/mission4/f_model.nyxk
+#
+# The top level trains a tiny classifier only when the checkpoint is missing,
+# so repeated runs (and CLI calls) exercise real checkpoint reload.
+import os
+import nyxo.ai as ai
+
+base = ".tmp/mission4"
+if not os.path.exists(base):
+    os.makedirs(base)
+ckpt_path = base + "/f_model.nyxk"
+
+if not os.path.exists(ckpt_path):
+    xs = []
+    ys = []
+    for i in range(24):
+        dx = ((i % 4) - 1.5) * 0.2
+        dy = ((i // 4) % 3 - 1.0) * 0.2
+        if i % 2 == 0:
+            xs.append([-1.0 + dx, -1.0 + dy])
+            ys.append(0)
+        else:
+            xs.append([1.0 + dx, 1.0 + dy])
+            ys.append(1)
+    train_data = ai.Dataset.from_arrays(xs, ys)
+    model = ai.Sequential([ai.Dense(2, 12), ai.Tanh(), ai.Dense(12, 2)])
+    model.compile(optimizer=ai.Adam(lr=0.05), loss=ai.CrossEntropy())
+    model.fit(train_data, epochs=60, batch_size=6, verbose=False, seed=13)
+    model.save(ckpt_path)
+
+loaded = ai.load_model(ckpt_path)
+print("loaded:", loaded.compiled, loaded.device, loaded.count_params())
+
+# Batch inference on a grid of query points.
+queries = [
+    [-1.0, -1.0], [-0.8, -0.9], [0.9, 0.8], [1.0, 1.1],
+    [-0.4, -0.5], [0.4, 0.5], [-0.1, -0.2], [0.2, 0.1],
+]
+qdata = ai.Dataset.from_arrays(queries, [0] * len(queries))
+proba = loaded.predict_proba(qdata)
+pred = loaded.predict_classes(qdata)
+logits = loaded.predict(qdata)
+print("shapes:", logits.shape, proba.shape, pred.shape)
+print("pred:", pred.tolist())
+print("proba row sums ok:", all(abs(sum(row) - 1.0) < 1e-4 for row in proba.tolist()))
+
+best_ok = True
+for i in range(len(queries)):
+    row = proba.tolist()[i]
+    best = 0 if row[0] >= row[1] else 1
+    if best != pred.tolist()[i]:
+        best_ok = False
+print("argmax(proba) == predict_classes:", best_ok)
+
+# Batch result equals per-row inference.
+max_diff = 0.0
+for i in range(len(queries)):
+    one = ai.Dataset.from_arrays([queries[i]], [0])
+    row = loaded.predict(one).tolist()[0]
+    full = logits.tolist()[i]
+    for j in range(2):
+        d = abs(row[j] - full[j])
+        if d > max_diff:
+            max_diff = d
+print("batch vs single max diff:", max_diff)
+
+# Reloading a missing checkpoint is an explicit OSError.
+try:
+    ai.load_model(base + "/missing.nyxk")
+    print("missing checkpoint: NOT REJECTED")
+except OSError as e:
+    print("missing checkpoint: OSError", "cannot read" in str(e))
+
+
+def infer(input="0.0,0.0", checkpoint=".tmp/mission4/f_model.nyxk"):
+    model = ai.load_model(checkpoint)
+    parts = input.split(",")
+    if len(parts) != 2:
+        raise ValueError("input must be two comma-separated numbers, e.g. 0.8,0.9")
+    row = [float(parts[0].strip()), float(parts[1].strip())]
+    data = ai.Dataset.from_arrays([row], [0])
+    proba = model.predict_proba(data).tolist()[0]
+    if proba[1] > proba[0]:
+        return 1
+    return 0
+
+
+print("infer(-1,-1):", infer("-1.0,-1.0", ckpt_path))
+print("infer(1,1):", infer("0.9,0.9", ckpt_path))
+print("F_OK", best_ok and max_diff < 1e-6 and pred.tolist()[0] == 0 and pred.tolist()[3] == 1)

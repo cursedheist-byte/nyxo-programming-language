@@ -1,0 +1,90 @@
+# Example B - regression with CSV data and MSE / Huber / MAE losses.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/mission4/b_regression.nyx
+#
+# Target: y = 2.5*x1 - 1.2*x2 + 0.4 + 0.05*sin(4*x1) on a deterministic grid.
+# The MSE model is saved, reloaded and its predictions compared bit-for-bit;
+# Huber and MAE models show that the same training loop supports all three
+# regression losses.
+import math
+import os
+import nyxo.ai as ai
+
+base = ".tmp/mission4"
+if not os.path.exists(base):
+    os.makedirs(base)
+
+csv_path = base + "/b_regression.csv"
+if not os.path.exists(csv_path):
+    rows = ["x1,x2,y"]
+    for i in range(84):
+        x1 = -1.5 + i * 0.036
+        x2 = ((i * 7) % 13) / 6.0 - 1.0
+        y = 2.5 * x1 - 1.2 * x2 + 0.4 + 0.05 * math.sin(4.0 * x1)
+        rows.append(str(round(x1, 5)) + "," + str(round(x2, 5)) + "," + str(round(y, 5)))
+    open(csv_path, "w").write("\n".join(rows) + "\n")
+
+data = ai.Dataset.from_csv(csv_path, target="y", normalize=True)
+train, val = data.split(0.2, seed=11)
+print("data:", str(data))
+print("task/shapes:", data.task, data.x_shape, data.y_shape, "split:", len(train), len(val))
+
+# 1) MSE: the primary fit.
+mse_model = ai.Sequential([
+    ai.Dense(2, 24),
+    ai.Tanh(),
+    ai.Dense(24, 24),
+    ai.Tanh(),
+    ai.Dense(24, 1),
+])
+mse_model.compile(optimizer=ai.Adam(lr=0.02), loss=ai.MSE(), metrics=["mae", "mse"])
+h = mse_model.fit(train, epochs=180, batch_size=12, verbose=False, seed=5)
+ev = mse_model.evaluate(val)
+print("mse loss:", round(h["loss"][0], 4), "->", round(h["loss"][-1], 5))
+print("mse val:", "loss", round(ev["loss"], 5), "mae", round(ev["mae"], 5), "mse", round(ev["mse"], 5))
+
+path = base + "/b_model.nyxk"
+mse_model.save(path)
+loaded = ai.load_model(path)
+p1 = mse_model.predict(val).tolist()
+p2 = loaded.predict(val).tolist()
+max_diff = 0.0
+for a, b in zip(p1, p2):
+    d = abs(a[0] - b[0])
+    if d > max_diff:
+        max_diff = d
+print("reload preds max diff:", max_diff)
+print("reload eval equal:", loaded.evaluate(val)["loss"] == ev["loss"])
+print("first 3 preds:", [[round(v[0], 4)] for v in p1[:3]])
+
+# 2) Huber: robust to outliers.
+huber = ai.Sequential([ai.Dense(2, 24), ai.Tanh(), ai.Dense(24, 1)])
+huber.compile(optimizer=ai.Adam(lr=0.02), loss=ai.Huber(delta=1.0))
+hh = huber.fit(train, epochs=140, batch_size=12, verbose=False, seed=5)
+hev = huber.evaluate(val)
+print("huber loss:", round(hh["loss"][0], 4), "->", round(hh["loss"][-1], 5),
+      "val:", round(hev["loss"], 5))
+
+# 3) MAE: L1 objective.
+mae = ai.Sequential([ai.Dense(2, 24), ai.Tanh(), ai.Dense(24, 1)])
+mae.compile(optimizer=ai.Adam(lr=0.02), loss=ai.MAE())
+mh = mae.fit(train, epochs=160, batch_size=12, verbose=False, seed=5)
+mev = mae.evaluate(val)
+print("mae loss:", round(mh["loss"][0], 4), "->", round(mh["loss"][-1], 5),
+      "val:", round(mev["loss"], 5))
+
+# Raw tensor / array datasets work with the same four-line workflow.
+rx = [[float(i) * 0.1 - 1.0] for i in range(21)]
+ry = [3.0 * (float(i) * 0.1 - 1.0) - 0.5 for i in range(21)]
+arr = ai.Dataset.from_arrays(rx, ry)
+m2 = ai.Sequential([ai.Dense(1, 12), ai.Tanh(), ai.Dense(12, 1)])
+m2.compile(optimizer=ai.Adam(lr=0.05), loss=ai.MSE())
+h2 = m2.fit(arr, epochs=120, batch_size=7, verbose=False, seed=2)
+print("arrays:", arr.task, arr.x_shape, arr.y_shape,
+      round(h2["loss"][0], 4), "->", round(h2["loss"][-1], 5))
+
+ok = (ev["loss"] < 0.02 and ev["mae"] < 0.1 and max_diff == 0.0
+      and hh["loss"][-1] < hh["loss"][0] and mh["loss"][-1] < mh["loss"][0]
+      and h2["loss"][-1] < 0.02)
+print("B_OK", ok)

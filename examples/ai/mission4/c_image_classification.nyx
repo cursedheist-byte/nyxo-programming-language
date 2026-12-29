@@ -1,0 +1,76 @@
+# Example C - image classification from PNG folders with vision + Conv2D.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/mission4/c_image_classification.nyx
+#
+# Two synthetic classes are written as 12x12 grayscale PNG files (bright
+# top-left block vs bright bottom-right block) using ai.vision.Image, loaded
+# back through Dataset.from_images (PNG decode + bilinear resize to 8x8), and
+# trained with a small convolutional network.
+import os
+import nyxo.ai as ai
+
+base = ".tmp/mission4"
+if not os.path.exists(base):
+    os.makedirs(base)
+
+root = base + "/c_images"
+names = ["top_left", "bottom_right"]
+if not os.path.exists(root):
+    for ci in range(2):
+        class_dir = root + "/" + names[ci]
+        os.makedirs(class_dir)
+        for k in range(8):
+            img = ai.vision.Image(12, 12, 1)
+            level = 0.82 + ((k % 3) - 1) * 0.05
+            bg = 0.10 + ((k % 2) - 0.5) * 0.04
+            for y in range(12):
+                for x in range(12):
+                    if ci == 0:
+                        on = y < 6 and x < 6
+                    else:
+                        on = y >= 6 and x >= 6
+                    img.set_pixel(x, y, [level if on else bg])
+            img.save(class_dir + "/img_" + str(k) + ".png")
+
+# A direct PNG save/load/to_tensor check on the vision API.
+probe = ai.vision.Image.open(root + "/" + "top_left" + "/img_0.png")
+probe = probe.resize(8, 8, mode="bilinear")
+t = probe.to_tensor()
+print("probe image:", str(probe), "tensor:", t.shape, "dtype:", t.dtype)
+
+data = ai.Dataset.from_images(root, width=8, height=8, grayscale=True, normalize=True)
+print("data:", str(data))
+print("classes/shapes:", data.classes, data.x_shape, data.y_shape)
+train, val = data.split(0.25, seed=5)
+
+model = ai.Sequential([
+    ai.Conv2D(1, 4, 3, padding=1),
+    ai.ReLU(),
+    ai.MaxPool2D(2),
+    ai.Conv2D(4, 8, 3, padding=1),
+    ai.ReLU(),
+    ai.MaxPool2D(2),
+    ai.Flatten(),
+    ai.Dense(32, 2),
+])
+model.compile(optimizer=ai.AdamW(lr=0.02), loss=ai.CrossEntropy(), metrics=["accuracy"])
+print("params:", model.count_params(), "split:", len(train), len(val))
+h = model.fit(train, epochs=35, batch_size=4, verbose=False, seed=9)
+ev = model.evaluate(val)
+print("loss:", round(h["loss"][0], 4), "->", round(h["loss"][-1], 4))
+print("train acc:", h["accuracy"][-1], "val acc:", ev["accuracy"], "val loss:", round(ev["loss"], 4))
+print("val labels:", val.y.tolist(), "pred:", model.predict_classes(val).tolist())
+
+path = base + "/c_model.nyxk"
+model.save(path)
+loaded = ai.load_model(path)
+print("reload preds equal:", loaded.predict_classes(val).tolist() == model.predict_classes(val).tolist())
+print("reload eval equal:", loaded.evaluate(val)["accuracy"] == ev["accuracy"])
+
+# Single-image inference through the plain tensor input.
+single = ai.tensor.Tensor([t.tolist()])
+scores = loaded.predict(single).tolist()[0]
+print("single image logits:", [round(v, 4) for v in scores],
+      "pred class:", loaded.predict_classes(single).tolist())
+print("C_OK", h["loss"][-1] < h["loss"][0] and ev["accuracy"] >= 0.99)

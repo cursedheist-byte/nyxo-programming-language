@@ -1143,10 +1143,22 @@ fn save_checkpoint_file(seq: &Rc<RefCell<SeqObj>>, path: &str) -> Result<(), Nyx
     let layer = Layer::Sequential(Rc::clone(seq));
     let arch = layer_arch(&layer)?;
     let weights = layer.state_dict();
+    let nparams = layer.parameters().len();
     let (compile_json, opt_state) = {
         let s = seq.borrow();
         let cj = s.compile.as_ref().map(|c| c.to_json());
-        let os = s.optimizer.as_ref().map(|o| o.borrow().state_dict());
+        // An optimizer attached before LoRA adapters were merged (or attached)
+        // may still index parameters that no longer exist.  Drop its state in
+        // that case: the weights and compile config still round-trip and a
+        // fresh optimizer is built on load.
+        let os = s.optimizer.as_ref().and_then(|o| {
+            let b = o.borrow();
+            if b.param_count() == nparams {
+                Some(b.state_dict())
+            } else {
+                None
+            }
+        });
         (cj, os)
     };
     let bytes = checkpoint_bytes(Some(arch), compile_json, &weights, opt_state.as_deref())?;

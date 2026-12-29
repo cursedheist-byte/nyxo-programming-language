@@ -1,0 +1,107 @@
+# Example E - fine-tuning a saved model with LoRA adapters.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/mission4/e_finetune_lora.nyx
+#
+# 1. Train a small classifier on the source task (class 0 lower-left, class 1
+#    upper-right), save it, and reload it.
+# 2. The new task keeps the same inputs but SWAPS the labels.  The base model
+#    scores 0% before adaptation.
+# 3. Attach a LoRA adapter to the output Dense layer (base weights frozen, only
+#    rank* (in+out) adapter parameters trainable), recompile so the optimizer
+#    sees the adapter parameters, and fit on the new labels.
+# 4. Saving a model with unmerged adapters is rejected explicitly; merge_lora()
+#    folds the adapter into the base weight, after which save/load round-trips.
+# 5. Verify the frozen hidden layer did not change and the merged model keeps
+#    the adapted predictions.
+import os
+import nyxo.ai as ai
+
+base = ".tmp/mission4"
+if not os.path.exists(base):
+    os.makedirs(base)
+
+def make_points(flip):
+    xs = []
+    ys = []
+    for i in range(16):
+        dx = ((i % 4) - 1.5) * 0.22
+        dy = ((i // 4) - 1.0) * 0.22
+        if i % 2 == 0:
+            x1 = -1.0 + dx
+            x2 = -1.0 + dy
+            label = 0
+        else:
+            x1 = 1.0 + dx
+            x2 = 1.0 + dy
+            label = 1
+        if flip:
+            label = 1 - label
+        xs.append([x1, x2])
+        ys.append(label)
+    return xs, ys
+
+src_x, src_y = make_points(False)
+new_x, new_y = make_points(True)
+src = ai.Dataset.from_arrays(src_x, src_y)
+new = ai.Dataset.from_arrays(new_x, new_y)
+
+model = ai.Sequential([
+    ai.Dense(2, 16, seed=11),
+    ai.Tanh(),
+    ai.Dense(16, 16, seed=12),
+    ai.Tanh(),
+    ai.Dense(16, 2, seed=13),
+])
+model.compile(optimizer=ai.Adam(lr=0.03), loss=ai.CrossEntropy())
+h = model.fit(src, epochs=80, batch_size=4, verbose=False, seed=3)
+print("base source acc:", model.evaluate(src)["accuracy"], "params:", model.count_params())
+
+base_path = base + "/e_base.nyxk"
+model.save(base_path)
+ft = ai.load_model(base_path)
+before_acc = ft.evaluate(new)["accuracy"]
+before_loss = ft.evaluate(new)["loss"]
+print("reloaded base new-task acc/loss:", round(before_acc, 3), round(before_loss, 4))
+
+hidden_before = ft.layers[0].state_dict()["weight"].tolist()
+
+# Freeze the hidden base layers and attach LoRA to the output layer only:
+# a rank-4 adapter on the 16->2 projection (4*(16+2) = 72 trainable params).
+ft.layers[0].set_requires_grad(False)
+ft.layers[1].set_requires_grad(False)
+ft.layers[2].attach_lora(4, alpha=8.0, seed=21)
+print("params with adapter:", ft.count_params(), "adapter params:", 4 * (16 + 2))
+# Recompile after attaching so the optimizer includes the adapter tensors.
+ft.compile(optimizer=ai.Adam(lr=0.05), loss=ai.CrossEntropy())
+hf = ft.fit(new, epochs=120, batch_size=4, verbose=False, seed=4)
+after_acc = ft.evaluate(new)["accuracy"]
+after_loss = ft.evaluate(new)["loss"]
+print("adapter train loss:", round(hf["loss"][0], 4), "->", round(hf["loss"][-1], 4))
+print("adapted new-task acc/loss:", round(after_acc, 3), round(after_loss, 4))
+print("new-task preds:", ft.predict_classes(new).tolist())
+
+hidden_after = ft.layers[0].state_dict()["weight"].tolist()
+print("frozen hidden layer unchanged:", hidden_before == hidden_after)
+
+try:
+    ft.save(base + "/e_unmerged.nyxk")
+    print("unmerged save: allowed")
+except NotImplementedError as e:
+    print("unmerged save: NotImplementedError", "merge_lora" in str(e))
+
+ft.layers[2].merge_lora()
+print("params after merge:", ft.count_params())
+merged_pred = ft.predict_classes(new).tolist()
+merged_path = base + "/e_finetuned.nyxk"
+ft.save(merged_path)
+merged = ai.load_model(merged_path)
+print("merged reload params:", merged.count_params())
+print("merged reload preds equal:", merged.predict_classes(new).tolist() == merged_pred)
+print("merged reload acc:", merged.evaluate(new)["accuracy"])
+print("source acc after adaptation:", round(ft.evaluate(src)["accuracy"], 3))
+
+ok = (h["accuracy"][-1] >= 0.99 and before_acc <= 0.05 and after_acc >= 0.99
+      and after_loss < before_loss and hidden_before == hidden_after
+      and merged.predict_classes(new).tolist() == merged_pred)
+print("E_OK", ok)

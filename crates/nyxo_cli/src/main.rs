@@ -1106,7 +1106,6 @@ fn ai_infer(rest: &[String]) -> i32 {
             }
             "--quiet" => {
                 quiet = true;
-                kwargs.push(("quiet".to_string(), nyx_runtime::Value::Bool(true)));
             }
             other if other.starts_with("--") => {
                 eprintln!("error[NYX0001]: unknown option `{}`", other);

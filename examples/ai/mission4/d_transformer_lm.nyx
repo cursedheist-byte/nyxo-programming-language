@@ -1,0 +1,96 @@
+# Example D - a tiny causal transformer language model trained with the
+# four-line workflow on a character-level next-token dataset.
+#
+# Run from the repository root:
+#   nyxo run examples/ai/mission4/d_transformer_lm.nyx
+#
+# Corpus: a synthetic periodic alphabet "abcdefgh" repeated many times.  Every
+# character deterministically predicts the next one, so a small model can learn
+# the transition table; this demonstrates the mechanics (token-level
+# CrossEntropy on [B,T,C] logits, Embedding + TransformerBlock, greedy
+# generation, checkpoint round-trip), not open-domain language quality.
+import os
+import nyxo.ai as ai
+
+base = ".tmp/mission4"
+if not os.path.exists(base):
+    os.makedirs(base)
+
+text_path = base + "/d_corpus.txt"
+if not os.path.exists(text_path):
+    open(text_path, "w").write("abcdefgh" * 22)
+
+data = ai.Dataset.from_text(text_path, seq_len=10, stride=3)
+print("data:", str(data), "vocab:", data.vocab)
+print("shapes:", data.x_shape, data.y_shape, "windows:", data.n)
+if data.n > 20:
+    data = data.take([i for i in range(0, 40)])
+    print("using windows:", data.n)
+
+model = ai.Sequential([
+    ai.Embedding(len(data.vocab), 16, seed=1),
+    ai.TransformerBlock(
+        hidden_size=16,
+        n_heads=2,
+        n_kv_heads=1,
+        intermediate_size=32,
+        activation="gelu",
+        dropout=0.0,
+        seed=5,
+    ),
+    ai.Dense(16, len(data.vocab), seed=2),
+])
+model.compile(optimizer=ai.AdamW(lr=0.02), loss=ai.CrossEntropy(), metrics=["accuracy"])
+print("params:", model.count_params())
+
+h = model.fit(data, epochs=120, batch_size=8, verbose=False, seed=7)
+ev = model.evaluate(data)
+print("loss:", round(h["loss"][0], 4), "->", round(h["loss"][-1], 4))
+print("accuracy:", round(h["accuracy"][0], 4), "->", round(h["accuracy"][-1], 4))
+print("eval keys:", sorted(ev.keys()), "eval acc:", round(ev["accuracy"], 4))
+
+vocab = data.vocab
+
+def encode_char(ch):
+    for i in range(len(vocab)):
+        if vocab[i] == ch:
+            return i
+    return 0
+
+def decode_ids(ids):
+    out = ""
+    for i in range(len(ids)):
+        out = out + vocab[ids[i]]
+    return out
+
+def greedy(model, prompt, steps):
+    ids = []
+    for i in range(len(prompt)):
+        ids.append(encode_char(prompt[i]))
+    for step in range(steps):
+        window = ids[len(ids) - 10:]
+        xb = ai.tensor.Tensor([window], dtype="int64")
+        logits = model(xb).tolist()[0][len(window) - 1]
+        best = 0
+        for j in range(1, len(logits)):
+            if logits[j] > logits[best]:
+                best = j
+        ids.append(best)
+    return decode_ids(ids[len(ids) - steps - len(prompt):])
+
+generated = greedy(model, "abcdef", 16)
+print("greedy continuation:", generated[len("abcdef"):])
+print("expected continuation:", "ghabcdefghabcdef")
+
+path = base + "/d_model.nyxk"
+model.save(path)
+loaded = ai.load_model(path)
+print("reload params:", loaded.count_params())
+print("reload eval equal:", loaded.evaluate(data)["loss"] == ev["loss"])
+out1 = model(data.x).tolist()
+out2 = loaded(data.x).tolist()
+print("reload logits equal:", out1 == out2)
+generated2 = greedy(loaded, "abcdef", 16)
+print("reload generation equal:", generated2 == generated)
+print("D_OK", h["loss"][-1] < 0.15 and ev["accuracy"] > 0.9
+      and generated[len("abcdef"):] == "ghabcdefghabcdef")
