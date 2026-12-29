@@ -53,7 +53,13 @@ fn meta(category: &str, year: i64, tags: &[&str]) -> Json {
 
 /// Build correlated clustered data: `clusters` random centres with Gaussian
 /// noise of `spread`.  Deterministic for a given seed.
-fn clustered(n: usize, clusters: usize, dim: usize, spread: f32, seed: u64) -> (Vec<Vec<f32>>, Rng) {
+fn clustered(
+    n: usize,
+    clusters: usize,
+    dim: usize,
+    spread: f32,
+    seed: u64,
+) -> (Vec<Vec<f32>>, Rng) {
     let mut rng = Rng::new(seed);
     let centres: Vec<Vec<f32>> = (0..clusters)
         .map(|_| (0..dim).map(|_| rng.normal()).collect())
@@ -67,7 +73,10 @@ fn clustered(n: usize, clusters: usize, dim: usize, spread: f32, seed: u64) -> (
     (out, rng)
 }
 
-fn recall_at_k(exact: &[nyx_agents::vector::SearchHit], approx: &[nyx_agents::vector::SearchHit]) -> f64 {
+fn recall_at_k(
+    exact: &[nyx_agents::vector::SearchHit],
+    approx: &[nyx_agents::vector::SearchHit],
+) -> f64 {
     if exact.is_empty() {
         return 1.0;
     }
@@ -109,7 +118,11 @@ fn ann_recall_matches_exact_for_all_metrics() {
         )
         .unwrap();
         for (i, v) in vectors.iter().enumerate() {
-            let m = meta(if i % 2 == 0 { "even" } else { "odd" }, (i % 5) as i64, &["all"]);
+            let m = meta(
+                if i % 2 == 0 { "even" } else { "odd" },
+                (i % 5) as i64,
+                &["all"],
+            );
             exact.add(format!("p{:04}", i), v, m.clone()).unwrap();
             ann.add(format!("p{:04}", i), v, m).unwrap();
         }
@@ -165,7 +178,10 @@ fn ann_mutations_upsert_delete_tombstones_and_validation() {
     let dim = 4;
     let mut idx = AnnIndex::new(dim, Metric::Cosine).unwrap();
     assert!(idx.is_empty());
-    assert!(idx.search(&[1.0, 0.0, 0.0, 0.0], 3, None).unwrap().is_empty());
+    assert!(idx
+        .search(&[1.0, 0.0, 0.0, 0.0], 3, None)
+        .unwrap()
+        .is_empty());
     assert_eq!(idx.max_level(), 0);
     assert_eq!(idx.deleted_count(), 0);
 
@@ -196,8 +212,12 @@ fn ann_mutations_upsert_delete_tombstones_and_validation() {
 
     for i in 1..30 {
         let a = (i as f32) * 0.07;
-        idx.add(format!("v{}", i), &[a.cos(), a.sin(), 0.1 * i as f32, 1.0], Json::obj())
-            .unwrap();
+        idx.add(
+            format!("v{}", i),
+            &[a.cos(), a.sin(), 0.1 * i as f32, 1.0],
+            Json::obj(),
+        )
+        .unwrap();
     }
     assert_eq!(idx.len(), 30);
     assert_eq!(idx.node_count(), 30);
@@ -214,9 +234,14 @@ fn ann_mutations_upsert_delete_tombstones_and_validation() {
     assert_eq!(idx.node_count(), before_nodes + 1);
     assert_eq!(idx.deleted_count(), 1);
     assert_eq!(idx.vector("x"), Some(&[0.0, 1.0, 0.0, 0.0][..]));
-    assert_eq!(idx.metadata("x").unwrap().get("category").unwrap().as_str(), Some("new"));
+    assert_eq!(
+        idx.metadata("x").unwrap().get("category").unwrap().as_str(),
+        Some("new")
+    );
     // Upsert of a new id returns false.
-    assert!(!idx.upsert("fresh", &[1.0, 0.0, 0.0, 0.0], Json::obj()).unwrap());
+    assert!(!idx
+        .upsert("fresh", &[1.0, 0.0, 0.0, 0.0], Json::obj())
+        .unwrap());
     assert_eq!(idx.len(), 31);
 
     // Removed ids never appear in results; removing twice is idempotent.
@@ -230,7 +255,8 @@ fn ann_mutations_upsert_delete_tombstones_and_validation() {
     assert_eq!(hits.len(), 30);
     assert!(hits.iter().all(|h| h.id != "x"));
     // Deleted ids can be re-added.
-    idx.add("x", &[0.0, 1.0, 0.0, 0.0], meta("readded", 2, &[])).unwrap();
+    idx.add("x", &[0.0, 1.0, 0.0, 0.0], meta("readded", 2, &[]))
+        .unwrap();
     assert!(idx.contains("x"));
     assert_eq!(idx.len(), 31);
     assert_eq!(idx.deleted_count(), 2);
@@ -260,7 +286,10 @@ fn ann_mutations_upsert_delete_tombstones_and_validation() {
         idx.search(&[1.0, 0.0], 3, None),
         Err(AgentError::Vector(_))
     ));
-    assert!(idx.search(&[1.0, 0.0, 0.0, 0.0], 0, None).unwrap().is_empty());
+    assert!(idx
+        .search(&[1.0, 0.0, 0.0, 0.0], 0, None)
+        .unwrap()
+        .is_empty());
 
     // clear resets state and RNG.
     let snapshot = idx.to_json();
@@ -271,17 +300,29 @@ fn ann_mutations_upsert_delete_tombstones_and_validation() {
     assert_eq!(idx.max_level(), 0);
     // Rebuild from scratch yields the same graph as before.
     let mut rebuilt = AnnIndex::new(dim, Metric::Cosine).unwrap();
-    rebuilt.add("x", &[1.0, 0.0, 0.0, 0.0], Json::obj()).unwrap();
+    rebuilt
+        .add("x", &[1.0, 0.0, 0.0, 0.0], Json::obj())
+        .unwrap();
     for i in 1..30 {
         let a = (i as f32) * 0.07;
         rebuilt
-            .add(format!("v{}", i), &[a.cos(), a.sin(), 0.1 * i as f32, 1.0], Json::obj())
+            .add(
+                format!("v{}", i),
+                &[a.cos(), a.sin(), 0.1 * i as f32, 1.0],
+                Json::obj(),
+            )
             .unwrap();
     }
-    rebuilt.upsert("x", &[0.0, 1.0, 0.0, 0.0], meta("new", 1, &[])).unwrap();
-    rebuilt.upsert("fresh", &[1.0, 0.0, 0.0, 0.0], Json::obj()).unwrap();
+    rebuilt
+        .upsert("x", &[0.0, 1.0, 0.0, 0.0], meta("new", 1, &[]))
+        .unwrap();
+    rebuilt
+        .upsert("fresh", &[1.0, 0.0, 0.0, 0.0], Json::obj())
+        .unwrap();
     rebuilt.remove("x");
-    rebuilt.add("x", &[0.0, 1.0, 0.0, 0.0], meta("readded", 2, &[])).unwrap();
+    rebuilt
+        .add("x", &[0.0, 1.0, 0.0, 0.0], meta("readded", 2, &[]))
+        .unwrap();
     for i in 1..25 {
         rebuilt.remove(&format!("v{}", i));
     }
@@ -307,26 +348,31 @@ fn ann_filters_ties_and_empty_queries() {
             (i % 5) as f32 * 0.05,
             1.0,
         ];
-        idx.add(format!("d{:02}", i), &v, meta(cat, (i % 10) as i64, &["tag", cat]))
-            .unwrap();
+        idx.add(
+            format!("d{:02}", i),
+            &v,
+            meta(cat, (i % 10) as i64, &["tag", cat]),
+        )
+        .unwrap();
     }
     let filter_and = Filter::from_json_str(r#"{"category":"alpha","year":{"$gte":3}}"#).unwrap();
-    let exact = idx.search(&[1.0, 0.2, 0.1, 1.0], 100, Some(&filter_and)).unwrap();
+    let exact = idx
+        .search(&[1.0, 0.2, 0.1, 1.0], 100, Some(&filter_and))
+        .unwrap();
     assert!(!exact.is_empty());
     assert!(exact.iter().all(|h| {
         h.metadata.get("category").and_then(|v| v.as_str()) == Some("alpha")
             && h.metadata.get("year").and_then(|v| v.as_i64()).unwrap() >= 3
     }));
-    let expected_count = (0..60)
-        .filter(|i| i % 3 == 0 && (i % 10) >= 3)
-        .count();
+    let expected_count = (0..60).filter(|i| i % 3 == 0 && (i % 10) >= 3).count();
     assert_eq!(exact.len(), expected_count);
 
-    let filter_or = Filter::from_json_str(
-        r#"{"$or":[{"tags":{"$contains":"beta"}},{"year":{"$lte":1}}]}"#,
-    )
-    .unwrap();
-    let hits = idx.search(&[1.0, 0.2, 0.1, 1.0], 100, Some(&filter_or)).unwrap();
+    let filter_or =
+        Filter::from_json_str(r#"{"$or":[{"tags":{"$contains":"beta"}},{"year":{"$lte":1}}]}"#)
+            .unwrap();
+    let hits = idx
+        .search(&[1.0, 0.2, 0.1, 1.0], 100, Some(&filter_or))
+        .unwrap();
     let expected_ids: HashSet<String> = (0..60)
         .filter(|i| i % 3 == 1 || (i % 10) <= 1)
         .map(|i| format!("d{:02}", i))
@@ -338,8 +384,14 @@ fn ann_filters_ties_and_empty_queries() {
 
     // Filter that matches nothing, and k = 0.
     let none = Filter::from_json_str(r#"{"category":"does-not-exist"}"#).unwrap();
-    assert!(idx.search(&[1.0, 0.0, 0.0, 1.0], 5, Some(&none)).unwrap().is_empty());
-    assert!(idx.search(&[1.0, 0.0, 0.0, 1.0], 0, None).unwrap().is_empty());
+    assert!(idx
+        .search(&[1.0, 0.0, 0.0, 1.0], 5, Some(&none))
+        .unwrap()
+        .is_empty());
+    assert!(idx
+        .search(&[1.0, 0.0, 0.0, 1.0], 0, None)
+        .unwrap()
+        .is_empty());
 
     // k larger than the active set: all live entries returned, sorted.
     let all = idx.search(&[1.0, 0.0, 0.0, 1.0], 1000, None).unwrap();
@@ -480,16 +532,27 @@ fn ann_persistence_roundtrip_and_continuation() {
     // VectorIndex (exact) persistence round-trip and bit-exact floats.
     let mut exact = VectorIndex::new(dim, Metric::Euclidean).unwrap();
     for (i, v) in vectors.iter().take(30).enumerate() {
-        exact.add(format!("e{:02}", i), v, meta("e", i as i64, &[])).unwrap();
+        exact
+            .add(format!("e{:02}", i), v, meta("e", i as i64, &[]))
+            .unwrap();
     }
     let exact_path = dir.join("exact.vec.json");
     exact.save(&exact_path).unwrap();
     let exact_loaded = VectorIndex::load(&exact_path).unwrap();
-    assert_eq!(exact.to_json().stringify(), exact_loaded.to_json().stringify());
-    assert_eq!(exact.to_json().get("format").unwrap().as_str(), Some(VECTOR_INDEX_FORMAT));
+    assert_eq!(
+        exact.to_json().stringify(),
+        exact_loaded.to_json().stringify()
+    );
+    assert_eq!(
+        exact.to_json().get("format").unwrap().as_str(),
+        Some(VECTOR_INDEX_FORMAT)
+    );
     for i in 0..30 {
         let id = format!("e{:02}", i);
-        assert_eq!(exact.vector(&id).unwrap(), exact_loaded.vector(&id).unwrap());
+        assert_eq!(
+            exact.vector(&id).unwrap(),
+            exact_loaded.vector(&id).unwrap()
+        );
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -513,7 +576,10 @@ fn ann_from_json_rejects_corrupted_documents() {
         let r = AnnIndex::from_json(&doc);
         assert!(r.is_err(), "{} unexpectedly accepted", label);
         assert!(
-            matches!(r.err().unwrap(), AgentError::Invalid(_) | AgentError::Vector(_)),
+            matches!(
+                r.err().unwrap(),
+                AgentError::Invalid(_) | AgentError::Vector(_)
+            ),
             "{} returned wrong error kind",
             label
         );
@@ -542,7 +608,9 @@ fn ann_from_json_rejects_corrupted_documents() {
         expect_err(label, j);
     }
     let mut j = good.clone();
-    j.get_mut("config").unwrap().set("metric", Json::str("hamming"));
+    j.get_mut("config")
+        .unwrap()
+        .set("metric", Json::str("hamming"));
     expect_err("bad metric", j);
     let mut j = good.clone();
     j.set("config", Json::Null);
@@ -579,7 +647,17 @@ fn ann_from_json_rejects_corrupted_documents() {
     expect_err("wrong vector dim", j);
 
     let mut j = good.clone();
-    set_node_field(&mut j, 1, "vector", Json::Array(vec![Json::Float(f64::INFINITY), Json::int(0), Json::int(0), Json::int(0)]));
+    set_node_field(
+        &mut j,
+        1,
+        "vector",
+        Json::Array(vec![
+            Json::Float(f64::INFINITY),
+            Json::int(0),
+            Json::int(0),
+            Json::int(0),
+        ]),
+    );
     expect_err("non-finite vector", j);
 
     let mut j = good.clone();
@@ -600,7 +678,12 @@ fn ann_from_json_rejects_corrupted_documents() {
 
     // Neighbor layer count mismatch (node 0 has level 0 => exactly 1 layer).
     let mut j = good.clone();
-    set_node_field(&mut j, 0, "neighbors", Json::Array(vec![Json::Array(vec![]), Json::Array(vec![])]));
+    set_node_field(
+        &mut j,
+        0,
+        "neighbors",
+        Json::Array(vec![Json::Array(vec![]), Json::Array(vec![])]),
+    );
     expect_err("too many neighbor layers", j);
 
     // Helper to mutate node 0's layer-0 neighbor list (node 0 has level 0?
@@ -616,15 +699,30 @@ fn ann_from_json_rejects_corrupted_documents() {
     let self_idx = level0_idx as i64;
 
     let mut j = good.clone();
-    set_node_field(&mut j, level0_idx, "neighbors", Json::Array(vec![Json::Array(vec![Json::int(self_idx)])]));
+    set_node_field(
+        &mut j,
+        level0_idx,
+        "neighbors",
+        Json::Array(vec![Json::Array(vec![Json::int(self_idx)])]),
+    );
     expect_err("self loop", j);
 
     let mut j = good.clone();
-    set_node_field(&mut j, level0_idx, "neighbors", Json::Array(vec![Json::Array(vec![Json::int(9999)])]));
+    set_node_field(
+        &mut j,
+        level0_idx,
+        "neighbors",
+        Json::Array(vec![Json::Array(vec![Json::int(9999)])]),
+    );
     expect_err("out-of-range neighbor", j);
 
     let mut j = good.clone();
-    set_node_field(&mut j, level0_idx, "neighbors", Json::Array(vec![Json::Array(vec![Json::int(-1)])]));
+    set_node_field(
+        &mut j,
+        level0_idx,
+        "neighbors",
+        Json::Array(vec![Json::Array(vec![Json::int(-1)])]),
+    );
     expect_err("negative neighbor", j);
 
     // Duplicate neighbor ids and degree overflow need a config with small m.
@@ -646,7 +744,12 @@ fn ann_from_json_rejects_corrupted_documents() {
     let other = if s_level0 == 0 { 1 } else { 0 } as i64;
 
     let mut j = small_good.clone();
-    set_node_field(&mut j, s_level0, "neighbors", Json::Array(vec![Json::Array(vec![Json::int(other), Json::int(other)])]));
+    set_node_field(
+        &mut j,
+        s_level0,
+        "neighbors",
+        Json::Array(vec![Json::Array(vec![Json::int(other), Json::int(other)])]),
+    );
     expect_err("duplicate neighbor", j);
 
     // m = 2 => layer 0 limit is 4; five distinct neighbors overflow.
@@ -657,7 +760,12 @@ fn ann_from_json_rejects_corrupted_documents() {
         .map(|i| Json::int(i as i64))
         .collect();
     assert_eq!(five.len(), 5);
-    set_node_field(&mut j, s_level0, "neighbors", Json::Array(vec![Json::Array(five)]));
+    set_node_field(
+        &mut j,
+        s_level0,
+        "neighbors",
+        Json::Array(vec![Json::Array(five)]),
+    );
     expect_err("degree overflow", j);
 
     // Top-level consistency.

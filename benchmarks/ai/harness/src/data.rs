@@ -5,9 +5,7 @@
 
 use std::time::Instant;
 
-use nyx_data::{
-    read_csv, Agg, AggOp, CmpOp, Column, JoinType, SortOrder, Table, Value,
-};
+use nyx_data::{read_csv, Agg, AggOp, CmpOp, Column, JoinType, SortOrder, Table, Value};
 use nyx_json::Json;
 
 use crate::common::*;
@@ -185,7 +183,12 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             base.schema_string()
         ));
     }
-    if base.column("amount").map_err(|e| e.to_string())?.null_count() != 0 {
+    if base
+        .column("amount")
+        .map_err(|e| e.to_string())?
+        .null_count()
+        != 0
+    {
         return Err("amount column unexpectedly contains nulls".to_string());
     }
     println!(
@@ -208,14 +211,8 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
         let mut extra = shape_extra(&parsed);
         extra.push(("csv_bytes".to_string(), Json::int(csv_bytes as i64)));
         extra.push(("csv_fnv1a".to_string(), Json::str(&csv_fnv1a)));
-        extra.push(ids_extra(
-            "head_ids",
-            &id_values(&parsed, 0, 8)?,
-        ));
-        extra.push(ids_extra(
-            "tail_ids",
-            &id_values(&parsed, CSV_ROWS - 8, 8)?,
-        ));
+        extra.push(ids_extra("head_ids", &id_values(&parsed, 0, 8)?));
+        extra.push(ids_extra("tail_ids", &id_values(&parsed, CSV_ROWS - 8, 8)?));
         push_row(
             &mut rows,
             "data.csv.read_200k_rows",
@@ -235,9 +232,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             ("amount", CmpOp::Gt, Value::Float(500.0)),
             ("active", CmpOp::Eq, Value::Bool(true)),
         ];
-        let filtered = base
-            .filter_all(&preds)
-            .map_err(|e| e.to_string())?;
+        let filtered = base.filter_all(&preds).map_err(|e| e.to_string())?;
         // Independent reference count and first/last matching ids.
         let mut expected_count = 0usize;
         let mut expected_first = None;
@@ -309,9 +304,7 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
             Agg::new("qty", AggOp::Sum),
             Agg::new("note", AggOp::Count),
         ];
-        let grouped = base
-            .group_by(&["cat"], &aggs)
-            .map_err(|e| e.to_string())?;
+        let grouped = base.group_by(&["cat"], &aggs).map_err(|e| e.to_string())?;
         if grouped.num_rows() != 8 || grouped.schema_string() != GROUP_SCHEMA {
             return Err(format!(
                 "group_by shape/schema changed: {}x{} {}",
@@ -323,7 +316,8 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
         let mut total_amount = 0.0f64;
         let mut total_qty = 0i64;
         for r in 0..8 {
-            if grouped.get(r, "cat").map_err(|e| e.to_string())? != Value::Str(format!("cat_{}", r)) {
+            if grouped.get(r, "cat").map_err(|e| e.to_string())? != Value::Str(format!("cat_{}", r))
+            {
                 return Err("group keys are not sorted cat_0..cat_7".to_string());
             }
             match grouped.get(r, "sum_amount").map_err(|e| e.to_string())? {
@@ -334,16 +328,16 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
                 Value::Int(x) => total_qty += x,
                 other => return Err(format!("sum_qty not int: {:?}", other)),
             }
-            if grouped.get(r, "count_note").map_err(|e| e.to_string())? != Value::Int((CSV_ROWS / 8) as i64) {
+            if grouped.get(r, "count_note").map_err(|e| e.to_string())?
+                != Value::Int((CSV_ROWS / 8) as i64)
+            {
                 return Err("count_note per group mismatch".to_string());
             }
         }
         let direct_amount: f64 = (0..CSV_ROWS)
             .map(|i| ((i * 7919) % 100_000) as f64 / 100.0)
             .sum();
-        let direct_qty: i64 = (0..CSV_ROWS)
-            .map(|i| (((i * 13) % 50) + 1) as i64)
-            .sum();
+        let direct_qty: i64 = (0..CSV_ROWS).map(|i| (((i * 13) % 50) + 1) as i64).sum();
         if (total_amount - direct_amount).abs() > 1e-6 * direct_amount.abs() {
             return Err(format!(
                 "group amount total mismatch: {} vs {}",
@@ -410,17 +404,12 @@ pub fn run_data() -> Result<Vec<BenchRow>, String> {
         let fp = table_fingerprint(&sorted);
         let (warmup, iters) = (2usize, 30usize);
         let timing = time_reps(warmup, iters, || {
-            let s = base
-                .sort_by(std::hint::black_box(&keys))
-                .expect("sort_by");
+            let s = base.sort_by(std::hint::black_box(&keys)).expect("sort_by");
             std::hint::black_box(s);
         });
         let mut extra = shape_extra(&sorted);
         extra.push(ids_extra("head_ids", &id_values(&sorted, 0, 8)?));
-        extra.push(ids_extra(
-            "tail_ids",
-            &id_values(&sorted, CSV_ROWS - 8, 8)?,
-        ));
+        extra.push(ids_extra("tail_ids", &id_values(&sorted, CSV_ROWS - 8, 8)?));
         push_row(
             &mut rows,
             "data.sort_200k_rows",

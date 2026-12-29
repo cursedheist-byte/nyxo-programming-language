@@ -649,7 +649,10 @@ fn eval_node(
                 return Err(unsupported(
                     id,
                     node,
-                    format!("OpenCL softmax normalizes the last axis only (axis {})", axis),
+                    format!(
+                        "OpenCL softmax normalizes the last axis only (axis {})",
+                        axis
+                    ),
                 ));
             }
             Ok(args[0].softmax(stream)?)

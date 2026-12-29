@@ -1,4 +1,4 @@
-﻿//! `hashlib`, `hmac`, `secrets` and `uuid`.
+//! `hashlib`, `hmac`, `secrets` and `uuid`.
 //!
 //! `docs/spec/02-python-compatibility.md:207` puts these in the
 //! performance/security-sensitive tier, which the spec says must use vetted
@@ -827,8 +827,12 @@ fn digest_sized(name: &str, data: &[u8], size: Option<usize>) -> Result<Vec<u8>,
 fn hash_instance(class_name: &str, algorithm: &str, seed: Vec<u8>) -> Value {
     let class = crate::interp::builtin_exception_class(class_name);
     let mut inst = Instance::new(class);
-    inst.attrs.borrow_mut().insert_str("_algorithm", Value::str(algorithm));
-    inst.attrs.borrow_mut().insert_str("_data", Value::bytes(seed));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_algorithm", Value::str(algorithm));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_data", Value::bytes(seed));
     Value::Instance(Rc::new(RefCell::new(inst)))
 }
 
@@ -893,7 +897,9 @@ fn hash_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
                     _ => Vec::new(),
                 };
                 data.extend_from_slice(extra);
-                inst.attrs.borrow_mut().insert_str("_data", Value::bytes(data));
+                inst.attrs
+                    .borrow_mut()
+                    .insert_str("_data", Value::bytes(data));
             }
             Ok(Value::None)
         }
@@ -969,9 +975,15 @@ fn new_hmac(args: &[Value], kwargs: &[(String, Value)]) -> Result<Value, NyxErro
     };
     let class = crate::interp::builtin_exception_class("hmac.HMAC");
     let mut inst = Instance::new(class);
-    inst.attrs.borrow_mut().insert_str("_algorithm", Value::str(&algo));
-    inst.attrs.borrow_mut().insert_str("_key", Value::bytes(key));
-    inst.attrs.borrow_mut().insert_str("_data", Value::bytes(msg));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_algorithm", Value::str(&algo));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_key", Value::bytes(key));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_data", Value::bytes(msg));
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
 
@@ -1001,7 +1013,9 @@ fn hmac_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
                     _ => Vec::new(),
                 };
                 data.extend_from_slice(extra);
-                inst.attrs.borrow_mut().insert_str("_data", Value::bytes(data));
+                inst.attrs
+                    .borrow_mut()
+                    .insert_str("_data", Value::bytes(data));
             }
             Ok(Value::None)
         }
@@ -1020,7 +1034,9 @@ fn hmac_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, NyxErr
                 let data = hash_data(recv);
                 let _ = src;
                 dst.borrow_mut()
-                    .attrs.borrow_mut().insert_str("_data", Value::bytes(data));
+                    .attrs
+                    .borrow_mut()
+                    .insert_str("_data", Value::bytes(data));
             }
             Ok(built)
         }
@@ -1065,7 +1081,9 @@ fn uuid_instance(bytes: [u8; 16]) -> Value {
         class.attr_order.borrow_mut().push("__index__".to_string());
     }
     let mut inst = Instance::new(class);
-    inst.attrs.borrow_mut().insert_str("_bytes", Value::bytes(bytes.to_vec()));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_bytes", Value::bytes(bytes.to_vec()));
     Value::Instance(Rc::new(RefCell::new(inst)))
 }
 
@@ -1419,7 +1437,9 @@ fn hashlib_call(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Resul
         // CPython exposes it as a constructor keyword.
         if let (Some(Value::Int(n)), Value::Instance(i)) = (kwarg(kwargs, "digest_size"), &inst) {
             i.borrow_mut()
-                .attrs.borrow_mut().insert_str("_digest_size", Value::Int(n));
+                .attrs
+                .borrow_mut()
+                .insert_str("_digest_size", Value::Int(n));
         }
         return Ok(inst);
     }

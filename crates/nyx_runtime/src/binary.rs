@@ -621,9 +621,7 @@ fn pack(
                             match f.code {
                                 b'e' => {
                                     let half = f64_to_f16_bits(v).ok_or_else(|| {
-                                        struct_error(
-                                            "float too large to pack with e format",
-                                        )
+                                        struct_error("float too large to pack with e format")
                                     })?;
                                     put_int(&mut out, half as u64, 2, order);
                                 }
@@ -1776,13 +1774,7 @@ pub fn import(name: &str) -> Option<Value> {
         )),
         "struct" => Some(module(
             "struct",
-            [
-                "calcsize",
-                "pack",
-                "pack_into",
-                "unpack",
-                "unpack_from",
-            ]
+            ["calcsize", "pack", "pack_into", "unpack", "unpack_from"]
                 .iter()
                 .map(|n| (*n, qualified("struct", n)))
                 .chain(std::iter::once((

@@ -7,7 +7,11 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Rng {
-        Rng(if seed == 0 { 0x2545_f491_4f6c_dd1d } else { seed })
+        Rng(if seed == 0 {
+            0x2545_f491_4f6c_dd1d
+        } else {
+            seed
+        })
     }
     fn next(&mut self) -> u64 {
         let mut x = self.0;
@@ -45,7 +49,11 @@ fn csv_malformed_inputs_are_rejected_or_bounded() {
         "a,b\n\"x\"\"y,1\n", // unclosed quote after escaped quote
     ];
     for input in bad {
-        assert!(read_csv(input).is_err(), "malformed CSV accepted: {:?}", input);
+        assert!(
+            read_csv(input).is_err(),
+            "malformed CSV accepted: {:?}",
+            input
+        );
     }
     // Empty input / header only are handled explicitly.
     assert!(read_csv("").is_err());
@@ -58,7 +66,11 @@ fn csv_malformed_inputs_are_rejected_or_bounded() {
     assert_eq!(t.num_rows(), 2);
     assert_eq!(t.num_columns(), 2);
     let encoded = t.to_csv();
-    assert!(read_csv(&encoded).is_ok(), "to_csv output did not reparse: {:?}", encoded);
+    assert!(
+        read_csv(&encoded).is_ok(),
+        "to_csv output did not reparse: {:?}",
+        encoded
+    );
 }
 
 #[test]
@@ -118,7 +130,11 @@ fn seeded_csv_mutations_never_panic() {
             }
         }
     }
-    assert!(ok_count > 100, "parser accepted only {} mutated inputs", ok_count);
+    assert!(
+        ok_count > 100,
+        "parser accepted only {} mutated inputs",
+        ok_count
+    );
 }
 
 #[test]
@@ -156,7 +172,11 @@ fn jsonl_rejects_non_objects_nested_values_and_bad_json() {
         "{\"a\":1}\n[2]\n",
     ];
     for input in bad {
-        assert!(read_jsonl(input).is_err(), "malformed JSONL accepted: {:?}", input);
+        assert!(
+            read_jsonl(input).is_err(),
+            "malformed JSONL accepted: {:?}",
+            input
+        );
     }
     // Empty / blank input yields an empty table.
     let empty = read_jsonl("\n \n\n").unwrap();
@@ -214,13 +234,21 @@ fn seeded_jsonl_mutations_never_panic() {
             assert_eq!(t2.to_jsonl().unwrap(), out);
         }
     }
-    assert!(ok_count > 50, "accepted only {} mutated JSONL inputs", ok_count);
+    assert!(
+        ok_count > 50,
+        "accepted only {} mutated JSONL inputs",
+        ok_count
+    );
 }
 
 #[test]
 fn deeply_nested_jsonl_line_is_rejected_without_stack_overflow() {
     let line = format!("{{\"a\":{}{}}}", "[".repeat(5_000), "]".repeat(5_000));
     assert!(read_jsonl(&line).is_err());
-    let line2 = format!("{}{}", "{\"a\":".repeat(5_000), format!("1{}", "}".repeat(5_000)));
+    let line2 = format!(
+        "{}{}",
+        "{\"a\":".repeat(5_000),
+        format!("1{}", "}".repeat(5_000))
+    );
     assert!(read_jsonl(&line2).is_err());
 }

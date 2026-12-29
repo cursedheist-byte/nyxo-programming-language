@@ -2677,7 +2677,10 @@ fn opencl_info_dict() -> Value {
                     "global_memory_bytes",
                     Value::Int(d.global_memory_bytes as i64),
                 ),
-                ("local_memory_bytes", Value::Int(d.local_memory_bytes as i64)),
+                (
+                    "local_memory_bytes",
+                    Value::Int(d.local_memory_bytes as i64),
+                ),
                 (
                     "max_work_group_size",
                     Value::Int(d.max_work_group_size as i64),
@@ -3392,11 +3395,7 @@ pub fn call_fn(
                 })
                 .collect();
             let gpu = nyx_tensor::gpu::probe_opencl();
-            let gpu_names: Vec<Value> = gpu
-                .devices
-                .iter()
-                .map(|d| Value::str(&d.name))
-                .collect();
+            let gpu_names: Vec<Value> = gpu.devices.iter().map(|d| Value::str(&d.name)).collect();
             Ok(dict_of(vec![
                 ("cpu", cpu_info_dict()),
                 ("cuda_available", Value::Bool(probe.available)),
@@ -3408,7 +3407,9 @@ pub fn call_fn(
                 ("opencl_gpu_devices", Value::list(gpu_names)),
                 (
                     "tensor_placement",
-                    Value::str("cpu-only; GPU execution uses nyx_tensor::gpu (GpuContext/GpuTensor)"),
+                    Value::str(
+                        "cpu-only; GPU execution uses nyx_tensor::gpu (GpuContext/GpuTensor)",
+                    ),
                 ),
             ]))
         }

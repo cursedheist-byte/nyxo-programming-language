@@ -12,8 +12,8 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use crate::interp::{
     as_complex, as_float, as_index, as_index_value, as_int, cmp_values, range_len, Interp,
 };
-use crate::value::*;
 use crate::value::StrMap;
+use crate::value::*;
 use nyx_frontend::ast::{BinOp, CmpOp};
 
 pub fn builtin(name: &'static str) -> Value {
@@ -47,10 +47,7 @@ pub fn has_method(value: &Value, name: &str) -> bool {
         }
         // The `object` reduce protocol lives on every type, so a class object
         // offers the unbound form and `list.__reduce__` is a descriptor.
-        if matches!(
-            name,
-            "__reduce__" | "__reduce_ex__" | "__getstate__"
-        ) {
+        if matches!(name, "__reduce__" | "__reduce_ex__" | "__getstate__") {
             return true;
         }
         let sized = matches!(
@@ -833,9 +830,7 @@ pub fn call_builtin(
             };
             let magnitude = BigInt::from_bytes_le(num_bigint::Sign::Plus, &bytes);
             let width = bytes.len();
-            let negative = signed
-                && width > 0
-                && bytes[width - 1] & 0x80 != 0;
+            let negative = signed && width > 0 && bytes[width - 1] & 0x80 != 0;
             let value = if negative {
                 // The top bit is the sign, so the magnitude is the two's
                 // complement of the parsed width, negated.
@@ -1393,7 +1388,10 @@ pub fn call_builtin(
                         Value::ByteArray(b) => b.borrow().clone(),
                         _ => unreachable!(),
                     };
-                    match String::from_utf8(raw).ok().and_then(|t| parse_int_text(&t, base)) {
+                    match String::from_utf8(raw)
+                        .ok()
+                        .and_then(|t| parse_int_text(&t, base))
+                    {
                         Some(v) => Ok(v),
                         None => Err(NyxError::value_error(format!(
                             "invalid literal for int() with base {}: {}",
@@ -1622,11 +1620,7 @@ pub fn call_builtin(
                 }
             }
             let (start, stop, step) = match bounds.len() {
-                1 => (
-                    BigInt::zero(),
-                    bounds.remove(0),
-                    BigInt::from(1),
-                ),
+                1 => (BigInt::zero(), bounds.remove(0), BigInt::from(1)),
                 2 => (bounds.remove(0), bounds.remove(0), BigInt::from(1)),
                 3 => (bounds.remove(0), bounds.remove(0), bounds.remove(0)),
                 _ => return Err(arity_error(name, 3, args.len())),
@@ -1783,8 +1777,7 @@ pub fn call_builtin(
             // The sort is stable, so the permutation of indices is the final
             // order; placing by value would be quadratic when keys repeat.
             let order = sort_indices(interp, &keys, reverse)?;
-            let mut slots: Vec<Option<(Value, Value)>> =
-                keyed.into_iter().map(Some).collect();
+            let mut slots: Vec<Option<(Value, Value)>> = keyed.into_iter().map(Some).collect();
             let mut out = Vec::with_capacity(order.len());
             for i in order {
                 if let Some((_, v)) = slots[i].take() {
@@ -1968,7 +1961,9 @@ pub fn call_builtin(
             if let Value::Instance(inst) = &instance {
                 let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
                 inst.borrow_mut()
-                    .attrs.borrow_mut().insert_str("args", Value::tuple(rest));
+                    .attrs
+                    .borrow_mut()
+                    .insert_str("args", Value::tuple(rest));
             }
             Ok(Value::None)
         }
@@ -2094,8 +2089,10 @@ pub fn call_builtin(
         }
         // `BaseException.__reduce__` is the exception protocol: the type, the
         // `args` tuple and the attribute dict when there is one.
-        "BaseException.__reduce__" | "BaseException.__getstate__"
-        | "BaseException.__reduce_ex__" | "BaseException.__setstate__" => {
+        "BaseException.__reduce__"
+        | "BaseException.__getstate__"
+        | "BaseException.__reduce_ex__"
+        | "BaseException.__setstate__" => {
             let method = name.rsplit_once('.').map(|(_, m)| m).unwrap_or(name);
             let one = |i: usize| -> Result<Value, NyxError> {
                 args.get(i).cloned().ok_or_else(|| {
@@ -2141,9 +2138,7 @@ pub fn call_builtin(
             // `tuple.__new__(T, iterable)` allocates a `T` when `T` is a
             // subclass, so the explicit class decides the result's type and
             // only the arguments after it seed the value.
-            if let (Value::BuiltinType(_), Some(Value::Class(class))) =
-                (&target, args.get(1))
-            {
+            if let (Value::BuiltinType(_), Some(Value::Class(class))) = (&target, args.get(1)) {
                 let rest: Vec<Value> = args.iter().skip(2).cloned().collect();
                 let empty = crate::interp::builtin_base_of(class).unwrap_or(Value::None);
                 let seeded = match rest.first() {
@@ -2309,9 +2304,9 @@ pub fn call_builtin(
                 }
                 // A built-in type object is an instance of `type`, so
                 // `type(type(1))` is `type` and `type(True).__mro__` works.
-                Some(Value::BuiltinType(_)) => Ok(Value::Builtin(Rc::new(Builtin {
-                    name: "type",
-                }))),
+                Some(Value::BuiltinType(_)) => {
+                    Ok(Value::Builtin(Rc::new(Builtin { name: "type" })))
+                }
                 // A built-in type object such as `str` is an instance of
                 // `type`, so `type(str).__mro__` is `type`'s.
                 // Exception classes are built-in type objects too, so
@@ -2576,9 +2571,7 @@ pub fn call_builtin(
                 return match args.get(1) {
                     None | Some(Value::None) => Ok(crate::value::int_value(n)),
                     Some(d) => match crate::value::as_bigint(d) {
-                        Some(places) => {
-                            Ok(crate::value::int_value(round_bigint(&n, &places)))
-                        }
+                        Some(places) => Ok(crate::value::int_value(round_bigint(&n, &places))),
                         None => Err(NyxError::type_error(format!(
                             "'{}' object cannot be interpreted as an integer",
                             d.type_name()
@@ -2761,7 +2754,9 @@ fn exception_group_method(
                 _ => Vec::new(),
             };
             notes.push(note.clone());
-            inst.attrs.borrow_mut().insert_str("__notes__", Value::list(notes));
+            inst.attrs
+                .borrow_mut()
+                .insert_str("__notes__", Value::list(notes));
             Ok(Some(Value::None))
         }
         _ => Ok(None),
@@ -2845,7 +2840,9 @@ fn construct_exception_group(name: &str, args: Vec<Value>) -> Result<Value, NyxE
     let mut value = crate::interp::make_exception_group(&message, items, as_list);
     if let Value::Instance(inst) = &value {
         inst.borrow_mut()
-            .attrs.borrow_mut().insert_str("args", Value::tuple(args));
+            .attrs
+            .borrow_mut()
+            .insert_str("args", Value::tuple(args));
     }
     if name == "ExceptionGroup" {
         if let Value::Instance(inst) = &mut value {
@@ -3434,9 +3431,7 @@ fn construct_bytearray(
     }
     if args.len() == 2 {
         let Value::Str(s) = &args[0] else {
-            return Err(NyxError::type_error(
-                "encoding without a string argument",
-            ));
+            return Err(NyxError::type_error("encoding without a string argument"));
         };
         // The encoded bytes are the seed, so `bytearray("ab", "utf-8")` is the
         // two-byte buffer rather than a refused call.
@@ -3811,7 +3806,11 @@ fn bytearray_method(
             let len = buf.len() as i64;
             // An index below zero counts from the end, and anything outside
             // the buffer clamps to an end rather than raising.
-            let at = if at < 0 { (len + at).max(0) } else { at.min(len) };
+            let at = if at < 0 {
+                (len + at).max(0)
+            } else {
+                at.min(len)
+            };
             buf.insert(at as usize, v);
             Ok(Value::None)
         }
@@ -4010,10 +4009,7 @@ fn bytes_method_as(
                         }
                         pieces.push(rest);
                         return Ok(Value::list(
-                            pieces
-                                .into_iter()
-                                .map(|p| mk(p.to_vec()))
-                                .collect(),
+                            pieces.into_iter().map(|p| mk(p.to_vec())).collect(),
                         ));
                     };
                     let maxsplit = maxsplit as usize;
@@ -4283,16 +4279,10 @@ fn bytes_method_as(
                     mk(sep.as_ref().clone()),
                     mk(raw[at + sep.len()..].to_vec()),
                 ],
-                None if name == "rpartition" => vec![
-                    mk(Vec::new()),
-                    mk(Vec::new()),
-                    mk(raw.to_vec()),
-                ],
-                None => vec![
-                    mk(raw.to_vec()),
-                    mk(Vec::new()),
-                    mk(Vec::new()),
-                ],
+                None if name == "rpartition" => {
+                    vec![mk(Vec::new()), mk(Vec::new()), mk(raw.to_vec())]
+                }
+                None => vec![mk(raw.to_vec()), mk(Vec::new()), mk(Vec::new())],
             };
             Ok(Value::tuple(parts))
         }
@@ -5260,9 +5250,17 @@ fn sort_indices(
                 // `reverse` flips only the placement, never the predicate, so
                 // a user `__lt__` is asked the same question either way.
                 let right_before_left = if reverse {
-                    interp.compare(nyx_frontend::ast::CmpOp::Lt, &keys[order[i]], &keys[order[j]])?
+                    interp.compare(
+                        nyx_frontend::ast::CmpOp::Lt,
+                        &keys[order[i]],
+                        &keys[order[j]],
+                    )?
                 } else {
-                    interp.compare(nyx_frontend::ast::CmpOp::Lt, &keys[order[j]], &keys[order[i]])?
+                    interp.compare(
+                        nyx_frontend::ast::CmpOp::Lt,
+                        &keys[order[j]],
+                        &keys[order[i]],
+                    )?
                 };
                 if right_before_left {
                     buf[k] = order[j];
@@ -7767,13 +7765,19 @@ pub(crate) fn record(
         inst.attrs.borrow_mut().insert_name(&field, value.clone());
         inst.attr_order.push(field.to_string());
     }
-    inst.attrs.borrow_mut().insert_str("_values", Value::tuple(values.clone()));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_values", Value::tuple(values.clone()));
     // `_fields` holds the field names, which is what a `namedtuple` reports.
-    inst.attrs.borrow_mut().insert_str("_fields", Value::tuple(fields.iter().map(|(k, _)| Value::str(*k)).collect()),
+    inst.attrs.borrow_mut().insert_str(
+        "_fields",
+        Value::tuple(fields.iter().map(|(k, _)| Value::str(*k)).collect()),
     );
     // The qualified name is what `repr` prints, matching CPython's
     // `sys.version_info(...)`.
-    inst.attrs.borrow_mut().insert_str("_name", Value::str(&format!("sys.{}", name)));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_name", Value::str(&format!("sys.{}", name)));
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }
 
@@ -8268,12 +8272,16 @@ fn special_builtin(
                 // `asctime` reads a nine-field record rather than a count.
                 let stamp = match args.first() {
                     Some(Value::Tuple(items)) => items.clone(),
-                    Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_values") {
-                        Some(Value::Tuple(items)) => items.clone(),
-                        _ => {
-                            return Some(Err(NyxError::type_error("asctime() needs a time tuple")))
+                    Some(Value::Instance(inst)) => {
+                        match inst.borrow().attrs.borrow().get_str("_values") {
+                            Some(Value::Tuple(items)) => items.clone(),
+                            _ => {
+                                return Some(Err(NyxError::type_error(
+                                    "asctime() needs a time tuple",
+                                )))
+                            }
                         }
-                    },
+                    }
                     _ => return Some(Err(NyxError::type_error("asctime() needs a time tuple"))),
                 };
                 let text = crate::datetime_mod::time_asctime(&stamp);
@@ -8313,10 +8321,14 @@ fn special_builtin(
             // record and a plain nine-tuple are accepted.
             let stamp = match args.get(1) {
                 Some(Value::Tuple(items)) => items.clone(),
-                Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_values") {
-                    Some(Value::Tuple(items)) => items.clone(),
-                    _ => return Some(Err(NyxError::type_error("strftime() needs a time tuple"))),
-                },
+                Some(Value::Instance(inst)) => {
+                    match inst.borrow().attrs.borrow().get_str("_values") {
+                        Some(Value::Tuple(items)) => items.clone(),
+                        _ => {
+                            return Some(Err(NyxError::type_error("strftime() needs a time tuple")))
+                        }
+                    }
+                }
                 _ => return Some(Err(NyxError::type_error("strftime() needs a time tuple"))),
             };
             Some(Ok(Value::str(&crate::datetime_mod::time_strftime(
@@ -8566,9 +8578,7 @@ pub fn overflow_error() -> NyxError {
 pub fn float_to_int_value(f: f64) -> Result<Value, NyxError> {
     use num_traits::FromPrimitive;
     if f.is_nan() {
-        return Err(NyxError::value_error(
-            "cannot convert float NaN to integer",
-        ));
+        return Err(NyxError::value_error("cannot convert float NaN to integer"));
     }
     if f.is_infinite() {
         return Err(NyxError::new(
@@ -9084,7 +9094,11 @@ fn perm_big(n: &BigInt, k: &BigInt, choose: bool) -> BigInt {
     // For permutations we must use the original k.
     let k_comb = if choose {
         let nk = n - k;
-        if k < &nk { k.clone() } else { nk }
+        if k < &nk {
+            k.clone()
+        } else {
+            nk
+        }
     } else {
         k.clone()
     };

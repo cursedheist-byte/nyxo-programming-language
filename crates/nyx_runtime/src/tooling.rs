@@ -256,8 +256,8 @@ pub fn scaffold_project(dir: &Path, name: Option<&str>) -> Result<ScaffoldResult
         if !dir.is_dir() {
             return Err(format!("`{}` exists and is not a directory", dir.display()));
         }
-        let mut entries = fs::read_dir(dir)
-            .map_err(|e| format!("cannot read `{}`: {}", dir.display(), e))?;
+        let mut entries =
+            fs::read_dir(dir).map_err(|e| format!("cannot read `{}`: {}", dir.display(), e))?;
         if entries.next().is_some() {
             return Err(format!(
                 "directory `{}` already exists and is not empty",
@@ -392,7 +392,11 @@ fn collect_payload(
             if file_name.starts_with('.') {
                 continue;
             }
-            if top && matches!(file_name.as_str(), MANIFEST_FILE | "README.md" | DEPLOY_MANIFEST_FILE)
+            if top
+                && matches!(
+                    file_name.as_str(),
+                    MANIFEST_FILE | "README.md" | DEPLOY_MANIFEST_FILE
+                )
             {
                 continue;
             }
@@ -483,7 +487,8 @@ pub fn deploy_bundle(
     name: Option<&str>,
     aot: bool,
 ) -> Result<DeployReport, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot read `{}`: {}", path.display(), e))?;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("cannot read `{}`: {}", path.display(), e))?;
     let (default_name, entry, description, payload) = if meta.is_dir() {
         let manifest_path = path.join(MANIFEST_FILE);
         if !manifest_path.is_file() {
@@ -579,8 +584,8 @@ pub fn deploy_bundle(
     let result = (|| -> Result<(Vec<BundleFile>, Option<BundleFile>), String> {
         let mut files = Vec::new();
         for (rel, src) in &payload {
-            let bytes = fs::read(src)
-                .map_err(|e| format!("cannot read `{}`: {}", src.display(), e))?;
+            let bytes =
+                fs::read(src).map_err(|e| format!("cannot read `{}`: {}", src.display(), e))?;
             let dst = output.join("app").join(rel_to_path(rel));
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)
@@ -607,8 +612,13 @@ pub fn deploy_bundle(
             let exe_dst = output.join("app").join(&exe_name);
             let produced = crate::native::compile_file(&source, Some(&exe_dst))
                 .map_err(|e| format!("deploy --aot failed: {}", e))?;
-            let bytes = fs::read(&produced)
-                .map_err(|e| format!("cannot read built executable `{}`: {}", produced.display(), e))?;
+            let bytes = fs::read(&produced).map_err(|e| {
+                format!(
+                    "cannot read built executable `{}`: {}",
+                    produced.display(),
+                    e
+                )
+            })?;
             executable = Some(BundleFile {
                 path: format!("app/{}", exe_name),
                 bytes: bytes.len() as u64,
@@ -632,19 +642,29 @@ pub fn deploy_bundle(
             let exe_name = exe.path.rsplit('/').next().unwrap_or(&exe.path);
             (
                 format!("@echo off\r\n\"%~dp0app\\{}\" %*\r\n", exe_name),
-                format!("#!/bin/sh\nexec \"$(dirname \"$0\")/app/{}\" \"$@\"\n", exe_name),
+                format!(
+                    "#!/bin/sh\nexec \"$(dirname \"$0\")/app/{}\" \"$@\"\n",
+                    exe_name
+                ),
             )
         }
         None => (
             format!("@echo off\r\nnyxo run \"%~dp0app\\{}\" %*\r\n", entry_win),
-            format!("#!/bin/sh\nexec nyxo run \"$(dirname \"$0\")/app/{}\" \"$@\"\n", entry),
+            format!(
+                "#!/bin/sh\nexec nyxo run \"$(dirname \"$0\")/app/{}\" \"$@\"\n",
+                entry
+            ),
         ),
     };
     if let Err(e) = fs::write(output.join("run.cmd"), run_cmd)
         .and_then(|_| fs::write(output.join("run.sh"), run_sh))
     {
         clear_dir(&output);
-        return Err(format!("cannot write launchers in `{}`: {}", output.display(), e));
+        return Err(format!(
+            "cannot write launchers in `{}`: {}",
+            output.display(),
+            e
+        ));
     }
 
     let manifest = Json::Object(vec![
@@ -698,10 +718,12 @@ fn check_bundle_file(
     expected_sha: &str,
     label: &str,
 ) -> Result<u64, String> {
-    let path = safe_relative(rel).ok_or_else(|| format!("unsafe path `{}` in deploy manifest", rel))?;
+    let path =
+        safe_relative(rel).ok_or_else(|| format!("unsafe path `{}` in deploy manifest", rel))?;
     let bytes = expected_bytes
         .filter(|n| *n >= 0)
-        .ok_or_else(|| format!("deploy manifest entry `{}` has no valid `bytes`", label))? as u64;
+        .ok_or_else(|| format!("deploy manifest entry `{}` has no valid `bytes`", label))?
+        as u64;
     if expected_sha.len() != 64
         || !expected_sha
             .bytes()
@@ -723,17 +745,11 @@ fn check_bundle_file(
         let meta = fs::symlink_metadata(&cur)
             .map_err(|e| format!("bundle file `{}` is missing or unreadable: {}", label, e))?;
         if meta.file_type().is_symlink() {
-            return Err(format!(
-                "bundle file `{}` must not be a symlink",
-                label
-            ));
+            return Err(format!("bundle file `{}` must not be a symlink", label));
         }
         if i + 1 == component_count {
             if !meta.is_file() {
-                return Err(format!(
-                    "bundle file `{}` must be a regular file",
-                    label
-                ));
+                return Err(format!("bundle file `{}` must be a regular file", label));
             }
         } else if !meta.is_dir() {
             return Err(format!(
@@ -774,8 +790,8 @@ pub fn verify_bundle(dir: &Path) -> Result<VerifyReport, String> {
     if j.as_object().is_none() {
         return Err("deploy manifest must be a JSON object".to_string());
     }
-    let format = json_str(&j, "format")
-        .ok_or_else(|| "deploy manifest is missing `format`".to_string())?;
+    let format =
+        json_str(&j, "format").ok_or_else(|| "deploy manifest is missing `format`".to_string())?;
     if format != DEPLOY_FORMAT {
         return Err(format!(
             "unsupported deploy format `{}` (expected `{}`)",
@@ -800,8 +816,7 @@ pub fn verify_bundle(dir: &Path) -> Result<VerifyReport, String> {
     if safe_relative(&entry).is_none() {
         return Err(format!("deploy manifest: unsafe entry path `{}`", entry));
     }
-    let aot = json_bool(&j, "aot")
-        .ok_or_else(|| "deploy manifest is missing `aot`".to_string())?;
+    let aot = json_bool(&j, "aot").ok_or_else(|| "deploy manifest is missing `aot`".to_string())?;
     let files = j
         .get("files")
         .and_then(|v| v.as_array())
@@ -950,14 +965,20 @@ pub fn doctor_report(path: Option<&Path>) -> (Json, bool) {
                 ("name".into(), Json::str(d.name.clone())),
                 ("vendor".into(), Json::str(d.vendor.clone())),
                 ("driver_version".into(), Json::str(d.driver_version.clone())),
-                ("opencl_c_version".into(), Json::str(d.opencl_c_version.clone())),
+                (
+                    "opencl_c_version".into(),
+                    Json::str(d.opencl_c_version.clone()),
+                ),
                 ("compute_units".into(), Json::int(d.compute_units as i64)),
                 ("max_clock_mhz".into(), Json::int(d.max_clock_mhz as i64)),
                 (
                     "global_memory_bytes".into(),
                     Json::int(d.global_memory_bytes as i64),
                 ),
-                ("compiler_available".into(), Json::Bool(d.compiler_available)),
+                (
+                    "compiler_available".into(),
+                    Json::Bool(d.compiler_available),
+                ),
             ])
         })
         .collect();
@@ -977,7 +998,10 @@ pub fn doctor_report(path: Option<&Path>) -> (Json, bool) {
                     "total_memory_bytes".into(),
                     Json::int(d.total_memory_bytes as i64),
                 ),
-                ("compute_capability".into(), device_cc_string(d.compute_capability)),
+                (
+                    "compute_capability".into(),
+                    device_cc_string(d.compute_capability),
+                ),
             ])
         })
         .collect();
@@ -1029,7 +1053,10 @@ pub fn doctor_report(path: Option<&Path>) -> (Json, bool) {
                     ("valid".into(), Json::Bool(false)),
                     (
                         "error".into(),
-                        Json::str(format!("`{}` is not a project or bundle directory", p.display())),
+                        Json::str(format!(
+                            "`{}` is not a project or bundle directory",
+                            p.display()
+                        )),
                     ),
                 ])
             } else if p.join(DEPLOY_MANIFEST_FILE).is_file() {
@@ -1041,7 +1068,10 @@ pub fn doctor_report(path: Option<&Path>) -> (Json, bool) {
                         ("name".into(), Json::str(report.name)),
                         ("entry".into(), Json::str(report.entry)),
                         ("aot".into(), Json::Bool(report.aot)),
-                        ("files_checked".into(), Json::int(report.files_checked as i64)),
+                        (
+                            "files_checked".into(),
+                            Json::int(report.files_checked as i64),
+                        ),
                         ("bytes_total".into(), Json::int(report.bytes_total as i64)),
                         (
                             "executable_checked".into(),
@@ -1187,7 +1217,10 @@ pub fn doctor_text(report: &Json) -> String {
         }
     }
     if let Some(cuda) = report.get("cuda") {
-        let devices = cuda.get("devices").and_then(|v| v.as_array()).unwrap_or(&[]);
+        let devices = cuda
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .unwrap_or(&[]);
         out.push_str(&format!(
             "cuda: available={} driver_loaded={} driver_version={} devices={} reason={}\n",
             json_bool(cuda, "available").unwrap_or(false),
@@ -1224,7 +1257,15 @@ pub fn doctor_text(report: &Json) -> String {
                 json_str(project, "path").unwrap_or("?"),
                 json_bool(project, "valid").unwrap_or(false)
             ));
-            for key in ["name", "entry", "version", "files_checked", "bytes_total", "aot", "error"] {
+            for key in [
+                "name",
+                "entry",
+                "version",
+                "files_checked",
+                "bytes_total",
+                "aot",
+                "error",
+            ] {
                 if let Some(v) = project.get(key) {
                     let rendered = match v {
                         Json::Str(s) => s.clone(),
@@ -1372,8 +1413,8 @@ pub fn ai_scaffold(dir: &Path, name: Option<&str>) -> Result<ScaffoldResult, Str
         if !dir.is_dir() {
             return Err(format!("`{}` exists and is not a directory", dir.display()));
         }
-        let mut entries = fs::read_dir(dir)
-            .map_err(|e| format!("cannot read `{}`: {}", dir.display(), e))?;
+        let mut entries =
+            fs::read_dir(dir).map_err(|e| format!("cannot read `{}`: {}", dir.display(), e))?;
         if entries.next().is_some() {
             return Err(format!(
                 "directory `{}` already exists and is not empty",
@@ -1443,7 +1484,10 @@ pub fn ai_doctor_report(path: Option<&Path>) -> (Json, bool) {
             Json::Object(vec![
                 ("name".into(), Json::str(d.name)),
                 ("type".into(), Json::str(d.kind)),
-                ("usable_for_training".into(), Json::Bool(d.usable_for_training)),
+                (
+                    "usable_for_training".into(),
+                    Json::Bool(d.usable_for_training),
+                ),
                 ("reason".into(), Json::str(d.reason)),
             ])
         })
@@ -1532,10 +1576,7 @@ pub fn ai_doctor_text(report: &Json) -> String {
             "no"
         });
         out.push_str(")\n");
-        out.push_str(&format!(
-            "ai modules: {}\n",
-            json_str_list(ai, "modules")
-        ));
+        out.push_str(&format!("ai modules: {}\n", json_str_list(ai, "modules")));
         out.push_str(&format!(
             "ai training device: {}\n",
             json_str(ai, "training_device").unwrap_or("?")
@@ -1546,7 +1587,11 @@ pub fn ai_doctor_text(report: &Json) -> String {
                 out.push_str(&format!(
                     " {}={}",
                     k,
-                    if v.as_bool().unwrap_or(false) { "yes" } else { "no" }
+                    if v.as_bool().unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
                 ));
             }
             out.push('\n');
@@ -1747,12 +1792,11 @@ pub fn ai_benchmark_report(quick: bool) -> Json {
     let mut rows: Vec<Json> = Vec::new();
     let mut errors: Vec<Json> = Vec::new();
     let reps = if quick { 5 } else { 30 };
-    let mut push = |res: Result<Json, String>, rows: &mut Vec<Json>, errors: &mut Vec<Json>| {
-        match res {
+    let mut push =
+        |res: Result<Json, String>, rows: &mut Vec<Json>, errors: &mut Vec<Json>| match res {
             Ok(r) => rows.push(r),
             Err(e) => errors.push(Json::str(e)),
-        }
-    };
+        };
     push(bench_matmul(256, reps), &mut rows, &mut errors);
     push(bench_softmax(256, 512, reps), &mut rows, &mut errors);
     push(bench_layernorm(256, 512, reps), &mut rows, &mut errors);
@@ -1762,7 +1806,10 @@ pub fn ai_benchmark_report(quick: bool) -> Json {
     }
     Json::Object(vec![
         ("suite".into(), Json::str("nyxo.ai native benchmark")),
-        ("mode".into(), Json::str(if quick { "quick" } else { "full" })),
+        (
+            "mode".into(),
+            Json::str(if quick { "quick" } else { "full" }),
+        ),
         ("warmup".into(), Json::int(1)),
         ("rows".into(), Json::Array(rows)),
         ("errors".into(), Json::Array(errors)),
@@ -1870,8 +1917,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let r = ai_scaffold(&dir, Some("demo-ai")).expect("scaffold");
         assert_eq!(r.name, "demo-ai");
-        for f in ["nyxo.json", "main.nyx", "train.nyx", "infer.nyx", "data/points.csv", "tests/api.nyx", "README.md", ".gitignore"] {
-            assert!(r.files.iter().any(|x| x == f), "missing scaffold file {}", f);
+        for f in [
+            "nyxo.json",
+            "main.nyx",
+            "train.nyx",
+            "infer.nyx",
+            "data/points.csv",
+            "tests/api.nyx",
+            "README.md",
+            ".gitignore",
+        ] {
+            assert!(
+                r.files.iter().any(|x| x == f),
+                "missing scaffold file {}",
+                f
+            );
             assert!(dir.join(f).exists());
         }
         let main = std::fs::read_to_string(dir.join("main.nyx")).unwrap();
@@ -1889,15 +1949,27 @@ mod tests {
         let (report, _ok) = ai_doctor_report(None);
         let ai = report.get("ai").expect("ai object");
         assert_eq!(ai.get("api").and_then(|v| v.as_str()), Some("nyxo.ai"));
-        assert_eq!(ai.get("four_line_workflow").and_then(|v| v.as_bool()), Some(true));
-        let modules = ai.get("modules").and_then(|v| v.as_array()).expect("modules");
+        assert_eq!(
+            ai.get("four_line_workflow").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let modules = ai
+            .get("modules")
+            .and_then(|v| v.as_array())
+            .expect("modules");
         assert!(modules.len() >= 15);
-        let devices = ai.get("devices").and_then(|v| v.as_array()).expect("devices");
+        let devices = ai
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .expect("devices");
         assert!(!devices.is_empty());
         let media = ai.get("media").and_then(|v| v.as_array()).expect("media");
         let names: Vec<&str> = media.iter().filter_map(|v| v.as_str()).collect();
         assert!(names.contains(&"png") && names.contains(&"wav") && names.contains(&"avi"));
-        assert!(!names.contains(&"jpeg"), "JPEG is rejected by nyx_media and must not be advertised");
+        assert!(
+            !names.contains(&"jpeg"),
+            "JPEG is rejected by nyx_media and must not be advertised"
+        );
         let text = ai_doctor_text(&report);
         assert!(text.contains("ai runtime: nyxo.ai"));
         assert!(text.contains("images: PNG/BMP/PPM/PGM only (JPEG/WebP/GIF unsupported)"));
@@ -1916,10 +1988,12 @@ mod tests {
             assert!(r.get("reps").and_then(|v| v.as_i64()) == Some(5));
             assert!(r.get("unit").is_some());
         }
-        let errors = report.get("errors").and_then(|v| v.as_array()).expect("errors");
+        let errors = report
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .expect("errors");
         assert!(errors.is_empty(), "benchmark errors: {:?}", errors);
         let text = ai_benchmark_text(&report);
         assert!(text.contains("matmul.f32.256x256"));
     }
 }
-

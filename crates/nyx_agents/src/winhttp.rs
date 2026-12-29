@@ -134,18 +134,17 @@ type FnOpenRequest = unsafe extern "system" fn(
 type FnSetTimeouts = unsafe extern "system" fn(Handle, i32, i32, i32, i32) -> Bool;
 type FnSetOption = unsafe extern "system" fn(Handle, Dword, *mut c_void, Dword) -> Bool;
 type FnQueryOption = unsafe extern "system" fn(Handle, Dword, *mut c_void, *mut Dword) -> Bool;
-type FnSendRequest = unsafe extern "system" fn(
-    Handle,
-    *const u16,
-    Dword,
-    *mut c_void,
-    Dword,
-    Dword,
-    usize,
-) -> Bool;
+type FnSendRequest =
+    unsafe extern "system" fn(Handle, *const u16, Dword, *mut c_void, Dword, Dword, usize) -> Bool;
 type FnReceiveResponse = unsafe extern "system" fn(Handle, *mut c_void) -> Bool;
-type FnQueryHeaders =
-    unsafe extern "system" fn(Handle, Dword, *const u16, *mut c_void, *mut Dword, *mut Dword) -> Bool;
+type FnQueryHeaders = unsafe extern "system" fn(
+    Handle,
+    Dword,
+    *const u16,
+    *mut c_void,
+    *mut Dword,
+    *mut Dword,
+) -> Bool;
 type FnQueryDataAvailable = unsafe extern "system" fn(Handle, *mut Dword) -> Bool;
 type FnReadData = unsafe extern "system" fn(Handle, *mut c_void, Dword, *mut Dword) -> Bool;
 type FnCloseHandle = unsafe extern "system" fn(Handle) -> Bool;
@@ -254,10 +253,7 @@ fn parse_http_url_any(url: &str) -> Result<HttpUrl> {
     if url.is_empty() {
         return Err(AgentError::Transport("URL must not be empty".to_string()));
     }
-    if url
-        .chars()
-        .any(|c| c.is_control() || c == ' ' || c == '\t')
-    {
+    if url.chars().any(|c| c.is_control() || c == ' ' || c == '\t') {
         return Err(AgentError::Transport(
             "URL contains whitespace or control characters".to_string(),
         ));
@@ -278,9 +274,7 @@ fn parse_http_url_any(url: &str) -> Result<HttpUrl> {
         Some(i) => &rest[..i],
         None => rest,
     };
-    let authority_end = rest
-        .find(|c| c == '/' || c == '?')
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let tail = &rest[authority_end..];
     if authority.is_empty() || authority.contains('@') {
@@ -690,11 +684,7 @@ impl WinHttpTransport {
     /// Number of cached connect handles (diagnostic used by connection-reuse
     /// and lifecycle tests).
     pub fn cached_connect_count(&self) -> usize {
-        self.inner
-            .connects
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0)
+        self.inner.connects.lock().map(|m| m.len()).unwrap_or(0)
     }
 
     fn post_inner(
@@ -816,9 +806,7 @@ impl WinHttpTransport {
                     }
                     if let Some(d) = deadline {
                         if Instant::now() >= d {
-                            return Err(AgentError::Timeout(
-                                "HTTP request timed out".to_string(),
-                            ));
+                            return Err(AgentError::Timeout("HTTP request timed out".to_string()));
                         }
                     }
                     return Err(AgentError::Transport(
@@ -1254,9 +1242,7 @@ fn map_io_error(op: &str, code: Dword, url: &HttpUrl) -> AgentError {
         ERROR_WINHTTP_TIMEOUT => {
             AgentError::Timeout(format!("{} timed out for '{}'", op, url.host))
         }
-        ERROR_WINHTTP_OPERATION_CANCELLED => {
-            AgentError::Cancelled(format!("{} cancelled", op))
-        }
+        ERROR_WINHTTP_OPERATION_CANCELLED => AgentError::Cancelled(format!("{} cancelled", op)),
         ERROR_WINHTTP_SECURE_FAILURE
         | ERROR_WINHTTP_SECURE_CERT_DATE_INVALID
         | ERROR_WINHTTP_SECURE_CERT_CN_INVALID

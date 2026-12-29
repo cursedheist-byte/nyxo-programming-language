@@ -81,9 +81,21 @@ impl<'a> SortView<'a> {
     fn from_column(col: &'a Column, order: SortOrder) -> SortView<'a> {
         let desc = order == SortOrder::Descending;
         match col {
-            Column::Int { values, valid } => SortView::Int { values, valid, desc },
-            Column::Float { values, valid } => SortView::Float { values, valid, desc },
-            Column::Bool { values, valid } => SortView::Bool { values, valid, desc },
+            Column::Int { values, valid } => SortView::Int {
+                values,
+                valid,
+                desc,
+            },
+            Column::Float { values, valid } => SortView::Float {
+                values,
+                valid,
+                desc,
+            },
+            Column::Bool { values, valid } => SortView::Bool {
+                values,
+                valid,
+                desc,
+            },
             Column::Str {
                 data,
                 offsets,
@@ -108,49 +120,54 @@ impl<'a> SortView<'a> {
             }
         }
         match self {
-            SortView::Int { values, valid, desc } => {
-                match (valid[a], valid[b]) {
-                    (false, false) => Ordering::Equal,
-                    (false, true) => Ordering::Greater,
-                    (true, false) => Ordering::Less,
-                    (true, true) => finish(values[a].cmp(&values[b]), *desc),
-                }
-            }
-            SortView::Float { values, valid, desc } => {
-                match (valid[a], valid[b]) {
-                    (false, false) => Ordering::Equal,
-                    (false, true) => Ordering::Greater,
-                    (true, false) => Ordering::Less,
-                    (true, true) => {
-                        finish(float_order(values[a], values[b]).unwrap_or(Ordering::Equal), *desc)
-                    }
-                }
-            }
-            SortView::Bool { values, valid, desc } => {
-                match (valid[a], valid[b]) {
-                    (false, false) => Ordering::Equal,
-                    (false, true) => Ordering::Greater,
-                    (true, false) => Ordering::Less,
-                    (true, true) => finish(values[a].cmp(&values[b]), *desc),
-                }
-            }
+            SortView::Int {
+                values,
+                valid,
+                desc,
+            } => match (valid[a], valid[b]) {
+                (false, false) => Ordering::Equal,
+                (false, true) => Ordering::Greater,
+                (true, false) => Ordering::Less,
+                (true, true) => finish(values[a].cmp(&values[b]), *desc),
+            },
+            SortView::Float {
+                values,
+                valid,
+                desc,
+            } => match (valid[a], valid[b]) {
+                (false, false) => Ordering::Equal,
+                (false, true) => Ordering::Greater,
+                (true, false) => Ordering::Less,
+                (true, true) => finish(
+                    float_order(values[a], values[b]).unwrap_or(Ordering::Equal),
+                    *desc,
+                ),
+            },
+            SortView::Bool {
+                values,
+                valid,
+                desc,
+            } => match (valid[a], valid[b]) {
+                (false, false) => Ordering::Equal,
+                (false, true) => Ordering::Greater,
+                (true, false) => Ordering::Less,
+                (true, true) => finish(values[a].cmp(&values[b]), *desc),
+            },
             SortView::Str {
                 data,
                 offsets,
                 valid,
                 desc,
-            } => {
-                match (valid[a], valid[b]) {
-                    (false, false) => Ordering::Equal,
-                    (false, true) => Ordering::Greater,
-                    (true, false) => Ordering::Less,
-                    (true, true) => {
-                        let sa = &data[offsets[a] as usize..offsets[a + 1] as usize];
-                        let sb = &data[offsets[b] as usize..offsets[b + 1] as usize];
-                        finish(sa.cmp(sb), *desc)
-                    }
+            } => match (valid[a], valid[b]) {
+                (false, false) => Ordering::Equal,
+                (false, true) => Ordering::Greater,
+                (true, false) => Ordering::Less,
+                (true, true) => {
+                    let sa = &data[offsets[a] as usize..offsets[a + 1] as usize];
+                    let sb = &data[offsets[b] as usize..offsets[b + 1] as usize];
+                    finish(sa.cmp(sb), *desc)
                 }
-            }
+            },
         }
     }
 }
@@ -272,7 +289,9 @@ impl Table {
                 )));
             }
             if names[i].is_empty() {
-                return Err(DataError::Schema("column name must not be empty".to_string()));
+                return Err(DataError::Schema(
+                    "column name must not be empty".to_string(),
+                ));
             }
             for j in 0..i {
                 if names[j] == names[i] {
@@ -568,9 +587,7 @@ impl Table {
         // matching the previous stability guarantees.
         match key_cols.as_slice() {
             [k] => indices.sort_by(|&a, &b| k.cmp(a, b)),
-            [k0, k1] => indices.sort_by(|&a, &b| {
-                k0.cmp(a, b).then_with(|| k1.cmp(a, b))
-            }),
+            [k0, k1] => indices.sort_by(|&a, &b| k0.cmp(a, b).then_with(|| k1.cmp(a, b))),
             many => indices.sort_by(|&a, &b| {
                 for k in many {
                     let o = k.cmp(a, b);
@@ -677,9 +694,7 @@ impl Table {
     }
 
     fn keys_equal_rows(&self, col_idx: &[usize], a: usize, b: usize) -> bool {
-        col_idx
-            .iter()
-            .all(|&ci| self.columns[ci].key_eq_at(a, b))
+        col_idx.iter().all(|&ci| self.columns[ci].key_eq_at(a, b))
     }
 
     fn rows_equal(&self, a: usize, b: usize) -> bool {
@@ -1076,9 +1091,7 @@ impl Table {
                     }
                 }
             } else {
-                return Err(DataError::Schema(
-                    "join key type mismatch".to_string(),
-                ));
+                return Err(DataError::Schema("join key type mismatch".to_string()));
             }
         } else {
             let mut table: FastMap<Vec<usize>> = FastMap::default();
@@ -1123,20 +1136,18 @@ impl Table {
                 right.columns[ci].take_u32(&right_idx)
             }
         };
-        let out_cols: Vec<Column> =
-            if nout >= 2 && left_idx.len() >= 512 && threads > 1 {
-                let slots: Vec<OnceLock<Column>> =
-                    (0..nout).map(|_| OnceLock::new()).collect();
-                pool::parallel_for(nout, threads.min(nout), |i| {
-                    let _ = slots[i].set(gather(i));
-                });
-                slots
-                    .into_iter()
-                    .map(|s| s.into_inner().expect("join column slot"))
-                    .collect()
-            } else {
-                (0..nout).map(gather).collect()
-            };
+        let out_cols: Vec<Column> = if nout >= 2 && left_idx.len() >= 512 && threads > 1 {
+            let slots: Vec<OnceLock<Column>> = (0..nout).map(|_| OnceLock::new()).collect();
+            pool::parallel_for(nout, threads.min(nout), |i| {
+                let _ = slots[i].set(gather(i));
+            });
+            slots
+                .into_iter()
+                .map(|s| s.into_inner().expect("join column slot"))
+                .collect()
+        } else {
+            (0..nout).map(gather).collect()
+        };
         Table::new(out_names, out_cols)
     }
 

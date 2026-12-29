@@ -1,11 +1,8 @@
 use std::process::Command;
 
 fn temp_program(name: &str, body: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "nyxo_profile_{}_{}.nyx",
-        std::process::id(),
-        name
-    ));
+    let path =
+        std::env::temp_dir().join(format!("nyxo_profile_{}_{}.nyx", std::process::id(), name));
     std::fs::write(&path, body).expect("write temporary program");
     path
 }
@@ -28,7 +25,11 @@ fn profile_command_reports_hot_function_and_json() {
     assert!(err.contains("profile: tier=3 jit=on compiled=1"), "{}", err);
     assert!(err.contains("compiled=1"), "{}", err);
     assert!(err.contains("profile: fn f code_bytes="), "{}", err);
-    assert!(err.contains("executions=") && err.contains("bailouts=0"), "{}", err);
+    assert!(
+        err.contains("executions=") && err.contains("bailouts=0"),
+        "{}",
+        err
+    );
 
     let out = Command::new(bin)
         .arg("profile")
@@ -60,7 +61,11 @@ fn profile_tier_two_reports_jit_disabled() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "4950\n");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("profile: tier=2 jit=off compiled=0"), "{}", err);
+    assert!(
+        err.contains("profile: tier=2 jit=off compiled=0"),
+        "{}",
+        err
+    );
     let _ = std::fs::remove_file(&path);
 }
 

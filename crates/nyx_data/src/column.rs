@@ -2,9 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::value::{
-    float_key_bits, float_order, hash_bytes, hash_mix, CmpOp, DataType, Value,
-};
+use crate::value::{float_key_bits, float_order, hash_bytes, hash_mix, CmpOp, DataType, Value};
 use crate::{DataError, Result};
 
 /// Maximum byte length of a string column arena (offsets are `u32`).
@@ -241,9 +239,7 @@ impl Column {
         offsets.push(0);
         for s in iter {
             data.push_str(s.as_ref());
-            offsets.push(
-                u32::try_from(data.len()).expect("string column arena exceeds 4 GiB"),
-            );
+            offsets.push(u32::try_from(data.len()).expect("string column arena exceeds 4 GiB"));
             valid.push(true);
         }
         Column::Str {
@@ -273,9 +269,7 @@ impl Column {
                 }
                 None => valid.push(false),
             }
-            offsets.push(
-                u32::try_from(data.len()).expect("string column arena exceeds 4 GiB"),
-            );
+            offsets.push(u32::try_from(data.len()).expect("string column arena exceeds 4 GiB"));
         }
         Column::Str {
             data,
@@ -329,9 +323,9 @@ impl Column {
     /// Number of rows.
     pub fn len(&self) -> usize {
         match self {
-            Column::Int { valid, .. } | Column::Float { valid, .. } | Column::Bool { valid, .. } => {
-                valid.len()
-            }
+            Column::Int { valid, .. }
+            | Column::Float { valid, .. }
+            | Column::Bool { valid, .. } => valid.len(),
             Column::Str { valid, .. } => valid.len(),
         }
     }
@@ -354,9 +348,9 @@ impl Column {
     /// Validity slice (`true` = non-null).
     pub fn validity(&self) -> &[bool] {
         match self {
-            Column::Int { valid, .. } | Column::Float { valid, .. } | Column::Bool { valid, .. } => {
-                valid
-            }
+            Column::Int { valid, .. }
+            | Column::Float { valid, .. }
+            | Column::Bool { valid, .. } => valid,
             Column::Str { valid, .. } => valid,
         }
     }
@@ -506,9 +500,7 @@ impl Column {
                 values.push(false);
                 valid.push(false);
             }
-            Column::Str {
-                offsets, valid, ..
-            } => {
+            Column::Str { offsets, valid, .. } => {
                 let last = *offsets.last().expect("string column offsets initialized");
                 offsets.push(last);
                 valid.push(false);
@@ -752,7 +744,10 @@ impl Column {
                             vout.push(valid[idx]);
                         }
                     }
-                    Column::Int { values: out, valid: vout }
+                    Column::Int {
+                        values: out,
+                        valid: vout,
+                    }
                 }
             }
             Column::Float { values, valid } => {
@@ -775,7 +770,10 @@ impl Column {
                             vout.push(valid[idx]);
                         }
                     }
-                    Column::Float { values: out, valid: vout }
+                    Column::Float {
+                        values: out,
+                        valid: vout,
+                    }
                 }
             }
             Column::Bool { values, valid } => {
@@ -798,7 +796,10 @@ impl Column {
                             vout.push(valid[idx]);
                         }
                     }
-                    Column::Bool { values: out, valid: vout }
+                    Column::Bool {
+                        values: out,
+                        valid: vout,
+                    }
                 }
             }
             Column::Str {

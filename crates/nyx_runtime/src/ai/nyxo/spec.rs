@@ -4,8 +4,8 @@
 //! optimizer is built against the model's parameters by the training loop, so
 //! `ai.AdamW(lr=0.001)` carries no parameters of its own.
 
-use nyx_autograd::Var;
 use nyx_autograd::ops as A;
+use nyx_autograd::Var;
 use nyx_json::Json;
 use nyx_nn::layers::Parameter;
 use nyx_nn::optim::{AdamW, Optimizer, Sgd};
@@ -39,7 +39,11 @@ fn opt_finite(
     }
 }
 
-fn reject_unknown(kwargs: &[(String, Value)], allowed: &[&str], fname: &str) -> Result<(), NyxError> {
+fn reject_unknown(
+    kwargs: &[(String, Value)],
+    allowed: &[&str],
+    fname: &str,
+) -> Result<(), NyxError> {
     for (k, _) in kwargs {
         if !allowed.contains(&k.as_str()) {
             return Err(NyxError::type_error(format!(
@@ -321,7 +325,9 @@ pub fn construct_opt_spec(
         kwargs,
         match kind {
             OptKind::Sgd => &["lr", "momentum", "dampening", "weight_decay", "nesterov"],
-            OptKind::Adam | OptKind::AdamW => &["lr", "betas", "beta1", "beta2", "eps", "weight_decay"],
+            OptKind::Adam | OptKind::AdamW => {
+                &["lr", "betas", "beta1", "beta2", "eps", "weight_decay"]
+            }
         },
         fname,
     )?;
@@ -342,9 +348,7 @@ pub fn construct_opt_spec(
             if let Some(v) = kwarg(kwargs, "betas") {
                 let xs = super::super::value_to_f64_list(v, "betas")?;
                 if xs.len() != 2 {
-                    return Err(NyxError::value_error(
-                        "betas must be a pair (beta1, beta2)",
-                    ));
+                    return Err(NyxError::value_error("betas must be a pair (beta1, beta2)"));
                 }
                 s.beta1 = xs[0];
                 s.beta2 = xs[1];
@@ -492,7 +496,10 @@ impl LossSpecObj {
             )));
         }
         if self.label_smoothing > 0.0
-            && !matches!(self.kind, LossKind::CrossEntropy | LossKind::SoftmaxCrossEntropy)
+            && !matches!(
+                self.kind,
+                LossKind::CrossEntropy | LossKind::SoftmaxCrossEntropy
+            )
         {
             return Err(NyxError::value_error(format!(
                 "label_smoothing is only supported by CrossEntropy/SoftmaxCrossEntropy, not {}",
@@ -564,7 +571,13 @@ pub fn construct_loss_spec(
     let mut s = LossSpecObj::new(kind);
     reject_unknown(
         kwargs,
-        &["reduction", "ignore_index", "eps", "delta", "label_smoothing"],
+        &[
+            "reduction",
+            "ignore_index",
+            "eps",
+            "delta",
+            "label_smoothing",
+        ],
         fname,
     )?;
     if let Some(v) = opt_arg(args, kwargs, 0, "reduction") {
@@ -701,11 +714,7 @@ fn huber_elementwise(pred: &Var, target: &Var, delta: f64) -> Result<Var, NyxErr
     let quad = A::mul_scalar(&A::mul(&diff, &diff).map_err(aerr)?, 0.5).map_err(aerr)?;
     let half_delta = 0.5 * delta;
     let lin = A::mul_scalar(
-        &A::sub(
-            &abs,
-            &Var::leaf(Tensor::scalar(half_delta, abs.dtype())),
-        )
-        .map_err(aerr)?,
+        &A::sub(&abs, &Var::leaf(Tensor::scalar(half_delta, abs.dtype()))).map_err(aerr)?,
         delta,
     )
     .map_err(aerr)?;
@@ -714,7 +723,8 @@ fn huber_elementwise(pred: &Var, target: &Var, delta: f64) -> Result<Var, NyxErr
     let abs_t = abs.data();
     let mask_bool = T::compare_scalar(&abs_t, delta, CompareKind::Le).map_err(terr_)?;
     let mask = mask_bool.cast(abs.dtype());
-    let not_mask = T::sub_scalar(&T::mul_scalar(&mask, -1.0).map_err(terr_)?, -1.0).map_err(terr_)?;
+    let not_mask =
+        T::sub_scalar(&T::mul_scalar(&mask, -1.0).map_err(terr_)?, -1.0).map_err(terr_)?;
     let a = A::mul(&quad, &Var::leaf(mask)).map_err(aerr)?;
     let b = A::mul(&lin, &Var::leaf(not_mask)).map_err(aerr)?;
     A::add(&a, &b).map_err(aerr)
@@ -754,7 +764,10 @@ fn flatten_class_loss_inputs(
     if y.shape() != leading.as_slice() {
         return Err(NyxError::value_error(format!(
             "{} expects {} matching the logits' leading dimensions {:?}, got {:?}",
-            what, y_name, leading, y.shape()
+            what,
+            y_name,
+            leading,
+            y.shape()
         )));
     }
     if !y.dtype().is_int() {
@@ -917,7 +930,11 @@ pub fn compute_metric(
                 let mut correct = 0usize;
                 for (a, b) in ps.iter().zip(ts.iter()) {
                     let predicted: f64 = if loss.kind == LossKind::BCEWithLogits {
-                        if *a >= 0.0 { 1.0 } else { 0.0 }
+                        if *a >= 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
                     } else if *a >= 0.5 {
                         1.0
                     } else {
@@ -961,11 +978,7 @@ pub fn compute_metric(
                     y.shape()
                 )));
             }
-            let sum: f64 = p
-                .iter()
-                .zip(t.iter())
-                .map(|(a, b)| (a - b) * (a - b))
-                .sum();
+            let sum: f64 = p.iter().zip(t.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
             Ok(Some(sum / p.len() as f64))
         }
         other => Err(NyxError::value_error(format!(

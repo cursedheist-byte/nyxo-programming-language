@@ -135,8 +135,7 @@ pub const CL_QUEUED: ClInt = 0x3;
 
 // ---- function pointer types ------------------------------------------------
 
-pub type FnGetPlatformIDs =
-    unsafe extern "system" fn(ClUint, *mut ClHandle, *mut ClUint) -> ClInt;
+pub type FnGetPlatformIDs = unsafe extern "system" fn(ClUint, *mut ClHandle, *mut ClUint) -> ClInt;
 pub type FnGetPlatformInfo =
     unsafe extern "system" fn(ClHandle, ClUint, usize, *mut c_void, *mut usize) -> ClInt;
 pub type FnGetDeviceIDs =
@@ -170,17 +169,10 @@ pub type FnBuildProgram = unsafe extern "system" fn(
     *const c_void,
     *mut c_void,
 ) -> ClInt;
-pub type FnGetProgramBuildInfo = unsafe extern "system" fn(
-    ClHandle,
-    ClHandle,
-    ClUint,
-    usize,
-    *mut c_void,
-    *mut usize,
-) -> ClInt;
+pub type FnGetProgramBuildInfo =
+    unsafe extern "system" fn(ClHandle, ClHandle, ClUint, usize, *mut c_void, *mut usize) -> ClInt;
 pub type FnReleaseProgram = unsafe extern "system" fn(ClHandle) -> ClInt;
-pub type FnCreateKernel =
-    unsafe extern "system" fn(ClHandle, *const u8, *mut ClInt) -> ClHandle;
+pub type FnCreateKernel = unsafe extern "system" fn(ClHandle, *const u8, *mut ClInt) -> ClHandle;
 pub type FnReleaseKernel = unsafe extern "system" fn(ClHandle) -> ClInt;
 pub type FnSetKernelArg =
     unsafe extern "system" fn(ClHandle, ClUint, usize, *const c_void) -> ClInt;
@@ -223,20 +215,10 @@ pub type FnEnqueueNDRangeKernel = unsafe extern "system" fn(
 pub type FnFinish = unsafe extern "system" fn(ClHandle) -> ClInt;
 pub type FnFlush = unsafe extern "system" fn(ClHandle) -> ClInt;
 pub type FnWaitForEvents = unsafe extern "system" fn(ClUint, *const ClHandle) -> ClInt;
-pub type FnGetEventInfo = unsafe extern "system" fn(
-    ClHandle,
-    ClUint,
-    usize,
-    *mut c_void,
-    *mut usize,
-) -> ClInt;
-pub type FnGetEventProfilingInfo = unsafe extern "system" fn(
-    ClHandle,
-    ClUint,
-    usize,
-    *mut c_void,
-    *mut usize,
-) -> ClInt;
+pub type FnGetEventInfo =
+    unsafe extern "system" fn(ClHandle, ClUint, usize, *mut c_void, *mut usize) -> ClInt;
+pub type FnGetEventProfilingInfo =
+    unsafe extern "system" fn(ClHandle, ClUint, usize, *mut c_void, *mut usize) -> ClInt;
 pub type FnRetainEvent = unsafe extern "system" fn(ClHandle) -> ClInt;
 pub type FnReleaseEvent = unsafe extern "system" fn(ClHandle) -> ClInt;
 
@@ -335,5 +317,7 @@ static API: OnceLock<Result<OpenClApi, String>> = OnceLock::new();
 /// Get the process-wide loaded OpenCL API.  Loading happens once; a failure
 /// (missing library or symbol) is cached and returned as an explicit reason.
 pub fn api() -> Result<&'static OpenClApi, String> {
-    API.get_or_init(OpenClApi::load).as_ref().map_err(|e| e.clone())
+    API.get_or_init(OpenClApi::load)
+        .as_ref()
+        .map_err(|e| e.clone())
 }

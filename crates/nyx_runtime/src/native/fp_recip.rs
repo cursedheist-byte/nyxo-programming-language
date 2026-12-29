@@ -43,7 +43,11 @@ fn phi_ops(f: &Func, v: ValueId) -> Option<Vec<(BlockId, ValueId)>> {
     }
 }
 
-fn phi_entries(ops: &[(BlockId, ValueId)], latch: BlockId, pre: BlockId) -> Option<(ValueId, ValueId)> {
+fn phi_entries(
+    ops: &[(BlockId, ValueId)],
+    latch: BlockId,
+    pre: BlockId,
+) -> Option<(ValueId, ValueId)> {
     let mut init = None;
     let mut back = None;
     for (b, v) in ops {
@@ -77,7 +81,11 @@ fn is_const_int(f: &Func, v: ValueId, want: i64) -> bool {
 
 fn add_operands(f: &Func, v: ValueId) -> Option<(ValueId, ValueId)> {
     match f.insts.get(&v) {
-        Some(InstKind::Bin { op: BinOp::Add, a, b }) => Some((*a, *b)),
+        Some(InstKind::Bin {
+            op: BinOp::Add,
+            a,
+            b,
+        }) => Some((*a, *b)),
         _ => None,
     }
 }
@@ -130,7 +138,11 @@ fn analyze(f: &Func, li: usize) -> Option<Matched> {
         return None;
     }
     let (cmp_a, cmp_b) = match f.insts.get(&cond_v) {
-        Some(InstKind::Cmp { op: CmpOp::Lt, a, b }) => (*a, *b),
+        Some(InstKind::Cmp {
+            op: CmpOp::Lt,
+            a,
+            b,
+        }) => (*a, *b),
         _ => return None,
     };
     if cmp_a != iv || cmp_b != end {

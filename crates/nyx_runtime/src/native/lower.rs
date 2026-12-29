@@ -455,7 +455,9 @@ fn ai_is_other_module_symbol(public: &str) -> bool {
         crate::ai::agents::data_items(),
         crate::ai::graph::api_items(),
     ];
-    groups.iter().any(|items| items.iter().any(|(p, _)| *p == public))
+    groups
+        .iter()
+        .any(|items| items.iter().any(|(p, _)| *p == public))
 }
 
 /// Error message for a `nyx_ai` symbol that AOT cannot compile.
@@ -484,7 +486,8 @@ fn bind_nyx_ai_from(ctx: &mut LowerCtx, public: &str, local: &str) -> Result<(),
         );
     }
     if public == "Tensor" {
-        ctx.ai_classes.insert(local.to_string(), "Tensor".to_string());
+        ctx.ai_classes
+            .insert(local.to_string(), "Tensor".to_string());
         return Ok(());
     }
     if let Some(d) = ai_fn_dispatch(public) {
@@ -682,9 +685,7 @@ impl<'a> Lowerer<'a> {
                     self.assign_target(t, v, s.span);
                 }
             }
-            StmtKind::AnnAssign {
-                target, value, ..
-            } => {
+            StmtKind::AnnAssign { target, value, .. } => {
                 if let Some(v) = value {
                     let val = self.lower_expr(v);
                     self.assign_target(target, val, s.span);
@@ -697,11 +698,7 @@ impl<'a> Lowerer<'a> {
                 let c = self.lower_cond(cond);
                 self.lower_if(c, body, orelse);
             }
-            StmtKind::While {
-                cond,
-                body,
-                orelse,
-            } => {
+            StmtKind::While { cond, body, orelse } => {
                 if !orelse.is_empty() {
                     self.err(s.span, "while/else is not supported by native AOT");
                     return;
@@ -733,7 +730,10 @@ impl<'a> Lowerer<'a> {
                 );
             }
             StmtKind::ClassDef { .. } => {
-                self.err(s.span, "nested class definitions are not supported by native AOT");
+                self.err(
+                    s.span,
+                    "nested class definitions are not supported by native AOT",
+                );
             }
             StmtKind::Return(v) => {
                 let val = match v {
@@ -817,9 +817,9 @@ impl<'a> Lowerer<'a> {
             }
             StmtKind::Import(names) => {
                 for (module, alias) in names {
-                    let local = alias.clone().unwrap_or_else(|| {
-                        module.split('.').next().unwrap_or(module).to_string()
-                    });
+                    let local = alias
+                        .clone()
+                        .unwrap_or_else(|| module.split('.').next().unwrap_or(module).to_string());
                     if module == "time" || module == "os" {
                         self.ctx.modules.insert(local, module.clone());
                     } else if module == "nyx_ai" {
@@ -877,7 +877,10 @@ impl<'a> Lowerer<'a> {
                     } else {
                         self.err(
                             s.span,
-                            &format!("from {} import {} is not supported by native AOT", module, name),
+                            &format!(
+                                "from {} import {} is not supported by native AOT",
+                                module, name
+                            ),
                         );
                     }
                 }
@@ -947,7 +950,11 @@ impl<'a> Lowerer<'a> {
             ExprKind::Subscript(obj, key) => {
                 let o = self.lower_expr(obj);
                 let k = self.lower_expr(key);
-                self.emit(InstKind::SetItem { obj: o, key: k, val: v });
+                self.emit(InstKind::SetItem {
+                    obj: o,
+                    key: k,
+                    val: v,
+                });
             }
             ExprKind::Attribute(obj, name) => {
                 let o = self.lower_expr(obj);
@@ -1147,7 +1154,8 @@ impl<'a> Lowerer<'a> {
             }
             (Some(tb), Some(eb)) => {
                 let mut merged = base_defs.clone();
-                let mut names: Vec<String> = then_defs.keys().chain(else_defs.keys()).cloned().collect();
+                let mut names: Vec<String> =
+                    then_defs.keys().chain(else_defs.keys()).cloned().collect();
                 names.sort();
                 names.dedup();
                 for n in names {
@@ -1299,16 +1307,15 @@ impl<'a> Lowerer<'a> {
             exit,
             parent: None,
             kind: LoopKind::While,
-            phis: header_phis
-                .iter()
-                .map(|(n, v)| (n.clone(), *v))
-                .collect(),
+            phis: header_phis.iter().map(|(n, v)| (n.clone(), *v)).collect(),
             init,
             backedge: HashMap::new(),
             range_iv: None,
             cond_block: cond_b,
             iterable: None,
-            blocks: Vec::new(), barrier: false, trip_count: None,
+            blocks: Vec::new(),
+            barrier: false,
+            trip_count: None,
         });
 
         self.loops.push(LoopCtx {
@@ -1372,7 +1379,10 @@ impl<'a> Lowerer<'a> {
         if let ExprKind::Call { func, args, .. } = &iter.kind {
             if let ExprKind::Name(fname) = &func.kind {
                 if fname == "range" {
-                    if args.iter().any(|a| a.starred || a.double_starred || a.name.is_some()) {
+                    if args
+                        .iter()
+                        .any(|a| a.starred || a.double_starred || a.name.is_some())
+                    {
                         self.err(span, "keyword/starred range arguments are not supported");
                         return;
                     }
@@ -1476,16 +1486,15 @@ impl<'a> Lowerer<'a> {
             exit,
             parent: None,
             kind: LoopKind::Range,
-            phis: header_phis
-                .iter()
-                .map(|(n, v)| (n.clone(), *v))
-                .collect(),
+            phis: header_phis.iter().map(|(n, v)| (n.clone(), *v)).collect(),
             init: init_map,
             backedge: HashMap::new(),
             range_iv: Some((start, end, step, iv_phi)),
             cond_block: header,
             iterable: None,
-            blocks: Vec::new(), barrier: false, trip_count: None,
+            blocks: Vec::new(),
+            barrier: false,
+            trip_count: None,
         });
 
         self.loops.push(LoopCtx {
@@ -1617,16 +1626,15 @@ impl<'a> Lowerer<'a> {
             exit,
             parent: None,
             kind: LoopKind::ListIter, // updated to StrIter based on iterable rep
-            phis: header_phis
-                .iter()
-                .map(|(n, v)| (n.clone(), *v))
-                .collect(),
+            phis: header_phis.iter().map(|(n, v)| (n.clone(), *v)).collect(),
             init: init_map,
             backedge: HashMap::new(),
             range_iv: None,
             cond_block: header,
             iterable: Some(iterable),
-            blocks: Vec::new(), barrier: false, trip_count: None,
+            blocks: Vec::new(),
+            barrier: false,
+            trip_count: None,
         });
 
         self.loops.push(LoopCtx {
@@ -1719,9 +1727,13 @@ impl<'a> Lowerer<'a> {
                 if self.ctx.func_names.contains(n) || self.ctx.class_names.contains(n) {
                     self.err(
                         e.span,
-                        &format!("using function/class '{}' as a value is not supported by native AOT", n),
+                        &format!(
+                            "using function/class '{}' as a value is not supported by native AOT",
+                            n
+                        ),
                     );
-                } else if self.ctx.ai_aliases.contains_key(n) || self.ctx.ai_classes.contains_key(n) {
+                } else if self.ctx.ai_aliases.contains_key(n) || self.ctx.ai_classes.contains_key(n)
+                {
                     self.err(
                         e.span,
                         &format!(
@@ -1732,12 +1744,18 @@ impl<'a> Lowerer<'a> {
                 } else if self.ctx.modules.contains_key(n) || self.ctx.ai_modules.contains(n) {
                     self.err(
                         e.span,
-                        &format!("module '{}' used as a value is not supported by native AOT", n),
+                        &format!(
+                            "module '{}' used as a value is not supported by native AOT",
+                            n
+                        ),
                     );
                 } else {
                     self.err(
                         e.span,
-                        &format!("name '{}' is not defined before use (or not supported by native AOT)", n),
+                        &format!(
+                            "name '{}' is not defined before use (or not supported by native AOT)",
+                            n
+                        ),
                     );
                 }
                 self.emit(InstKind::Undef)
@@ -1901,7 +1919,10 @@ impl<'a> Lowerer<'a> {
                 self.emit(InstKind::Undef)
             }
             ExprKind::DictComp(_, _, _) => {
-                self.err(e.span, "dict comprehensions are not supported by native AOT");
+                self.err(
+                    e.span,
+                    "dict comprehensions are not supported by native AOT",
+                );
                 self.emit(InstKind::Undef)
             }
             ExprKind::Tuple(items) => {
@@ -1952,7 +1973,10 @@ impl<'a> Lowerer<'a> {
                 val
             }
             ExprKind::Starred(_) => {
-                self.err(e.span, "starred expressions are not supported by native AOT");
+                self.err(
+                    e.span,
+                    "starred expressions are not supported by native AOT",
+                );
                 self.emit(InstKind::Undef)
             }
             ExprKind::Await(_) | ExprKind::Yield { .. } => {
@@ -2072,8 +2096,14 @@ impl<'a> Lowerer<'a> {
                     a: v,
                 })
             }
-            AstCmpOp::Eq | AstCmpOp::NotEq | AstCmpOp::Lt | AstCmpOp::LtE | AstCmpOp::Gt
-            | AstCmpOp::GtE | AstCmpOp::Is | AstCmpOp::IsNot => {
+            AstCmpOp::Eq
+            | AstCmpOp::NotEq
+            | AstCmpOp::Lt
+            | AstCmpOp::LtE
+            | AstCmpOp::Gt
+            | AstCmpOp::GtE
+            | AstCmpOp::Is
+            | AstCmpOp::IsNot => {
                 let ir_op = match op {
                     AstCmpOp::Eq => CmpOp::Eq,
                     AstCmpOp::NotEq => CmpOp::NotEq,
@@ -2247,7 +2277,10 @@ impl<'a> Lowerer<'a> {
 
     fn lower_call(&mut self, func: &Expr, args: &[Arg], span: Span) -> ValueId {
         if args.iter().any(|a| a.starred || a.double_starred) {
-            self.err(span, "keyword/starred arguments are not supported by native AOT");
+            self.err(
+                span,
+                "keyword/starred arguments are not supported by native AOT",
+            );
             return self.emit(InstKind::Undef);
         }
         let has_kwargs = args.iter().any(|a| a.name.is_some());
@@ -2271,7 +2304,10 @@ impl<'a> Lowerer<'a> {
                 // time/os aliases imported with from-import
                 if let Some(b) = self.ctx.time_aliases.get(name).cloned() {
                     if has_kwargs {
-                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        self.err(
+                            span,
+                            "keyword/starred arguments are not supported by native AOT",
+                        );
                         return self.emit(InstKind::Undef);
                     }
                     if !args.is_empty() {
@@ -2284,7 +2320,10 @@ impl<'a> Lowerer<'a> {
                 }
                 if self.ctx.os_aliases.contains_key(name) && name == "remove" {
                     if has_kwargs {
-                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        self.err(
+                            span,
+                            "keyword/starred arguments are not supported by native AOT",
+                        );
                         return self.emit(InstKind::Undef);
                     }
                     if args.len() != 1 {
@@ -2328,7 +2367,10 @@ impl<'a> Lowerer<'a> {
                 };
                 if let Some(b) = builtin {
                     if has_kwargs {
-                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        self.err(
+                            span,
+                            "keyword/starred arguments are not supported by native AOT",
+                        );
                         return self.emit(InstKind::Undef);
                     }
                     match b {
@@ -2353,7 +2395,10 @@ impl<'a> Lowerer<'a> {
                 }
                 if self.ctx.class_names.contains(name) {
                     if has_kwargs {
-                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        self.err(
+                            span,
+                            "keyword/starred arguments are not supported by native AOT",
+                        );
                         return self.emit(InstKind::Undef);
                     }
                     let mut vals = Vec::new();
@@ -2370,12 +2415,18 @@ impl<'a> Lowerer<'a> {
                 if !exists {
                     self.err(
                         span,
-                        &format!("call to '{}' is not supported by native AOT (unknown function)", name),
+                        &format!(
+                            "call to '{}' is not supported by native AOT (unknown function)",
+                            name
+                        ),
                     );
                     return self.emit(InstKind::Undef);
                 }
                 if has_kwargs {
-                    self.err(span, "keyword/starred arguments are not supported by native AOT");
+                    self.err(
+                        span,
+                        "keyword/starred arguments are not supported by native AOT",
+                    );
                     return self.emit(InstKind::Undef);
                 }
                 let mut vals = Vec::new();
@@ -2422,7 +2473,10 @@ impl<'a> Lowerer<'a> {
                 if let ExprKind::Name(mname) = &obj.kind {
                     if let Some(module) = self.ctx.modules.get(mname).cloned() {
                         if has_kwargs {
-                            self.err(span, "keyword/starred arguments are not supported by native AOT");
+                            self.err(
+                                span,
+                                "keyword/starred arguments are not supported by native AOT",
+                            );
                             return self.emit(InstKind::Undef);
                         }
                         if module == "time" {
@@ -2435,7 +2489,10 @@ impl<'a> Lowerer<'a> {
                                     args: Vec::new(),
                                 });
                             }
-                            self.err(span, &format!("time.{} is not supported by native AOT", attr));
+                            self.err(
+                                span,
+                                &format!("time.{} is not supported by native AOT", attr),
+                            );
                             return self.emit(InstKind::Undef);
                         }
                         if module == "os" && attr == "remove" {
@@ -2464,7 +2521,10 @@ impl<'a> Lowerer<'a> {
                 // `sep.join(parts)`: receiver is separator, arg is list.
                 if attr == "join" {
                     if has_kwargs {
-                        self.err(span, "keyword/starred arguments are not supported by native AOT");
+                        self.err(
+                            span,
+                            "keyword/starred arguments are not supported by native AOT",
+                        );
                         return self.emit(InstKind::Undef);
                     }
                     if vals.len() != 1 {
@@ -2496,7 +2556,10 @@ impl<'a> Lowerer<'a> {
                 })
             }
             _ => {
-                self.err(span, "only direct function and method calls are supported by native AOT");
+                self.err(
+                    span,
+                    "only direct function and method calls are supported by native AOT",
+                );
                 self.emit(InstKind::Undef)
             }
         }
@@ -2656,7 +2719,14 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
                         }
                     }
                     walk_self_attrs(mbody, name.as_str(), &mut fields);
-                } else if !matches!(m.kind, StmtKind::Pass | StmtKind::Expr(Expr { kind: ExprKind::Str(_), .. })) {
+                } else if !matches!(
+                    m.kind,
+                    StmtKind::Pass
+                        | StmtKind::Expr(Expr {
+                            kind: ExprKind::Str(_),
+                            ..
+                        })
+                ) {
                     return Err(format!(
                         "line {}: class body statements other than methods are not supported by native AOT",
                         line_of(file, m.span)
@@ -2668,7 +2738,10 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
                 .find(|(n, _)| n == "__init__")
                 .map(|(_, ir)| ir.clone());
             class_fields.insert(name.clone(), fields.clone());
-            class_methods.insert(name.clone(), methods.iter().map(|(n, _)| n.clone()).collect());
+            class_methods.insert(
+                name.clone(),
+                methods.iter().map(|(n, _)| n.clone()).collect(),
+            );
             class_infos.push(ClassInfo {
                 name: name.clone(),
                 fields: fields.iter().map(|f| (f.clone(), Ty::Unknown)).collect(),
@@ -2764,7 +2837,10 @@ pub fn lower_module(file: &SourceFile, module: &Module) -> Result<IrModule, Stri
                     ..
                 } = &m.kind
                 {
-                    if params.iter().any(|p| !param_default_name(p) || p.default.is_some()) {
+                    if params
+                        .iter()
+                        .any(|p| !param_default_name(p) || p.default.is_some())
+                    {
                         return Err(format!(
                             "line {}: method '{}.{}' uses unsupported parameter forms",
                             line_of(file, m.span),

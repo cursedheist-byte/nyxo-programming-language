@@ -99,17 +99,9 @@ fn run_native_bn_forward() -> Result<BenchRow, String> {
     let w = det_m4_scaled(&[64], 501, 0.25, 1.0, DType::F32)?;
     let b = det_m4(&[64], 502, 0.25, DType::F32)?;
     let x = det_m4(&[128, 64], 503, 1.0, DType::F32)?;
-    let (out, _, _) = nyx_tensor::nn_ops::batch_norm(
-        &x,
-        Some(&w),
-        Some(&b),
-        None,
-        None,
-        true,
-        0.1,
-        1e-5,
-    )
-    .map_err(e)?;
+    let (out, _, _) =
+        nyx_tensor::nn_ops::batch_norm(&x, Some(&w), Some(&b), None, None, true, 0.1, 1e-5)
+            .map_err(e)?;
     let fp = fingerprint(&out);
     if !fp.first.is_finite() || !fp.sum.is_finite() || !fp.abs_sum.is_finite() {
         return Err("m4.native.batch_norm_forward produced non-finite output".to_string());
@@ -117,17 +109,9 @@ fn run_native_bn_forward() -> Result<BenchRow, String> {
     let warmup = 3usize;
     let reps = 30usize;
     let timing = time_reps(warmup, reps, || {
-        let (y, _, _) = nyx_tensor::nn_ops::batch_norm(
-            &x,
-            Some(&w),
-            Some(&b),
-            None,
-            None,
-            true,
-            0.1,
-            1e-5,
-        )
-        .expect("native batch norm");
+        let (y, _, _) =
+            nyx_tensor::nn_ops::batch_norm(&x, Some(&w), Some(&b), None, None, true, 0.1, 1e-5)
+                .expect("native batch norm");
         std::hint::black_box(y);
     });
     let per = timing.median_ms;
@@ -145,7 +129,10 @@ fn run_native_bn_forward() -> Result<BenchRow, String> {
         vec![],
         "nyx_tensor::nn_ops::batch_norm direct native kernel call (batch mean/biased variance accumulated in f64, affine weight/bias, output f32); native-tier baseline for the integrated BatchNorm1d row; fingerprint = normalized output [128,64]",
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 
@@ -188,7 +175,10 @@ fn run_bn_forward() -> Result<BenchRow, String> {
         vec![],
         "nyx_nn::layers::BatchNorm1d::forward in training mode (batch mean/biased variance in f64, affine, running-stat update); fingerprint = normalized output [128,64]",
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 
@@ -204,7 +194,10 @@ fn run_bn_train_step() -> Result<BenchRow, String> {
     let param_count: usize = params.iter().map(|p| p.numel()).sum();
     let mut opt = Sgd::new(params, 0.01).map_err(e)?;
     let x = Var::new(det_m4(&[128, 64], 503, 1.0, DType::F32)?, false);
-    let target = Var::new(det_m4_scaled(&[128, 64], 504, 0.5, 0.25, DType::F32)?, false);
+    let target = Var::new(
+        det_m4_scaled(&[128, 64], 504, 0.5, 0.25, DType::F32)?,
+        false,
+    );
     let step = |opt: &mut Sgd| -> Result<f64, String> {
         opt.zero_grad();
         let y = bn.forward(&x).map_err(e)?;
@@ -241,7 +234,10 @@ fn run_bn_train_step() -> Result<BenchRow, String> {
     let per = timing.median_ms;
     let extra = vec![
         ("parameters".to_string(), Json::int(param_count as i64)),
-        ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+        (
+            "loss_first_measured".to_string(),
+            Json::float(round6(loss0)),
+        ),
         ("loss_last_measured".to_string(), Json::float(round6(loss1))),
         ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
     ];
@@ -303,7 +299,10 @@ fn run_ce_forward() -> Result<BenchRow, String> {
         vec![],
         "nyx_nn::losses::cross_entropy_loss_smoothed(eps=0.1, mean): stable log-softmax, (1-eps)*NLL + eps*mean(-log p_k), scalar mean; fingerprint = loss value",
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 
@@ -314,7 +313,9 @@ fn run_ce_backward() -> Result<BenchRow, String> {
     let loss = ce_loss(&logits, &targets)?;
     let loss_value = loss.item_f64().map_err(e)?;
     loss.backward().map_err(e)?;
-    let grad = logits.grad().ok_or("ce backward produced no logits gradient")?;
+    let grad = logits
+        .grad()
+        .ok_or("ce backward produced no logits gradient")?;
     let fp = fingerprint(&grad);
     if !fp.first.is_finite() || !fp.sum.is_finite() || !fp.abs_sum.is_finite() {
         return Err("m4.ce.label_smoothing.backward produced non-finite gradient".to_string());
@@ -344,7 +345,10 @@ fn run_ce_backward() -> Result<BenchRow, String> {
         extra,
         "nyx_nn::losses::cross_entropy_loss_smoothed(eps=0.1, mean) + reverse-mode autograd backward; fingerprint = gradient w.r.t. logits [64,1000]",
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 
@@ -353,17 +357,8 @@ fn run_ce_backward() -> Result<BenchRow, String> {
 // ---------------------------------------------------------------------------
 
 fn build_attention(n_heads: usize, n_kv_heads: usize) -> Result<MultiHeadAttention, String> {
-    let attn = MultiHeadAttention::new(
-        256,
-        n_heads,
-        n_kv_heads,
-        true,
-        false,
-        0.0,
-        DType::F32,
-        701,
-    )
-    .map_err(e)?;
+    let attn = MultiHeadAttention::new(256, n_heads, n_kv_heads, true, false, 0.0, DType::F32, 701)
+        .map_err(e)?;
     let kv_dim = n_kv_heads * (256 / n_heads);
     attn.q_proj
         .weight
@@ -393,7 +388,12 @@ fn attention_flops(b: usize, t: usize, d: usize, h: usize, hkv: usize) -> f64 {
     proj + attn
 }
 
-fn run_attention(name: &str, n_heads: usize, n_kv_heads: usize, shape: &str) -> Result<BenchRow, String> {
+fn run_attention(
+    name: &str,
+    n_heads: usize,
+    n_kv_heads: usize,
+    shape: &str,
+) -> Result<BenchRow, String> {
     let attn = build_attention(n_heads, n_kv_heads)?;
     let x = Var::new(det_m4(&[2, 64, 256], 521, 0.5, DType::F32)?, false);
     let out = attn.forward_attn(&x, None).map_err(e)?;
@@ -426,7 +426,10 @@ fn run_attention(name: &str, n_heads: usize, n_kv_heads: usize, shape: &str) -> 
             "nyx_nn::transformer::MultiHeadAttention::forward_attn with grouped-query attention (8 query heads / 2 KV heads, group=4, causal, no RoPE, no dropout, no bias); fingerprint = output [2,64,256]"
         },
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 
@@ -566,7 +569,10 @@ fn run_block_forward() -> Result<BenchRow, String> {
         vec![],
         "nyx_nn::transformer::TransformerBlock::forward_block (pre-norm RMSNorm -> causal GQA attention -> residual -> RMSNorm -> SwiGLU MLP -> residual, no RoPE, dropout 0); fingerprint = output [2,32,128]",
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 
@@ -574,8 +580,8 @@ fn run_block_train_step() -> Result<BenchRow, String> {
     let block = build_block_m4()?;
     let params = block.parameters();
     let param_count: usize = params.iter().map(|p| p.numel()).sum();
-    let mut opt = AdamW::with_options(params, 1e-3, 0.9, 0.999, 1e-8, 0.0, true, "adamw")
-        .map_err(e)?;
+    let mut opt =
+        AdamW::with_options(params, 1e-3, 0.9, 0.999, 1e-8, 0.0, true, "adamw").map_err(e)?;
     let x = Var::new(
         det_m4(&[BLOCK_M4_B, BLOCK_M4_T, BLOCK_M4_D], 531, 0.5, DType::F32)?,
         false,
@@ -615,7 +621,10 @@ fn run_block_train_step() -> Result<BenchRow, String> {
     let per = timing.median_ms;
     let extra = vec![
         ("parameters".to_string(), Json::int(param_count as i64)),
-        ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+        (
+            "loss_first_measured".to_string(),
+            Json::float(round6(loss0)),
+        ),
         ("loss_last_measured".to_string(), Json::float(round6(loss1))),
         ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
     ];
@@ -651,7 +660,10 @@ fn run_lora_forward() -> Result<BenchRow, String> {
         .map_err(e)?;
     lin.attach_lora(8, 16.0, 902).map_err(e)?;
     {
-        let lora = lin.lora.as_ref().ok_or("LoRA adapter missing after attach")?;
+        let lora = lin
+            .lora
+            .as_ref()
+            .ok_or("LoRA adapter missing after attach")?;
         lora.a
             .set_data(det_m4(&[8, 256], 542, 0.15, DType::F32)?)
             .map_err(e)?;
@@ -687,7 +699,10 @@ fn run_lora_forward() -> Result<BenchRow, String> {
         vec![],
         "nyx_nn::layers::Linear with LoRA adapter (rank=8, alpha=16, scale=2; frozen base weight; integrated path materializes W + scale*(B@A) per forward); fingerprint = output [64,512]; flops = logical fused LoRA FLOPs",
     );
-    println!("{:<46} {:>9.3} ms  {:>10.2} ops/s", row.name, row.per_iter_ms, row.rate);
+    println!(
+        "{:<46} {:>9.3} ms  {:>10.2} ops/s",
+        row.name, row.per_iter_ms, row.rate
+    );
     Ok(row)
 }
 

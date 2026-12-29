@@ -31,7 +31,10 @@ fn gpu_graph_execution_matches_cpu_through_runtime() {
         return;
     }
     if let Err(e) = GpuContext::open_default() {
-        eprintln!("[gpu_graph_runtime] skipping: OpenCL context open failed: {}", e);
+        eprintln!(
+            "[gpu_graph_runtime] skipping: OpenCL context open failed: {}",
+            e
+        );
         return;
     }
 
@@ -106,9 +109,17 @@ except Exception as e:
 "#;
 
     let (ok, out, describe) = execute(source);
-    assert!(ok, "runtime execution failed: {}\noutput:\n{}", describe, out);
+    assert!(
+        ok,
+        "runtime execution failed: {}\noutput:\n{}",
+        describe, out
+    );
     let norm = out.replace("\r\n", "\n");
-    let lines: Vec<&str> = norm.lines().map(|l| l.trim_end()).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = norm
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.is_empty())
+        .collect();
     let expected = [
         "probe: True",
         "run close: True True",

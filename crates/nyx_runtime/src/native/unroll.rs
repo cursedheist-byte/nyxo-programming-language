@@ -214,7 +214,11 @@ fn analyze_loop(f: &Func, li: usize) -> Option<Shape> {
     for &pv in &phi_vals {
         loop_defs.insert(pv);
     }
-    for v in nonphi.iter().chain(cond_insts.iter()).chain(body_insts.iter()) {
+    for v in nonphi
+        .iter()
+        .chain(cond_insts.iter())
+        .chain(body_insts.iter())
+    {
         loop_defs.insert(*v);
     }
     for (bi, blk) in f.blocks.iter().enumerate() {
@@ -334,11 +338,7 @@ fn unroll_one(f: &mut Func, li: usize) -> bool {
     if sh.nonphi.len() + sh.cond_insts.len() + sh.body_insts.len() > MAX_BODY_INSTS {
         return false;
     }
-    if sh
-        .body_insts
-        .iter()
-        .any(|v| !body_inst_unrollable(f, *v))
-    {
+    if sh.body_insts.iter().any(|v| !body_inst_unrollable(f, *v)) {
         return false;
     }
     let Shape {
@@ -355,10 +355,8 @@ fn unroll_one(f: &mut Func, li: usize) -> bool {
     } = sh;
     // Copy 0 is the original header/condition/body; clones for iterations
     // 1..FACTOR-1 are emitted into fresh blocks.
-    let mut state: HashMap<ValueId, ValueId> = phis
-        .iter()
-        .map(|(pv, _, back)| (*pv, *back))
-        .collect();
+    let mut state: HashMap<ValueId, ValueId> =
+        phis.iter().map(|(pv, _, back)| (*pv, *back)).collect();
     let mut prev_body = b;
     for _ in 1..FACTOR {
         let cblk = f.new_block("unroll_cond");
@@ -397,10 +395,7 @@ fn unroll_one(f: &mut Func, li: usize) -> bool {
             .collect();
         for xv in x_phis {
             let orig_val = match f.insts.get(&xv) {
-                Some(InstKind::Phi(ops)) => ops
-                    .iter()
-                    .find(|(pb, _)| *pb == cb)
-                    .map(|(_, v)| *v),
+                Some(InstKind::Phi(ops)) => ops.iter().find(|(pb, _)| *pb == cb).map(|(_, v)| *v),
                 _ => None,
             };
             if let Some(val) = orig_val {
@@ -469,11 +464,7 @@ fn unroll_counted_one(
     if sh.body_insts.len() > MAX_BODY_INSTS {
         return false;
     }
-    if sh
-        .body_insts
-        .iter()
-        .any(|v| !body_inst_unrollable(f, *v))
-    {
+    if sh.body_insts.iter().any(|v| !body_inst_unrollable(f, *v)) {
         return false;
     }
     let (pv, init, back) = sh.phis[0];
@@ -588,8 +579,7 @@ fn unroll_counted_one(
     let f_phi = f.new_value(f.values[pv].ty.clone());
     f.values[f_phi].rep = f.values[pv].rep.clone();
     f.values[f_phi].debug_name = f.values[pv].debug_name.clone();
-    f.insts
-        .insert(f_phi, InstKind::Phi(vec![(pre, init)]));
+    f.insts.insert(f_phi, InstKind::Phi(vec![(pre, init)]));
     f.blocks[fh].insts.push(f_phi);
     f.blocks[pre].term = Term::Goto(fh);
 
@@ -649,14 +639,7 @@ fn unroll_counted_one(
         let c = f.new_value(bool_ty.clone());
         f.values[c].rep = bool_rep.clone();
         let (a, b) = if phi_is_a { (iv, other) } else { (other, iv) };
-        f.insts.insert(
-            c,
-            InstKind::Cmp {
-                op: cmp_op,
-                a,
-                b,
-            },
-        );
+        f.insts.insert(c, InstKind::Cmp { op: cmp_op, a, b });
         f.blocks[fc].insts.push(c);
         c
     };

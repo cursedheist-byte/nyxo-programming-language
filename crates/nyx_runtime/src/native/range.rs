@@ -53,10 +53,12 @@ impl SumRange {
         match (self, other) {
             (SumRange::Top, _) | (_, SumRange::Top) => SumRange::Top,
             (SumRange::Bottom, x) | (x, SumRange::Bottom) => x,
-            (SumRange::Range(a), SumRange::Range(b)) => match Rng::new(a.lo.min(b.lo), a.hi.max(b.hi)) {
-                Some(r) => SumRange::Range(r),
-                None => SumRange::Top,
-            },
+            (SumRange::Range(a), SumRange::Range(b)) => {
+                match Rng::new(a.lo.min(b.lo), a.hi.max(b.hi)) {
+                    Some(r) => SumRange::Range(r),
+                    None => SumRange::Top,
+                }
+            }
         }
     }
     pub fn from_opt(r: Option<Rng>) -> SumRange {
@@ -226,7 +228,13 @@ fn bin_op_range(op: BinOp, ra: Option<Rng>, rb: Option<Rng>) -> Option<Rng> {
                         return None;
                     }
                     let m = 1i128.checked_shl(rb.hi as u32)?;
-                    r_mul(Rng { lo: ra.lo.min(0), hi: ra.hi.max(0) }, Rng::point(m)?)
+                    r_mul(
+                        Rng {
+                            lo: ra.lo.min(0),
+                            hi: ra.hi.max(0),
+                        },
+                        Rng::point(m)?,
+                    )
                 }
                 BinOp::RShift => {
                     if rb.lo < 0 || rb.hi > 62 {
@@ -303,14 +311,26 @@ fn refine_cond(f: &Func, env: &mut Env, cond: ValueId, want_true: bool) {
     let InstKind::Cmp { op, a, b } = kind else {
         // Refine the induction variable on the taken/not-taken edge of a
         // counted range-loop condition `(step > 0) ? iv < end : iv > end`.
-        if let InstKind::Builtin { kind: Builtin::RangeCond, args } = &kind {
+        if let InstKind::Builtin {
+            kind: Builtin::RangeCond,
+            args,
+        } = &kind
+        {
             if args.len() == 3 {
                 let (iv, end, step) = (args[0], args[1], args[2]);
                 if let (Some(sr), Some(er)) = (eval_val(f, env, step), eval_val(f, env, end)) {
                     if er.lo == er.hi && (sr.lo > 0 || sr.hi < 0) {
                         let rel = if sr.lo > 0 {
-                            if want_true { CmpOp::Lt } else { CmpOp::GtE }
-                        } else if want_true { CmpOp::Gt } else { CmpOp::LtE };
+                            if want_true {
+                                CmpOp::Lt
+                            } else {
+                                CmpOp::GtE
+                            }
+                        } else if want_true {
+                            CmpOp::Gt
+                        } else {
+                            CmpOp::LtE
+                        };
                         if let Some(cur) = eval_val(f, env, iv) {
                             let nr = match rel {
                                 CmpOp::Lt => Rng::new(cur.lo, cur.hi.min(er.hi - 1)),
@@ -363,7 +383,9 @@ fn refine_cond(f: &Func, env: &mut Env, cond: ValueId, want_true: bool) {
     let ra = eval_val(f, env, a);
     let rb = eval_val(f, env, b);
     let refine_var = |env: &mut Env, var: ValueId, rel: CmpOp, k: Rng| {
-        let Some(cur) = eval_val(f, env, var) else { return };
+        let Some(cur) = eval_val(f, env, var) else {
+            return;
+        };
         let nr = match rel {
             CmpOp::Lt => Rng::new(cur.lo, cur.hi.min(k.hi - 1)),
             CmpOp::LtE => Rng::new(cur.lo, cur.hi.min(k.hi)),
@@ -510,7 +532,11 @@ fn loop_trip_count(f: &Func, meta: &LoopMeta) -> Option<i64> {
         return None;
     }
     let n = if st > 0 {
-        if e > s { (e - s + st - 1) / st } else { 0 }
+        if e > s {
+            (e - s + st - 1) / st
+        } else {
+            0
+        }
     } else if s > e {
         let ast = -st;
         (s - e + ast - 1) / ast
@@ -555,7 +581,13 @@ fn mark_unknown_store(f: &Func, env: &mut Env, key: Key) -> bool {
     false
 }
 
-fn uses_phi(f: &Func, x: ValueId, phi: ValueId, visiting: &mut HashSet<ValueId>, depth: u32) -> bool {
+fn uses_phi(
+    f: &Func,
+    x: ValueId,
+    phi: ValueId,
+    visiting: &mut HashSet<ValueId>,
+    depth: u32,
+) -> bool {
     if x == phi {
         return true;
     }
@@ -569,34 +601,37 @@ fn uses_phi(f: &Func, x: ValueId, phi: ValueId, visiting: &mut HashSet<ValueId>,
         Some(InstKind::Bin { a, b, .. }) | Some(InstKind::Cmp { a, b, .. }) => {
             uses_phi(f, *a, phi, visiting, depth + 1) || uses_phi(f, *b, phi, visiting, depth + 1)
         }
-        Some(InstKind::Un { a, .. }) | Some(InstKind::Truthy { val: a }) | Some(InstKind::Copy(a)) => {
-            uses_phi(f, *a, phi, visiting, depth + 1)
-        }
-        Some(InstKind::Builtin { args, .. }) | Some(InstKind::Call { args, .. }) => {
-            args.iter().any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
-        }
+        Some(InstKind::Un { a, .. })
+        | Some(InstKind::Truthy { val: a })
+        | Some(InstKind::Copy(a)) => uses_phi(f, *a, phi, visiting, depth + 1),
+        Some(InstKind::Builtin { args, .. }) | Some(InstKind::Call { args, .. }) => args
+            .iter()
+            .any(|a| uses_phi(f, *a, phi, visiting, depth + 1)),
         Some(InstKind::MethodCall { obj, args, .. }) => {
             uses_phi(f, *obj, phi, visiting, depth + 1)
-                || args.iter().any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
+                || args
+                    .iter()
+                    .any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
         }
         Some(InstKind::AiCall { args, kwargs, .. }) => args
             .iter()
             .chain(kwargs.iter().map(|(_, v2)| v2))
             .any(|a| uses_phi(f, *a, phi, visiting, depth + 1)),
-        Some(InstKind::AiMethod { obj, args, kwargs, .. }) => {
+        Some(InstKind::AiMethod {
+            obj, args, kwargs, ..
+        }) => {
             uses_phi(f, *obj, phi, visiting, depth + 1)
                 || args
                     .iter()
                     .chain(kwargs.iter().map(|(_, v2)| v2))
                     .any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
         }
-        Some(InstKind::AiFused { inputs, .. }) => {
-            inputs.iter().any(|a| uses_phi(f, *a, phi, visiting, depth + 1))
-        }
+        Some(InstKind::AiFused { inputs, .. }) => inputs
+            .iter()
+            .any(|a| uses_phi(f, *a, phi, visiting, depth + 1)),
         Some(InstKind::GetItem { obj, key: k })
         | Some(InstKind::GetItemUnchecked { obj, key: k }) => {
-            uses_phi(f, *obj, phi, visiting, depth + 1)
-                || uses_phi(f, *k, phi, visiting, depth + 1)
+            uses_phi(f, *obj, phi, visiting, depth + 1) || uses_phi(f, *k, phi, visiting, depth + 1)
         }
         Some(InstKind::GetAttr { obj, .. }) => uses_phi(f, *obj, phi, visiting, depth + 1),
         Some(InstKind::SetAttr { obj, val, .. }) => {
@@ -615,14 +650,7 @@ struct Lin {
     delta: Option<Rng>,
 }
 
-fn eval_linear(
-    f: &Func,
-    env: &Env,
-    x: ValueId,
-    phi: ValueId,
-    x_rng: Rng,
-    depth: u32,
-) -> Lin {
+fn eval_linear(f: &Func, env: &Env, x: ValueId, phi: ValueId, x_rng: Rng, depth: u32) -> Lin {
     if x == phi {
         return Lin {
             dep: true,
@@ -638,9 +666,7 @@ fn eval_linear(
         .iter()
         .find(|m| m.range_iv.is_some() && m.phis.iter().any(|(_, pv)| *pv == x))
     {
-        if let (Some(n), Some(InstKind::Phi(ops))) =
-            (meta.trip_count, f.insts.get(&x).cloned())
-        {
+        if let (Some(n), Some(InstKind::Phi(ops))) = (meta.trip_count, f.insts.get(&x).cloned()) {
             let init = ops
                 .iter()
                 .find(|(p, _)| *p < meta.header)
@@ -701,7 +727,11 @@ fn eval_linear(
         };
     }
     let Some(kind) = f.insts.get(&x).cloned() else {
-        return Lin { dep: true, range: None, delta: None };
+        return Lin {
+            dep: true,
+            range: None,
+            delta: None,
+        };
     };
     match kind {
         InstKind::Copy(a) => eval_linear(f, env, a, phi, x_rng, depth + 1),
@@ -715,22 +745,38 @@ fn eval_linear(
                         _ => None,
                     };
                     match (la.dep, lb.dep) {
-                        (false, false) => Lin { dep: false, range, delta: None },
+                        (false, false) => Lin {
+                            dep: false,
+                            range,
+                            delta: None,
+                        },
                         (true, false) => {
                             let delta = match (la.delta, lb.range) {
                                 (Some(d), Some(rb)) => r_add(d, rb),
                                 _ => None,
                             };
-                            Lin { dep: true, range, delta }
+                            Lin {
+                                dep: true,
+                                range,
+                                delta,
+                            }
                         }
                         (false, true) => {
                             let delta = match (la.range, lb.delta) {
                                 (Some(ra), Some(d)) => r_add(ra, d),
                                 _ => None,
                             };
-                            Lin { dep: true, range, delta }
+                            Lin {
+                                dep: true,
+                                range,
+                                delta,
+                            }
                         }
-                        (true, true) => Lin { dep: true, range, delta: None },
+                        (true, true) => Lin {
+                            dep: true,
+                            range,
+                            delta: None,
+                        },
                     }
                 }
                 BinOp::Sub => {
@@ -743,18 +789,38 @@ fn eval_linear(
                             (Some(d), Some(rb)) => r_sub(d, rb),
                             _ => None,
                         };
-                        Lin { dep: true, range, delta }
+                        Lin {
+                            dep: true,
+                            range,
+                            delta,
+                        }
                     } else if !la.dep && !lb.dep {
-                        Lin { dep: false, range, delta: None }
+                        Lin {
+                            dep: false,
+                            range,
+                            delta: None,
+                        }
                     } else {
-                        Lin { dep: true, range, delta: None }
+                        Lin {
+                            dep: true,
+                            range,
+                            delta: None,
+                        }
                     }
                 }
                 BinOp::Mod => {
                     let range = lb.range.and_then(r_mod_bound);
-                    Lin { dep: false, range, delta: None }
+                    Lin {
+                        dep: false,
+                        range,
+                        delta: None,
+                    }
                 }
-                _ => Lin { dep: true, range: eval_val(f, env, x), delta: None },
+                _ => Lin {
+                    dep: true,
+                    range: eval_val(f, env, x),
+                    delta: None,
+                },
             }
         }
         InstKind::Phi(ops) => {
@@ -815,7 +881,11 @@ fn eval_linear(
                     delta: if delta_bad { None } else { delta },
                 }
             } else {
-                Lin { dep: false, range, delta: None }
+                Lin {
+                    dep: false,
+                    range,
+                    delta: None,
+                }
             }
         }
         _ => Lin {
@@ -838,8 +908,12 @@ fn inst_range(ctx: &Ctx, f: &Func, v: ValueId, env: &Env) -> Option<Rng> {
         InstKind::ConstInt(c) => Rng::point(*c as i128),
         InstKind::ConstBool(b) => Rng::point(if *b { 1 } else { 0 }),
         InstKind::Copy(a) => ev(*a),
-        InstKind::Undef | InstKind::ConstBigInt(_) | InstKind::ConstNone | InstKind::ConstStr(_)
-        | InstKind::ConstFloat(_) | InstKind::LoadGlobal { .. } => None,
+        InstKind::Undef
+        | InstKind::ConstBigInt(_)
+        | InstKind::ConstNone
+        | InstKind::ConstStr(_)
+        | InstKind::ConstFloat(_)
+        | InstKind::LoadGlobal { .. } => None,
         InstKind::Bin { op, a, b } => bin_range(f, env, *op, *a, *b),
         InstKind::Un { op, a } => {
             let ra = ev(*a)?;
@@ -1027,7 +1101,10 @@ fn store_updates(
                 unknown.insert(Key::ListInt);
             }
         }
-        InstKind::Builtin { kind: Builtin::ListAppend, args } if args.len() == 2 => {
+        InstKind::Builtin {
+            kind: Builtin::ListAppend,
+            args,
+        } if args.len() == 2 => {
             if is_list_int_ty(&f.values[args[0]].ty) {
                 let r = eval_val(f, env, args[1]);
                 upd(env, Key::ListInt, r, unknown);
@@ -1036,19 +1113,28 @@ fn store_updates(
                 unknown.insert(Key::ListInt);
             }
         }
-        InstKind::Builtin { kind: Builtin::ListRepeat, args } if args.len() >= 1 => {
+        InstKind::Builtin {
+            kind: Builtin::ListRepeat,
+            args,
+        } if args.len() >= 1 => {
             // Result list repeats the source list; its elements are covered by
             // the source's summary (nothing new to add).
             let _ = args;
         }
-        InstKind::Builtin { kind: Builtin::Range, .. } => {
+        InstKind::Builtin {
+            kind: Builtin::Range,
+            ..
+        } => {
             // `range()` materialises integer lists from bounds that are not
             // part of the `ListInt` store summary; a later `extend` could
             // otherwise smuggle untracked values into a tracked list.
             env.remove(&Key::ListInt);
             unknown.insert(Key::ListInt);
         }
-        InstKind::Builtin { kind: Builtin::Sorted, args } => {
+        InstKind::Builtin {
+            kind: Builtin::Sorted,
+            args,
+        } => {
             // `sorted(list[int])` only permutes tracked elements.  Sorting any
             // other source (set, dynamic list, ...) may introduce integer
             // values absent from the `ListInt` store summary.
@@ -1186,329 +1272,332 @@ fn analyze_func(ctx: &Ctx, fi: usize, param_ranges: &[Option<Rng>]) -> FuncAnaly
         unknown_stores.clear();
         converged = false;
         let mut last_moving: Vec<ValueId> = Vec::new();
-    for round in 0..max_rounds {
-        let old_in = block_in.clone();
-        let old_edges = edge_out.clone();
-        for b in 0..nblocks {
-            // Gather incoming edges from predecessors.
-            let mut incoming: Vec<(BlockId, Env)> = Vec::new();
-            for p in &preds[b] {
-                for (succ, e) in &edge_out[*p] {
-                    if *succ == b {
-                        incoming.push((*p, e.clone()));
-                    }
-                }
-            }
-            let is_entry = b == f.entry;
-            let mut env: Env = if is_entry {
-                entry_env.clone()
-            } else if let Some(&li) = header_loop.get(&b) {
-                let meta = &f.loops[li];
-                let pre: Vec<(BlockId, Env)> = incoming
-                    .iter()
-                    .filter(|(p, _)| *p < b || reachable(f, b, meta.exit).contains(p) == false && *p < b)
-                    .filter(|(p, _)| *p < b)
-                    .cloned()
-                    .collect();
-                let latches: Vec<(BlockId, Env)> = incoming
-                    .iter()
-                    .filter(|(p, _)| *p >= b)
-                    .cloned()
-                    .collect();
-                let pre_refs: Vec<&Env> = if pre.is_empty() {
-                    vec![&entry_env]
-                } else {
-                    pre.iter().map(|(_, e)| e).collect()
-                };
-                let pre_merged = merge_envs(&pre_refs, &ctx.summary_top);
-                let latch_refs: Vec<&Env> = latches.iter().map(|(_, e)| e).collect();
-                let latch_merged = merge_envs(&latch_refs, &ctx.summary_top);
-                let mut env: Env = pre_merged.clone();
-                // Summary keys: hull pre and latch.
-                let mut skeys: HashSet<Key> = HashSet::new();
-                for k in pre_merged.keys().chain(latch_merged.keys()) {
-                    if k.is_summary() {
-                        skeys.insert(*k);
-                    }
-                }
-                for k in skeys {
-                    let mut acc: Option<Rng> = None;
-                    for src in [&pre_merged, &latch_merged] {
-                        if let Some(r) = src.get(&k) {
-                            acc = match acc {
-                                None => Some(*r),
-                                Some(a) => match r_hull(a, *r) {
-                                    Some(u) => Some(u),
-                                    None => {
-                                        acc = None;
-                                        break;
-                                    }
-                                },
-                            };
-                        }
-                    }
-                    match acc {
-                        Some(r) => {
-                            env.insert(k, r);
-                        }
-                        None => {
-                            env.remove(&k);
+        for round in 0..max_rounds {
+            let old_in = block_in.clone();
+            let old_edges = edge_out.clone();
+            for b in 0..nblocks {
+                // Gather incoming edges from predecessors.
+                let mut incoming: Vec<(BlockId, Env)> = Vec::new();
+                for p in &preds[b] {
+                    for (succ, e) in &edge_out[*p] {
+                        if *succ == b {
+                            incoming.push((*p, e.clone()));
                         }
                     }
                 }
-                // Header phis.
-                for v in &f.blocks[b].insts {
-                    let ops = match f.insts.get(v) {
-                        Some(InstKind::Phi(ops)) => ops.clone(),
-                        _ => continue,
+                let is_entry = b == f.entry;
+                let mut env: Env = if is_entry {
+                    entry_env.clone()
+                } else if let Some(&li) = header_loop.get(&b) {
+                    let meta = &f.loops[li];
+                    let pre: Vec<(BlockId, Env)> = incoming
+                        .iter()
+                        .filter(|(p, _)| {
+                            *p < b || reachable(f, b, meta.exit).contains(p) == false && *p < b
+                        })
+                        .filter(|(p, _)| *p < b)
+                        .cloned()
+                        .collect();
+                    let latches: Vec<(BlockId, Env)> =
+                        incoming.iter().filter(|(p, _)| *p >= b).cloned().collect();
+                    let pre_refs: Vec<&Env> = if pre.is_empty() {
+                        vec![&entry_env]
+                    } else {
+                        pre.iter().map(|(_, e)| e).collect()
                     };
-                    if poisoned.contains(v) {
-                        env.remove(&Key::Val(*v));
-                        continue;
+                    let pre_merged = merge_envs(&pre_refs, &ctx.summary_top);
+                    let latch_refs: Vec<&Env> = latches.iter().map(|(_, e)| e).collect();
+                    let latch_merged = merge_envs(&latch_refs, &ctx.summary_top);
+                    let mut env: Env = pre_merged.clone();
+                    // Summary keys: hull pre and latch.
+                    let mut skeys: HashSet<Key> = HashSet::new();
+                    for k in pre_merged.keys().chain(latch_merged.keys()) {
+                        if k.is_summary() {
+                            skeys.insert(*k);
+                        }
                     }
-                    let mut init_r: Option<Rng> = None;
-                    let mut back_ops: Vec<(BlockId, ValueId, Env)> = Vec::new();
-                    for (pred, op) in &ops {
-                        if *pred < b {
-                            init_r = eval_val(f, &pre_merged, *op)
-                                .or_else(|| eval_val(f, &entry_env, *op));
-                            if init_r.is_none() {
-                                init_r = match f.insts.get(op) {
-                                    Some(InstKind::ConstInt(c)) => Rng::point(*c as i128),
-                                    _ => None,
+                    for k in skeys {
+                        let mut acc: Option<Rng> = None;
+                        for src in [&pre_merged, &latch_merged] {
+                            if let Some(r) = src.get(&k) {
+                                acc = match acc {
+                                    None => Some(*r),
+                                    Some(a) => match r_hull(a, *r) {
+                                        Some(u) => Some(u),
+                                        None => {
+                                            acc = None;
+                                            break;
+                                        }
+                                    },
                                 };
                             }
-                        } else {
-                            let e = latches
-                                .iter()
-                                .find(|(p, _)| *p == *pred)
-                                .map(|(_, e)| e.clone())
-                                .unwrap_or_else(|| latch_merged.clone());
-                            back_ops.push((*pred, *op, e));
+                        }
+                        match acc {
+                            Some(r) => {
+                                env.insert(k, r);
+                            }
+                            None => {
+                                env.remove(&k);
+                            }
                         }
                     }
-                    if init_r.is_none() {
-                        if let Some(iv) = meta.init.get(v) {
-                            init_r = eval_val(f, &pre_merged, *iv).or_else(|| {
-                                match f.insts.get(iv) {
-                                    Some(InstKind::ConstInt(c)) => Rng::point(*c as i128),
-                                    _ => None,
-                                }
-                            });
-                        }
-                    }
-                    let init_rng = match init_r {
-                        Some(r) => r,
-                        None => {
-                            // Try current previous-round environment for phi init
-                            // from preheader edge; unknown stays unknown.
+                    // Header phis.
+                    for v in &f.blocks[b].insts {
+                        let ops = match f.insts.get(v) {
+                            Some(InstKind::Phi(ops)) => ops.clone(),
+                            _ => continue,
+                        };
+                        if poisoned.contains(v) {
                             env.remove(&Key::Val(*v));
                             continue;
                         }
-                    };
-                    let mut result: Option<Rng> = None;
-                    if !back_ops.is_empty() {
-                        let mut back_ranges: Vec<Option<Rng>> = Vec::new();
-                        let mut all_some = true;
-                        for (_, op, e) in &back_ops {
-                            let r = eval_val(f, e, *op);
-                            if r.is_none() {
-                                all_some = false;
+                        let mut init_r: Option<Rng> = None;
+                        let mut back_ops: Vec<(BlockId, ValueId, Env)> = Vec::new();
+                        for (pred, op) in &ops {
+                            if *pred < b {
+                                init_r = eval_val(f, &pre_merged, *op)
+                                    .or_else(|| eval_val(f, &entry_env, *op));
+                                if init_r.is_none() {
+                                    init_r = match f.insts.get(op) {
+                                        Some(InstKind::ConstInt(c)) => Rng::point(*c as i128),
+                                        _ => None,
+                                    };
+                                }
+                            } else {
+                                let e = latches
+                                    .iter()
+                                    .find(|(p, _)| *p == *pred)
+                                    .map(|(_, e)| e.clone())
+                                    .unwrap_or_else(|| latch_merged.clone());
+                                back_ops.push((*pred, *op, e));
                             }
-                            back_ranges.push(r);
                         }
-                        let mut accelerated = false;
-                        if let Some(n) = trips[li] {
-                            let cur_phi_rng = env.get(&Key::Val(*v)).copied().unwrap_or(init_rng);
-                            let mut d_lo: Option<i128> = None;
-                            let mut d_hi: Option<i128> = None;
-                            let mut all_lin = true;
+                        if init_r.is_none() {
+                            if let Some(iv) = meta.init.get(v) {
+                                init_r = eval_val(f, &pre_merged, *iv).or_else(|| {
+                                    match f.insts.get(iv) {
+                                        Some(InstKind::ConstInt(c)) => Rng::point(*c as i128),
+                                        _ => None,
+                                    }
+                                });
+                            }
+                        }
+                        let init_rng = match init_r {
+                            Some(r) => r,
+                            None => {
+                                // Try current previous-round environment for phi init
+                                // from preheader edge; unknown stays unknown.
+                                env.remove(&Key::Val(*v));
+                                continue;
+                            }
+                        };
+                        let mut result: Option<Rng> = None;
+                        if !back_ops.is_empty() {
+                            let mut back_ranges: Vec<Option<Rng>> = Vec::new();
+                            let mut all_some = true;
                             for (_, op, e) in &back_ops {
-                                let lin = eval_linear(f, e, *op, *v, cur_phi_rng, 0);
-                                match (lin.dep, lin.delta) {
-                                    (true, Some(d)) => {
-                                        d_lo = Some(d_lo.map(|x| x.min(d.lo)).unwrap_or(d.lo));
-                                        d_hi = Some(d_hi.map(|x| x.max(d.hi)).unwrap_or(d.hi));
-                                    }
-                                    _ => {
-                                        all_lin = false;
-                                        break;
-                                    }
+                                let r = eval_val(f, e, *op);
+                                if r.is_none() {
+                                    all_some = false;
                                 }
+                                back_ranges.push(r);
                             }
-                            if all_lin {
-                                let n = n as i128;
-                                let lo = init_rng.lo + n * d_lo.unwrap_or(0).min(0);
-                                let hi = init_rng.hi + n * d_hi.unwrap_or(0).max(0);
-                                let acc_lo = init_rng.lo.min(lo);
-                                let acc_hi = init_rng.hi.max(hi);
-                                match Rng::new(acc_lo, acc_hi) {
-                                    Some(r) => {
-                                        result = Some(r);
-                                        accelerated = true;
-                                    }
-                                    None => {
-                                        result = None;
-                                        accelerated = true;
-                                    }
-                                }
-                            }
-                        }
-                        if !accelerated {
-                            if all_some {
-                                let mut acc = init_rng;
-                                let mut ok = true;
-                                for br in back_ranges.iter().flatten() {
-                                    match r_hull(acc, *br) {
-                                        Some(u) => acc = u,
-                                        None => {
-                                            ok = false;
+                            let mut accelerated = false;
+                            if let Some(n) = trips[li] {
+                                let cur_phi_rng =
+                                    env.get(&Key::Val(*v)).copied().unwrap_or(init_rng);
+                                let mut d_lo: Option<i128> = None;
+                                let mut d_hi: Option<i128> = None;
+                                let mut all_lin = true;
+                                for (_, op, e) in &back_ops {
+                                    let lin = eval_linear(f, e, *op, *v, cur_phi_rng, 0);
+                                    match (lin.dep, lin.delta) {
+                                        (true, Some(d)) => {
+                                            d_lo = Some(d_lo.map(|x| x.min(d.lo)).unwrap_or(d.lo));
+                                            d_hi = Some(d_hi.map(|x| x.max(d.hi)).unwrap_or(d.hi));
+                                        }
+                                        _ => {
+                                            all_lin = false;
                                             break;
                                         }
                                     }
                                 }
-                                if ok {
-                                    result = Some(acc);
+                                if all_lin {
+                                    let n = n as i128;
+                                    let lo = init_rng.lo + n * d_lo.unwrap_or(0).min(0);
+                                    let hi = init_rng.hi + n * d_hi.unwrap_or(0).max(0);
+                                    let acc_lo = init_rng.lo.min(lo);
+                                    let acc_hi = init_rng.hi.max(hi);
+                                    match Rng::new(acc_lo, acc_hi) {
+                                        Some(r) => {
+                                            result = Some(r);
+                                            accelerated = true;
+                                        }
+                                        None => {
+                                            result = None;
+                                            accelerated = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !accelerated {
+                                if all_some {
+                                    let mut acc = init_rng;
+                                    let mut ok = true;
+                                    for br in back_ranges.iter().flatten() {
+                                        match r_hull(acc, *br) {
+                                            Some(u) => acc = u,
+                                            None => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        result = Some(acc);
+                                    }
+                                }
+                            }
+                        } else {
+                            result = Some(init_rng);
+                        }
+                        match result {
+                            Some(r) => {
+                                env.insert(Key::Val(*v), r);
+                            }
+                            None => {
+                                // Bootstrap the ascending iteration: in the first two
+                                // rounds keep the initial value (and then the previous
+                                // round's estimate) so backedge dependencies on other
+                                // loops' environments can be established.  From round 2
+                                // onwards an unproven phi is dropped.
+                                if round < 2 {
+                                    if let Some(prev) =
+                                        old_in.get(b).and_then(|e| e.get(&Key::Val(*v)))
+                                    {
+                                        env.insert(Key::Val(*v), *prev);
+                                    } else {
+                                        env.insert(Key::Val(*v), init_rng);
+                                    }
+                                } else {
+                                    env.remove(&Key::Val(*v));
                                 }
                             }
                         }
-                    } else {
-                        result = Some(init_rng);
                     }
-                    match result {
-                        Some(r) => {
-                            env.insert(Key::Val(*v), r);
-                        }
-                        None => {
-                            // Bootstrap the ascending iteration: in the first two
-                            // rounds keep the initial value (and then the previous
-                            // round's estimate) so backedge dependencies on other
-                            // loops' environments can be established.  From round 2
-                            // onwards an unproven phi is dropped.
-                            if round < 2 {
-                                if let Some(prev) = old_in.get(b).and_then(|e| e.get(&Key::Val(*v))) {
-                                    env.insert(Key::Val(*v), *prev);
-                                } else {
-                                    env.insert(Key::Val(*v), init_rng);
+                    env
+                } else {
+                    let refs: Vec<&Env> = incoming.iter().map(|(_, e)| e).collect();
+                    let mut env = merge_envs(&refs, &ctx.summary_top);
+                    // Non-header phis.
+                    for v in &f.blocks[b].insts {
+                        if let Some(InstKind::Phi(ops)) = f.insts.get(v) {
+                            let mut acc: Option<Rng> = None;
+                            let mut ok = !ops.is_empty();
+                            for (pred, op) in ops {
+                                let e = incoming.iter().find(|(p, _)| p == pred).map(|(_, e)| e);
+                                let r = e.and_then(|e| eval_val(f, e, *op));
+                                match (acc, r) {
+                                    (None, Some(r)) => acc = Some(r),
+                                    (Some(a), Some(r)) => match r_hull(a, r) {
+                                        Some(u) => acc = Some(u),
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    },
+                                    (_, None) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                if let Some(r) = acc {
+                                    env.insert(Key::Val(*v), r);
                                 }
                             } else {
                                 env.remove(&Key::Val(*v));
                             }
                         }
                     }
+                    env
+                };
+                if is_entry {
+                    // Entry block phis are not expected; params already seeded.
                 }
-                env
-            } else {
-                let refs: Vec<&Env> = incoming.iter().map(|(_, e)| e).collect();
-                let mut env = merge_envs(&refs, &ctx.summary_top);
-                // Non-header phis.
-                for v in &f.blocks[b].insts {
-                    if let Some(InstKind::Phi(ops)) = f.insts.get(v) {
-                        let mut acc: Option<Rng> = None;
-                        let mut ok = !ops.is_empty();
-                        for (pred, op) in ops {
-                            let e = incoming
-                                .iter()
-                                .find(|(p, _)| p == pred)
-                                .map(|(_, e)| e);
-                            let r = e.and_then(|e| eval_val(f, e, *op));
-                            match (acc, r) {
-                                (None, Some(r)) => acc = Some(r),
-                                (Some(a), Some(r)) => match r_hull(a, r) {
-                                    Some(u) => acc = Some(u),
-                                    None => {
-                                        ok = false;
-                                        break;
-                                    }
-                                },
-                                (_, None) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+                block_in[b] = env.clone();
+                // Simulate instructions.
+                let insts = f.blocks[b].insts.clone();
+                for v in &insts {
+                    let kind = match f.insts.get(v) {
+                        Some(k) => k.clone(),
+                        None => continue,
+                    };
+                    if matches!(kind, InstKind::Phi(_)) {
+                        val_ranges[*v] = env.get(&Key::Val(*v)).copied();
+                        continue;
+                    }
+                    let r = inst_range(ctx, f, *v, &env);
+                    store_updates(ctx, f, *v, &kind, &mut env, &mut unknown_stores);
+                    match r {
+                        Some(r) => {
+                            env.insert(Key::Val(*v), r);
+                            val_ranges[*v] = Some(r);
                         }
-                        if ok {
-                            if let Some(r) = acc {
-                                env.insert(Key::Val(*v), r);
-                            }
-                        } else {
+                        None => {
                             env.remove(&Key::Val(*v));
+                            val_ranges[*v] = None;
                         }
                     }
                 }
-                env
-            };
-            if is_entry {
-                // Entry block phis are not expected; params already seeded.
+                // Terminator edges with branch refinement.
+                let mut outs: Vec<(BlockId, Env)> = Vec::new();
+                match &f.blocks[b].term {
+                    Term::Goto(t) => {
+                        outs.push((*t, env.clone()));
+                    }
+                    Term::Branch {
+                        cond,
+                        then_b,
+                        else_b,
+                    } => {
+                        let mut et = env.clone();
+                        refine_cond(f, &mut et, *cond, true);
+                        let mut ee = env.clone();
+                        refine_cond(f, &mut ee, *cond, false);
+                        outs.push((*then_b, et));
+                        outs.push((*else_b, ee));
+                    }
+                    Term::Return(Some(rv)) => {
+                        let rr = SumRange::from_opt(eval_val(f, &env, *rv));
+                        ret = ret.hull(rr);
+                    }
+                    _ => {}
+                }
+                edge_out[b] = outs;
             }
-            block_in[b] = env.clone();
-            // Simulate instructions.
-            let insts = f.blocks[b].insts.clone();
-            for v in &insts {
-                let kind = match f.insts.get(v) {
-                    Some(k) => k.clone(),
-                    None => continue,
-                };
-                if matches!(kind, InstKind::Phi(_)) {
-                    val_ranges[*v] = env.get(&Key::Val(*v)).copied();
+            let stable = block_in == old_in && edge_out == old_edges;
+            if stable {
+                converged = true;
+                break;
+            }
+            // Record loop-header phis whose range is still moving after this round.
+            last_moving.clear();
+            for (b, blk) in f.blocks.iter().enumerate() {
+                if !header_loop.contains_key(&b) {
                     continue;
                 }
-                let r = inst_range(ctx, f, *v, &env);
-                store_updates(ctx, f, *v, &kind, &mut env, &mut unknown_stores);
-                match r {
-                    Some(r) => {
-                        env.insert(Key::Val(*v), r);
-                        val_ranges[*v] = Some(r);
-                    }
-                    None => {
-                        env.remove(&Key::Val(*v));
-                        val_ranges[*v] = None;
+                for v in &blk.insts {
+                    if matches!(f.insts.get(v), Some(InstKind::Phi(_)))
+                        && old_in.get(b).and_then(|e| e.get(&Key::Val(*v)))
+                            != block_in.get(b).and_then(|e| e.get(&Key::Val(*v)))
+                    {
+                        last_moving.push(*v);
                     }
                 }
             }
-            // Terminator edges with branch refinement.
-            let mut outs: Vec<(BlockId, Env)> = Vec::new();
-            match &f.blocks[b].term {
-                Term::Goto(t) => {
-                    outs.push((*t, env.clone()));
-                }
-                Term::Branch { cond, then_b, else_b } => {
-                    let mut et = env.clone();
-                    refine_cond(f, &mut et, *cond, true);
-                    let mut ee = env.clone();
-                    refine_cond(f, &mut ee, *cond, false);
-                    outs.push((*then_b, et));
-                    outs.push((*else_b, ee));
-                }
-                Term::Return(Some(rv)) => {
-                    let rr = SumRange::from_opt(eval_val(f, &env, *rv));
-                    ret = ret.hull(rr);
-                }
-                _ => {}
-            }
-            edge_out[b] = outs;
         }
-        let stable = block_in == old_in && edge_out == old_edges;
-        if stable {
-            converged = true;
-            break;
-        }
-        // Record loop-header phis whose range is still moving after this round.
-        last_moving.clear();
-        for (b, blk) in f.blocks.iter().enumerate() {
-            if !header_loop.contains_key(&b) {
-                continue;
-            }
-            for v in &blk.insts {
-                if matches!(f.insts.get(v), Some(InstKind::Phi(_)))
-                    && old_in.get(b).and_then(|e| e.get(&Key::Val(*v)))
-                        != block_in.get(b).and_then(|e| e.get(&Key::Val(*v)))
-                {
-                    last_moving.push(*v);
-                }
-            }
-        }
-    }
         if converged {
             break 'attempts;
         }
@@ -1764,7 +1853,8 @@ pub fn analyze_module(module: &mut IrModule) -> ModuleRanges {
             last_vals[fi] = results[fi].val_ranges.clone();
             last_block_vals[fi] = results[fi].block_vals.clone();
         }
-        let changed = new_sums != module_sums || new_ret != ret_ranges || new_params != param_ranges;
+        let changed =
+            new_sums != module_sums || new_ret != ret_ranges || new_params != param_ranges;
         module_sums = new_sums;
         ret_ranges = new_ret;
         param_ranges = new_params;
@@ -1795,20 +1885,27 @@ pub fn analyze_module(module: &mut IrModule) -> ModuleRanges {
     let ret_per_func: Vec<SumRange> = module
         .funcs
         .iter()
-        .map(|f| {
-            ret_ranges
-                .get(&f.name)
-                .copied()
-                .unwrap_or(SumRange::Bottom)
-        })
+        .map(|f| ret_ranges.get(&f.name).copied().unwrap_or(SumRange::Bottom))
         .collect();
     ModuleRanges {
         per_func: last_vals,
         block_vals: last_block_vals,
-        list_int: module_sums.get(&Key::ListInt).copied().unwrap_or(SumRange::Bottom),
-        dict_key: module_sums.get(&Key::DictKey).copied().unwrap_or(SumRange::Bottom),
-        dict_val: module_sums.get(&Key::DictVal).copied().unwrap_or(SumRange::Bottom),
-        set_int: module_sums.get(&Key::SetInt).copied().unwrap_or(SumRange::Bottom),
+        list_int: module_sums
+            .get(&Key::ListInt)
+            .copied()
+            .unwrap_or(SumRange::Bottom),
+        dict_key: module_sums
+            .get(&Key::DictKey)
+            .copied()
+            .unwrap_or(SumRange::Bottom),
+        dict_val: module_sums
+            .get(&Key::DictVal)
+            .copied()
+            .unwrap_or(SumRange::Bottom),
+        set_int: module_sums
+            .get(&Key::SetInt)
+            .copied()
+            .unwrap_or(SumRange::Bottom),
         fields,
         ret_per_func,
         failed: failed_any,

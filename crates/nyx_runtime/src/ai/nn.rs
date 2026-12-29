@@ -229,11 +229,7 @@ impl Module for Layer {
                     }
                     layer.load_buffers(&sub)?;
                 }
-                if let Some((_, (k, _))) = tensors
-                    .iter()
-                    .enumerate()
-                    .find(|(j, _)| !used[*j])
-                {
+                if let Some((_, (k, _))) = tensors.iter().enumerate().find(|(j, _)| !used[*j]) {
                     return Err(nyx_nn::NnError::Invalid(format!(
                         "unexpected tensor '{}' in state dict",
                         k
@@ -953,7 +949,8 @@ pub(crate) fn construct_layer(
                     )))
                 }
             };
-            let heads_v = opt_arg(args, kwargs, 1, "n_heads").or_else(|| kwarg(kwargs, "num_heads"));
+            let heads_v =
+                opt_arg(args, kwargs, 1, "n_heads").or_else(|| kwarg(kwargs, "num_heads"));
             let n_heads = match heads_v {
                 Some(v) if !matches!(v, Value::None) => as_usize(v, "n_heads")?,
                 _ => {
@@ -963,8 +960,8 @@ pub(crate) fn construct_layer(
                     )))
                 }
             };
-            let kv_v = opt_arg(args, kwargs, 2, "n_kv_heads")
-                .or_else(|| kwarg(kwargs, "num_kv_heads"));
+            let kv_v =
+                opt_arg(args, kwargs, 2, "n_kv_heads").or_else(|| kwarg(kwargs, "num_kv_heads"));
             let n_kv_heads = match kv_v {
                 Some(v) if !matches!(v, Value::None) => as_usize(v, "n_kv_heads")?,
                 _ => {
@@ -1010,28 +1007,26 @@ pub(crate) fn construct_layer(
                     ))
                 }
             };
-            let n_heads = match opt_arg(args, kwargs, 1, "n_heads")
-                .or_else(|| kwarg(kwargs, "num_heads"))
-            {
-                Some(v) if !matches!(v, Value::None) => as_usize(v, "n_heads")?,
-                _ => {
-                    return Err(NyxError::type_error(
-                        "TransformerBlock() missing required argument: 'n_heads'",
-                    ))
-                }
-            };
+            let n_heads =
+                match opt_arg(args, kwargs, 1, "n_heads").or_else(|| kwarg(kwargs, "num_heads")) {
+                    Some(v) if !matches!(v, Value::None) => as_usize(v, "n_heads")?,
+                    _ => {
+                        return Err(NyxError::type_error(
+                            "TransformerBlock() missing required argument: 'n_heads'",
+                        ))
+                    }
+                };
             let n_kv_heads = match opt_arg(args, kwargs, 2, "n_kv_heads")
                 .or_else(|| kwarg(kwargs, "num_kv_heads"))
             {
                 Some(v) if !matches!(v, Value::None) => as_usize(v, "n_kv_heads")?,
                 _ => n_heads,
             };
-            let intermediate = match kwarg(kwargs, "intermediate_size")
-                .or_else(|| kwarg(kwargs, "d_ff"))
-            {
-                Some(v) if !matches!(v, Value::None) => as_usize(v, "intermediate_size")?,
-                _ => hidden * 4,
-            };
+            let intermediate =
+                match kwarg(kwargs, "intermediate_size").or_else(|| kwarg(kwargs, "d_ff")) {
+                    Some(v) if !matches!(v, Value::None) => as_usize(v, "intermediate_size")?,
+                    _ => hidden * 4,
+                };
             let activation = match kwarg(kwargs, "activation") {
                 Some(v) if !matches!(v, Value::None) => as_string(v, "activation")?,
                 _ => "gelu".to_string(),
@@ -1073,7 +1068,9 @@ pub(crate) fn construct_layer(
             cfg.dtype = dtype;
             cfg.validate().map_err(nerr)?;
             let block = TransformerBlock::new(&cfg, 0, seed).map_err(nerr)?;
-            Ok(wrap_layer(Layer::TransformerBlock(Rc::new(RefCell::new(block)))))
+            Ok(wrap_layer(Layer::TransformerBlock(Rc::new(RefCell::new(
+                block,
+            )))))
         }
         "nn.Parameter" => {
             let data = req_arg(args, kwargs, 0, "data", "Parameter")?;

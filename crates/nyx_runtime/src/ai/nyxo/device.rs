@@ -146,7 +146,12 @@ pub fn devices_text() -> String {
     for d in &recs {
         let mut details = d.reason.clone();
         if let Some(n) = &d.device_name {
-            details = format!("{}; memory={} MB; {}", n, d.total_memory_bytes.unwrap_or(0) / (1024 * 1024), d.reason);
+            details = format!(
+                "{}; memory={} MB; {}",
+                n,
+                d.total_memory_bytes.unwrap_or(0) / (1024 * 1024),
+                d.reason
+            );
         }
         out.push_str(&format!(
             "{:<9} {:<7} {:<6} {:<9} {:<9} {}\n",
@@ -208,53 +213,54 @@ pub fn call_fn(
     kwargs: &[(String, Value)],
     interp: &mut Interp,
 ) -> Option<Result<Value, NyxError>> {
-    let res: Result<Value, NyxError> = match name {
-        "device_best" => (|| {
-            reject_unknown(kwargs, &[], "best")?;
-            Ok(Value::str("cpu"))
-        })(),
-        "device_list" | "device_available" => (|| {
-            reject_unknown(kwargs, &[], "devices")?;
-            Ok(Value::list(
-                available_devices().iter().map(|s| Value::str(s)).collect(),
-            ))
-        })(),
-        "device_count" => (|| {
-            reject_unknown(kwargs, &[], "count")?;
-            Ok(Value::Int(available_devices().len() as i64))
-        })(),
-        "device_all" => (|| {
-            reject_unknown(kwargs, &[], "all")?;
-            Ok(all_devices_dict())
-        })(),
-        "device_is_available" => (|| {
-            reject_unknown(kwargs, &[], "is_available")?;
-            let v = args
-                .first()
-                .or_else(|| kwarg(kwargs, "name"))
-                .ok_or_else(|| {
-                    NyxError::type_error("is_available() missing required argument: 'name'")
-                })?;
-            let s = as_string(v, "name")?;
-            Ok(Value::Bool(is_available(&s)))
-        })(),
-        "device_info" => tensor::call_fn("device_info", args, kwargs, interp)
-            .unwrap_or_else(|| Ok(dict_of(vec![]))),
-        "device_cuda_available" => Ok(Value::Bool(false)),
-        "device_opencl_available" => Ok(Value::Bool(nyx_tensor::gpu::probe_opencl().available)),
-        "device_gpu_available" => Ok(Value::Bool(nyx_tensor::gpu::probe_opencl().available)),
-        "device_cpu_info" => tensor::call_fn("cpu_info", args, kwargs, interp)
-            .unwrap_or_else(|| Ok(dict_of(vec![]))),
-        "device_cuda_info" => tensor::call_fn("cuda_info", args, kwargs, interp)
-            .unwrap_or_else(|| Ok(dict_of(vec![]))),
-        "device_gpu_info" => tensor::call_fn("gpu_info", args, kwargs, interp)
-            .unwrap_or_else(|| Ok(dict_of(vec![]))),
-        "device_gpu_self_test" => tensor::call_fn("gpu_self_test", args, kwargs, interp)
-            .unwrap_or_else(|| Ok(dict_of(vec![]))),
-        "device_self_test" => tensor::call_fn("gpu_self_test", args, kwargs, interp)
-            .unwrap_or_else(|| Ok(dict_of(vec![]))),
-        _ => return None,
-    };
+    let res: Result<Value, NyxError> =
+        match name {
+            "device_best" => (|| {
+                reject_unknown(kwargs, &[], "best")?;
+                Ok(Value::str("cpu"))
+            })(),
+            "device_list" | "device_available" => (|| {
+                reject_unknown(kwargs, &[], "devices")?;
+                Ok(Value::list(
+                    available_devices().iter().map(|s| Value::str(s)).collect(),
+                ))
+            })(),
+            "device_count" => (|| {
+                reject_unknown(kwargs, &[], "count")?;
+                Ok(Value::Int(available_devices().len() as i64))
+            })(),
+            "device_all" => (|| {
+                reject_unknown(kwargs, &[], "all")?;
+                Ok(all_devices_dict())
+            })(),
+            "device_is_available" => (|| {
+                reject_unknown(kwargs, &[], "is_available")?;
+                let v = args
+                    .first()
+                    .or_else(|| kwarg(kwargs, "name"))
+                    .ok_or_else(|| {
+                        NyxError::type_error("is_available() missing required argument: 'name'")
+                    })?;
+                let s = as_string(v, "name")?;
+                Ok(Value::Bool(is_available(&s)))
+            })(),
+            "device_info" => tensor::call_fn("device_info", args, kwargs, interp)
+                .unwrap_or_else(|| Ok(dict_of(vec![]))),
+            "device_cuda_available" => Ok(Value::Bool(false)),
+            "device_opencl_available" => Ok(Value::Bool(nyx_tensor::gpu::probe_opencl().available)),
+            "device_gpu_available" => Ok(Value::Bool(nyx_tensor::gpu::probe_opencl().available)),
+            "device_cpu_info" => tensor::call_fn("cpu_info", args, kwargs, interp)
+                .unwrap_or_else(|| Ok(dict_of(vec![]))),
+            "device_cuda_info" => tensor::call_fn("cuda_info", args, kwargs, interp)
+                .unwrap_or_else(|| Ok(dict_of(vec![]))),
+            "device_gpu_info" => tensor::call_fn("gpu_info", args, kwargs, interp)
+                .unwrap_or_else(|| Ok(dict_of(vec![]))),
+            "device_gpu_self_test" => tensor::call_fn("gpu_self_test", args, kwargs, interp)
+                .unwrap_or_else(|| Ok(dict_of(vec![]))),
+            "device_self_test" => tensor::call_fn("gpu_self_test", args, kwargs, interp)
+                .unwrap_or_else(|| Ok(dict_of(vec![]))),
+            _ => return None,
+        };
     Some(res)
 }
 

@@ -74,10 +74,7 @@ struct PackedPanels {
 
 impl QuantPackedCache {
     fn bytes(&self) -> usize {
-        self.inner
-            .get()
-            .map(|p| p.data.len() * 4)
-            .unwrap_or(0)
+        self.inner.get().map(|p| p.data.len() * 4).unwrap_or(0)
     }
 }
 
@@ -905,9 +902,8 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
             for row in 0..m {
                 let xrow = &xv[row * k..(row + 1) * k];
                 for nn in n_full..n {
-                    out[row * n + nn] = dot_quant_row(
-                        xrow, wq, scales, zps, bits, gran, sym, gsize, gpr, k, nn,
-                    );
+                    out[row * n + nn] =
+                        dot_quant_row(xrow, wq, scales, zps, bits, gran, sym, gsize, gpr, k, nn);
                 }
             }
         }
@@ -935,8 +931,7 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
                 unsafe { std::slice::from_raw_parts_mut(o_ptr.0.add(row * n + n0), n1 - n0) };
             for ni in 0..(n1 - n0) {
                 let nn = n0 + ni;
-                orow[ni] =
-                    dot_quant_row(xrow, wq, scales, zps, bits, gran, sym, gsize, gpr, k, nn);
+                orow[ni] = dot_quant_row(xrow, wq, scales, zps, bits, gran, sym, gsize, gpr, k, nn);
             }
         };
         if threads <= 1 || tasks <= 1 || m * n * k < 4096 {
@@ -958,8 +953,7 @@ pub fn quantized_matmul(x: &Tensor, w: &QuantizedTensor, bias: Option<&Tensor>) 
     let mut yshape = xshape;
     let last = yshape.len() - 1;
     yshape[last] = n;
-    Tensor::from_storage_checked(storage, &yshape)
-        .map_err(|e| NnError::Shape(e.to_string()))
+    Tensor::from_storage_checked(storage, &yshape).map_err(|e| NnError::Shape(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1271,8 +1265,7 @@ mod tests {
                                     k,
                                     nn,
                                 );
-                                against_scalar =
-                                    against_scalar.max((yv[r * n + nn] - want).abs());
+                                against_scalar = against_scalar.max((yv[r * n + nn] - want).abs());
                             }
                         }
                         assert!(
@@ -1320,10 +1313,7 @@ mod tests {
         assert_eq!(y.shape(), &[3, 5, n]);
         let flat = x.reshape(&[15, k]).unwrap();
         let y2 = quantized_matmul(&flat, &qt, None).unwrap();
-        let d = max_diff(
-            &y.reshape(&[15, n]).unwrap().contiguous(),
-            &y2,
-        );
+        let d = max_diff(&y.reshape(&[15, n]).unwrap().contiguous(), &y2);
         assert!(d < 1e-5, "3-D vs 2-D diff {}", d);
         // Wrong input width is still rejected.
         let xt = x.reshape(&[15, k]).unwrap().t().unwrap(); // [K, 15]

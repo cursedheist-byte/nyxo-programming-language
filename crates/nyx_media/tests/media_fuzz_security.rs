@@ -12,7 +12,11 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Rng {
-        Rng(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Rng(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
     fn next(&mut self) -> u64 {
         let mut x = self.0;
@@ -28,7 +32,9 @@ impl Rng {
 }
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -104,10 +110,18 @@ fn malformed_image_headers_are_rejected_without_panicking() {
     assert!(MAX_IMAGE_PIXELS > 0);
 
     // Sanity: valid fixtures still decode.
-    for name in ["rgb_64x48.png", "bmp24_40x30.bmp", "ppm_16x12.ppm", "palette_32x24.png"] {
+    for name in [
+        "rgb_64x48.png",
+        "bmp24_40x30.bmp",
+        "ppm_16x12.ppm",
+        "palette_32x24.png",
+    ] {
         let img = Image::decode(&fixture(name)).unwrap_or_else(|e| panic!("{}: {}", name, e));
         assert!(img.width() > 0 && img.height() > 0);
-        assert_eq!(img.data().len(), img.width() * img.height() * img.channels() as usize);
+        assert_eq!(
+            img.data().len(),
+            img.width() * img.height() * img.channels() as usize
+        );
     }
 }
 
@@ -137,9 +151,16 @@ fn seeded_image_mutations_never_panic_and_accepted_images_are_consistent() {
         match Image::decode(&bytes) {
             Ok(img) => {
                 accepted += 1;
-                assert!(img.width() > 0 && img.height() > 0, "zero-sized image decoded");
+                assert!(
+                    img.width() > 0 && img.height() > 0,
+                    "zero-sized image decoded"
+                );
                 assert!(img.width().saturating_mul(img.height()) <= MAX_IMAGE_PIXELS);
-                assert!(matches!(img.channels(), 1 | 2 | 3 | 4), "{}", img.channels());
+                assert!(
+                    matches!(img.channels(), 1 | 2 | 3 | 4),
+                    "{}",
+                    img.channels()
+                );
                 assert_eq!(
                     img.data().len(),
                     img.width() * img.height() * img.channels() as usize
@@ -358,7 +379,10 @@ fn zlib_and_raw_inflate_fuzz_never_panics_or_exceeds_output_cap() {
         .flat_map(|i| ((i * 37) % 251).to_le_bytes())
         .collect();
     let compressed = zlib_compress_stored(&payload);
-    assert_eq!(zlib_decompress(&compressed, payload.len()).unwrap(), payload);
+    assert_eq!(
+        zlib_decompress(&compressed, payload.len()).unwrap(),
+        payload
+    );
     // Output cap is enforced rather than silently truncating.
     assert!(zlib_decompress(&compressed, payload.len() - 1).is_err());
 

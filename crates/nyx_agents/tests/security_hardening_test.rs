@@ -23,7 +23,11 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Rng {
-        Rng(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Rng(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
     fn next(&mut self) -> u64 {
         let mut x = self.0;
@@ -113,7 +117,10 @@ fn allow_network_is_enforced_for_sandboxed_network_tools() {
         .execute("net_tool", &Json::obj(), &CallContext::new())
         .unwrap_err();
     assert!(matches!(err, AgentError::PermissionDenied(_)), "{:?}", err);
-    assert_eq!(compute_only.audit_entries()[0].outcome, AuditOutcome::Denied);
+    assert_eq!(
+        compute_only.audit_entries()[0].outcome,
+        AuditOutcome::Denied
+    );
 
     // A file-only policy never implicitly grants network either.
     let mut file_policy = ToolPolicy::read_files(sandbox.clone());
@@ -184,7 +191,12 @@ fn redaction_covers_hyphenated_and_cookie_style_secret_keys() {
         assert!(!text.contains(secret), "leaked {} in {}", secret, text);
     }
     for benign in ["hello world", "terminal", "qwerty", "banana"] {
-        assert!(text.contains(benign), "benign value {} redacted in {}", benign, text);
+        assert!(
+            text.contains(benign),
+            "benign value {} redacted in {}",
+            benign,
+            text
+        );
     }
     // Redaction happened at every depth, not just top level.
     assert_eq!(
@@ -264,7 +276,10 @@ fn sandbox_rejects_traversal_absolute_nul_and_symlink_escapes() {
     // A real file inside the root resolves fine.
     fs::write(dir.join("ok.txt"), "ok").unwrap();
     assert!(sandbox.resolve_read("ok.txt").unwrap().ends_with("ok.txt"));
-    assert!(sandbox.resolve_write("sub/new.txt").unwrap().ends_with("new.txt"));
+    assert!(sandbox
+        .resolve_write("sub/new.txt")
+        .unwrap()
+        .ends_with("new.txt"));
 
     // Symlink inside the sandbox pointing outside must not be traversable.
     let link = dir.join("link");
@@ -434,8 +449,7 @@ fn parse_http_response_rejects_hostile_chunk_framing_without_panicking() {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}\r\nabc",
             "f".repeat(40)
         ),
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n"
-            .to_string(),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n".to_string(),
         // Missing CRLF after chunk payload.
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY\r\n0\r\n\r\n".to_string(),
         // Truncated payload.
@@ -462,11 +476,18 @@ fn parse_http_response_rejects_hostile_chunk_framing_without_panicking() {
     )
     .unwrap();
     assert_eq!(status, 200);
-    assert_eq!(headers.iter().find(|(k, _)| k == "x-a").map(|(_, v)| v.as_str()), Some("1"));
+    assert_eq!(
+        headers
+            .iter()
+            .find(|(k, _)| k == "x-a")
+            .map(|(_, v)| v.as_str()),
+        Some("1")
+    );
     assert_eq!(body, b"hello world");
-    let (status, _, body) =
-        parse_http_response(b"HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
-            .unwrap();
+    let (status, _, body) = parse_http_response(
+        b"HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    )
+    .unwrap();
     assert_eq!(status, 204);
     assert!(body.is_empty());
 
@@ -514,27 +535,29 @@ fn parse_http_response_rejects_hostile_chunk_framing_without_panicking() {
 
 #[test]
 fn json_pointer_handles_escapes_and_rejects_bad_tokens() {
-    let doc = Json::parse(
-        r#"{"a/ b":{"~key":[10,{"":null}]},"arr":[1,2,3],"":{"x":true},"é":"u"}"#,
-    )
-    .unwrap();
+    let doc =
+        Json::parse(r#"{"a/ b":{"~key":[10,{"":null}]},"arr":[1,2,3],"":{"x":true},"é":"u"}"#)
+            .unwrap();
     assert_eq!(json_pointer(&doc, "").unwrap(), &doc);
     assert_eq!(json_pointer(&doc, "/a~1 b/~0key/1/").unwrap(), &Json::Null);
-    assert_eq!(json_pointer(&doc, "/a~1 b/~0key/0").unwrap(), &Json::Int(10));
+    assert_eq!(
+        json_pointer(&doc, "/a~1 b/~0key/0").unwrap(),
+        &Json::Int(10)
+    );
     assert_eq!(json_pointer(&doc, "/").unwrap(), doc.get("").unwrap());
     assert_eq!(json_pointer(&doc, "/é").unwrap(), &Json::str("u"));
 
     let bad = [
-        "a",          // missing leading slash
-        "/missing",   // key not found
-        "/arr/3",     // out of range
-        "/arr/-",     // append token is invalid for lookup
-        "/arr/01",    // leading zero
-        "/arr/-1",    // negative
-        "/arr/x",     // non numeric
+        "a",                                   // missing leading slash
+        "/missing",                            // key not found
+        "/arr/3",                              // out of range
+        "/arr/-",                              // append token is invalid for lookup
+        "/arr/01",                             // leading zero
+        "/arr/-1",                             // negative
+        "/arr/x",                              // non numeric
         "/arr/999999999999999999999999999999", // overflow
-        "/arr/0/deeper", // descend into scalar
-        "/a/0",       // scalar key lookup fails
+        "/arr/0/deeper",                       // descend into scalar
+        "/a/0",                                // scalar key lookup fails
     ];
     for p in bad {
         let err = json_pointer(&doc, p).unwrap_err();
@@ -593,8 +616,8 @@ fn sse_parser_is_chunk_boundary_independent() {
 fn sse_parser_random_inputs_never_panic_and_are_chunk_invariant() {
     let mut rng = Rng::new(0x5353_4500_0bad_f00d);
     let pieces = [
-        "data:", "data: ", "event:", "id:", "retry:", ":", "\r\n", "\r", "\n", " ", "a", "{",
-        "}", "\0", "é", "😀", "[DONE]", "\"", "\\",
+        "data:", "data: ", "event:", "id:", "retry:", ":", "\r\n", "\r", "\n", " ", "a", "{", "}",
+        "\0", "é", "😀", "[DONE]", "\"", "\\",
     ];
     for _ in 0..2_000 {
         let n = rng.below(30);
@@ -617,7 +640,9 @@ fn sse_parser_random_inputs_never_panic_and_are_chunk_invariant() {
     }
 }
 
-fn decode_stream_in_pieces(parts: &[&str]) -> nyx_agents::Result<Option<nyx_agents::provider::CompletionResponse>> {
+fn decode_stream_in_pieces(
+    parts: &[&str],
+) -> nyx_agents::Result<Option<nyx_agents::provider::CompletionResponse>> {
     let mut dec = OpenAiStreamDecoder::new();
     let mut text = String::new();
     for part in parts {
@@ -693,8 +718,11 @@ fn openai_stream_decoder_handles_split_chunks_and_errors() {
 
     // Error events surface at finish.
     let mut dec = OpenAiStreamDecoder::new();
-    dec.feed("data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n", &mut |_| {})
-        .unwrap();
+    dec.feed(
+        "data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n",
+        &mut |_| {},
+    )
+    .unwrap();
     let err = dec.finish(&mut |_| {}).unwrap_err();
     assert!(matches!(err, AgentError::Provider(_)));
     assert!(err.to_string().contains("quota exceeded"), "{}", err);
@@ -710,7 +738,10 @@ fn openai_stream_decoder_handles_split_chunks_and_errors() {
     let resp = dec.finish(&mut |_| {}).unwrap().unwrap();
     assert_eq!(resp.message.tool_calls.len(), 1);
     assert_eq!(resp.message.tool_calls[0].name, "calc");
-    assert_eq!(resp.message.tool_calls[0].arguments.get("x"), Some(&Json::Int(2)));
+    assert_eq!(
+        resp.message.tool_calls[0].arguments.get("x"),
+        Some(&Json::Int(2))
+    );
 
     // Invalid streamed tool-call JSON fails at finish.
     let bad_tool = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"{bad\"}}]}}]}\n\n";

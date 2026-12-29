@@ -532,8 +532,7 @@ fn pack_wt_panels(wt: &[f32], k: usize, n: usize) -> Vec<f32> {
         let col = jp * 16;
         let dst_panel = &mut packed[jp * k * 16..(jp + 1) * k * 16];
         for p in 0..k {
-            dst_panel[p * 16..p * 16 + 16]
-                .copy_from_slice(&wt[p * n + col..p * n + col + 16]);
+            dst_panel[p * 16..p * 16 + 16].copy_from_slice(&wt[p * n + col..p * n + col + 16]);
         }
     }
     packed
@@ -604,15 +603,7 @@ impl FastLinear {
             return;
         }
         if self.n_full > 0 {
-            cpu::gemm_f32_packed_panels(
-                x,
-                &self.packed,
-                out,
-                m,
-                k,
-                self.n_full,
-                n,
-            );
+            cpu::gemm_f32_packed_panels(x, &self.packed, out, m, k, self.n_full, n);
         }
         if self.n_full < n {
             let wt = self.wt.as_f32_slice().expect("FastLinear wt f32");
@@ -944,10 +935,7 @@ unsafe fn attention_chunk_d32_avx(
             let p1 = _mm256_mul_ps(q1, _mm256_loadu_ps(kp.add(8)));
             let p2 = _mm256_mul_ps(q2, _mm256_loadu_ps(kp.add(16)));
             let p3 = _mm256_mul_ps(q3, _mm256_loadu_ps(kp.add(24)));
-            let sumv = _mm256_add_ps(
-                _mm256_add_ps(p0, p1),
-                _mm256_add_ps(p2, p3),
-            );
+            let sumv = _mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3));
             let hi128 = _mm256_extractf128_ps(sumv, 1);
             let lo128 = _mm256_castps256_ps128(sumv);
             let sv = _mm_add_ps(lo128, hi128);
@@ -1136,8 +1124,8 @@ impl FastF32Model {
                     // validated shapes and this chunk's rows are disjoint.
                     unsafe {
                         attention_chunk_d32_avx(
-                            q_ptr.0, k_ptr.0, v_ptr.0, o_ptr.0, hq, hkv, tq, s,
-                            start_pos, causal, r0, r1,
+                            q_ptr.0, k_ptr.0, v_ptr.0, o_ptr.0, hq, hkv, tq, s, start_pos, causal,
+                            r0, r1,
                         );
                     }
                     return;
@@ -1167,9 +1155,7 @@ impl FastF32Model {
                 let mut m = f32::NEG_INFINITY;
                 let mut l = 0.0f32;
                 for j in 0..allowed {
-                    let krow = unsafe {
-                        std::slice::from_raw_parts(k_ptr.0.add(kbase + j * d), d)
-                    };
+                    let krow = unsafe { std::slice::from_raw_parts(k_ptr.0.add(kbase + j * d), d) };
                     let sc = cpu::dot_f32(qrow, krow) * scale;
                     if sc > m {
                         let alpha = if m == f32::NEG_INFINITY {
@@ -1185,9 +1171,7 @@ impl FastF32Model {
                     }
                     let w = cpu::fast_exp_f32(sc - m);
                     l += w;
-                    let vrow = unsafe {
-                        std::slice::from_raw_parts(v_ptr.0.add(vbase + j * d), d)
-                    };
+                    let vrow = unsafe { std::slice::from_raw_parts(v_ptr.0.add(vbase + j * d), d) };
                     for dd in 0..d {
                         acc[dd] += w * vrow[dd];
                     }
@@ -1234,9 +1218,10 @@ impl FastF32Model {
         FastScratch::ensure(&mut s.h1, n_hidden);
         FastScratch::ensure(&mut s.h2, n_hidden);
         // Embeddings (gather + optional learned position addition).
-        let emb = self.token_emb.as_f32_slice().ok_or_else(|| {
-            NnError::Invalid("token embedding is not contiguous f32".to_string())
-        })?;
+        let emb = self
+            .token_emb
+            .as_f32_slice()
+            .ok_or_else(|| NnError::Invalid("token embedding is not contiguous f32".to_string()))?;
         for i in 0..bt {
             let id = ids[i] as usize;
             let src = id * hidden;
@@ -1269,8 +1254,11 @@ impl FastF32Model {
             FastScratch::ensure(&mut s.v_raw, n_kv_new);
             FastScratch::ensure(&mut s.ctx, n_q);
             FastScratch::ensure(&mut s.ao, n_hidden);
-            block.norm1.forward_into(&s.x[..n_hidden], &mut s.h1[..n_hidden]);
-            att.q_proj.forward_into(&s.h1[..n_hidden], bt, &mut s.q[..n_q]);
+            block
+                .norm1
+                .forward_into(&s.x[..n_hidden], &mut s.h1[..n_hidden]);
+            att.q_proj
+                .forward_into(&s.h1[..n_hidden], bt, &mut s.q[..n_q]);
             att.k_proj
                 .forward_into(&s.h1[..n_hidden], bt, &mut s.k_raw[..n_kv_new]);
             att.v_proj
@@ -1337,10 +1325,8 @@ impl FastF32Model {
                             for hk in 0..hkv {
                                 let src = ((bi * t + ti) * hkv + hk) * d;
                                 let dst = ((bi * hkv + hk) * seq + ti) * d;
-                                s.k_all[dst..dst + d]
-                                    .copy_from_slice(&s.k_raw[src..src + d]);
-                                s.v_all[dst..dst + d]
-                                    .copy_from_slice(&s.v_raw[src..src + d]);
+                                s.k_all[dst..dst + d].copy_from_slice(&s.k_raw[src..src + d]);
+                                s.v_all[dst..dst + d].copy_from_slice(&s.v_raw[src..src + d]);
                             }
                         }
                     }
@@ -1360,11 +1346,14 @@ impl FastF32Model {
                     );
                 }
             }
-            att.o_proj.forward_into(&s.ctx[..n_q], bt, &mut s.ao[..n_hidden]);
+            att.o_proj
+                .forward_into(&s.ctx[..n_q], bt, &mut s.ao[..n_hidden]);
             for i in 0..n_hidden {
                 s.x[i] += s.ao[i];
             }
-            block.norm2.forward_into(&s.x[..n_hidden], &mut s.h2[..n_hidden]);
+            block
+                .norm2
+                .forward_into(&s.x[..n_hidden], &mut s.h2[..n_hidden]);
             match &block.mlp {
                 FastMlp::Standard {
                     fc1,
@@ -1410,7 +1399,8 @@ impl FastF32Model {
         if let Some(c) = cache.as_deref_mut() {
             c.seq_len = start_pos + t;
         }
-        self.norm_f.forward_into(&s.x[..n_hidden], &mut s.h1[..n_hidden]);
+        self.norm_f
+            .forward_into(&s.x[..n_hidden], &mut s.h1[..n_hidden]);
         // The LM head overwrites every output element (full panels plus any
         // scalar tail in `FastLinear::forward_into`), so storage needs no
         // zero-fill or intermediate logits copy.
@@ -1424,8 +1414,7 @@ impl FastF32Model {
             }
         }
         let shape = [batch, t, vocab];
-        Tensor::from_storage_checked(storage, &shape)
-            .map_err(|e| NnError::Invalid(e.to_string()))
+        Tensor::from_storage_checked(storage, &shape).map_err(|e| NnError::Invalid(e.to_string()))
     }
 }
 

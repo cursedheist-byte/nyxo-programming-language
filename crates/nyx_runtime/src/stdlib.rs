@@ -916,8 +916,12 @@ fn defaultdict(
     }
     let class = defaultdict_class(interp)?;
     let mut inst = crate::value::Instance::new(class);
-    inst.attrs.borrow_mut().insert_str("_data", Value::Dict(Rc::new(RefCell::new(d))));
-    inst.attrs.borrow_mut().insert_str("default_factory", factory);
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_data", Value::Dict(Rc::new(RefCell::new(d))));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("default_factory", factory);
     inst.attr_order.push("_data".to_string());
     inst.attr_order.push("default_factory".to_string());
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
@@ -1424,10 +1428,12 @@ fn counter_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
                 _ => "+".to_string(),
             };
             let right = match args.get(1) {
-                Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_str("_counts") {
-                    Some(Value::Dict(d)) => d.borrow().entries.clone(),
-                    _ => Vec::new(),
-                },
+                Some(Value::Instance(inst)) => {
+                    match inst.borrow().attrs.borrow().get_str("_counts") {
+                        Some(Value::Dict(d)) => d.borrow().entries.clone(),
+                        _ => Vec::new(),
+                    }
+                }
                 _ => {
                     return Err(NyxError::type_error(
                         "Counter arithmetic needs another Counter",
@@ -1466,8 +1472,9 @@ fn counter_op(name: &str, args: &[Value], interp: &mut Interp) -> Result<Value, 
                 _ => return Err(NyxError::type_error("Counter arithmetic needs a Counter")),
             };
             let mut inst = crate::value::Instance::new(class);
-            inst.attrs.borrow_mut().insert_str("_counts", Value::Dict(Rc::new(RefCell::new(out))),
-            );
+            inst.attrs
+                .borrow_mut()
+                .insert_str("_counts", Value::Dict(Rc::new(RefCell::new(out))));
             inst.attr_order.push("_counts".to_string());
             Ok(Value::Instance(Rc::new(RefCell::new(inst))))
         }

@@ -628,7 +628,14 @@ pub fn relu_backward_f32(x: &[f32], g: &[f32], out: &mut [f32]) {
 /// Cache-blocked transpose of a compact `[rows, cols]` view with strides
 /// `[1, rows]` (source element `(i, j)` at `src[sbase + i + j*rows]`) into
 /// destination row-major `[rows, cols]` at `dst[dbase + i*cols + j]`.
-fn transpose_f32_blocked(src: &[f32], sbase: usize, dst: &mut [f32], dbase: usize, rows: usize, cols: usize) {
+fn transpose_f32_blocked(
+    src: &[f32],
+    sbase: usize,
+    dst: &mut [f32],
+    dbase: usize,
+    rows: usize,
+    cols: usize,
+) {
     const TILE: usize = 16;
     debug_assert!(sbase + rows * cols <= src.len());
     debug_assert!(dbase + rows * cols <= dst.len());
@@ -1143,8 +1150,7 @@ fn dispatch_pool(threads: usize, job: Job) {
     }
     drop(st);
 
-    let panicked =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0))).is_err();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0))).is_err();
 
     // Spin briefly for the helpers to finish (hot path for short parallel
     // regions such as per-row kernels), then park on the condvar so long jobs
@@ -1186,8 +1192,7 @@ pub fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, threads: usize, f: F) {
     // SAFETY: `dispatch_pool` does not return until all workers have finished,
     // so the borrowed closure outlives every use of the erased reference.
     let f_dyn: &(dyn Fn(usize) + Sync) = &f;
-    let f_static: &'static (dyn Fn(usize) + Sync + 'static) =
-        unsafe { std::mem::transmute(f_dyn) };
+    let f_static: &'static (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(f_dyn) };
     let job: Job = Arc::new(move |_wid: usize| loop {
         let t = next.fetch_add(1, Ordering::Relaxed);
         if t >= n_tasks {
@@ -1431,13 +1436,7 @@ unsafe fn micro_6x16_avx1(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx")]
-unsafe fn micro_1x16_avx1(
-    a: *const f32,
-    b: *const f32,
-    c: *mut f32,
-    k: usize,
-    bs: usize,
-) {
+unsafe fn micro_1x16_avx1(a: *const f32, b: *const f32, c: *mut f32, k: usize, bs: usize) {
     use std::arch::x86_64::*;
     let mut c0 = _mm256_setzero_ps();
     let mut c1 = _mm256_setzero_ps();
@@ -1515,7 +1514,12 @@ unsafe fn micro_4x16_scalar(
     let mut acc = [[0.0f32; 16]; 4];
     let mut bp = b;
     for p in 0..k {
-        let av = [*a.add(p), *a.add(k + p), *a.add(2 * k + p), *a.add(3 * k + p)];
+        let av = [
+            *a.add(p),
+            *a.add(k + p),
+            *a.add(2 * k + p),
+            *a.add(3 * k + p),
+        ];
         for j in 0..16 {
             let bv = *bp.add(j);
             acc[0][j] += av[0] * bv;
@@ -1713,11 +1717,7 @@ pub fn pack_b_panels_f32(b: &[f32], k: usize, n: usize) -> Vec<f32> {
             let dst = pptr.get().add(jp * k * 16);
             let src_col = jp * 16;
             for p in 0..k {
-                std::ptr::copy_nonoverlapping(
-                    bptr.get().add(p * n + src_col),
-                    dst.add(p * 16),
-                    16,
-                );
+                std::ptr::copy_nonoverlapping(bptr.get().add(p * n + src_col), dst.add(p * 16), 16);
             }
         }
     });
@@ -1972,7 +1972,11 @@ pub fn gemm_f32_packed_panels(
     // Small shapes are latency-bound: on SMT hosts using every logical CPU
     // adds dispatch/synchronisation cost and hyperthread contention.  Cap
     // small GEMMs at 4 workers; large GEMMs still use the full pool.
-    let cap = if work < 16_000_000 { avail.min(4) } else { avail };
+    let cap = if work < 16_000_000 {
+        avail.min(4)
+    } else {
+        avail
+    };
     let threads = if work >= 100_000 {
         cap.min((m + 3) / 4).max(1)
     } else {
@@ -2153,7 +2157,8 @@ where
             }
             // SAFETY: every row index is claimed by exactly one worker, and the
             // output slice is alive for the duration of the synchronous job.
-            let row = unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(r * row_len), row_len) };
+            let row =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(r * row_len), row_len) };
             f_static(r, row);
         }
     });

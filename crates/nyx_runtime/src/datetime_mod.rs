@@ -220,7 +220,12 @@ fn as_c_int(interp: &mut Interp, v: Option<&Value>) -> Result<i64, NyxError> {
 }
 
 /// An `int`-bounded component with a default for an absent argument.
-fn c_int_or(interp: &mut Interp, kwargs: &[(String, Value)], name: &str, default: i64) -> Result<i64, NyxError> {
+fn c_int_or(
+    interp: &mut Interp,
+    kwargs: &[(String, Value)],
+    name: &str,
+    default: i64,
+) -> Result<i64, NyxError> {
     for (k, v) in kwargs {
         if k == name {
             return as_c_int(interp, Some(v));
@@ -400,7 +405,9 @@ pub fn struct_time(interp: &mut Interp, secs: f64, local: bool) -> Result<Value,
     let instance = new_instance(class, pairs);
     if let Value::Instance(inst) = &instance {
         inst.borrow_mut()
-            .attrs.borrow_mut().insert_str("_values", Value::tuple(fields));
+            .attrs
+            .borrow_mut()
+            .insert_str("_values", Value::tuple(fields));
     }
     Ok(instance)
 }
@@ -482,7 +489,9 @@ fn struct_time_from_fields(
     let instance = new_instance(class, pairs);
     if let Value::Instance(inst) = &instance {
         inst.borrow_mut()
-            .attrs.borrow_mut().insert_str("_values", Value::tuple(fields));
+            .attrs
+            .borrow_mut()
+            .insert_str("_values", Value::tuple(fields));
     }
     Ok(instance)
 }
@@ -956,10 +965,7 @@ fn timedelta_component(name: &str, v: Option<&Value>) -> Result<Component, NyxEr
 /// then rounds the fractional microseconds once, half to even. Doing the same
 /// keeps a large integer component exact while still matching the value a
 /// fractional argument produces.
-fn delta_from_components(
-    args: &[Value],
-    kwargs: &[(String, Value)],
-) -> Result<Delta, NyxError> {
+fn delta_from_components(args: &[Value], kwargs: &[(String, Value)]) -> Result<Delta, NyxError> {
     const NAMES: [&str; 7] = [
         "days",
         "seconds",
@@ -1013,8 +1019,7 @@ fn delta_from_components(
 
     let frac_micros = days_frac * (SECS_PER_DAY as f64) * 1e6 + secs_frac * 1e6 + us_frac;
     let frac_micros = round_half_even(frac_micros);
-    let total = (days_whole * BigInt::from(SECS_PER_DAY) + secs_whole)
-        * BigInt::from(US_PER_SEC)
+    let total = (days_whole * BigInt::from(SECS_PER_DAY) + secs_whole) * BigInt::from(US_PER_SEC)
         + us_whole
         + frac_micros;
     Delta::from_micros(&total).checked()
@@ -1451,8 +1456,7 @@ pub fn call(
                     Some(x) => x,
                     None => return Some(Err(NyxError::type_error("can only add timedelta"))),
                 };
-                let total =
-                    BigInt::from(ordinal(&f) * US_PER_DAY) + delta.total_micros();
+                let total = BigInt::from(ordinal(&f) * US_PER_DAY) + delta.total_micros();
                 let day = floor_div_big(&total, &BigInt::from(US_PER_DAY))
                     .to_i64()
                     .unwrap_or(0);
@@ -1473,8 +1477,7 @@ pub fn call(
             Some(Value::Instance(d)) => {
                 if let Some(delta) = delta_of(&d.borrow()) {
                     // `date - timedelta` names a new date.
-                    let total =
-                        BigInt::from(ordinal(&f) * US_PER_DAY) - delta.total_micros();
+                    let total = BigInt::from(ordinal(&f) * US_PER_DAY) - delta.total_micros();
                     let day = floor_div_big(&total, &BigInt::from(US_PER_DAY))
                         .to_i64()
                         .unwrap_or(0);
@@ -1491,8 +1494,7 @@ pub fn call(
                 }
                 // `date - date` names a duration.
                 let other = fields(&d.borrow());
-                let total =
-                    BigInt::from((ordinal(&f) - ordinal(&other)) * US_PER_DAY);
+                let total = BigInt::from((ordinal(&f) - ordinal(&other)) * US_PER_DAY);
                 let delta = Delta::from_micros(&total);
                 let class = timedelta_class(interp).unwrap();
                 let td = new_instance(class, vec![]);
@@ -1653,10 +1655,12 @@ pub fn call(
         ("datetime", "astimezone") => {
             let target = args.get(1).cloned();
             let off = match &target {
-                Some(Value::Instance(obj)) => match obj.borrow().attrs.borrow().get_str("_offset") {
-                    Some(Value::Int(n)) => n,
-                    _ => local_offset(0.0) as i64,
-                },
+                Some(Value::Instance(obj)) => {
+                    match obj.borrow().attrs.borrow().get_str("_offset") {
+                        Some(Value::Int(n)) => n,
+                        _ => local_offset(0.0) as i64,
+                    }
+                }
                 Some(Value::None) | None => local_offset(0.0) as i64,
                 Some(other) => {
                     return Some(Err(NyxError::type_error(format!(
@@ -1863,36 +1867,28 @@ pub fn call(
         ("timedelta", "days") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(crate::value::int_value(delta.days))
         }
         ("timedelta", "seconds") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(Value::Int(delta.seconds))
         }
         ("timedelta", "microseconds") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(Value::Int(delta.micros))
         }
         ("timedelta", "total_seconds") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(Value::Float(
                 delta.total_micros().to_f64().unwrap_or(0.0) / 1_000_000.0,
@@ -1901,18 +1897,12 @@ pub fn call(
         ("timedelta", "add" | "sub") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "expected timedelta",
-                ))),
+                None => return Some(Err(NyxError::type_error("expected timedelta"))),
             };
             let other = match args.get(1) {
                 Some(Value::Instance(o)) => match delta_of(&o.borrow()) {
                     Some(x) => x,
-                    None => {
-                        return Some(Err(NyxError::type_error(
-                            "expected timedelta",
-                        )))
-                    }
+                    None => return Some(Err(NyxError::type_error("expected timedelta"))),
                 },
                 _ => return Some(Err(NyxError::type_error("expected timedelta"))),
             };
@@ -1930,9 +1920,7 @@ pub fn call(
         ("timedelta", "neg") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             let new_delta = delta.negated();
             Ok(new_delta_instance(interp, new_delta))
@@ -1940,15 +1928,13 @@ pub fn call(
         ("timedelta", "mul") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             let total: BigInt = match args.get(1) {
                 Some(Value::Int(n)) => delta.total_micros() * BigInt::from(*n),
-                Some(Value::Float(x)) => round_half_even(
-                    delta.total_micros().to_f64().unwrap_or(0.0) * x,
-                ),
+                Some(Value::Float(x)) => {
+                    round_half_even(delta.total_micros().to_f64().unwrap_or(0.0) * x)
+                }
                 _ => return Some(Err(NyxError::type_error("expected a number"))),
             };
             let new_delta = match Delta::from_micros(&total).checked() {
@@ -1960,19 +1946,13 @@ pub fn call(
         ("timedelta", "truediv") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             match args.get(1) {
                 Some(Value::Instance(o)) => {
                     let other = match delta_of(&o.borrow()) {
                         Some(x) => x,
-                        None => {
-                            return Some(Err(NyxError::type_error(
-                                "expected timedelta",
-                            )))
-                        }
+                        None => return Some(Err(NyxError::type_error("expected timedelta"))),
                     };
                     if other.total_micros().is_zero() {
                         return Some(Err(NyxError::zero_division()));
@@ -2000,24 +1980,14 @@ pub fn call(
         ("timedelta", "floordiv") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             match args.get(1) {
-                None => {
-                    return Some(Err(NyxError::type_error(
-                        "expected a number or timedelta",
-                    )))
-                }
+                None => return Some(Err(NyxError::type_error("expected a number or timedelta"))),
                 Some(Value::Instance(o)) => {
                     let other = match delta_of(&o.borrow()) {
                         Some(x) => x,
-                        None => {
-                            return Some(Err(NyxError::type_error(
-                                "expected timedelta",
-                            )))
-                        }
+                        None => return Some(Err(NyxError::type_error("expected timedelta"))),
                     };
                     if other.total_micros().is_zero() {
                         return Some(Err(NyxError::zero_division()));
@@ -2057,24 +2027,14 @@ pub fn call(
         ("timedelta", "mod") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             match args.get(1) {
-                None => {
-                    return Some(Err(NyxError::type_error(
-                        "expected a timedelta",
-                    )))
-                }
+                None => return Some(Err(NyxError::type_error("expected a timedelta"))),
                 Some(Value::Instance(o)) => {
                     let other = match delta_of(&o.borrow()) {
                         Some(x) => x,
-                        None => {
-                            return Some(Err(NyxError::type_error(
-                                "expected timedelta",
-                            )))
-                        }
+                        None => return Some(Err(NyxError::type_error("expected timedelta"))),
                     };
                     if other.total_micros().is_zero() {
                         return Some(Err(NyxError::zero_division()));
@@ -2100,9 +2060,7 @@ pub fn call(
         ("timedelta", "eq") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             let other = match args.get(1) {
                 Some(Value::Instance(o)) => match delta_of(&o.borrow()) {
@@ -2116,9 +2074,7 @@ pub fn call(
         ("timedelta", "lt" | "le" | "gt" | "ge") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             let other = match args.get(1) {
                 Some(Value::Instance(o)) => match delta_of(&o.borrow()) {
@@ -2139,27 +2095,21 @@ pub fn call(
         ("timedelta", "hash") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(Value::Int(delta_hash(&delta)))
         }
         ("timedelta", "str") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(Value::str(&timedelta_str(&delta)))
         }
         ("timedelta", "repr") => {
             let delta = match delta_of(&inst.borrow()) {
                 Some(d) => d,
-                None => return Some(Err(NyxError::type_error(
-                    "timedelta has no duration",
-                ))),
+                None => return Some(Err(NyxError::type_error("timedelta has no duration"))),
             };
             Ok(Value::str(&timedelta_repr(&delta)))
         }
@@ -2198,7 +2148,9 @@ fn attach_tz(inst: &std::cell::RefCell<Instance>, tz: Option<Value>) -> Result<(
                     ))
                 }
             };
-            b.attrs.borrow_mut().insert_str("_tzinfo", Value::Instance(obj));
+            b.attrs
+                .borrow_mut()
+                .insert_str("_tzinfo", Value::Instance(obj));
             b.attrs.borrow_mut().insert_str("_off", Value::Int(off));
         }
         Some(other) => {
@@ -2460,10 +2412,7 @@ fn floor_div_big(a: &BigInt, b: &BigInt) -> BigInt {
 fn days_magnitude_error(days: &BigInt) -> NyxError {
     NyxError::new(
         "OverflowError",
-        format!(
-            "days={}; must have magnitude <= {}",
-            days, MAX_TD_DAYS
-        ),
+        format!("days={}; must have magnitude <= {}", days, MAX_TD_DAYS),
     )
 }
 
@@ -2866,10 +2815,12 @@ pub fn module_call(
             };
             let read = |v: Option<&Value>, name: &str| -> Option<i64> {
                 match v {
-                    Some(Value::Instance(inst)) => match inst.borrow().attrs.borrow().get_name(&name) {
-                        Some(Value::Int(n)) => Some(n),
-                        _ => None,
-                    },
+                    Some(Value::Instance(inst)) => {
+                        match inst.borrow().attrs.borrow().get_name(&name) {
+                            Some(Value::Int(n)) => Some(n),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             };

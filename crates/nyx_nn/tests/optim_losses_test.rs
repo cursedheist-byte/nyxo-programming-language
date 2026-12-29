@@ -421,26 +421,24 @@ fn loss_functions_are_numerically_stable_and_match_references() {
 #[test]
 fn label_smoothed_cross_entropy_matches_reference_and_gradient() {
     // 3 samples, 4 classes; one sample ignored.
-    let logits_data = [
-        1.0, 2.0, 0.5, -1.0,
-        0.1, 0.1, 0.1, 0.1,
-        3.0, -2.0, 0.0, 1.0,
-    ];
+    let logits_data = [1.0, 2.0, 0.5, -1.0, 0.1, 0.1, 0.1, 0.1, 3.0, -2.0, 0.0, 1.0];
     let targets = Tensor::from_slice_i64(&[3], &[1, -100, 0]).unwrap();
     let eps = 0.2f64;
-    let logits = Var::leaf_requires_grad(
-        Tensor::from_slice_f64(&[3, 4], &logits_data).unwrap(),
-    )
-    .unwrap();
-    let loss = losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "mean", eps)
-        .unwrap();
+    let logits =
+        Var::leaf_requires_grad(Tensor::from_slice_f64(&[3, 4], &logits_data).unwrap()).unwrap();
+    let loss =
+        losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "mean", eps).unwrap();
     // Independent reference: (1-eps)*NLL + eps*mean_k(-log p_k), mean over 2 valid rows.
     let mut expected = 0.0;
     let mut expected_g = Vec::new();
     for (row, &t) in logits_data.chunks(4).zip(&[1i64, -100, 0]) {
         let m = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let denom: f64 = row.iter().map(|v| (v - m).exp()).sum();
-        let log_probs: Vec<f64> = row.iter().map(|v| (v - m).exp() / denom).map(f64::ln).collect();
+        let log_probs: Vec<f64> = row
+            .iter()
+            .map(|v| (v - m).exp() / denom)
+            .map(f64::ln)
+            .collect();
         if t == -100 {
             expected_g.extend(std::iter::repeat(0.0).take(4));
             continue;
@@ -451,11 +449,18 @@ fn label_smoothed_cross_entropy_matches_reference_and_gradient() {
         // d/dlogit = (softmax - q) / valid where q = (1-eps)*onehot + eps/K.
         for j in 0..4 {
             let p = log_probs[j].exp();
-            let q = if j == t as usize { 1.0 - eps + eps / 4.0 } else { eps / 4.0 };
+            let q = if j == t as usize {
+                1.0 - eps + eps / 4.0
+            } else {
+                eps / 4.0
+            };
             expected_g.push((p - q) / 2.0);
         }
     }
-    assert!((loss.item_f64().unwrap() - expected).abs() < 1e-12, "smoothed CE value");
+    assert!(
+        (loss.item_f64().unwrap() - expected).abs() < 1e-12,
+        "smoothed CE value"
+    );
     loss.backward().unwrap();
     let g = logits.grad().unwrap().to_vec_f64();
     for (a, b) in g.iter().zip(expected_g.iter()) {
@@ -463,11 +468,18 @@ fn label_smoothed_cross_entropy_matches_reference_and_gradient() {
     }
     // eps = 0 equals plain cross-entropy.
     let plain = losses::cross_entropy_loss(&logits, &targets, Some(-100), "sum").unwrap();
-    let zero = losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "sum", 0.0).unwrap();
+    let zero =
+        losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "sum", 0.0).unwrap();
     assert!((plain.item_f64().unwrap() - zero.item_f64().unwrap()).abs() < 1e-12);
     // Out-of-range eps and all-ignored mean are rejected.
-    assert!(losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "mean", 1.5).is_err());
-    assert!(losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "mean", -0.1).is_err());
+    assert!(
+        losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "mean", 1.5).is_err()
+    );
+    assert!(
+        losses::cross_entropy_loss_smoothed(&logits, &targets, Some(-100), "mean", -0.1).is_err()
+    );
     let all_ig = Tensor::from_slice_i64(&[3], &[-100, -100, -100]).unwrap();
-    assert!(losses::cross_entropy_loss_smoothed(&logits, &all_ig, Some(-100), "mean", 0.1).is_err());
+    assert!(
+        losses::cross_entropy_loss_smoothed(&logits, &all_ig, Some(-100), "mean", 0.1).is_err()
+    );
 }

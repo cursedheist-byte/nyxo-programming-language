@@ -30,7 +30,7 @@ use std::path::Path;
 use nyx_json::Json;
 
 use crate::vector::{
-    check_vector, dot_f64, normalize_metadata, norm_sq_f64, read_json_file, vector_from_json,
+    check_vector, dot_f64, norm_sq_f64, normalize_metadata, read_json_file, vector_from_json,
     vector_to_json, write_json_atomic, Filter, Metric, SearchHit,
 };
 use crate::{AgentError, Result};
@@ -228,7 +228,9 @@ impl AnnIndex {
             .map(|&slot| self.nodes[slot].vector.as_slice())
     }
     pub fn metadata(&self, id: &str) -> Option<&Json> {
-        self.id_to_slot.get(id).map(|&slot| &self.nodes[slot].metadata)
+        self.id_to_slot
+            .get(id)
+            .map(|&slot| &self.nodes[slot].metadata)
     }
     /// Total allocated node slots, including tombstones left by deletions.
     pub fn node_count(&self) -> usize {
@@ -604,7 +606,13 @@ impl AnnIndex {
         (best, collected)
     }
 
-    fn greedy_descend(&self, query: &Query, mut ep: u32, mut ep_dist: f64, top_layer: usize) -> (u32, f64) {
+    fn greedy_descend(
+        &self,
+        query: &Query,
+        mut ep: u32,
+        mut ep_dist: f64,
+        top_layer: usize,
+    ) -> (u32, f64) {
         for layer in (1..=top_layer).rev() {
             loop {
                 let mut best = ep;
@@ -674,15 +682,9 @@ impl AnnIndex {
             dist: ep_dist,
             slot: ep,
         };
-        let (_, collected) = self.search_layer(
-            &q,
-            entry,
-            ef_eff,
-            0,
-            &mut marks,
-            1,
-            &|n: &Node| !n.deleted && filter.map_or(true, |f| f.matches(&n.metadata)),
-        );
+        let (_, collected) = self.search_layer(&q, entry, ef_eff, 0, &mut marks, 1, &|n: &Node| {
+            !n.deleted && filter.map_or(true, |f| f.matches(&n.metadata))
+        });
         let mut hits: Vec<SearchHit> = collected
             .into_iter()
             .filter_map(|c| {
@@ -759,9 +761,7 @@ impl AnnIndex {
                         n.neighbors
                             .iter()
                             .map(|layer| {
-                                Json::Array(
-                                    layer.iter().map(|&s| Json::int(s as i64)).collect(),
-                                )
+                                Json::Array(layer.iter().map(|&s| Json::int(s as i64)).collect())
                             })
                             .collect(),
                     ),
@@ -801,19 +801,13 @@ impl AnnIndex {
                 cfg_dim
             )));
         }
-        let metric = Metric::parse(
-            cfg_json
-                .get("metric")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AgentError::Invalid("ANN config.metric must be a string".to_string()))?,
-        )?;
+        let metric = Metric::parse(cfg_json.get("metric").and_then(|v| v.as_str()).ok_or_else(
+            || AgentError::Invalid("ANN config.metric must be a string".to_string()),
+        )?)?;
         let read_pos_int = |key: &str| -> Result<usize> {
-            let v = cfg_json
-                .get(key)
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| {
-                    AgentError::Invalid(format!("ANN config.{} must be an integer", key))
-                })?;
+            let v = cfg_json.get(key).and_then(|v| v.as_i64()).ok_or_else(|| {
+                AgentError::Invalid(format!("ANN config.{} must be an integer", key))
+            })?;
             if v <= 0 {
                 return Err(AgentError::Invalid(format!(
                     "ANN config.{} must be positive",
@@ -842,7 +836,9 @@ impl AnnIndex {
             .and_then(|v| v.as_array())
             .ok_or_else(|| AgentError::Invalid("ANN index is missing 'nodes' array".to_string()))?;
         if node_items.len() > u32::MAX as usize {
-            return Err(AgentError::Invalid("ANN index has too many nodes".to_string()));
+            return Err(AgentError::Invalid(
+                "ANN index has too many nodes".to_string(),
+            ));
         }
         let total = node_items.len();
 
@@ -852,22 +848,18 @@ impl AnnIndex {
                 .get("id")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AgentError::Invalid(format!("ANN nodes[{}] has invalid 'id'", i))
-                })?
+                .ok_or_else(|| AgentError::Invalid(format!("ANN nodes[{}] has invalid 'id'", i)))?
                 .to_string();
             let vec_json = item.get("vector").ok_or_else(|| {
                 AgentError::Invalid(format!("ANN nodes[{}] is missing 'vector'", i))
             })?;
-            let vector = vector_from_json(vec_json, config.dim, &format!("ANN nodes[{}].vector", i))?;
+            let vector =
+                vector_from_json(vec_json, config.dim, &format!("ANN nodes[{}].vector", i))?;
             let metadata = normalize_metadata(item.get("metadata").cloned().unwrap_or(Json::Null))
                 .map_err(|e| AgentError::Invalid(format!("ANN nodes[{}]: {}", i, e)))?;
-            let level_i = item
-                .get("level")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| {
-                    AgentError::Invalid(format!("ANN nodes[{}] is missing integer 'level'", i))
-                })?;
+            let level_i = item.get("level").and_then(|v| v.as_i64()).ok_or_else(|| {
+                AgentError::Invalid(format!("ANN nodes[{}] is missing integer 'level'", i))
+            })?;
             if level_i < 0 || level_i as usize > MAX_LEVEL {
                 return Err(AgentError::Invalid(format!(
                     "ANN nodes[{}].level {} out of range",
@@ -954,20 +946,18 @@ impl AnnIndex {
             });
         }
 
-        let declared_active = j
-            .get("active")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| AgentError::Invalid("ANN index is missing integer 'active'".to_string()))?;
+        let declared_active = j.get("active").and_then(|v| v.as_i64()).ok_or_else(|| {
+            AgentError::Invalid("ANN index is missing integer 'active'".to_string())
+        })?;
         if declared_active < 0 || declared_active as usize > total {
             return Err(AgentError::Invalid(format!(
                 "ANN index 'active' {} is out of range",
                 declared_active
             )));
         }
-        let max_level_decl = j
-            .get("max_level")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| AgentError::Invalid("ANN index is missing integer 'max_level'".to_string()))?;
+        let max_level_decl = j.get("max_level").and_then(|v| v.as_i64()).ok_or_else(|| {
+            AgentError::Invalid("ANN index is missing integer 'max_level'".to_string())
+        })?;
         if max_level_decl < 0 || max_level_decl as usize > MAX_LEVEL {
             return Err(AgentError::Invalid(format!(
                 "ANN index 'max_level' {} is out of range",
@@ -1088,7 +1078,10 @@ mod tests {
     fn config_validation() {
         assert!(AnnConfig::new(4, Metric::Cosine).validate().is_ok());
         assert!(AnnConfig::new(0, Metric::Cosine).validate().is_err());
-        assert!(AnnConfig::new(4, Metric::Cosine).with_m(1).validate().is_err());
+        assert!(AnnConfig::new(4, Metric::Cosine)
+            .with_m(1)
+            .validate()
+            .is_err());
         assert!(AnnConfig::new(4, Metric::Cosine)
             .with_ef_search(0)
             .validate()

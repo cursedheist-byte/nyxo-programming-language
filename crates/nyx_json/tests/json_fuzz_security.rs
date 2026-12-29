@@ -8,7 +8,11 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Rng {
-        Rng(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Rng(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
     fn next(&mut self) -> u64 {
         let mut x = self.0;
@@ -170,7 +174,11 @@ fn malformed_documents_are_rejected() {
         "[1,2,3]",
         "{\"a\":1}",
     ] {
-        assert!(Json::parse(good).is_ok(), "valid input rejected: {:?}", good);
+        assert!(
+            Json::parse(good).is_ok(),
+            "valid input rejected: {:?}",
+            good
+        );
     }
 }
 
@@ -212,7 +220,10 @@ fn integers_floats_and_escapes_are_exact() {
         text
     );
     let back = Json::parse(&text).unwrap();
-    assert_eq!(back.get("ctrl").and_then(|v| v.as_str()), Some(ctrl.as_str()));
+    assert_eq!(
+        back.get("ctrl").and_then(|v| v.as_str()),
+        Some(ctrl.as_str())
+    );
     assert_eq!(back.get("nul").and_then(|v| v.as_str()), Some("a\u{0}b"));
     assert_eq!(back.get("emoji").and_then(|v| v.as_str()), Some("😀é中"));
 }

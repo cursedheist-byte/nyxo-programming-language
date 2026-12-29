@@ -76,9 +76,7 @@ impl CompileConfig {
                 for it in items {
                     out.push(
                         it.as_str()
-                            .ok_or_else(|| {
-                                NyxError::value_error("metric names must be strings")
-                            })?
+                            .ok_or_else(|| NyxError::value_error("metric names must be strings"))?
                             .to_string(),
                     );
                 }
@@ -122,11 +120,7 @@ fn opt_bool_kw(kwargs: &[(String, Value)], name: &str, default: bool) -> Result<
     }
 }
 
-fn opt_usize_kw(
-    kwargs: &[(String, Value)],
-    name: &str,
-    default: usize,
-) -> Result<usize, NyxError> {
+fn opt_usize_kw(kwargs: &[(String, Value)], name: &str, default: usize) -> Result<usize, NyxError> {
     match kwarg(kwargs, name) {
         Some(v) if !matches!(v, Value::None) => as_usize(v, name),
         _ => Ok(default),
@@ -244,10 +238,7 @@ fn validate_loss_for_dataset(loss: &LossSpecObj, ds: &Dataset) -> Result<(), Nyx
             kind.name()
         )));
     }
-    if matches!(
-        kind,
-        LossKind::BCEWithLogits | LossKind::BinaryCrossEntropy
-    ) {
+    if matches!(kind, LossKind::BCEWithLogits | LossKind::BinaryCrossEntropy) {
         if let Some(y) = &ds.y {
             let vals = y.to_vec_i64();
             if let Some((i, v)) = vals.iter().enumerate().find(|(_, v)| **v < 0 || **v > 1) {
@@ -444,16 +435,15 @@ fn dstr(x: &DType) -> Json {
 }
 
 fn jstr<'a>(j: &'a Json, key: &str) -> Result<&'a str, NyxError> {
-    j.get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| NyxError::value_error(format!("checkpoint architecture is missing '{}'", key)))
+    j.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
+        NyxError::value_error(format!("checkpoint architecture is missing '{}'", key))
+    })
 }
 
 fn jusize(j: &Json, key: &str) -> Result<usize, NyxError> {
-    let n = j
-        .get(key)
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| NyxError::value_error(format!("checkpoint architecture is missing '{}'", key)))?;
+    let n = j.get(key).and_then(|v| v.as_i64()).ok_or_else(|| {
+        NyxError::value_error(format!("checkpoint architecture is missing '{}'", key))
+    })?;
     if n < 0 {
         return Err(NyxError::value_error(format!(
             "checkpoint architecture field '{}' is negative",
@@ -464,10 +454,9 @@ fn jusize(j: &Json, key: &str) -> Result<usize, NyxError> {
 }
 
 fn jpair(j: &Json, key: &str) -> Result<(usize, usize), NyxError> {
-    let arr = j
-        .get(key)
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| NyxError::value_error(format!("checkpoint architecture is missing '{}'", key)))?;
+    let arr = j.get(key).and_then(|v| v.as_array()).ok_or_else(|| {
+        NyxError::value_error(format!("checkpoint architecture is missing '{}'", key))
+    })?;
     if arr.len() != 2 {
         return Err(NyxError::value_error(format!(
             "checkpoint architecture field '{}' must be a pair",
@@ -531,7 +520,12 @@ fn layer_arch(layer: &Layer) -> Result<Json, NyxError> {
             o.set("type", Json::str("LayerNorm"));
             o.set(
                 "normalized_shape",
-                Json::Array(l.normalized_shape.iter().map(|&d| Json::Int(d as i64)).collect()),
+                Json::Array(
+                    l.normalized_shape
+                        .iter()
+                        .map(|&d| Json::Int(d as i64))
+                        .collect(),
+                ),
             );
             o.set("eps", Json::float(l.eps));
             o.set("dtype", dstr(&l.weight.dtype()));
@@ -541,7 +535,12 @@ fn layer_arch(layer: &Layer) -> Result<Json, NyxError> {
             o.set("type", Json::str("RmsNorm"));
             o.set(
                 "normalized_shape",
-                Json::Array(l.normalized_shape.iter().map(|&d| Json::Int(d as i64)).collect()),
+                Json::Array(
+                    l.normalized_shape
+                        .iter()
+                        .map(|&d| Json::Int(d as i64))
+                        .collect(),
+                ),
             );
             o.set("eps", Json::float(l.eps));
             o.set("dtype", dstr(&l.weight.dtype()));
@@ -577,19 +576,64 @@ fn layer_arch(layer: &Layer) -> Result<Json, NyxError> {
             o.set("type", Json::str("Conv2d"));
             o.set("in_channels", Json::Int(c.in_channels as i64));
             o.set("out_channels", Json::Int(c.out_channels as i64));
-            o.set("kernel", Json::Array(vec![Json::Int(c.kernel.0 as i64), Json::Int(c.kernel.1 as i64)]));
-            o.set("stride", Json::Array(vec![Json::Int(c.stride.0 as i64), Json::Int(c.stride.1 as i64)]));
-            o.set("padding", Json::Array(vec![Json::Int(c.padding.0 as i64), Json::Int(c.padding.1 as i64)]));
-            o.set("dilation", Json::Array(vec![Json::Int(c.dilation.0 as i64), Json::Int(c.dilation.1 as i64)]));
+            o.set(
+                "kernel",
+                Json::Array(vec![
+                    Json::Int(c.kernel.0 as i64),
+                    Json::Int(c.kernel.1 as i64),
+                ]),
+            );
+            o.set(
+                "stride",
+                Json::Array(vec![
+                    Json::Int(c.stride.0 as i64),
+                    Json::Int(c.stride.1 as i64),
+                ]),
+            );
+            o.set(
+                "padding",
+                Json::Array(vec![
+                    Json::Int(c.padding.0 as i64),
+                    Json::Int(c.padding.1 as i64),
+                ]),
+            );
+            o.set(
+                "dilation",
+                Json::Array(vec![
+                    Json::Int(c.dilation.0 as i64),
+                    Json::Int(c.dilation.1 as i64),
+                ]),
+            );
             o.set("groups", Json::Int(c.groups as i64));
             o.set("bias", Json::Bool(c.bias.is_some()));
             o.set("dtype", dstr(&c.weight.dtype()));
         }
         Layer::Pool2d(p) => {
-            o.set("type", Json::str(if p.is_max { "MaxPool2d" } else { "AvgPool2d" }));
-            o.set("kernel", Json::Array(vec![Json::Int(p.kernel.0 as i64), Json::Int(p.kernel.1 as i64)]));
-            o.set("stride", Json::Array(vec![Json::Int(p.stride.0 as i64), Json::Int(p.stride.1 as i64)]));
-            o.set("padding", Json::Array(vec![Json::Int(p.padding.0 as i64), Json::Int(p.padding.1 as i64)]));
+            o.set(
+                "type",
+                Json::str(if p.is_max { "MaxPool2d" } else { "AvgPool2d" }),
+            );
+            o.set(
+                "kernel",
+                Json::Array(vec![
+                    Json::Int(p.kernel.0 as i64),
+                    Json::Int(p.kernel.1 as i64),
+                ]),
+            );
+            o.set(
+                "stride",
+                Json::Array(vec![
+                    Json::Int(p.stride.0 as i64),
+                    Json::Int(p.stride.1 as i64),
+                ]),
+            );
+            o.set(
+                "padding",
+                Json::Array(vec![
+                    Json::Int(p.padding.0 as i64),
+                    Json::Int(p.padding.1 as i64),
+                ]),
+            );
         }
         Layer::Rnn(r) => {
             let r = r.borrow();
@@ -643,7 +687,10 @@ fn layer_arch(layer: &Layer) -> Result<Json, NyxError> {
                 NormLayer::Layer(n) => (false, n.eps),
             };
             o.set("type", Json::str("TransformerBlock"));
-            o.set("hidden_size", Json::Int((b.attn.n_heads * b.attn.head_dim) as i64));
+            o.set(
+                "hidden_size",
+                Json::Int((b.attn.n_heads * b.attn.head_dim) as i64),
+            );
             o.set("intermediate_size", Json::Int(intermediate as i64));
             o.set("n_heads", Json::Int(b.attn.n_heads as i64));
             o.set("n_kv_heads", Json::Int(b.attn.n_kv_heads as i64));
@@ -686,7 +733,8 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
     let ty = jstr(j, "type")?;
     let wrap = |key: &str, kwargs: Vec<(String, Value)>| -> Result<Layer, NyxError> {
         let v = nn::construct_layer(key, &[], &kwargs)?;
-        nn::layer_of(&v).ok_or_else(|| NyxError::value_error(format!("failed to rebuild layer {}", ty)))
+        nn::layer_of(&v)
+            .ok_or_else(|| NyxError::value_error(format!("failed to rebuild layer {}", ty)))
     };
     match ty {
         "Linear" => wrap(
@@ -725,7 +773,9 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
             let shape = j
                 .get("normalized_shape")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| NyxError::value_error("normalization layer missing normalized_shape"))?;
+                .ok_or_else(|| {
+                    NyxError::value_error("normalization layer missing normalized_shape")
+                })?;
             let mut dims = Vec::with_capacity(shape.len());
             for d in shape {
                 dims.push(Value::Int(d.as_i64().unwrap_or(0)));
@@ -825,10 +875,22 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
                 vec![
                     int_kw("in_channels", jusize(j, "in_channels")?),
                     int_kw("out_channels", jusize(j, "out_channels")?),
-                    ("kernel_size".to_string(), Value::tuple(vec![Value::Int(k0 as i64), Value::Int(k1 as i64)])),
-                    ("stride".to_string(), Value::tuple(vec![Value::Int(s0 as i64), Value::Int(s1 as i64)])),
-                    ("padding".to_string(), Value::tuple(vec![Value::Int(p0 as i64), Value::Int(p1 as i64)])),
-                    ("dilation".to_string(), Value::tuple(vec![Value::Int(d0 as i64), Value::Int(d1 as i64)])),
+                    (
+                        "kernel_size".to_string(),
+                        Value::tuple(vec![Value::Int(k0 as i64), Value::Int(k1 as i64)]),
+                    ),
+                    (
+                        "stride".to_string(),
+                        Value::tuple(vec![Value::Int(s0 as i64), Value::Int(s1 as i64)]),
+                    ),
+                    (
+                        "padding".to_string(),
+                        Value::tuple(vec![Value::Int(p0 as i64), Value::Int(p1 as i64)]),
+                    ),
+                    (
+                        "dilation".to_string(),
+                        Value::tuple(vec![Value::Int(d0 as i64), Value::Int(d1 as i64)]),
+                    ),
                     int_kw("groups", jusize(j, "groups").unwrap_or(1)),
                     ("bias".to_string(), Value::Bool(jbool(j, "bias", true))),
                     (
@@ -859,14 +921,27 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
                 "nn.Pool2d"
             };
             let mut kw = vec![
-                ("kernel_size".to_string(), Value::tuple(vec![Value::Int(k0 as i64), Value::Int(k1 as i64)])),
-                ("stride".to_string(), Value::tuple(vec![Value::Int(s0 as i64), Value::Int(s1 as i64)])),
-                ("padding".to_string(), Value::tuple(vec![Value::Int(p0 as i64), Value::Int(p1 as i64)])),
+                (
+                    "kernel_size".to_string(),
+                    Value::tuple(vec![Value::Int(k0 as i64), Value::Int(k1 as i64)]),
+                ),
+                (
+                    "stride".to_string(),
+                    Value::tuple(vec![Value::Int(s0 as i64), Value::Int(s1 as i64)]),
+                ),
+                (
+                    "padding".to_string(),
+                    Value::tuple(vec![Value::Int(p0 as i64), Value::Int(p1 as i64)]),
+                ),
             ];
             if key == "nn.Pool2d" {
                 kw.push((
                     "mode".to_string(),
-                    Value::str(if jbool(j, "is_max", true) { "max" } else { "avg" }),
+                    Value::str(if jbool(j, "is_max", true) {
+                        "max"
+                    } else {
+                        "avg"
+                    }),
                 ));
             }
             wrap(key, kw)
@@ -884,7 +959,11 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
             ],
         ),
         "MultiHeadAttention" | "GQA" => wrap(
-            if ty == "GQA" { "nn.GQA" } else { "nn.MultiHeadAttention" },
+            if ty == "GQA" {
+                "nn.GQA"
+            } else {
+                "nn.MultiHeadAttention"
+            },
             vec![
                 int_kw("hidden_size", jusize(j, "hidden_size")?),
                 int_kw("n_heads", jusize(j, "n_heads")?),
@@ -906,16 +985,26 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
             let mut kw = vec![
                 int_kw("hidden_size", jusize(j, "hidden_size")?),
                 int_kw("n_heads", jusize(j, "n_heads")?),
-                int_kw("n_kv_heads", jusize(j, "n_kv_heads").unwrap_or(jusize(j, "n_heads")?)),
+                int_kw(
+                    "n_kv_heads",
+                    jusize(j, "n_kv_heads").unwrap_or(jusize(j, "n_heads")?),
+                ),
                 (
                     "intermediate_size".to_string(),
                     Value::Int(jusize(j, "intermediate_size")? as i64),
                 ),
                 (
                     "activation".to_string(),
-                    Value::str(j.get("activation").and_then(|v| v.as_str()).unwrap_or("gelu")),
+                    Value::str(
+                        j.get("activation")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("gelu"),
+                    ),
                 ),
-                ("rms_norm".to_string(), Value::Bool(jbool(j, "rms_norm", false))),
+                (
+                    "rms_norm".to_string(),
+                    Value::Bool(jbool(j, "rms_norm", false)),
+                ),
                 (
                     "eps".to_string(),
                     Value::Float(j.get("eps").and_then(|v| v.as_f64()).unwrap_or(1e-5)),
@@ -949,10 +1038,9 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
                      not serialisable; rebuild the model and call load_state_dict()",
                 ));
             }
-            let children = j
-                .get("layers")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| NyxError::value_error("Sequential checkpoint is missing 'layers'"))?;
+            let children = j.get("layers").and_then(|v| v.as_array()).ok_or_else(|| {
+                NyxError::value_error("Sequential checkpoint is missing 'layers'")
+            })?;
             let mut layers = Vec::with_capacity(children.len());
             for child in children {
                 layers.push(layer_from_arch(child)?);
@@ -1032,7 +1120,12 @@ fn read_u32(bytes: &[u8], pos: &mut usize, what: &str) -> Result<usize, NyxError
     Ok(u32::from_le_bytes(b) as usize)
 }
 
-fn read_blob<'a>(bytes: &'a [u8], pos: &mut usize, len: usize, what: &str) -> Result<&'a [u8], NyxError> {
+fn read_blob<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+    what: &str,
+) -> Result<&'a [u8], NyxError> {
     if bytes.len() < *pos + len {
         return Err(NyxError::value_error(format!(
             "truncated checkpoint (while reading {})",
@@ -1053,9 +1146,10 @@ fn parse_checkpoint(bytes: &[u8]) -> Result<LoadedCheckpoint, NyxError> {
     let mut pos = 8usize;
     let hlen = read_u32(bytes, &mut pos, "header length")?;
     let hbytes = read_blob(bytes, &mut pos, hlen, "header")?;
-    let header = Json::parse(std::str::from_utf8(hbytes).map_err(|_| {
-        NyxError::value_error("checkpoint header is not valid UTF-8")
-    })?)
+    let header = Json::parse(
+        std::str::from_utf8(hbytes)
+            .map_err(|_| NyxError::value_error("checkpoint header is not valid UTF-8"))?,
+    )
     .map_err(super::super::jerr)?;
     let format = header.get("format").and_then(|v| v.as_str()).unwrap_or("");
     if format != "nyxo.model.v1" {
@@ -1258,11 +1352,7 @@ fn output_to_var(v: Value) -> Result<Var, NyxError> {
 /// Forward pass of a model: a custom `ai.Model(layers=..., forward=fn)` calls
 /// its NYXO function through the interpreter; a plain `Sequential` runs its
 /// layers in order.
-fn forward_seq(
-    interp: &mut Interp,
-    seq: &Rc<RefCell<SeqObj>>,
-    x: &Var,
-) -> Result<Var, NyxError> {
+fn forward_seq(interp: &mut Interp, seq: &Rc<RefCell<SeqObj>>, x: &Var) -> Result<Var, NyxError> {
     let fwd = seq.borrow().forward_fn.clone();
     match fwd {
         Some(f) => {
@@ -1422,8 +1512,9 @@ fn do_predict(
     kwargs: &[(String, Value)],
 ) -> Result<Value, NyxError> {
     reject_unknown(kwargs, &["data", "batch_size"], name)?;
-    let data_v = opt_arg(args, kwargs, 0, "data")
-        .ok_or_else(|| NyxError::type_error(format!("{}() missing required argument: 'data'", name)))?;
+    let data_v = opt_arg(args, kwargs, 0, "data").ok_or_else(|| {
+        NyxError::type_error(format!("{}() missing required argument: 'data'", name))
+    })?;
     let bs = match opt_arg(args, kwargs, 1, "batch_size") {
         Some(v) if !matches!(v, Value::None) => as_usize(v, "batch_size")?,
         _ => 64,
@@ -1973,15 +2064,12 @@ fn do_fit(
         let bytes = read_file(path)?;
         let ckpt = parse_checkpoint(&bytes)?;
         let layer = Layer::Sequential(Rc::clone(seq));
-        layer
-            .clone()
-            .load_state_dict(&ckpt.weights)
-            .map_err(|e| {
-                NyxError::value_error(format!(
-                    "cannot resume from '{}': weights do not match this model: {}",
-                    path, e
-                ))
-            })?;
+        layer.clone().load_state_dict(&ckpt.weights).map_err(|e| {
+            NyxError::value_error(format!(
+                "cannot resume from '{}': weights do not match this model: {}",
+                path, e
+            ))
+        })?;
         resume_opt_state = ckpt.optimizer;
         if seq.borrow().compile.is_none() {
             if let Some(cj) = &ckpt.compile {
@@ -2085,10 +2173,7 @@ fn do_fit(
             }
         }
         let epoch_loss = total_loss / total_n as f64;
-        let epoch_metrics: Vec<f64> = metric_sums
-            .iter()
-            .map(|s| *s / total_n as f64)
-            .collect();
+        let epoch_metrics: Vec<f64> = metric_sums.iter().map(|s| *s / total_n as f64).collect();
         let mut val_pair: Option<(f64, Vec<f64>)> = None;
         if let Some(vds) = &val_ds {
             let (vl, vm) = eval_with_loss(interp, seq, vds, &cfg.loss, &metrics, batch_size)?;
@@ -2164,12 +2249,7 @@ fn do_fit(
     for (mi, mname) in metrics.iter().enumerate() {
         pairs.push((
             mname.clone(),
-            Value::list(
-                hist_metrics[mi]
-                    .iter()
-                    .map(|&v| Value::Float(v))
-                    .collect(),
-            ),
+            Value::list(hist_metrics[mi].iter().map(|&v| Value::Float(v)).collect()),
         ));
     }
     if val_ds.is_some() {
@@ -2258,8 +2338,9 @@ fn layer_method_inner(
         }
         "load_model" => {
             reject_unknown(kwargs, &["path"], "load_model")?;
-            let p = opt_arg(&args[1..], kwargs, 0, "path")
-                .ok_or_else(|| NyxError::type_error("load_model() missing required argument: 'path'"))?;
+            let p = opt_arg(&args[1..], kwargs, 0, "path").ok_or_else(|| {
+                NyxError::type_error("load_model() missing required argument: 'path'")
+            })?;
             load_model_value(&as_string(p, "path")?)
         }
         other => Err(NyxError::attribute_error(format!(
@@ -2293,5 +2374,3 @@ pub fn call_fn(
         _ => None,
     }
 }
-
-

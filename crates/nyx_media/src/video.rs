@@ -136,7 +136,9 @@ impl Video {
 
         let mut avih = Vec::with_capacity(56);
         avih.extend_from_slice(&microsec.to_le_bytes());
-        avih.extend_from_slice(&((frame_bytes as u32).saturating_mul(microsec / 1_000_000 + 1)).to_le_bytes());
+        avih.extend_from_slice(
+            &((frame_bytes as u32).saturating_mul(microsec / 1_000_000 + 1)).to_le_bytes(),
+        );
         avih.extend_from_slice(&0u32.to_le_bytes());
         avih.extend_from_slice(&0x10u32.to_le_bytes()); // AVIF_HASINDEX
         avih.extend_from_slice(&(n as u32).to_le_bytes());
@@ -365,9 +367,9 @@ fn decode_avi_impl(bytes: &[u8]) -> Result<Video> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"AVI " {
         return Err(MediaError::Format("not a RIFF AVI file".to_string()));
     }
-    let riff_size = u32le(bytes, 4).ok_or_else(|| MediaError::Format("truncated RIFF header".into()))?
-        as usize
-        + 8;
+    let riff_size =
+        u32le(bytes, 4).ok_or_else(|| MediaError::Format("truncated RIFF header".into()))? as usize
+            + 8;
     if riff_size > bytes.len() {
         return Err(MediaError::Format(
             "AVI RIFF size exceeds file length".to_string(),
@@ -461,8 +463,9 @@ fn decode_avi_impl(bytes: &[u8]) -> Result<Video> {
                         if cbody.len() >= 4 {
                             let mut q = 4usize;
                             while q + 8 <= cbody.len() {
-                                let (rid, rbody, rnext) = chunk(cbody, q)
-                                    .ok_or_else(|| MediaError::Format("truncated rec list".into()))?;
+                                let (rid, rbody, rnext) = chunk(cbody, q).ok_or_else(|| {
+                                    MediaError::Format("truncated rec list".into())
+                                })?;
                                 if &rid == b"00db" || &rid == b"00dc" {
                                     if movi_frames.len() >= MAX_VIDEO_FRAMES {
                                         return Err(MediaError::Format(format!(
@@ -506,9 +509,7 @@ fn decode_avi_impl(bytes: &[u8]) -> Result<Video> {
         .ok_or_else(|| MediaError::Format("AVI frame size overflow".to_string()))?;
     let stride = (width * 3 + 1) & !1;
     if stride * height != expect {
-        return Err(MediaError::Format(
-            "padded frame size mismatch".to_string(),
-        ));
+        return Err(MediaError::Format("padded frame size mismatch".to_string()));
     }
     let mut rgb_frames = Vec::with_capacity(movi_frames.len());
     for (i, raw) in movi_frames.iter().enumerate() {

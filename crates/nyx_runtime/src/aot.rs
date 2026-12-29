@@ -350,10 +350,16 @@ impl<'a> Gen<'a> {
         if self.funcs.contains_key(name) {
             return self.err(
                 span,
-                &format!("function '{}' used as a value is outside the AOT subset", name),
+                &format!(
+                    "function '{}' used as a value is outside the AOT subset",
+                    name
+                ),
             );
         }
-        self.err(span, &format!("name '{}' is not defined in the AOT subset", name))
+        self.err(
+            span,
+            &format!("name '{}' is not defined in the AOT subset", name),
+        )
     }
 
     fn lvalue(&self, name: &str) -> String {
@@ -375,7 +381,10 @@ impl<'a> Gen<'a> {
         match &s.kind {
             StmtKind::FunctionDef { .. } => {
                 if self.in_function {
-                    self.err(s.span, "nested function definitions are outside the AOT subset")
+                    self.err(
+                        s.span,
+                        "nested function definitions are outside the AOT subset",
+                    )
                 } else {
                     Ok(())
                 }
@@ -387,10 +396,8 @@ impl<'a> Gen<'a> {
             StmtKind::Import(names) => {
                 for (module, alias) in names {
                     if module != "time" || alias.is_some() {
-                        return self.err(
-                            s.span,
-                            "only `import time` is supported by the AOT subset",
-                        );
+                        return self
+                            .err(s.span, "only `import time` is supported by the AOT subset");
                     }
                 }
                 Ok(())
@@ -407,7 +414,9 @@ impl<'a> Gen<'a> {
                     );
                 }
                 for (name, alias) in names {
-                    if alias.is_some() || !matches!(name.as_str(), "perf_counter" | "monotonic" | "time") {
+                    if alias.is_some()
+                        || !matches!(name.as_str(), "perf_counter" | "monotonic" | "time")
+                    {
                         return self.err(
                             s.span,
                             "only perf_counter/monotonic/time can be imported from time",
@@ -427,7 +436,10 @@ impl<'a> Gen<'a> {
                         .iter()
                         .any(|a| a.starred || a.double_starred || a.name.is_some())
                     {
-                        return self.err(e.span, "keyword/starred arguments are outside the AOT subset");
+                        return self.err(
+                            e.span,
+                            "keyword/starred arguments are outside the AOT subset",
+                        );
                     }
                     if fname == "print" {
                         if args.is_empty() {
@@ -462,7 +474,10 @@ impl<'a> Gen<'a> {
                         self.line(&format!("(void)fn_{}({});", cname(fname), vals.join(", ")));
                         Ok(())
                     } else {
-                        self.err(e.span, &format!("call to '{}' is outside the AOT subset", fname))
+                        self.err(
+                            e.span,
+                            &format!("call to '{}' is outside the AOT subset", fname),
+                        )
                     }
                 }
                 _ => self.err(e.span, "expression statements are outside the AOT subset"),
@@ -481,7 +496,10 @@ impl<'a> Gen<'a> {
             }
             StmtKind::AugAssign { target, op, value } => {
                 let ExprKind::Name(name) = &target.kind else {
-                    return self.err(s.span, "only augmented assignment to a plain name is supported");
+                    return self.err(
+                        s.span,
+                        "only augmented assignment to a plain name is supported",
+                    );
                 };
                 let helper = match op {
                     BinOp::Add => "nx_add",
@@ -493,7 +511,10 @@ impl<'a> Gen<'a> {
                     BinOp::BitAnd => "nx_bitand",
                     BinOp::BitOr => "nx_bitor",
                     BinOp::BitXor => "nx_bitxor",
-                    _ => return self.err(s.span, "this augmented operator is outside the AOT subset"),
+                    _ => {
+                        return self
+                            .err(s.span, "this augmented operator is outside the AOT subset")
+                    }
                 };
                 let rhs = self.expr(value)?;
                 let lhs = self.lvalue(name);
@@ -560,7 +581,10 @@ impl<'a> Gen<'a> {
                     .iter()
                     .any(|a| a.starred || a.double_starred || a.name.is_some())
                 {
-                    return self.err(s.span, "keyword/starred arguments are outside the AOT subset");
+                    return self.err(
+                        s.span,
+                        "keyword/starred arguments are outside the AOT subset",
+                    );
                 }
                 let mut bounds = Vec::new();
                 for a in args {
@@ -589,7 +613,9 @@ impl<'a> Gen<'a> {
                 self.line(&format!("int64_t __start = {};", start));
                 self.line(&format!("int64_t __end = {};", end));
                 self.line(&format!("int64_t __step = {};", step));
-                self.line("if (__step == 0) nx_die(\"ValueError: range() arg 3 must not be zero\");");
+                self.line(
+                    "if (__step == 0) nx_die(\"ValueError: range() arg 3 must not be zero\");",
+                );
                 self.line("for (int64_t __i = __start; __step > 0 ? __i < __end : __i > __end; __i += __step) {");
                 self.indent += 1;
                 self.line(&format!("{} = nx_int(__i);", lhs));
@@ -636,9 +662,10 @@ impl<'a> Gen<'a> {
     fn expr(&mut self, e: &Expr) -> Result<String, String> {
         match &e.kind {
             ExprKind::Int(IntLit::Small(v)) => Ok(format!("nx_int({})", c_i64(*v))),
-            ExprKind::Int(IntLit::Large(_)) => {
-                self.err(e.span, "integer literals outside i64 are outside the AOT subset")
-            }
+            ExprKind::Int(IntLit::Large(_)) => self.err(
+                e.span,
+                "integer literals outside i64 are outside the AOT subset",
+            ),
             ExprKind::Float(f) => Ok(format!("nx_float({:?})", f)),
             ExprKind::Bool(b) => Ok(format!("nx_bool({})", if *b { 1 } else { 0 })),
             ExprKind::Str(s) => Ok(format!("nx_str({})", c_string(s))),
@@ -706,7 +733,10 @@ impl<'a> Gen<'a> {
                     .iter()
                     .any(|a| a.starred || a.double_starred || a.name.is_some())
                 {
-                    return self.err(e.span, "keyword/starred arguments are outside the AOT subset");
+                    return self.err(
+                        e.span,
+                        "keyword/starred arguments are outside the AOT subset",
+                    );
                 }
                 // time.perf_counter() / time.time() / time.monotonic()
                 if let ExprKind::Attribute(obj, attr) = &func.kind {
@@ -729,7 +759,11 @@ impl<'a> Gen<'a> {
                         return self.err(e.span, "int()/float() take exactly one argument here");
                     }
                     let v = self.expr(&args[0].value)?;
-                    let helper = if fname == "int" { "nx_to_int" } else { "nx_to_float" };
+                    let helper = if fname == "int" {
+                        "nx_to_int"
+                    } else {
+                        "nx_to_float"
+                    };
                     return Ok(format!("{}({})", helper, v));
                 }
                 let Some(&arity) = self.funcs.get(fname) else {
@@ -766,7 +800,9 @@ impl<'a> Gen<'a> {
         let first = self.expr(&items[0])?;
         let rest = self.boolop(kind, &items[1..])?;
         Ok(match kind {
-            BoolOpKind::And => format!("({{ NxV _t = {}; nx_truthy(_t) ? {} : _t; }})", first, rest),
+            BoolOpKind::And => {
+                format!("({{ NxV _t = {}; nx_truthy(_t) ? {} : _t; }})", first, rest)
+            }
             BoolOpKind::Or => format!("({{ NxV _t = {}; nx_truthy(_t) ? _t : {}; }})", first, rest),
         })
     }
@@ -957,8 +993,7 @@ pub fn compile_aot(file: &SourceFile, output: Option<&Path>) -> Result<PathBuf, 
         "no C compiler found: set NYXO_CC to a clang/gcc executable or put one on PATH".to_string()
     })?;
     let tmp = std::env::temp_dir().join(format!("nyxo_aot_{}.c", std::process::id()));
-    std::fs::write(&tmp, &c_src)
-        .map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
+    std::fs::write(&tmp, &c_src).map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
     let mut cmd = Command::new(&cc);
     cmd.arg("-O3")
         .arg("-march=native")
@@ -979,7 +1014,6 @@ pub fn compile_aot(file: &SourceFile, output: Option<&Path>) -> Result<PathBuf, 
         Err(e) => Err(format!("cannot run C compiler `{}`: {}", cc, e)),
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1045,7 +1079,9 @@ mod tests {
         let file = src(text);
         let parsed = nyx_frontend::parse(&file);
         let mut interp = crate::interp::Interp::new(file.clone());
-        interp.run_body(&parsed.module.body).expect("interpreter runs");
+        interp
+            .run_body(&parsed.module.body)
+            .expect("interpreter runs");
         let expected = String::from_utf8_lossy(&interp.stdout).to_string();
 
         let out = std::env::temp_dir().join(format!("nyxo_aot_test_{}.exe", std::process::id()));

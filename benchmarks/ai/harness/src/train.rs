@@ -286,12 +286,17 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         let mut extra = vec![
             timing_extra,
             ("parameters".to_string(), Json::int(param_count as i64)),
-            ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+            (
+                "loss_first_measured".to_string(),
+                Json::float(round6(loss0)),
+            ),
             ("loss_last_measured".to_string(), Json::float(round6(loss1))),
             ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
             (
                 "working_set_bytes_estimate".to_string(),
-                Json::int(((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64),
+                Json::int(
+                    ((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64,
+                ),
             ),
         ];
         push_phase_extras(
@@ -375,7 +380,9 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             ("loss_value".to_string(), Json::float(round6(loss_value))),
             (
                 "working_set_bytes_estimate".to_string(),
-                Json::int(((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64),
+                Json::int(
+                    ((batch * 512 + 512 * 512 + 512 + 512 * 10 + 10 + batch * 10) * 4) as i64,
+                ),
             ),
         ];
         push_phase_extras(
@@ -544,7 +551,10 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
         let mut extra = vec![
             timing_extra,
             ("parameters".to_string(), Json::int(param_count as i64)),
-            ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+            (
+                "loss_first_measured".to_string(),
+                Json::float(round6(loss0)),
+            ),
             ("loss_last_measured".to_string(), Json::float(round6(loss1))),
             ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
         ];
@@ -898,7 +908,10 @@ pub fn run_train() -> Result<Vec<BenchRow>, String> {
             ("lora_parameters".to_string(), Json::int(lora_params as i64)),
             ("lora_modules".to_string(), Json::int(lora_modules as i64)),
             ("lora_rank".to_string(), Json::int(8)),
-            ("loss_first_measured".to_string(), Json::float(round6(loss0))),
+            (
+                "loss_first_measured".to_string(),
+                Json::float(round6(loss0)),
+            ),
             ("loss_last_measured".to_string(), Json::float(round6(loss1))),
             ("loss_decreased".to_string(), Json::Bool(loss1 < loss0)),
         ];

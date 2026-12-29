@@ -87,9 +87,9 @@ fn probe_uncached() -> CudaProbe {
                 available: false,
                 devices: Vec::new(),
                 reason: format!(
-                    "CUDA backend is not compiled into this build (no CUDA kernels; driver probe: {})",
-                    e
-                ),
+                "CUDA backend is not compiled into this build (no CUDA kernels; driver probe: {})",
+                e
+            ),
                 driver_loaded: false,
                 driver_version: None,
             }

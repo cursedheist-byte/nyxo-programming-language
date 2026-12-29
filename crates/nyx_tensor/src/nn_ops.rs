@@ -64,7 +64,8 @@ pub fn sigmoid(a: &Tensor) -> Result<Tensor> {
     let src = a.contiguous();
     let mut t = Tensor::zeros(&src.shape, out);
     for i in 0..src.numel() {
-        t.storage_mut().set_f64(i, sigmoid_f64(src.storage.get_f64(i)));
+        t.storage_mut()
+            .set_f64(i, sigmoid_f64(src.storage.get_f64(i)));
     }
     Ok(t)
 }

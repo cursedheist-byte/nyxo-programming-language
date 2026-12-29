@@ -153,11 +153,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(name: impl Into<String>, provider: Box<dyn Provider>) -> Agent {
-        Agent::new_with_tools(
-            name,
-            provider,
-            Arc::new(ToolRegistry::with_compute_tools()),
-        )
+        Agent::new_with_tools(name, provider, Arc::new(ToolRegistry::with_compute_tools()))
     }
 
     /// Construct an agent with an explicit shared tool registry, without
@@ -408,10 +404,8 @@ impl Agent {
                 let mut index = 0usize;
                 while index < calls.len() {
                     ctx.check()?;
-                    let remaining_budget = agent
-                        .limits
-                        .max_tool_calls
-                        .saturating_sub(total_tool_calls);
+                    let remaining_budget =
+                        agent.limits.max_tool_calls.saturating_sub(total_tool_calls);
                     if remaining_budget == 0 {
                         return Err(AgentError::BudgetExceeded(format!(
                             "agent '{}' exceeded max_tool_calls ({})",
@@ -421,9 +415,7 @@ impl Agent {
                     // Cap the batch at the remaining call budget so parallel
                     // execution can never run a call that sequential
                     // execution would have rejected before running it.
-                    let batch_len = max_parallel
-                        .min(remaining_budget)
-                        .min(calls.len() - index);
+                    let batch_len = max_parallel.min(remaining_budget).min(calls.len() - index);
                     let batch = &calls[index..index + batch_len];
                     index += batch_len;
                     total_tool_calls += batch_len;
@@ -440,11 +432,7 @@ impl Agent {
                         let started = Instant::now();
                         let (result, event) =
                             tools.execute_deferred(&call.name, &call.arguments, ctx);
-                        vec![(
-                            result,
-                            started.elapsed().as_secs_f64() * 1000.0,
-                            event,
-                        )]
+                        vec![(result, started.elapsed().as_secs_f64() * 1000.0, event)]
                     } else {
                         // Bounded parallel batch: `max_parallel` threads at
                         // most (the batch size is already capped).  Results
@@ -463,20 +451,13 @@ impl Agent {
                                             &call.arguments,
                                             ctx,
                                         );
-                                        (
-                                            result,
-                                            started.elapsed().as_secs_f64() * 1000.0,
-                                            event,
-                                        )
+                                        (result, started.elapsed().as_secs_f64() * 1000.0, event)
                                     })
                                 })
                                 .collect();
                             handles
                                 .into_iter()
-                                .map(|h| {
-                                    h.join()
-                                        .expect("tool worker thread panicked")
-                                })
+                                .map(|h| h.join().expect("tool worker thread panicked"))
                                 .collect()
                         })
                     };
@@ -493,9 +474,7 @@ impl Agent {
                     // been fully reported; the conversation as a whole is
                     // rolled back by `run_with_options` in that case.
                     let mut fatal_error: Option<AgentError> = None;
-                    for (call, (outcome, elapsed_ms, _)) in
-                        batch.iter().zip(outcomes.into_iter())
-                    {
+                    for (call, (outcome, elapsed_ms, _)) in batch.iter().zip(outcomes.into_iter()) {
                         match outcome {
                             Ok(value) => {
                                 agent.conversation.push(Message::tool_result(

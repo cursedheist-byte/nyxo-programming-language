@@ -12,8 +12,7 @@ static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const EXAMPLE_A: &str = include_str!("../../../examples/ai/mission4/a_classification.nyx");
 const EXAMPLE_B: &str = include_str!("../../../examples/ai/mission4/b_regression.nyx");
-const EXAMPLE_C: &str =
-    include_str!("../../../examples/ai/mission4/c_image_classification.nyx");
+const EXAMPLE_C: &str = include_str!("../../../examples/ai/mission4/c_image_classification.nyx");
 const EXAMPLE_D: &str = include_str!("../../../examples/ai/mission4/d_transformer_lm.nyx");
 const EXAMPLE_E: &str = include_str!("../../../examples/ai/mission4/e_finetune_lora.nyx");
 const EXAMPLE_F: &str = include_str!("../../../examples/ai/mission4/f_inference.nyx");
@@ -95,7 +94,11 @@ fn mission4_examples_a_to_f() {
     assert!(b.contains("mae loss:"), "{}", b);
 
     let c = run_example("c", "c_image_classification.nyx", EXAMPLE_C, "C_OK True");
-    assert!(c.contains("classes/shapes: ['bottom_right', 'top_left'] (16, 1, 8, 8)"), "{}", c);
+    assert!(
+        c.contains("classes/shapes: ['bottom_right', 'top_left'] (16, 1, 8, 8)"),
+        "{}",
+        c
+    );
     assert!(c.contains("reload preds equal: True"), "{}", c);
 
     let d = run_example("d", "d_transformer_lm.nyx", EXAMPLE_D, "D_OK True");
@@ -104,11 +107,19 @@ fn mission4_examples_a_to_f() {
 
     let e = run_example("e", "e_finetune_lora.nyx", EXAMPLE_E, "E_OK True");
     assert!(e.contains("frozen hidden layer unchanged: True"), "{}", e);
-    assert!(e.contains("unmerged save: NotImplementedError True"), "{}", e);
+    assert!(
+        e.contains("unmerged save: NotImplementedError True"),
+        "{}",
+        e
+    );
     assert!(e.contains("merged reload preds equal: True"), "{}", e);
 
     let f = run_example("f", "f_inference.nyx", EXAMPLE_F, "F_OK True");
-    assert!(f.contains("argmax(proba) == predict_classes: True"), "{}", f);
+    assert!(
+        f.contains("argmax(proba) == predict_classes: True"),
+        "{}",
+        f
+    );
     assert!(f.contains("batch vs single max diff: 0.0"), "{}", f);
     assert!(f.contains("missing checkpoint: OSError True"), "{}", f);
 }

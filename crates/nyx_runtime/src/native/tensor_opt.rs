@@ -54,9 +54,7 @@ pub fn optimize_module(module: &mut IrModule) -> Result<TensorOptReport, String>
         for f in &mut module.funcs {
             let mut r = TensorOptReport::default();
             let fname = f.name.clone();
-            if optimize_func(f, &mut r)
-                .map_err(|e| format!("in function '{}': {}", fname, e))?
-            {
+            if optimize_func(f, &mut r).map_err(|e| format!("in function '{}': {}", fname, e))? {
                 changed = true;
             }
             total.gpu_queries_folded += r.gpu_queries_folded;
@@ -287,10 +285,7 @@ fn const_str(f: &Func, v: ValueId) -> Option<String> {
 }
 
 fn const_none(f: &Func, v: ValueId) -> bool {
-    matches!(
-        f.insts.get(&resolve_copy(f, v)),
-        Some(InstKind::ConstNone)
-    )
+    matches!(f.insts.get(&resolve_copy(f, v)), Some(InstKind::ConstNone))
 }
 
 fn const_vtype_name(f: &Func, v: ValueId) -> Option<&'static str> {
@@ -515,12 +510,7 @@ fn kw<'a>(kwargs: &'a [(String, ValueId)], name: &str) -> Option<ValueId> {
     kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| *v)
 }
 
-fn fopt(
-    args: &[ValueId],
-    kwargs: &[(String, ValueId)],
-    pos: usize,
-    name: &str,
-) -> Option<ValueId> {
+fn fopt(args: &[ValueId], kwargs: &[(String, ValueId)], pos: usize, name: &str) -> Option<ValueId> {
     if pos < args.len() {
         Some(args[pos])
     } else {
@@ -969,11 +959,7 @@ fn transfer(f: &Func, uses: &UseInfo, vals: &[AVal], v: ValueId, kind: &InstKind
         return AVal::NotTensor;
     }
     match kind {
-        InstKind::AiCall {
-            name,
-            args,
-            kwargs,
-        } => ai_call_aval(f, uses, vals, name, args, kwargs),
+        InstKind::AiCall { name, args, kwargs } => ai_call_aval(f, uses, vals, name, args, kwargs),
         InstKind::AiMethod {
             obj,
             name,
@@ -999,10 +985,8 @@ fn transfer(f: &Func, uses: &UseInfo, vals: &[AVal], v: ValueId, kind: &InstKind
                         dtype: *dtype,
                     }
                 }
-                "shape" | "strides" | "dtype" | "device" | "ndim" | "numel"
-                | "size_total" | "is_contiguous" | "requires_grad" | "grad" | "is_leaf" => {
-                    AVal::NotTensor
-                }
+                "shape" | "strides" | "dtype" | "device" | "ndim" | "numel" | "size_total"
+                | "is_contiguous" | "requires_grad" | "grad" | "is_leaf" => AVal::NotTensor,
                 _ => AVal::Top,
             },
             Some(AVal::Top) | Some(AVal::Bot) => AVal::Top,
@@ -1123,12 +1107,7 @@ fn reduction_out_dtype(name: &str, dtype: Option<DType>) -> Option<DType> {
 
 /// `dim`: `None` = dynamic axis, `Some(None)` = reduce all elements,
 /// `Some(Some(d))` = reduce along axis `d` (unnormalised).
-fn reduce_aval(
-    x: &AVal,
-    name: &str,
-    dim: Option<Option<i64>>,
-    keepdim: Option<bool>,
-) -> AVal {
+fn reduce_aval(x: &AVal, name: &str, dim: Option<Option<i64>>, keepdim: Option<bool>) -> AVal {
     let (shape, dtype) = match x {
         AVal::Tensor { shape, dtype } => (shape, dtype),
         AVal::Bot => return AVal::Bot,
@@ -1494,10 +1473,9 @@ fn pair_check(f: &Func, v: ValueId, what: &str) -> PairCheck {
                 PairCheck::Invalid(format!("{} must be an int or a pair, got 'int'", what))
             }
             _ => match const_vtype_name(f, v) {
-                Some(tn) => PairCheck::Invalid(format!(
-                    "{} must be an int or a pair, got '{}'",
-                    what, tn
-                )),
+                Some(tn) => {
+                    PairCheck::Invalid(format!("{} must be an int or a pair, got '{}'", what, tn))
+                }
                 None => PairCheck::Unknown,
             },
         }
@@ -1652,7 +1630,11 @@ fn full_shape_and_fill(
     kwargs: &[(String, ValueId)],
 ) -> Result<(Option<Vec<i64>>, Option<ValueId>), String> {
     let n = args.len();
-    let first_list = if n >= 1 { is_list_like(f, args[0]) } else { Some(false) };
+    let first_list = if n >= 1 {
+        is_list_like(f, args[0])
+    } else {
+        Some(false)
+    };
     if first_list == Some(true) && n >= 2 {
         return Ok((check_as_shape(f, uses, args[0], "shape")?, Some(args[1])));
     }
@@ -1681,7 +1663,11 @@ fn full_shape_and_fill(
                         None => all = false,
                     }
                 }
-                if all { Some(dims) } else { None }
+                if all {
+                    Some(dims)
+                } else {
+                    None
+                }
             }
         } else {
             match kw(kwargs, "shape") {
@@ -1700,8 +1686,7 @@ fn full_shape_and_fill(
         if cnt > MAX_DIMS {
             return Err(format!(
                 "tensor rank {} exceeds the maximum of {}",
-                cnt,
-                MAX_DIMS
+                cnt, MAX_DIMS
             ));
         }
         let mut dims = Vec::new();
@@ -1772,10 +1757,9 @@ fn parse_axes_from_list(f: &Func, v: ValueId) -> Result<Option<Vec<i64>>, String
         Some(x) => x,
         None => {
             return match const_vtype_name(f, v) {
-                Some(tn) if tn != "list" => Err(format!(
-                    "axes must be a list of integers, got '{}'",
-                    tn
-                )),
+                Some(tn) if tn != "list" => {
+                    Err(format!("axes must be a list of integers, got '{}'", tn))
+                }
                 Some(_) => Ok(None),
                 None => Ok(None),
             }
@@ -1796,7 +1780,12 @@ fn parse_axes_from_list(f: &Func, v: ValueId) -> Result<Option<Vec<i64>>, String
     }
 }
 
-fn dims_spec_of_method_args(f: &Func, uses: &UseInfo, args: &[ValueId], kwargs: &[(String, ValueId)]) -> DimsSpec {
+fn dims_spec_of_method_args(
+    f: &Func,
+    uses: &UseInfo,
+    args: &[ValueId],
+    kwargs: &[(String, ValueId)],
+) -> DimsSpec {
     // `args` are method-space arguments (receiver excluded).
     reshape_dims_spec(f, uses, args, kwargs)
 }
@@ -1899,7 +1888,12 @@ fn eval_tensor_call(
             }
             let end_v = match end_v {
                 Some(v) => v,
-                None => return AVal::Tensor { shape: None, dtype: None },
+                None => {
+                    return AVal::Tensor {
+                        shape: None,
+                        dtype: None,
+                    }
+                }
             };
             let step_val: Option<ValueId> = match step_v {
                 Some(v) if !const_none(f, v) => Some(v),
@@ -2053,7 +2047,11 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "neg" | "abs" | "sqrt" | "exp" | "log" | "relu" | "sigmoid" | "tanh" | "silu" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             let out_dt: fn(DType) -> DType = match name {
                 "sqrt" => sqrt_dtype,
@@ -2063,17 +2061,31 @@ fn eval_tensor_call(
             apply_unary_val(&xv, out_dt)
         }
         "leaky_relu" | "gelu" | "gelu_tanh" | "clamp" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             apply_unary_val(&xv, float_out_or_same(name))
         }
         "reshape" | "view" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             let dtype = dtype_of(&xv);
             let shape = match shape_of(&xv).and_then(|s| shape_numel(&s).map(|nn| (s, nn))) {
                 Some((_, numel)) => {
-                    let margs: &[ValueId] = if is_method { &args[1..] } else if args.len() > 1 { &args[1..] } else { &[] };
+                    let margs: &[ValueId] = if is_method {
+                        &args[1..]
+                    } else if args.len() > 1 {
+                        &args[1..]
+                    } else {
+                        &[]
+                    };
                     match dims_spec_of_method_args(f, uses, margs, kwargs) {
                         DimsSpec::Static(dims) => resolve_shape_static(&dims, numel).ok(),
                         _ => None,
@@ -2084,15 +2096,25 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "transpose" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             let dtype = dtype_of(&xv);
             let (d0, d1) = if is_method {
-                (args.get(1).and_then(|v| const_i64(f, *v)), args.get(2).and_then(|v| const_i64(f, *v)))
+                (
+                    args.get(1).and_then(|v| const_i64(f, *v)),
+                    args.get(2).and_then(|v| const_i64(f, *v)),
+                )
             } else {
                 let a = fopt(args, kwargs, 1, "dim0").or_else(|| kw(kwargs, "d0"));
                 let b = fopt(args, kwargs, 2, "dim1").or_else(|| kw(kwargs, "d1"));
-                (a.and_then(|v| const_i64(f, v)), b.and_then(|v| const_i64(f, v)))
+                (
+                    a.and_then(|v| const_i64(f, v)),
+                    b.and_then(|v| const_i64(f, v)),
+                )
             };
             let shape = match (shape_of(&xv), d0, d1) {
                 (Some(mut s), Some(a), Some(b)) => {
@@ -2111,7 +2133,11 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "t" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let shape = match shape_of(&xv) {
                 Some(s) if s.len() == 2 => Some(vec![s[1], s[0]]),
@@ -2121,7 +2147,11 @@ fn eval_tensor_call(
         }
         "T" => AVal::Top,
         "permute" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             let dtype = dtype_of(&xv);
             let mut axes: Option<Vec<i64>> = None;
@@ -2184,14 +2214,22 @@ fn eval_tensor_call(
                         seen[a as usize] = true;
                         out.push(s[a as usize]);
                     }
-                    if good { Some(out) } else { None }
+                    if good {
+                        Some(out)
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
             AVal::Tensor { shape, dtype }
         }
         "flatten" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let shape = match shape_of(&xv) {
                 Some(s) if s.is_empty() => Some(vec![1]),
@@ -2248,17 +2286,33 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "squeeze" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let shape = match shape_of(&xv) {
                 Some(s) => {
                     let parsed = if is_method {
                         if let Some(v) = args.get(1) {
-                            if const_none(f, *v) { Some(None) } else { const_i64(f, *v).map(Some) }
+                            if const_none(f, *v) {
+                                Some(None)
+                            } else {
+                                const_i64(f, *v).map(Some)
+                            }
                         } else if let Some(v) = kw(kwargs, "dim") {
-                            if const_none(f, v) { Some(None) } else { const_i64(f, v).map(Some) }
+                            if const_none(f, v) {
+                                Some(None)
+                            } else {
+                                const_i64(f, v).map(Some)
+                            }
                         } else if let Some(v) = kw(kwargs, "axis") {
-                            if const_none(f, v) { Some(None) } else { const_i64(f, v).map(Some) }
+                            if const_none(f, v) {
+                                Some(None)
+                            } else {
+                                const_i64(f, v).map(Some)
+                            }
                         } else {
                             Some(None)
                         }
@@ -2288,9 +2342,17 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "unsqueeze" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
-            let dv = if is_method { args.get(1).copied() } else { fopt(args, kwargs, 1, "dim") };
+            let dv = if is_method {
+                args.get(1).copied()
+            } else {
+                fopt(args, kwargs, 1, "dim")
+            };
             let shape = match (shape_of(&xv), dv.and_then(|v| const_i64(f, v))) {
                 (Some(s), Some(d)) => {
                     let nd = s.len() as i64 + 1;
@@ -2308,13 +2370,21 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "broadcast_to" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let target_v = args.get(1).copied();
             let shape = match (shape_of(&xv), target_v) {
                 (Some(s), Some(tv)) => match check_as_shape(f, uses, tv, "shape") {
                     Ok(Some(target)) => {
-                        if can_broadcast_to(&s, &target) { Some(target) } else { None }
+                        if can_broadcast_to(&s, &target) {
+                            Some(target)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 },
@@ -2323,7 +2393,11 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "slice" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let shape = match (shape_of(&xv), args.get(1).copied()) {
                 (Some(s), Some(rv)) => match slice_shape_static(f, uses, &s, rv) {
@@ -2335,7 +2409,11 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "narrow" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let shape = match (
                 shape_of(&xv),
@@ -2346,7 +2424,16 @@ fn eval_tensor_call(
                 (Some(mut s), Some(d), Some(st), Some(len)) => {
                     let nd = s.len() as i64;
                     let n = if d < 0 { d + nd } else { d };
-                    if n < 0 || n >= nd || st < 0 || len < 0 || st.checked_add(len).map(|e| e <= s[n as usize]).unwrap_or(false) == false {
+                    if n < 0
+                        || n >= nd
+                        || st < 0
+                        || len < 0
+                        || st
+                            .checked_add(len)
+                            .map(|e| e <= s[n as usize])
+                            .unwrap_or(false)
+                            == false
+                    {
                         None
                     } else {
                         s[n as usize] = len;
@@ -2358,7 +2445,11 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "select" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv);
             let shape = match (
                 shape_of(&xv),
@@ -2387,7 +2478,11 @@ fn eval_tensor_call(
             AVal::Tensor { shape, dtype }
         }
         "contiguous" | "clone" | "copy" | "detach" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             match &xv {
                 AVal::Tensor { .. } | AVal::Top | AVal::Bot => xv,
@@ -2395,9 +2490,17 @@ fn eval_tensor_call(
             }
         }
         "cast" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
-            let dv = if is_method { args.get(1).copied() } else { fopt(args, kwargs, 1, "dtype") };
+            let dv = if is_method {
+                args.get(1).copied()
+            } else {
+                fopt(args, kwargs, 1, "dtype")
+            };
             let dt = dv.and_then(|v| dtype_or_none(f, Some(v)));
             let shape = shape_of(&xv);
             AVal::Tensor { shape, dtype: dt }
@@ -2416,7 +2519,10 @@ fn eval_tensor_call(
                             // device parse leaves the cast, errors are handled by Pass A
                             let _ = dev;
                         }
-                        AVal::Tensor { shape, dtype: Some(dt) }
+                        AVal::Tensor {
+                            shape,
+                            dtype: Some(dt),
+                        }
                     } else {
                         let lower = s.to_ascii_lowercase();
                         if lower == "cpu" {
@@ -2430,7 +2536,11 @@ fn eval_tensor_call(
             }
         }
         "to_device" => {
-            let recv_v = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let recv_v = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let recv = match recv_v {
                 Some(v) if is_method => vals.get(v).cloned().unwrap_or(AVal::Top),
                 Some(v) => conv_operand(f, uses, vals, Some(v)),
@@ -2452,7 +2562,10 @@ fn eval_tensor_call(
                 "int" => DType::I32,
                 _ => DType::Bool,
             };
-            AVal::Tensor { shape: shape_of(&recv), dtype: Some(dt) }
+            AVal::Tensor {
+                shape: shape_of(&recv),
+                dtype: Some(dt),
+            }
         }
         "cpu" => {
             if is_method {
@@ -2462,8 +2575,8 @@ fn eval_tensor_call(
             }
         }
         "cuda" => AVal::Top,
-        "item" | "tolist" | "numel" | "dim" | "ndim" | "is_contiguous" | "size"
-        | "is_leaf" | "op" | "zero_grad" | "retain_grad" | "backward" | "backward_from"
+        "item" | "tolist" | "numel" | "dim" | "ndim" | "is_contiguous" | "size" | "is_leaf"
+        | "op" | "zero_grad" | "retain_grad" | "backward" | "backward_from"
         | "set_requires_grad" | "requires_grad_" | "set_data" | "accumulate_grad" | "set_grad"
         | "__repr__" | "__str__" | "__len__" | "__bool__" | "__iter__" => AVal::NotTensor,
         "fill" | "fill_" => {
@@ -2488,7 +2601,11 @@ fn eval_tensor_call(
         }
         "allclose" | "max_abs_diff" | "dot_flat" => AVal::NotTensor,
         "norm" | "argmax" | "argmin" | "sum" | "mean" | "max" | "min" => {
-            let x = if is_method { Some(args[0]) } else { arg0(args, kwargs) };
+            let x = if is_method {
+                Some(args[0])
+            } else {
+                arg0(args, kwargs)
+            };
             let xv = conv_operand(f, uses, vals, x);
             if matches!(xv, AVal::Top | AVal::Bot | AVal::NotTensor) {
                 return AVal::Top;
@@ -2496,7 +2613,11 @@ fn eval_tensor_call(
             if name == "norm" {
                 return reduce_aval(&xv, "norm", Some(None), Some(false));
             }
-            let dim_default = if name == "argmax" || name == "argmin" { None } else { None };
+            let dim_default = if name == "argmax" || name == "argmin" {
+                None
+            } else {
+                None
+            };
             let parsed = parse_dim_fn(f, args, kwargs, 1, dim_default);
             let dim: Option<Option<i64>> = match parsed {
                 None => None,
@@ -2511,7 +2632,11 @@ fn eval_tensor_call(
             reduce_aval(&xv, name, dim, keepdim)
         }
         "softmax" | "log_softmax" => {
-            let xv = if is_method { vals.get(args[0]).cloned().unwrap_or(AVal::Top) } else { conv_operand(f, uses, vals, arg0(args, kwargs)) };
+            let xv = if is_method {
+                vals.get(args[0]).cloned().unwrap_or(AVal::Top)
+            } else {
+                conv_operand(f, uses, vals, arg0(args, kwargs))
+            };
             let dtype = dtype_of(&xv).map(float_out);
             let shape = match shape_of(&xv) {
                 Some(s) => match parse_dim_fn(f, args, kwargs, 1, Some(-1)) {
@@ -2520,7 +2645,11 @@ fn eval_tensor_call(
                         if d < 0 {
                             d += nd;
                         }
-                        if d < 0 || d >= nd { None } else { Some(s) }
+                        if d < 0 || d >= nd {
+                            None
+                        } else {
+                            Some(s)
+                        }
                     }
                     _ => None,
                 },
@@ -2545,7 +2674,11 @@ fn eval_tensor_call(
                 (Some(ws), Some(is)) if ws.len() >= 2 => {
                     let mut out = is;
                     out.extend_from_slice(&ws[1..]);
-                    if out.len() > MAX_DIMS { None } else { Some(out) }
+                    if out.len() > MAX_DIMS {
+                        None
+                    } else {
+                        Some(out)
+                    }
                 }
                 _ => None,
             };
@@ -2571,8 +2704,14 @@ fn eval_tensor_call(
         "cuda_available" | "gpu_available" | "cuda_info" | "gpu_info" | "gpu_self_test"
         | "cpu_info" | "device_info" | "memory_stats" | "reset_memory_stats" | "dtypes"
         | "devices" => AVal::NotTensor,
-        "no_grad" | "is_grad_enabled" | "autograd_nll_loss" | "autograd_cross_entropy"
-        | "nll_loss" | "cross_entropy" | "var" | "Var" => AVal::Top,
+        "no_grad"
+        | "is_grad_enabled"
+        | "autograd_nll_loss"
+        | "autograd_cross_entropy"
+        | "nll_loss"
+        | "cross_entropy"
+        | "var"
+        | "Var" => AVal::Top,
         "__getitem__" => {
             if is_method {
                 let recv = vals.get(args[0]).cloned().unwrap_or(AVal::Top);
@@ -2584,7 +2723,10 @@ fn eval_tensor_call(
                             }
                             _ => None,
                         };
-                        AVal::Tensor { shape: new_shape, dtype }
+                        AVal::Tensor {
+                            shape: new_shape,
+                            dtype,
+                        }
                     }
                     _ => AVal::Top,
                 }
@@ -2723,7 +2865,9 @@ fn slice_shape_static(
         Some(x) => x,
         None => {
             return match const_vtype_name(f, ranges_v) {
-                Some(tn) if tn != "list" => Err("ranges must be a list of [start, end] pairs".to_string()),
+                Some(tn) if tn != "list" => {
+                    Err("ranges must be a list of [start, end] pairs".to_string())
+                }
                 _ => Ok(None),
             }
         }
@@ -2794,7 +2938,10 @@ fn eval_concat_stack(
 ) -> AVal {
     let is_stack = name == "stack";
     if args.is_empty() {
-        return AVal::Tensor { shape: None, dtype: None };
+        return AVal::Tensor {
+            shape: None,
+            dtype: None,
+        };
     }
     let dim_v = kw(kwargs, "dim").or_else(|| kw(kwargs, "axis"));
     let mut has_dim = dim_v.is_some();
@@ -2854,13 +3001,21 @@ fn eval_concat_stack(
         }
     }
     if !decided || items.is_empty() {
-        return AVal::Tensor { shape: None, dtype: None };
+        return AVal::Tensor {
+            shape: None,
+            dtype: None,
+        };
     }
     let axis: Option<i64> = if has_dim {
         match dim_v {
             Some(v) if !const_none(f, v) => match const_i64(f, v) {
                 Some(d) => Some(d),
-                None => return AVal::Tensor { shape: None, dtype: None },
+                None => {
+                    return AVal::Tensor {
+                        shape: None,
+                        dtype: None,
+                    }
+                }
             },
             _ => Some(0),
         }
@@ -2869,7 +3024,12 @@ fn eval_concat_stack(
     };
     let axis = match axis {
         Some(a) => a,
-        None => return AVal::Tensor { shape: None, dtype: None },
+        None => {
+            return AVal::Tensor {
+                shape: None,
+                dtype: None,
+            }
+        }
     };
     let mut tvals: Vec<AVal> = Vec::with_capacity(items.len());
     for &it in &items {
@@ -2880,7 +3040,10 @@ fn eval_concat_stack(
     let mut shapes: Vec<Vec<i64>> = Vec::new();
     for tv in &tvals {
         match tv {
-            AVal::Tensor { shape: Some(s), dtype } => {
+            AVal::Tensor {
+                shape: Some(s),
+                dtype,
+            } => {
                 shapes.push(s.clone());
                 match dtype {
                     Some(d) => dts.push(*d),
@@ -2895,7 +3058,11 @@ fn eval_concat_stack(
         for &d in &dts[1..] {
             acc = promote_dtype(acc, d);
         }
-        if is_stack && acc == DType::Bool { Some(acc) } else { Some(acc) }
+        if is_stack && acc == DType::Bool {
+            Some(acc)
+        } else {
+            Some(acc)
+        }
     } else {
         None
     };
@@ -2988,7 +3155,14 @@ fn eval_conv2d(
         },
         _ => Some(1),
     };
-    let shape = match (shape_of(&x), shape_of(&w), stride, padding, dilation, groups) {
+    let shape = match (
+        shape_of(&x),
+        shape_of(&w),
+        stride,
+        padding,
+        dilation,
+        groups,
+    ) {
         (
             Some(xs),
             Some(ws),
@@ -3023,7 +3197,9 @@ fn conv_out_dim(size: i64, k: i64, stride: i64, pad: i64, dil: i64) -> Option<i6
     if stride <= 0 {
         return None;
     }
-    let eff = dil.checked_mul(if k > 0 { k - 1 } else { 0 })?.checked_add(1)?;
+    let eff = dil
+        .checked_mul(if k > 0 { k - 1 } else { 0 })?
+        .checked_add(1)?;
     let padded = size.checked_add(2i64.checked_mul(pad)?)?;
     if padded < eff {
         return None;
@@ -3148,14 +3324,26 @@ fn device_check(f: &Func, v: ValueId) -> Result<(), String> {
 fn method_inst_parts<'a>(
     kind: &'a InstKind,
     vals: &[AVal],
-) -> Option<(ValueId, &'a str, &'a [ValueId], &'a [(String, ValueId)], bool)> {
+) -> Option<(
+    ValueId,
+    &'a str,
+    &'a [ValueId],
+    &'a [(String, ValueId)],
+    bool,
+)> {
     match kind {
         InstKind::AiMethod {
             obj,
             name,
             args,
             kwargs,
-        } => Some((*obj, name.as_str(), args.as_slice(), kwargs.as_slice(), true)),
+        } => Some((
+            *obj,
+            name.as_str(),
+            args.as_slice(),
+            kwargs.as_slice(),
+            true,
+        )),
         InstKind::MethodCall { obj, method, args } => {
             if !matches!(vals.get(*obj), Some(AVal::Tensor { .. })) {
                 return None;
@@ -3253,11 +3441,7 @@ fn pass_a_device(
                         }
                     }
                 }
-                InstKind::AiCall {
-                    name,
-                    args,
-                    kwargs,
-                } if name == "to_device" => {
+                InstKind::AiCall { name, args, kwargs } if name == "to_device" => {
                     let recv = arg0(args, kwargs);
                     let dev = fopt(args, kwargs, 1, "device");
                     if let (Some(r), Some(d)) = (recv, dev) {
@@ -3342,7 +3526,9 @@ fn pass_a_device(
                                 if let Some(&dv) = args.first() {
                                     device_check(f, dv)?;
                                 } else {
-                                    return Err("to_device() missing argument 'to_device'".to_string());
+                                    return Err(
+                                        "to_device() missing argument 'to_device'".to_string()
+                                    );
                                 }
                             }
                             "to" => {
@@ -3369,11 +3555,7 @@ fn pass_a_device(
                         }
                     }
                 }
-                InstKind::AiCall {
-                    name,
-                    args,
-                    kwargs,
-                } => match name.as_str() {
+                InstKind::AiCall { name, args, kwargs } => match name.as_str() {
                     "var" | "Var" => {
                         return Err(format!(
                             "{}() is not supported in AOT-compiled nyx_ai code (autograd is interpreter-only)",
@@ -3502,7 +3684,13 @@ fn pass_b_introspection(
                             name,
                             args,
                             kwargs,
-                        } => (*obj, name.as_str(), args.as_slice(), kwargs.as_slice(), true),
+                        } => (
+                            *obj,
+                            name.as_str(),
+                            args.as_slice(),
+                            kwargs.as_slice(),
+                            true,
+                        ),
                         InstKind::MethodCall { obj, method, args } => {
                             (*obj, method.as_str(), args.as_slice(), &[][..], false)
                         }
@@ -3589,11 +3777,9 @@ fn validate_func(f: &Func, analysis: &FuncAnalysis, uses: &UseInfo) -> Result<()
                 None => continue,
             };
             match &kind {
-                InstKind::AiCall {
-                    name,
-                    args,
-                    kwargs,
-                } => v.validate_ai_call(name, args, kwargs)?,
+                InstKind::AiCall { name, args, kwargs } => {
+                    v.validate_ai_call(name, args, kwargs)?
+                }
                 InstKind::AiMethod {
                     obj,
                     name,
@@ -3995,10 +4181,7 @@ impl<'a> Validator<'a> {
             Some(true) => Ok(None),
             Some(false) => {
                 let tn = self.vtype(v).unwrap_or("object");
-                Err(format!(
-                    "{} must be a list of integers, got '{}'",
-                    what, tn
-                ))
+                Err(format!("{} must be a list of integers, got '{}'", what, tn))
             }
             None => Ok(None),
         }
@@ -4105,7 +4288,10 @@ impl<'a> Validator<'a> {
     fn norm_index_check(&self, raw: i64, len: i64, what: &str) -> Result<i64, String> {
         let i = if raw < 0 { raw + len } else { raw };
         if i < 0 || i >= len {
-            Err(format!("{} index {} out of range for size {}", what, raw, len))
+            Err(format!(
+                "{} index {} out of range for size {}",
+                what, raw, len
+            ))
         } else {
             Ok(i)
         }
@@ -4234,10 +4420,7 @@ impl<'a> Validator<'a> {
         a: ValueId,
         b: ValueId,
     ) -> Result<(), String> {
-        if !matches!(self.f.values[id].ty, Ty::Any)
-            && !self.is_tensor(a)
-            && !self.is_tensor(b)
-        {
+        if !matches!(self.f.values[id].ty, Ty::Any) && !self.is_tensor(a) && !self.is_tensor(b) {
             return Ok(());
         }
         let code = match op {
@@ -4410,10 +4593,9 @@ impl<'a> Validator<'a> {
             }
             _ => match self.vtype(v) {
                 Some("int") | Some("list") | Some("tuple") => PairCheck::Unknown,
-                Some(tn) => PairCheck::Invalid(format!(
-                    "{} must be an int or a pair, got '{}'",
-                    what, tn
-                )),
+                Some(tn) => {
+                    PairCheck::Invalid(format!("{} must be an int or a pair, got '{}'", what, tn))
+                }
                 None => PairCheck::Unknown,
             },
         }
@@ -4637,16 +4819,8 @@ impl<'a> Validator<'a> {
                     match (lo, hi) {
                         (Some(lo0), Some(hi0)) => {
                             let sz = c[dim];
-                            let lo = if lo0 < 0 {
-                                lo0.wrapping_add(sz)
-                            } else {
-                                lo0
-                            };
-                            let hi = if hi0 < 0 {
-                                hi0.wrapping_add(sz)
-                            } else {
-                                hi0
-                            };
+                            let lo = if lo0 < 0 { lo0.wrapping_add(sz) } else { lo0 };
+                            let hi = if hi0 < 0 { hi0.wrapping_add(sz) } else { hi0 };
                             let s = if lo < 0 {
                                 0
                             } else if lo > sz {
@@ -4754,9 +4928,7 @@ impl<'a> Validator<'a> {
                         cur = None;
                         dim += 1;
                     }
-                    Some(tn) => {
-                        return Err(format!("unsupported tensor index type '{}'", tn))
-                    }
+                    Some(tn) => return Err(format!("unsupported tensor index type '{}'", tn)),
                     None => return Ok(()),
                 },
             }
@@ -4764,11 +4936,7 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    fn validate_getitem_key(
-        &self,
-        shape: Option<&[i64]>,
-        key: ValueId,
-    ) -> Result<(), String> {
+    fn validate_getitem_key(&self, shape: Option<&[i64]>, key: ValueId) -> Result<(), String> {
         if let Some((_, elems)) = make_list(self.f, key) {
             return self.validate_getitem_list(shape, &elems);
         }
@@ -5631,11 +5799,7 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    fn validate_embedding_indices(
-        &self,
-        v: ValueId,
-        vocab: i64,
-    ) -> Result<bool, String> {
+    fn validate_embedding_indices(&self, v: ValueId, vocab: i64) -> Result<bool, String> {
         if let Some((_, elems)) = make_list(self.f, v) {
             for e in elems {
                 if !self.validate_embedding_indices(e, vocab)? {
@@ -5720,10 +5884,7 @@ impl<'a> Validator<'a> {
                     }
                     if let Some(dt) = dt {
                         if !is_float_dt(dt) {
-                            return Err(format!(
-                                "{} requires a floating-point dtype",
-                                name
-                            ));
+                            return Err(format!("{} requires a floating-point dtype", name));
                         }
                     }
                 }
@@ -5745,9 +5906,7 @@ impl<'a> Validator<'a> {
                     self.number_v(args[1], "fill_value")?;
                 } else if first_list.is_none() && args.len() >= 2 {
                     return Ok(());
-                } else if let Some(fv) =
-                    kw(kwargs, "fill_value").or_else(|| kw(kwargs, "value"))
-                {
+                } else if let Some(fv) = kw(kwargs, "fill_value").or_else(|| kw(kwargs, "value")) {
                     self.shape_arg_fn("full", args, kwargs)?;
                     self.number_v(fv, "fill_value")?;
                 } else if args.len() >= 2 {
@@ -5803,9 +5962,8 @@ impl<'a> Validator<'a> {
                     if let Some(sv) = kw(kwargs, "start") {
                         self.number_v(sv, "start")?;
                     }
-                    let end = kw(kwargs, "end").ok_or_else(|| {
-                        "arange() missing required argument: 'end'".to_string()
-                    })?;
+                    let end = kw(kwargs, "end")
+                        .ok_or_else(|| "arange() missing required argument: 'end'".to_string())?;
                     self.number_v(end, "end")?;
                     step_src = kw(kwargs, "step");
                 } else {
@@ -5903,9 +6061,7 @@ impl<'a> Validator<'a> {
                 let xv = self.arg0_v("gelu", args, kwargs)?;
                 if let Some(av) = fopt(args, kwargs, 1, "approximate") {
                     if !const_none(self.f, av) {
-                        if const_bool(self.f, av).is_none()
-                            && const_str(self.f, av).is_none()
-                        {
+                        if const_bool(self.f, av).is_none() && const_str(self.f, av).is_none() {
                             if let Some(tn) = self.vtype(av) {
                                 if tn != "bool" && tn != "str" {
                                     return Err(format!(
@@ -5919,9 +6075,9 @@ impl<'a> Validator<'a> {
                 }
                 self.require_tensor_like(xv, "gelu")
             }
-            "softmax" | "log_softmax" | "clamp" | "argmax" | "argmin" | "reshape"
-            | "flatten" | "squeeze" | "broadcast_to" | "slice" | "narrow" | "select"
-            | "split" | "contiguous" | "clone" | "sum" | "mean" | "max" | "min" => {
+            "softmax" | "log_softmax" | "clamp" | "argmax" | "argmin" | "reshape" | "flatten"
+            | "squeeze" | "broadcast_to" | "slice" | "narrow" | "select" | "split"
+            | "contiguous" | "clone" | "sum" | "mean" | "max" | "min" => {
                 let xv = self.arg0_v(name, args, kwargs)?;
                 let recv_av = self.converted_recv(xv)?;
                 let mut full = Vec::with_capacity(args.len().max(1));
@@ -5934,9 +6090,8 @@ impl<'a> Validator<'a> {
             "cast" => {
                 let xv = self.arg0_v("cast", args, kwargs)?;
                 self.converted_recv(xv)?;
-                let dv = fopt(args, kwargs, 1, "dtype").ok_or_else(|| {
-                    "cast() missing required argument: 'dtype'".to_string()
-                })?;
+                let dv = fopt(args, kwargs, 1, "dtype")
+                    .ok_or_else(|| "cast() missing required argument: 'dtype'".to_string())?;
                 self.dtype_strict(dv)?;
                 Ok(())
             }
@@ -5945,14 +6100,10 @@ impl<'a> Validator<'a> {
                 let recv_av = self.converted_recv(xv)?;
                 let d0 = fopt(args, kwargs, 1, "dim0")
                     .or_else(|| kw(kwargs, "d0"))
-                    .ok_or_else(|| {
-                        "transpose() missing required argument: 'dim0'".to_string()
-                    })?;
+                    .ok_or_else(|| "transpose() missing required argument: 'dim0'".to_string())?;
                 let d1 = fopt(args, kwargs, 2, "dim1")
                     .or_else(|| kw(kwargs, "d1"))
-                    .ok_or_else(|| {
-                        "transpose() missing required argument: 'dim1'".to_string()
-                    })?;
+                    .ok_or_else(|| "transpose() missing required argument: 'dim1'".to_string())?;
                 let sh = shape_of(&recv_av);
                 let r0 = self.int_v(d0, "dim0")?;
                 if let (Some(sh), Some(raw)) = (sh.as_deref(), r0) {
@@ -5988,11 +6139,7 @@ impl<'a> Validator<'a> {
                 };
                 if let (Some(sh), Some(ax)) = (shape_of(&recv_av), axes) {
                     if ax.len() != sh.len() {
-                        return Err(format!(
-                            "permute needs {} axes, got {}",
-                            sh.len(),
-                            ax.len()
-                        ));
+                        return Err(format!("permute needs {} axes, got {}", sh.len(), ax.len()));
                     }
                     let mut seen = vec![false; sh.len()];
                     for &a in &ax {
@@ -6107,8 +6254,7 @@ impl<'a> Validator<'a> {
                     }
                     let zero_numel = shape_numel(sh).map_or(false, |n| n == 0);
                     let dt = self.converted_dtype(xv);
-                    let skip_wb =
-                        zero_numel && (dt.is_none() || dt == Some(DType::F32));
+                    let skip_wb = zero_numel && (dt.is_none() || dt == Some(DType::F32));
                     if !skip_wb {
                         if let Some(v) = wv {
                             if let Some(wn) =
@@ -6178,8 +6324,7 @@ impl<'a> Validator<'a> {
                     }
                     let zero_numel = shape_numel(sh).map_or(false, |n| n == 0);
                     let dt = self.converted_dtype(xv);
-                    let skip_w =
-                        zero_numel && (dt.is_none() || dt == Some(DType::F32));
+                    let skip_w = zero_numel && (dt.is_none() || dt == Some(DType::F32));
                     if !skip_w {
                         if let Some(v) = wv {
                             if let Some(wn) =
@@ -6201,10 +6346,8 @@ impl<'a> Validator<'a> {
                 let xv = self.fneed_v(args, kwargs, 0, "input", "batch_norm")?;
                 let wv = fopt(args, kwargs, 1, "weight").filter(|&v| !const_none(self.f, v));
                 let bv = fopt(args, kwargs, 2, "bias").filter(|&v| !const_none(self.f, v));
-                let rmv =
-                    fopt(args, kwargs, 3, "running_mean").filter(|&v| !const_none(self.f, v));
-                let rvv =
-                    fopt(args, kwargs, 4, "running_var").filter(|&v| !const_none(self.f, v));
+                let rmv = fopt(args, kwargs, 3, "running_mean").filter(|&v| !const_none(self.f, v));
+                let rvv = fopt(args, kwargs, 4, "running_var").filter(|&v| !const_none(self.f, v));
                 let mut training: Option<bool> = None;
                 if let Some(tv) = fopt(args, kwargs, 5, "training") {
                     if !const_none(self.f, tv) {
@@ -6247,20 +6390,12 @@ impl<'a> Validator<'a> {
                         return Err("batch_norm over empty batch".to_string());
                     }
                     if training == Some(false) {
-                        let rm = rmv.ok_or_else(|| {
-                            "batch_norm eval mode needs running_mean".to_string()
-                        })?;
-                        let rv = rvv.ok_or_else(|| {
-                            "batch_norm eval mode needs running_var".to_string()
-                        })?;
-                        let rmn = self
-                            .converted_shape(rm)
-                            .as_deref()
-                            .and_then(shape_numel);
-                        let rvn = self
-                            .converted_shape(rv)
-                            .as_deref()
-                            .and_then(shape_numel);
+                        let rm = rmv
+                            .ok_or_else(|| "batch_norm eval mode needs running_mean".to_string())?;
+                        let rv = rvv
+                            .ok_or_else(|| "batch_norm eval mode needs running_var".to_string())?;
+                        let rmn = self.converted_shape(rm).as_deref().and_then(shape_numel);
+                        let rvn = self.converted_shape(rv).as_deref().and_then(shape_numel);
                         if let (Some(a), Some(b)) = (rmn, rvn) {
                             if a != c || b != c {
                                 return Err(format!(
@@ -6345,7 +6480,12 @@ impl<'a> Validator<'a> {
                     let fit_err = || {
                         format!(
                             "conv2d kernel {}x{} does not fit input {}x{} with padding ({}, {})",
-                            kh, kw_, h, w, padding.map(|p| p.0).unwrap_or(0), padding.map(|p| p.1).unwrap_or(0)
+                            kh,
+                            kw_,
+                            h,
+                            w,
+                            padding.map(|p| p.0).unwrap_or(0),
+                            padding.map(|p| p.1).unwrap_or(0)
                         )
                     };
                     if let Some((sh, sw)) = stride {
@@ -6353,23 +6493,25 @@ impl<'a> Validator<'a> {
                             return Err("division by zero".to_string());
                         }
                         if let (Some((ph, pw)), Some((dh, dw))) = (padding, dilation) {
-                            let eff_h = dh.wrapping_mul(if kh > 0 { kh - 1 } else { 0 }).wrapping_add(1);
+                            let eff_h = dh
+                                .wrapping_mul(if kh > 0 { kh - 1 } else { 0 })
+                                .wrapping_add(1);
                             if h.wrapping_add(2i64.wrapping_mul(ph)) < eff_h {
                                 return Err(fit_err());
                             }
                             if sw == 0 {
                                 return Err("division by zero".to_string());
                             }
-                            let eff_w = dw.wrapping_mul(if kw_ > 0 { kw_ - 1 } else { 0 }).wrapping_add(1);
+                            let eff_w = dw
+                                .wrapping_mul(if kw_ > 0 { kw_ - 1 } else { 0 })
+                                .wrapping_add(1);
                             if w.wrapping_add(2i64.wrapping_mul(pw)) < eff_w {
                                 return Err(fit_err());
                             }
                         }
                     }
                     if let Some(v) = bv {
-                        if let Some(bn) =
-                            self.converted_shape(v).as_deref().and_then(shape_numel)
-                        {
+                        if let Some(bn) = self.converted_shape(v).as_deref().and_then(shape_numel) {
                             if bn != cout {
                                 return Err(format!(
                                     "conv2d bias length {} != output channels {}",
@@ -6455,10 +6597,7 @@ impl<'a> Validator<'a> {
                 }
                 if let Some(p) = pval {
                     if !(p >= 0.0 && p < 1.0) {
-                        return Err(format!(
-                            "dropout probability must be in [0, 1), got {}",
-                            p
-                        ));
+                        return Err(format!("dropout probability must be in [0, 1), got {}", p));
                     }
                 }
                 Ok(())
@@ -6468,9 +6607,7 @@ impl<'a> Validator<'a> {
                 let b = self.fneed_v(args, kwargs, 1, "b", name)?;
                 self.require_tensor_like(a, "a")?;
                 self.require_tensor_like(b, "b")?;
-                if let (Some(sa), Some(sb)) =
-                    (self.converted_shape(a), self.converted_shape(b))
-                {
+                if let (Some(sa), Some(sb)) = (self.converted_shape(a), self.converted_shape(b)) {
                     self.check_broadcast(&sa, &sb)?;
                 }
                 Ok(())
@@ -6486,9 +6623,7 @@ impl<'a> Validator<'a> {
                 if let Some(v) = fopt(args, kwargs, 3, "atol") {
                     self.number_v(v, "atol")?;
                 }
-                if let (Some(sa), Some(sb)) =
-                    (self.converted_shape(a), self.converted_shape(b))
-                {
+                if let (Some(sa), Some(sb)) = (self.converted_shape(a), self.converted_shape(b)) {
                     self.check_broadcast(&sa, &sb)?;
                 }
                 Ok(())
@@ -6498,25 +6633,26 @@ impl<'a> Validator<'a> {
                 let b = self.fneed_v(args, kwargs, 1, "b", name)?;
                 self.require_tensor_like(a, "a")?;
                 self.require_tensor_like(b, "b")?;
-                if let (Some(sa), Some(sb)) =
-                    (self.converted_shape(a), self.converted_shape(b))
-                {
+                if let (Some(sa), Some(sb)) = (self.converted_shape(a), self.converted_shape(b)) {
                     self.check_broadcast(&sa, &sb)?;
                 }
                 Ok(())
             }
-            "cuda_available" | "gpu_available" | "cuda_info" | "gpu_info"
-            | "gpu_self_test" | "cpu_info" | "device_info" | "memory_stats"
-            | "reset_memory_stats" | "dtypes" | "devices" => Ok(()),
-            "no_grad" | "is_grad_enabled" | "autograd_nll_loss"
-            | "autograd_cross_entropy" | "nll_loss" | "cross_entropy" => Err(format!(
+            "cuda_available" | "gpu_available" | "cuda_info" | "gpu_info" | "gpu_self_test"
+            | "cpu_info" | "device_info" | "memory_stats" | "reset_memory_stats" | "dtypes"
+            | "devices" => Ok(()),
+            "no_grad"
+            | "is_grad_enabled"
+            | "autograd_nll_loss"
+            | "autograd_cross_entropy"
+            | "nll_loss"
+            | "cross_entropy" => Err(format!(
                 "{}() is not supported in AOT-compiled nyx_ai code (autograd is interpreter-only)",
                 name
             )),
             _ => Err(format!("nyx_ai has no function '{}'", name)),
         }
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -6570,14 +6706,8 @@ fn const_num(f: &Func, v: ValueId) -> Option<f64> {
             InstKind::ConstFloat(x) => Some(*x),
             InstKind::ConstInt(i) => Some(*i as f64),
             InstKind::ConstBool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            InstKind::Un {
-                op: UnOp::Neg,
-                a,
-            } => Some(-go(f, *a, depth + 1)?),
-            InstKind::Un {
-                op: UnOp::Pos,
-                a,
-            } => go(f, *a, depth + 1),
+            InstKind::Un { op: UnOp::Neg, a } => Some(-go(f, *a, depth + 1)?),
+            InstKind::Un { op: UnOp::Pos, a } => go(f, *a, depth + 1),
             InstKind::Bin { op, a, b } => {
                 let x = go(f, *a, depth + 1)?;
                 let y = go(f, *b, depth + 1)?;
@@ -6723,10 +6853,7 @@ impl<'a> FuseBuilder<'a> {
                 self.uses.sole.get(&child),
                 Some(site) if site.block == self.block && site.user == Some(parent)
             )
-            && self
-                .positions
-                .get(&child)
-                .map_or(false, |&p| p < cur_pos);
+            && self.positions.get(&child).map_or(false, |&p| p < cur_pos);
         if can_inline {
             let save_ops = self.ops.len();
             let save_inputs = self.inputs.len();
@@ -7101,10 +7228,7 @@ impl<'a> FuseBuilder<'a> {
                 Some(bf) => self.emit_binary(v, bf, a, b, cur_pos),
                 None => self.fail(),
             },
-            InstKind::Un {
-                op: UnOp::Neg,
-                a,
-            } => {
+            InstKind::Un { op: UnOp::Neg, a } => {
                 if !self.is_tensor(a) {
                     self.fail();
                     return;
@@ -7125,11 +7249,9 @@ impl<'a> FuseBuilder<'a> {
                 self.emit_operand(args[0], v, cur_pos);
                 self.emit_op(FusedOp::Abs, 1);
             }
-            InstKind::AiCall {
-                name,
-                args,
-                kwargs,
-            } => self.emit_ai_call(v, &name, &args, &kwargs, cur_pos),
+            InstKind::AiCall { name, args, kwargs } => {
+                self.emit_ai_call(v, &name, &args, &kwargs, cur_pos)
+            }
             InstKind::AiMethod {
                 obj,
                 name,
@@ -7230,4 +7352,3 @@ fn pass_d_fusion(
     }
     changed
 }
-

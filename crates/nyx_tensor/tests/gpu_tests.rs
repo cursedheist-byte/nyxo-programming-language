@@ -169,8 +169,8 @@ fn gpu_elementwise_and_activations_match_cpu() {
         1e-6,
         "mul_scalar",
     );
-    let act = Tensor::from_slice_f32(&[8], &[-5.0, -1.0, -0.25, 0.0, 0.25, 1.0, 3.0, 12.0])
-        .unwrap();
+    let act =
+        Tensor::from_slice_f32(&[8], &[-5.0, -1.0, -0.25, 0.0, 0.25, 1.0, 3.0, 12.0]).unwrap();
     let gact = ctx.upload_tensor(&act, s).unwrap();
     close(
         &ctx.download_f32(&gact.relu(s).unwrap(), s).unwrap(),
@@ -242,7 +242,12 @@ fn gpu_matmul_and_gemv_match_cpu() {
     };
     let s = ctx.default_stream();
     // Non-tile-multiple shapes exercise boundary predication in the 16x16 kernel.
-    for &(m, k, n) in &[(1usize, 1usize, 1usize), (7, 9, 5), (37, 29, 41), (64, 64, 64)] {
+    for &(m, k, n) in &[
+        (1usize, 1usize, 1usize),
+        (7, 9, 5),
+        (37, 29, 41),
+        (64, 64, 64),
+    ] {
         let a = Tensor::from_slice_f32(&[m, k], &det(10 + m as u64, m * k, 1.0)).unwrap();
         let b = Tensor::from_slice_f32(&[k, n], &det(20 + n as u64, k * n, 1.0)).unwrap();
         let ga = ctx.upload_tensor(&a, s).unwrap();
@@ -264,7 +269,12 @@ fn gpu_matmul_and_gemv_match_cpu() {
             .reshape(&[m])
             .unwrap()
             .to_vec_f32();
-        close(&got_v, &want_v, 1e-4 * (k as f32).sqrt(), &format!("gemv {}x{}", m, k));
+        close(
+            &got_v,
+            &want_v,
+            1e-4 * (k as f32).sqrt(),
+            &format!("gemv {}x{}", m, k),
+        );
     }
 
     // Zero inner dimension -> zeros; zero rows/cols -> empty.
@@ -330,9 +340,7 @@ fn gpu_reductions_match_cpu() {
         assert_eq!(got_max, want_max, "max n={}", n);
     }
     // All-negative data must not clamp max to 0.
-    let neg = ctx
-        .upload_f32(&[4], &[-5.5, -2.25, -9.0, -3.0], s)
-        .unwrap();
+    let neg = ctx.upload_f32(&[4], &[-5.5, -2.25, -9.0, -3.0], s).unwrap();
     assert_eq!(
         ctx.download_f32(&neg.max_all(s).unwrap(), s).unwrap()[0],
         -2.25
@@ -343,8 +351,14 @@ fn gpu_reductions_match_cpu() {
         ctx.download_f32(&empty.sum_all(s).unwrap(), s).unwrap()[0],
         0.0
     );
-    assert!(matches!(empty.mean_all(s), Err(GpuError::InvalidArgument(_))));
-    assert!(matches!(empty.max_all(s), Err(GpuError::InvalidArgument(_))));
+    assert!(matches!(
+        empty.mean_all(s),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        empty.max_all(s),
+        Err(GpuError::InvalidArgument(_))
+    ));
 }
 
 #[test]
@@ -354,7 +368,8 @@ fn gpu_softmax_and_layernorm_match_cpu() {
     };
     let s = ctx.default_stream();
     for &(rows, cols) in &[(1usize, 1usize), (5, 37), (4, 256), (3, 1000)] {
-        let t = Tensor::from_slice_f32(&[rows, cols], &det(200 + cols as u64, rows * cols, 4.0)).unwrap();
+        let t = Tensor::from_slice_f32(&[rows, cols], &det(200 + cols as u64, rows * cols, 4.0))
+            .unwrap();
         let g = ctx.upload_tensor(&t, s).unwrap();
         close(
             &ctx.download_f32(&g.softmax(s).unwrap(), s).unwrap(),
@@ -391,7 +406,13 @@ fn gpu_softmax_and_layernorm_match_cpu() {
     );
     // Large logits must not overflow thanks to max subtraction.
     let big = ctx
-        .upload_f32(&[2, 4], &[1000.0, 1001.0, 999.0, 1000.0, -1000.0, -999.0, -1001.0, -1000.0], s)
+        .upload_f32(
+            &[2, 4],
+            &[
+                1000.0, 1001.0, 999.0, 1000.0, -1000.0, -999.0, -1001.0, -1000.0,
+            ],
+            s,
+        )
         .unwrap();
     let p = ctx.download_f32(&big.softmax(s).unwrap(), s).unwrap();
     assert!((p[..4].iter().sum::<f32>() - 1.0).abs() < 1e-6);
@@ -469,7 +490,10 @@ fn gpu_attention_matches_cpu_reference() {
             &got,
             &want,
             2e-4,
-            &format!("attention h={} s={} kv={} d={} causal={}", heads, seq, seq_kv, dim, causal),
+            &format!(
+                "attention h={} s={} kv={} d={} causal={}",
+                heads, seq, seq_kv, dim, causal
+            ),
         );
     }
     // Unsupported head dim and bad shapes are explicit errors.
@@ -618,7 +642,10 @@ fn gpu_errors_are_explicit() {
     let b = ctx.upload_f32(&[3], &[1.0, 2.0, 3.0], s).unwrap();
     assert!(matches!(a.add(&b, s), Err(GpuError::Shape(_))));
     assert!(matches!(a.matmul(&b, s), Err(GpuError::Shape(_))));
-    assert!(matches!(a.layer_norm(&b, &b, 1e-5, s), Err(GpuError::Shape(_))));
+    assert!(matches!(
+        a.layer_norm(&b, &b, 1e-5, s),
+        Err(GpuError::Shape(_))
+    ));
     let scalar_t = ctx.upload_f32(&[], &[2.0], s).unwrap();
     assert!(matches!(scalar_t.softmax(s), Err(GpuError::Shape(_))));
     // Matrix with zero-width layer norm is rejected.
@@ -642,9 +669,15 @@ fn gpu_errors_are_explicit() {
         // Buffers from different contexts cannot be mixed.
         let s2 = ctx2.default_stream();
         let other = ctx2.upload_f32(&[2, 2], &[0.0; 4], s2).unwrap();
-        assert!(matches!(a.add(&other, s), Err(GpuError::InvalidArgument(_))));
+        assert!(matches!(
+            a.add(&other, s),
+            Err(GpuError::InvalidArgument(_))
+        ));
         assert!(matches!(a.add(&b, s2), Err(GpuError::InvalidArgument(_))));
-        assert!(matches!(ctx.download_f32(&other, s), Err(GpuError::InvalidArgument(_))));
+        assert!(matches!(
+            ctx.download_f32(&other, s),
+            Err(GpuError::InvalidArgument(_))
+        ));
     }
 }
 
@@ -701,7 +734,11 @@ fn gpu_concurrent_streams_and_cleanup() {
         h.join().expect("worker thread must not panic");
     }
     let after = ctx.memory_stats();
-    assert_eq!(after.live_buffers, 0, "all worker tensors dropped: {:?}", after);
+    assert_eq!(
+        after.live_buffers, 0,
+        "all worker tensors dropped: {:?}",
+        after
+    );
     // Context drops cleanly; reopening proves the runtime state is intact.
     drop(ctx);
     if let Ok(ctx3) = GpuContext::open_default() {

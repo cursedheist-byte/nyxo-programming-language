@@ -41,7 +41,8 @@ pub fn format_source(text: &str, name: &str) -> Result<String, String> {
 }
 
 fn render_diags(diags: &[Diagnostic], file: &SourceFile) -> String {
-    diags.iter()
+    diags
+        .iter()
         .map(|d| d.render(file))
         .collect::<Vec<_>>()
         .join("\n")
@@ -58,12 +59,23 @@ fn collect_stmt_spans(stmts: &[Stmt], out: &mut Vec<Span>) {
 
 fn collect_stmt_kind_spans(kind: &StmtKind, out: &mut Vec<Span>) {
     match kind {
-        StmtKind::Expr(_) | StmtKind::Assign { .. } | StmtKind::AugAssign { .. }
-        | StmtKind::AnnAssign { .. } | StmtKind::Return(_) | StmtKind::Break
-        | StmtKind::Continue | StmtKind::Pass | StmtKind::Global(_)
-        | StmtKind::Nonlocal(_) | StmtKind::Del(_) | StmtKind::Import(_)
-        | StmtKind::ImportFrom { .. } | StmtKind::Raise { .. } | StmtKind::Assert { .. }
-        | StmtKind::Train { .. } | StmtKind::TypeAlias { .. } => {}
+        StmtKind::Expr(_)
+        | StmtKind::Assign { .. }
+        | StmtKind::AugAssign { .. }
+        | StmtKind::AnnAssign { .. }
+        | StmtKind::Return(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Pass
+        | StmtKind::Global(_)
+        | StmtKind::Nonlocal(_)
+        | StmtKind::Del(_)
+        | StmtKind::Import(_)
+        | StmtKind::ImportFrom { .. }
+        | StmtKind::Raise { .. }
+        | StmtKind::Assert { .. }
+        | StmtKind::Train { .. }
+        | StmtKind::TypeAlias { .. } => {}
         StmtKind::If { body, orelse, .. } => {
             collect_stmt_spans(body, out);
             collect_stmt_spans(orelse, out);
@@ -144,11 +156,7 @@ pub fn build_path(path: &Path) -> i32 {
                 failed = true;
             }
         }
-        return if failed {
-            EXIT_DIAGNOSTICS
-        } else {
-            EXIT_OK
-        };
+        return if failed { EXIT_DIAGNOSTICS } else { EXIT_OK };
     }
     if is_source_file(path) {
         if check_file(path) {
@@ -268,8 +276,10 @@ pub fn test_path(path: &Path) -> i32 {
                 let actual = if outcome.diag_codes.is_empty() {
                     outcome.describe.clone()
                 } else {
-                    outcome.diag_codes.join("
-")
+                    outcome.diag_codes.join(
+                        "
+",
+                    )
                 };
                 if !outcome.succeeded && actual.contains(expected.trim()) {
                     println!("ok   {}", p.display());
@@ -320,7 +330,10 @@ mod tests {
 ";
         let exec = execute_source(src, "t.nyx");
         assert!(exec.succeeded());
-        assert_eq!(exec.output(), "2
-");
+        assert_eq!(
+            exec.output(),
+            "2
+"
+        );
     }
 }

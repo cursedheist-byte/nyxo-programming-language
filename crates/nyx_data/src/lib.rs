@@ -38,10 +38,10 @@
 //! assert_eq!(grouped.get(0, "sum_amount").unwrap(), Value::Float(12.0));
 //! ```
 
-mod pool;
 pub mod column;
 pub mod csv;
 pub mod jsonl;
+mod pool;
 pub mod table;
 pub mod value;
 

@@ -432,9 +432,9 @@ pub(crate) fn vector_to_json(v: &[f32]) -> Json {
 }
 
 pub(crate) fn vector_from_json(j: &Json, dim: usize, what: &str) -> Result<Vec<f32>> {
-    let items = j.as_array().ok_or_else(|| {
-        AgentError::Invalid(format!("{} must be an array of numbers", what))
-    })?;
+    let items = j
+        .as_array()
+        .ok_or_else(|| AgentError::Invalid(format!("{} must be an array of numbers", what)))?;
     if items.len() != dim {
         return Err(AgentError::Vector(format!(
             "{} has dimension {} but index expects {}",
@@ -445,9 +445,9 @@ pub(crate) fn vector_from_json(j: &Json, dim: usize, what: &str) -> Result<Vec<f
     }
     let mut out = Vec::with_capacity(dim);
     for (i, item) in items.iter().enumerate() {
-        let x = item.as_f64().ok_or_else(|| {
-            AgentError::Invalid(format!("{}[{}] must be a number", what, i))
-        })?;
+        let x = item
+            .as_f64()
+            .ok_or_else(|| AgentError::Invalid(format!("{}[{}] must be a number", what, i)))?;
         let f = x as f32;
         if !f.is_finite() {
             return Err(AgentError::Vector(format!(
@@ -482,9 +482,8 @@ pub(crate) fn write_json_atomic(path: &Path, json: &Json) -> Result<()> {
         std::process::id(),
         nonce
     ));
-    fs::write(&tmp, json.stringify()).map_err(|e| {
-        AgentError::Io(format!("cannot write '{}': {}", tmp.display(), e))
-    })?;
+    fs::write(&tmp, json.stringify())
+        .map_err(|e| AgentError::Io(format!("cannot write '{}': {}", tmp.display(), e)))?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(AgentError::Io(format!(
@@ -497,11 +496,15 @@ pub(crate) fn write_json_atomic(path: &Path, json: &Json) -> Result<()> {
 }
 
 pub(crate) fn read_json_file(path: &Path, what: &str) -> Result<Json> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        AgentError::Io(format!("cannot read {} '{}': {}", what, path.display(), e))
-    })?;
+    let text = fs::read_to_string(path)
+        .map_err(|e| AgentError::Io(format!("cannot read {} '{}': {}", what, path.display(), e)))?;
     Json::parse(&text).map_err(|e| {
-        AgentError::Invalid(format!("{} '{}' is not valid JSON: {}", what, path.display(), e))
+        AgentError::Invalid(format!(
+            "{} '{}' is not valid JSON: {}",
+            what,
+            path.display(),
+            e
+        ))
     })
 }
 
@@ -795,10 +798,9 @@ impl VectorIndex {
                 format, VECTOR_INDEX_FORMAT
             )));
         }
-        let dim_i = j
-            .get("dim")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| AgentError::Invalid("vector index is missing integer 'dim'".to_string()))?;
+        let dim_i = j.get("dim").and_then(|v| v.as_i64()).ok_or_else(|| {
+            AgentError::Invalid("vector index is missing integer 'dim'".to_string())
+        })?;
         if dim_i <= 0 || dim_i > 16_777_216 {
             return Err(AgentError::Invalid(format!(
                 "invalid vector index dimension {}",
@@ -811,20 +813,14 @@ impl VectorIndex {
             .and_then(|v| v.as_str())
             .ok_or_else(|| AgentError::Invalid("vector index is missing 'metric'".to_string()))?;
         let metric = Metric::parse(metric_s)?;
-        let items = j
-            .get("entries")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                AgentError::Invalid("vector index is missing 'entries' array".to_string())
-            })?;
+        let items = j.get("entries").and_then(|v| v.as_array()).ok_or_else(|| {
+            AgentError::Invalid("vector index is missing 'entries' array".to_string())
+        })?;
         let mut index = VectorIndex::new(dim, metric)?;
         for (i, item) in items.iter().enumerate() {
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    AgentError::Invalid(format!("entries[{}] is missing string 'id'", i))
-                })?;
+            let id = item.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                AgentError::Invalid(format!("entries[{}] is missing string 'id'", i))
+            })?;
             let vec_json = item.get("vector").ok_or_else(|| {
                 AgentError::Invalid(format!("entries[{}] is missing 'vector'", i))
             })?;

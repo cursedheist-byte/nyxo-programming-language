@@ -41,7 +41,12 @@ where
     F: Fn(&Json, &CallContext) -> nyx_agents::Result<Json> + Send + Sync + 'static,
 {
     reg.register_fn(
-        ToolSpec::new(name, "test tool", permissive_schema(), vec![Capability::Compute]),
+        ToolSpec::new(
+            name,
+            "test tool",
+            permissive_schema(),
+            vec![Capability::Compute],
+        ),
         ToolPolicy::compute(),
         f,
     )
@@ -116,7 +121,10 @@ fn tool_args_typed_accessors_defaults_and_errors() {
         Err(AgentError::Validation(m)) => m,
         other => panic!("expected validation error, got {:?}", other),
     };
-    assert_eq!(validation(a.str("missing").map(|_| ())), "'missing' is required");
+    assert_eq!(
+        validation(a.str("missing").map(|_| ())),
+        "'missing' is required"
+    );
     assert_eq!(
         validation(a.str("n").and_then(|_| Ok(()))),
         "'n' is required"
@@ -124,10 +132,7 @@ fn tool_args_typed_accessors_defaults_and_errors() {
     assert_eq!(validation(a.str("i").map(|_| ())), "'i' must be a string");
     assert_eq!(validation(a.bool("s").map(|_| ())), "'s' must be a boolean");
     assert_eq!(validation(a.i64("s").map(|_| ())), "'s' must be an integer");
-    assert_eq!(
-        validation(a.i64("f").map(|_| ())),
-        "'f' must be an integer"
-    );
+    assert_eq!(validation(a.i64("f").map(|_| ())), "'f' must be an integer");
     assert_eq!(
         validation(a.u64("i").map(|_| ())),
         "'i' must be a non-negative integer"
@@ -136,14 +141,8 @@ fn tool_args_typed_accessors_defaults_and_errors() {
         validation(a.opt_u64("i").map(|_| ())),
         "'i' must be a non-negative integer"
     );
-    assert_eq!(
-        validation(a.f64("s").map(|_| ())),
-        "'s' must be a number"
-    );
-    assert_eq!(
-        validation(a.array("s").map(|_| ())),
-        "'s' must be an array"
-    );
+    assert_eq!(validation(a.f64("s").map(|_| ())), "'s' must be a number");
+    assert_eq!(validation(a.array("s").map(|_| ())), "'s' must be an array");
     assert_eq!(
         validation(a.object("arr").map(|_| ())),
         "'arr' must be an object"
@@ -168,17 +167,19 @@ fn tool_args_typed_accessors_defaults_and_errors() {
     assert!(scalar.keys().is_empty());
     assert!(!scalar.has("x"));
     assert!(scalar.reject_unknown_keys(&["x"]).is_ok());
-    assert!(matches!(
-        scalar.str("x"),
-        Err(AgentError::Validation(_))
-    ));
+    assert!(matches!(scalar.str("x"), Err(AgentError::Validation(_))));
 }
 
 #[test]
 fn tool_args_in_registered_tool_and_audit() {
     let mut reg = ToolRegistry::new();
     reg.register_fn(
-        ToolSpec::new("typed", "typed tool", permissive_schema(), vec![Capability::Compute]),
+        ToolSpec::new(
+            "typed",
+            "typed tool",
+            permissive_schema(),
+            vec![Capability::Compute],
+        ),
         ToolPolicy::compute(),
         |args, _ctx| {
             let a = ToolArgs::new(args);
@@ -223,13 +224,27 @@ fn tool_args_in_registered_tool_and_audit() {
     let err = reg
         .execute("typed", &j(r#"{"name":"x","count":1,"extra":true}"#), &ctx)
         .unwrap_err();
-    assert!(matches!(&err, AgentError::Validation(m) if m.contains("unknown argument 'extra'")), "{:?}", err);
-    let err = reg.execute("typed", &j(r#"{"count":1}"#), &ctx).unwrap_err();
-    assert!(matches!(&err, AgentError::Validation(m) if m == "'name' is required"), "{:?}", err);
+    assert!(
+        matches!(&err, AgentError::Validation(m) if m.contains("unknown argument 'extra'")),
+        "{:?}",
+        err
+    );
+    let err = reg
+        .execute("typed", &j(r#"{"count":1}"#), &ctx)
+        .unwrap_err();
+    assert!(
+        matches!(&err, AgentError::Validation(m) if m == "'name' is required"),
+        "{:?}",
+        err
+    );
     let err = reg
         .execute("typed", &j(r#"{"name":"x","count":"many"}"#), &ctx)
         .unwrap_err();
-    assert!(matches!(&err, AgentError::Validation(m) if m == "'count' must be an integer"), "{:?}", err);
+    assert!(
+        matches!(&err, AgentError::Validation(m) if m == "'count' must be an integer"),
+        "{:?}",
+        err
+    );
 
     // Attempt counter for failed tool calls that got past schema validation is
     // still 1; all outcomes/arguments are audited.
@@ -239,7 +254,11 @@ fn tool_args_in_registered_tool_and_audit() {
     assert_eq!(audit[1].outcome, AuditOutcome::Ok);
     assert_eq!(audit[2].outcome, AuditOutcome::Error);
     assert_eq!(audit[2].attempts, 1);
-    assert!(audit[2].error.as_ref().unwrap().contains("unknown argument"));
+    assert!(audit[2]
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("unknown argument"));
     assert!(audit[2].arguments.contains("\"extra\":true"));
     assert_eq!(audit[3].outcome, AuditOutcome::Error);
     assert_eq!(audit[4].outcome, AuditOutcome::Error);
@@ -292,7 +311,10 @@ fn registry_run_ids_events_and_deferred_execution() {
 
     let evs = events.lock().unwrap().clone();
     assert_eq!(evs.len(), 4);
-    assert_eq!(evs.iter().map(|e| e.run).collect::<Vec<_>>(), vec![0, 1, 1, 2]);
+    assert_eq!(
+        evs.iter().map(|e| e.run).collect::<Vec<_>>(),
+        vec![0, 1, 1, 2]
+    );
     assert_eq!(evs[3].outcome, AuditOutcome::NotFound);
     assert!(!evs[3].ok);
     assert_eq!(evs[3].attempts, 0);
@@ -300,7 +322,10 @@ fn registry_run_ids_events_and_deferred_execution() {
 
     let audit = reg.audit_entries();
     assert_eq!(audit.len(), 5);
-    assert_eq!(audit.iter().map(|a| a.run).collect::<Vec<_>>(), vec![0, 0, 1, 1, 2]);
+    assert_eq!(
+        audit.iter().map(|a| a.run).collect::<Vec<_>>(),
+        vec![0, 0, 1, 1, 2]
+    );
     assert_eq!(audit[4].outcome, AuditOutcome::NotFound);
     // The audit JSON exposes run ids for offline correlation.
     let audit_json = reg.audit_json();
@@ -321,7 +346,12 @@ fn registry_budget_is_atomic_under_concurrency() {
     let invocations = Arc::new(AtomicUsize::new(0));
     let inv = Arc::clone(&invocations);
     reg.register_fn(
-        ToolSpec::new("limited", "limited tool", permissive_schema(), vec![Capability::Compute]),
+        ToolSpec::new(
+            "limited",
+            "limited tool",
+            permissive_schema(),
+            vec![Capability::Compute],
+        ),
         ToolPolicy::compute().with_max_calls(3),
         move |_args, _ctx| {
             inv.fetch_add(1, Ordering::SeqCst);
@@ -360,11 +390,17 @@ fn registry_budget_is_atomic_under_concurrency() {
     let audit = reg.audit_entries();
     assert_eq!(audit.len(), 8);
     assert_eq!(
-        audit.iter().filter(|a| a.outcome == AuditOutcome::Ok).count(),
+        audit
+            .iter()
+            .filter(|a| a.outcome == AuditOutcome::Ok)
+            .count(),
         3
     );
     assert_eq!(
-        audit.iter().filter(|a| a.outcome == AuditOutcome::Denied).count(),
+        audit
+            .iter()
+            .filter(|a| a.outcome == AuditOutcome::Denied)
+            .count(),
         5
     );
     assert!(audit.iter().all(|a| a.run == 1));
@@ -409,10 +445,7 @@ fn registry_budget_is_atomic_under_concurrency() {
 #[test]
 fn agent_runs_tool_batch_in_parallel() {
     let expected = 4usize;
-    let state = Arc::new((
-        Mutex::new((0usize, 0usize, 0usize)),
-        Condvar::new(),
-    ));
+    let state = Arc::new((Mutex::new((0usize, 0usize, 0usize)), Condvar::new()));
     let mut reg = ToolRegistry::new();
     {
         let state = Arc::clone(&state);
@@ -454,7 +487,10 @@ fn agent_runs_tool_batch_in_parallel() {
         call("c4", "rendezvous", j(r#"{"key":"d"}"#)),
     ]);
     mock.push_text("done");
-    let mut agent = Agent::new("parallel", Box::new(Arc::clone(&mock) as Arc<dyn nyx_agents::provider::Provider>));
+    let mut agent = Agent::new(
+        "parallel",
+        Box::new(Arc::clone(&mock) as Arc<dyn nyx_agents::provider::Provider>),
+    );
     agent.tools = Arc::clone(&reg);
     agent.limits = AgentLimits {
         max_parallel_tools: 4,
@@ -536,7 +572,13 @@ fn agent_respects_max_parallel_tools_bound() {
         let reg = Arc::new(reg);
         let mock = Arc::new(MockProvider::new("mock"));
         let calls: Vec<ToolCall> = (0..6)
-            .map(|i| call(&format!("c{}", i), "work", obj(&[("key", Json::str(format!("k{}", i)))])))
+            .map(|i| {
+                call(
+                    &format!("c{}", i),
+                    "work",
+                    obj(&[("key", Json::str(format!("k{}", i)))]),
+                )
+            })
             .collect();
         mock.push_tool_calls(calls);
         mock.push_text("done");
@@ -559,7 +601,10 @@ fn agent_respects_max_parallel_tools_bound() {
         assert!(peak <= max_parallel);
         for (i, rec) in run.tool_calls.iter().enumerate() {
             let res = rec.result.as_ref().unwrap();
-            assert_eq!(res.get("key").unwrap().as_str(), Some(format!("k{}", i).as_str()));
+            assert_eq!(
+                res.get("key").unwrap().as_str(),
+                Some(format!("k{}", i).as_str())
+            );
             assert_eq!(
                 res.get("paired").unwrap().as_bool(),
                 Some(true),
@@ -677,10 +722,7 @@ fn agent_parallel_results_events_and_audit_are_input_ordered() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        finished,
-        vec![("c-a", true), ("c-b", true), ("c-c", true)]
-    );
+    assert_eq!(finished, vec![("c-a", true), ("c-b", true), ("c-c", true)]);
     let started_pos: Vec<usize> = events
         .iter()
         .enumerate()
@@ -694,13 +736,19 @@ fn agent_parallel_results_events_and_audit_are_input_ordered() {
         .map(|(i, _)| i)
         .collect();
     assert!(started_pos.iter().max().unwrap() < finished_pos.iter().min().unwrap());
-    assert!(matches!(events.last().unwrap(), AgentEvent::Completed { tool_calls: 3, .. }));
+    assert!(matches!(
+        events.last().unwrap(),
+        AgentEvent::Completed { tool_calls: 3, .. }
+    ));
 
     // Registry event sink: called on the agent's thread (not worker threads)
     // and in input order, tagged with the run id.
     let threads = sink_threads.lock().unwrap().clone();
     assert_eq!(threads.len(), 3);
-    assert!(threads.iter().all(|&t| t == main_thread), "sink called off-thread");
+    assert!(
+        threads.iter().all(|&t| t == main_thread),
+        "sink called off-thread"
+    );
     let sink_evs = sink_events.lock().unwrap().clone();
     assert_eq!(sink_evs.len(), 3);
     let sink_tools: Vec<&str> = sink_evs.iter().map(|e| e.tool.as_str()).collect();
@@ -716,7 +764,9 @@ fn agent_parallel_results_events_and_audit_are_input_ordered() {
     let audit = reg.audit_entries();
     assert_eq!(audit.len(), 3);
     assert_eq!(invocations.load(Ordering::SeqCst), 3);
-    assert!(audit.iter().all(|a| a.run == 1 && a.outcome == AuditOutcome::Ok));
+    assert!(audit
+        .iter()
+        .all(|a| a.run == 1 && a.outcome == AuditOutcome::Ok));
     let mut audited_keys: Vec<String> = audit
         .iter()
         .map(|a| {
@@ -778,7 +828,13 @@ fn agent_parallel_batch_is_capped_by_remaining_tool_budget() {
         let mock = Arc::new(MockProvider::new("mock"));
         mock.push_tool_calls(
             (0..n_calls)
-                .map(|i| call(&format!("c{}", i), "count", obj(&[("i", Json::int(i as i64))])))
+                .map(|i| {
+                    call(
+                        &format!("c{}", i),
+                        "count",
+                        obj(&[("i", Json::int(i as i64))]),
+                    )
+                })
                 .collect(),
         );
         mock.push_text("never reached");
@@ -817,7 +873,9 @@ fn agent_parallel_batch_is_capped_by_remaining_tool_budget() {
             .count();
         assert_eq!(started, expect_executed);
         assert_eq!(finished, expect_executed);
-        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Completed { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Completed { .. })));
         assert_eq!(reg.audit_entries().len(), expect_executed);
     }
 }
@@ -870,11 +928,10 @@ fn agent_parallel_fatal_error_reported_after_batch() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        finished,
-        vec![("c1", false), ("c2", true), ("c3", true)]
-    );
-    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Completed { .. })));
+    assert_eq!(finished, vec![("c1", false), ("c2", true), ("c3", true)]);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Completed { .. })));
     assert!(agent.conversation.is_empty());
     assert_eq!(agent.runs, 0);
 
@@ -884,7 +941,10 @@ fn agent_parallel_fatal_error_reported_after_batch() {
         .iter()
         .filter(|a| a.outcome == AuditOutcome::Cancelled)
         .count();
-    let ok = audit.iter().filter(|a| a.outcome == AuditOutcome::Ok).count();
+    let ok = audit
+        .iter()
+        .filter(|a| a.outcome == AuditOutcome::Ok)
+        .count();
     assert_eq!((cancelled, ok), (1, 2));
 
     // A subsequent run starts from a clean conversation and a new run id.
@@ -901,7 +961,13 @@ fn agent_parallel_fatal_error_reported_after_batch() {
 
 #[test]
 fn agent_sequential_and_parallel_runs_are_equivalent() {
-    fn run_with(parallel: usize) -> (Vec<(String, Option<Json>, Option<String>)>, String, Vec<(String, Option<String>)>) {
+    fn run_with(
+        parallel: usize,
+    ) -> (
+        Vec<(String, Option<Json>, Option<String>)>,
+        String,
+        Vec<(String, Option<String>)>,
+    ) {
         let reg = Arc::new(ToolRegistry::with_compute_tools());
         let mock = Arc::new(MockProvider::new("mock"));
         let exprs = ["1+1", "2*3", "10-4", "8/2", "5+7", "9-3"];
@@ -909,7 +975,13 @@ fn agent_sequential_and_parallel_runs_are_equivalent() {
             exprs
                 .iter()
                 .enumerate()
-                .map(|(i, e)| call(&format!("c{}", i), "calculate", obj(&[("expression", Json::str(*e))])))
+                .map(|(i, e)| {
+                    call(
+                        &format!("c{}", i),
+                        "calculate",
+                        obj(&[("expression", Json::str(*e))]),
+                    )
+                })
                 .collect(),
         );
         mock.push_text("all done");

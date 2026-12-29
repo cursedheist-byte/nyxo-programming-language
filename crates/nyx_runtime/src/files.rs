@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::interp::{as_int, Interp};
-use crate::value::{Builtin, Class, Dict, Instance, NyxError, Value, StrMap};
+use crate::value::{Builtin, Class, Dict, Instance, NyxError, StrMap, Value};
 
 fn builtin(name: &'static str) -> Value {
     Value::Builtin(Rc::new(Builtin { name }))
@@ -649,7 +649,9 @@ fn file_instance(interp: &mut Interp, id: i64) -> Result<Value, NyxError> {
 fn path_value(interp: &mut Interp, p: &Path) -> Result<Value, NyxError> {
     let class = path_class(interp)?;
     let mut inst = Instance::new(class);
-    inst.attrs.borrow_mut().insert_str("_path", Value::str(&p.to_string_lossy()));
+    inst.attrs
+        .borrow_mut()
+        .insert_str("_path", Value::str(&p.to_string_lossy()));
     inst.attr_order.push("_path".to_string());
     Ok(Value::Instance(Rc::new(RefCell::new(inst))))
 }

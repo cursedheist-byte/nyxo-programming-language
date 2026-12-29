@@ -362,9 +362,13 @@ impl Interp {
         let class = builtin_iterator_class(kind);
         let inst = Rc::new(RefCell::new(Instance::new(class)));
         inst.borrow_mut()
-            .attrs.borrow_mut().insert_str("__nyx_items__", Value::list(items));
+            .attrs
+            .borrow_mut()
+            .insert_str("__nyx_items__", Value::list(items));
         inst.borrow_mut()
-            .attrs.borrow_mut().insert_str("__nyx_pos__", Value::Int(0));
+            .attrs
+            .borrow_mut()
+            .insert_str("__nyx_pos__", Value::Int(0));
         Value::Instance(inst)
     }
 }
@@ -484,7 +488,9 @@ impl Interp {
                 }
                 let item = items.borrow()[pos as usize].clone();
                 inst.borrow_mut()
-                    .attrs.borrow_mut().insert_str("__nyx_pos__", Value::Int(pos + 1));
+                    .attrs
+                    .borrow_mut()
+                    .insert_str("__nyx_pos__", Value::Int(pos + 1));
                 Ok(item)
             }
             _ => return None,
@@ -1568,7 +1574,7 @@ impl Interp {
                     has_yield: std::cell::Cell::new(None),
                     vm_chunk: RefCell::new(None),
                     jit_code: RefCell::new(None),
-            jit_dead: std::cell::Cell::new(false),
+                    jit_dead: std::cell::Cell::new(false),
                     call_count: std::cell::Cell::new(0),
                 });
                 let mut value = Value::Function(func);
@@ -1636,7 +1642,8 @@ impl Interp {
                 if let Some(doc) = extract_docstring(body) {
                     class_env.define("__doc__", Value::str(&doc));
                 }
-                self.qual_stack.push(QualFrame::Class(Rc::from(qualname.as_str())));
+                self.qual_stack
+                    .push(QualFrame::Class(Rc::from(qualname.as_str())));
                 for s in body {
                     if let StmtKind::FunctionDef { .. } = &s.kind {
                         self.exec_stmt(s, &class_env)?;
@@ -2490,7 +2497,7 @@ impl Interp {
                     has_yield: std::cell::Cell::new(Some(false)),
                     vm_chunk: RefCell::new(None),
                     jit_code: RefCell::new(None),
-            jit_dead: std::cell::Cell::new(false),
+                    jit_dead: std::cell::Cell::new(false),
                     call_count: std::cell::Cell::new(0),
                 })))
             }
@@ -3018,9 +3025,7 @@ impl Interp {
             // A built-in type object is a constructor: `set([1])` and
             // `list(x)` reach the same implementation whether the name was
             // written in the source or obtained from `type(x)`.
-            Value::BuiltinType(name) => {
-                builtins::call_builtin_type_name(name, args, kw, self)
-            }
+            Value::BuiltinType(name) => builtins::call_builtin_type_name(name, args, kw, self),
             _ => Err(NyxError::type_error(format!(
                 "'{}' object is not callable",
                 f.type_name()
@@ -4054,8 +4059,7 @@ impl Interp {
                         let mut bound = Vec::with_capacity(args.len() + 1);
                         bound.push(recv.clone());
                         bound.extend(args);
-                        self.active_method
-                            .push((Rc::clone(&class), recv.clone()));
+                        self.active_method.push((Rc::clone(&class), recv.clone()));
                         let result = self.call_function(&func, bound, kw);
                         self.active_method.pop();
                         return result;
@@ -4081,7 +4085,10 @@ impl Interp {
                 && self.class_lookup(&class, "__getattribute__").is_none()
                 && crate::directives::directive_name(recv).is_none()
                 && crate::crypto::attr_or_error(recv, name).is_none()
-                && !class.attrs.borrow().contains_key("__nyx_builtin_iterator__")
+                && !class
+                    .attrs
+                    .borrow()
+                    .contains_key("__nyx_builtin_iterator__")
             {
                 // An instance attribute shadows any class method, and calling
                 // it is just a call of that value.
@@ -4403,9 +4410,7 @@ impl Interp {
             if self.class_lookup(class, "__init__").is_some() {
                 let bound = Value::BoundMethod(Box::new(made.clone()), "__init__".to_string());
                 self.call_value(&bound, args, kw)?;
-            } else if let (Value::Instance(inst), Some(base)) =
-                (&made, builtin_base_of(class))
-            {
+            } else if let (Value::Instance(inst), Some(base)) = (&made, builtin_base_of(class)) {
                 // `type.__call__` still runs the base's initializer after a
                 // class-defined `__new__`. For the mutable containers that is
                 // where the argument lands: `list.__new__` only allocates, so
@@ -4415,9 +4420,7 @@ impl Interp {
                 if matches!(base, Value::List(_) | Value::Dict(_) | Value::Set(_)) {
                     let current = inst.borrow().builtin.clone().unwrap_or(base);
                     let seeded = match args.first() {
-                        Some(arg0) => {
-                            self.construct_builtin_base(&current, arg0, args.len())?
-                        }
+                        Some(arg0) => self.construct_builtin_base(&current, arg0, args.len())?,
                         None => crate::interp::seed_empty(&current),
                     };
                     inst.borrow_mut().builtin = Some(seeded);
@@ -4502,7 +4505,9 @@ impl Interp {
         if inherits_builtin_exception(class) {
             if let Value::Instance(inst) = &value {
                 inst.borrow_mut()
-                    .attrs.borrow_mut().insert_str("args", Value::tuple(args.clone()));
+                    .attrs
+                    .borrow_mut()
+                    .insert_str("args", Value::tuple(args.clone()));
             }
         }
         if self.class_lookup(class, "__init__").is_some() {
@@ -5142,12 +5147,9 @@ impl Interp {
                     Box::new(Value::BuiltinType(Rc::clone(b))),
                     "__builtin_type_mro__".to_string(),
                 )),
-                m if builtins::unbound_method(&format!("{}.{}", b, m)).is_some() => {
-                    Ok(Value::BoundBuiltin(
-                        Box::new(value.clone()),
-                        format!("{}.{}", b, m),
-                    ))
-                }
+                m if builtins::unbound_method(&format!("{}.{}", b, m)).is_some() => Ok(
+                    Value::BoundBuiltin(Box::new(value.clone()), format!("{}.{}", b, m)),
+                ),
                 _ => Err(NyxError::attribute_error(format!(
                     "type object '{}' has no attribute '{}'",
                     b, name
@@ -5412,10 +5414,7 @@ impl Interp {
                 // exists on an exception (which `BaseException` defines) or
                 // on a class that defines one itself; the class lookup below
                 // has already had its chance at that.
-                if matches!(
-                    name,
-                    "__getstate__" | "__reduce__" | "__reduce_ex__"
-                ) {
+                if matches!(name, "__getstate__" | "__reduce__" | "__reduce_ex__") {
                     return Ok(Value::BoundBuiltin(
                         Box::new(value.clone()),
                         format!("__object_{}__", &name[2..name.len() - 2]),
@@ -5963,11 +5962,12 @@ impl Interp {
                 // A built-in exception class reports the `BaseException`
                 // reduce protocol, so `ValueError.__reduce__` and
                 // `ValueError.__setstate__` are the descriptors CPython has.
-                (n, m) if crate::value::BUILTIN_EXCEPTIONS.contains(&n)
-                    && matches!(
-                        m,
-                        "__reduce__" | "__reduce_ex__" | "__getstate__" | "__setstate__"
-                    ) =>
+                (n, m)
+                    if crate::value::BUILTIN_EXCEPTIONS.contains(&n)
+                        && matches!(
+                            m,
+                            "__reduce__" | "__reduce_ex__" | "__getstate__" | "__setstate__"
+                        ) =>
                 {
                     let owner = if n == "BaseException" || n == "Exception" {
                         n
@@ -5985,12 +5985,9 @@ impl Interp {
                 )),
                 // `str.maketrans` and `bytes.maketrans` build a translation
                 // table, so they are classmethods rather than instance methods.
-                ("str", "maketrans")
-                | ("bytes", "maketrans")
-                | ("bytearray", "maketrans") => Ok(Value::BoundBuiltin(
-                    Box::new(value.clone()),
-                    format!("{}.maketrans", b.name),
-                )),
+                ("str", "maketrans") | ("bytes", "maketrans") | ("bytearray", "maketrans") => Ok(
+                    Value::BoundBuiltin(Box::new(value.clone()), format!("{}.maketrans", b.name)),
+                ),
                 // `bytes.fromhex` and `bytearray.fromhex` are the same parser;
                 // only the constructor of the result differs.
                 ("bytes", "fromhex") | ("bytearray", "fromhex") => Ok(Value::BoundBuiltin(
@@ -6048,12 +6045,9 @@ impl Interp {
                 // `dict.get(mapping, key)` reach the same implementation the
                 // bound form does. CPython exposes them as method descriptors
                 // on the type object.
-                (t, m) if builtins::unbound_method(&format!("{}.{}", t, m)).is_some() => {
-                    Ok(Value::BoundBuiltin(
-                        Box::new(value.clone()),
-                        format!("{}.{}", t, m),
-                    ))
-                }
+                (t, m) if builtins::unbound_method(&format!("{}.{}", t, m)).is_some() => Ok(
+                    Value::BoundBuiltin(Box::new(value.clone()), format!("{}.{}", t, m)),
+                ),
                 // A type object reports a different message from an instance.
                 _ => Err(NyxError::attribute_error(format!(
                     "type object '{}' has no attribute '{}'",
@@ -6073,7 +6067,10 @@ impl Interp {
                 Ok(builtins::complex_member(value, name)
                     .expect("complex_member covers real and imag"))
             }
-            Value::Int(_) | Value::Big(_) | Value::Bool(_) | Value::Float(_)
+            Value::Int(_)
+            | Value::Big(_)
+            | Value::Bool(_)
+            | Value::Float(_)
             | Value::Complex(_, _)
                 if matches!(name, "numerator" | "denominator" | "real" | "imag") =>
             {
@@ -6401,7 +6398,8 @@ impl Interp {
                     return crate::ai::get_attr(value, name).is_ok();
                 }
                 let class = Rc::clone(&inst.borrow().class);
-                self.class_lookup(&class, name).is_some() || inst.borrow().attrs.borrow().contains_name(name)
+                self.class_lookup(&class, name).is_some()
+                    || inst.borrow().attrs.borrow().contains_name(name)
             }
             _ => false,
         }
@@ -6883,11 +6881,7 @@ impl Interp {
             }
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(&c.to_string())).collect()),
             Value::Bytes(b) => Ok(b.iter().map(|&x| Value::Int(x as i64)).collect()),
-            Value::ByteArray(b) => Ok(b
-                .borrow()
-                .iter()
-                .map(|&x| Value::Int(x as i64))
-                .collect()),
+            Value::ByteArray(b) => Ok(b.borrow().iter().map(|&x| Value::Int(x as i64)).collect()),
             // A metaclass can make a class iterable, which is how `enum.Enum`
             // yields its members. The lookup starts at the metaclass because
             // the class's own attributes are its members, not its protocol.
@@ -7138,9 +7132,7 @@ impl Interp {
                     Value::Bool(b) => *b as i64,
                     Value::Int(i) => *i,
                     Value::Big(_) => {
-                        return Err(NyxError::index_error(
-                            "range object index out of range",
-                        ))
+                        return Err(NyxError::index_error("range object index out of range"))
                     }
                     other => {
                         return Err(NyxError::type_error(format!(
@@ -7473,11 +7465,7 @@ impl Interp {
             // A bytearray slice is a bytearray, so it shares the byte path and
             // only the rebuilt type differs.
             Value::ByteArray(b) => {
-                let bytes: Vec<Value> = b
-                    .borrow()
-                    .iter()
-                    .map(|&x| Value::Int(x as i64))
-                    .collect();
+                let bytes: Vec<Value> = b.borrow().iter().map(|&x| Value::Int(x as i64)).collect();
                 (bytes, false, false, true)
             }
             // The items are only used for the length and the non-range path;
@@ -7604,7 +7592,11 @@ impl Interp {
         // exact past the machine word.
         let new_start = &r.start + lo * &r.step;
         let new_stop = &r.start + hi * &r.step;
-        Some(crate::value::range_value(new_start, new_stop, r.step * stride))
+        Some(crate::value::range_value(
+            new_start,
+            new_stop,
+            r.step * stride,
+        ))
     }
 
     /// Normalised `(start, stop, step)` for a slice over `n` items, at
@@ -7680,11 +7672,19 @@ impl Interp {
         } else {
             // A negative step runs from the last index down to -1.
             let high = n - &one;
-            let mut start = if lo_raw.is_negative() { lo_raw + n } else { lo_raw };
+            let mut start = if lo_raw.is_negative() {
+                lo_raw + n
+            } else {
+                lo_raw
+            };
             if start > high {
                 start = high.clone();
             }
-            let mut stop = if hi_raw.is_negative() { hi_raw + n } else { hi_raw };
+            let mut stop = if hi_raw.is_negative() {
+                hi_raw + n
+            } else {
+                hi_raw
+            };
             if stop < -&one {
                 stop = -one.clone();
             }
@@ -7966,7 +7966,10 @@ impl Interp {
                 ))),
             },
             UnaryOp::Pos => match v {
-                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Complex(_, _)
+                Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Complex(_, _)
                 | Value::Big(_) => Ok(v),
                 _ => Err(NyxError::type_error(format!(
                     "bad operand type for unary +: '{}'",
@@ -8391,9 +8394,7 @@ impl Interp {
                         single => vec![single.clone()],
                     };
                     let fmt = fmt.borrow().clone();
-                    return Ok(Value::bytearray(bytes_percent_format(
-                        self, &fmt, &values,
-                    )?));
+                    return Ok(Value::bytearray(bytes_percent_format(self, &fmt, &values)?));
                 }
                 numeric(op, l, r)
             }
@@ -8428,8 +8429,7 @@ impl Interp {
                             // Both operands exactly representable as f64:
                             // the hardware quotient is then the correctly
                             // rounded result Python produces.
-                            if a.unsigned_abs() <= (1u64 << 53)
-                                && b.unsigned_abs() <= (1u64 << 53)
+                            if a.unsigned_abs() <= (1u64 << 53) && b.unsigned_abs() <= (1u64 << 53)
                             {
                                 return Ok(Value::Float(*a as f64 / *b as f64));
                             }
@@ -9389,7 +9389,9 @@ impl Interp {
                                     ]));
                                 }
                                 inst.borrow_mut()
-                                    .attrs.borrow_mut().insert_str("__frames__", Value::list(frames));
+                                    .attrs
+                                    .borrow_mut()
+                                    .insert_str("__frames__", Value::list(frames));
                             }
                         }
                         if let Some(name) = &h.name {
@@ -9665,7 +9667,9 @@ impl Interp {
         // context in a printed traceback.
         if let Some(c) = cause {
             inst.attrs.borrow_mut().insert_str("__cause__", c.clone());
-            inst.attrs.borrow_mut().insert_str("__suppress_context__", Value::Bool(true));
+            inst.attrs
+                .borrow_mut()
+                .insert_str("__suppress_context__", Value::Bool(true));
         }
     }
 
@@ -10273,9 +10277,7 @@ pub fn shift_count(b: &BigInt) -> Result<usize, NyxError> {
     if b.is_negative() {
         return Err(NyxError::value_error("negative shift count"));
     }
-    usize::try_from(b).map_err(|_| {
-        NyxError::new("OverflowError", "shift count too large")
-    })
+    usize::try_from(b).map_err(|_| NyxError::new("OverflowError", "shift count too large"))
 }
 
 /// `a << n` for an arbitrary-precision integer.
@@ -10297,7 +10299,9 @@ pub fn as_float(v: &Value) -> Result<f64, NyxError> {
         Value::Int(i) => Ok(*i as f64),
         // A value beyond `f64`'s range widens to an infinity rather than
         // failing, which is what `float(10**400)` does in CPython.
-        Value::Big(b) => Ok(crate::value::int_to_f64(&Value::Big(b.clone())).unwrap_or(f64::INFINITY)),
+        Value::Big(b) => {
+            Ok(crate::value::int_to_f64(&Value::Big(b.clone())).unwrap_or(f64::INFINITY))
+        }
         Value::Float(f) => Ok(*f),
         Value::Bool(b) => Ok(*b as i64 as f64),
         _ => Err(NyxError::type_error(format!(
@@ -10310,11 +10314,7 @@ pub fn as_float(v: &Value) -> Result<f64, NyxError> {
 pub fn is_number(v: &Value) -> bool {
     matches!(
         v,
-        Value::Int(_)
-            | Value::Big(_)
-            | Value::Float(_)
-            | Value::Bool(_)
-            | Value::Complex(_, _)
+        Value::Int(_) | Value::Big(_) | Value::Float(_) | Value::Bool(_) | Value::Complex(_, _)
     )
 }
 
@@ -10596,7 +10596,11 @@ fn int_pow(a: BigInt, b: BigInt) -> Result<Value, NyxError> {
             // Far beyond what an f64 exponent means: the result is a signed
             // zero or an infinity by the usual rule.
             return Ok(Value::Float(if base.abs() > 1.0 {
-                if exponent < 0 { 0.0 } else { f64::INFINITY }
+                if exponent < 0 {
+                    0.0
+                } else {
+                    f64::INFINITY
+                }
             } else {
                 0.0
             }));
@@ -10613,10 +10617,7 @@ fn int_pow(a: BigInt, b: BigInt) -> Result<Value, NyxError> {
     // refuses an allocation that could not fit before attempting it.
     let bits = a.bits().saturating_mul(exp as u64);
     if bits > 8 * 1024 * 1024 * 1024 {
-        return Err(NyxError::new(
-            "MemoryError",
-            "result too large to compute",
-        ));
+        return Err(NyxError::new("MemoryError", "result too large to compute"));
     }
     Ok(crate::value::int_value(num_traits::Pow::pow(a, exp)))
 }
@@ -11035,10 +11036,7 @@ pub fn make_exception_group(message: &str, members: Vec<Value>, as_list: bool) -
         Value::tuple(members.clone())
     };
     let mut attrs = crate::value::Dict::new();
-    attrs.insert_str(
-        "args",
-        Value::tuple(vec![Value::str(message), arg1]),
-    );
+    attrs.insert_str("args", Value::tuple(vec![Value::str(message), arg1]));
     attrs.insert_str("message", Value::str(message));
     attrs.insert_str("exceptions", Value::tuple(members));
     attrs.insert_str("__cause__", Value::None);

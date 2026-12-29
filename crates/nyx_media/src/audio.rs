@@ -686,7 +686,11 @@ pub fn log_mel_spectrogram(
     for m in 0..n_mels {
         let row = &fb[m * bins..(m + 1) * bins];
         let start = row.iter().position(|&w| w != 0.0).unwrap_or(0);
-        let end = row.iter().rposition(|&w| w != 0.0).map(|i| i + 1).unwrap_or(0);
+        let end = row
+            .iter()
+            .rposition(|&w| w != 0.0)
+            .map(|i| i + 1)
+            .unwrap_or(0);
         spans.push((start, end));
     }
     let plan = RealFftPlan::new(n_fft);

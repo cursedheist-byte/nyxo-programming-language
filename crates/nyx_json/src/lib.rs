@@ -214,7 +214,11 @@ impl fmt::Display for Json {
 fn push_i64(out: &mut String, n: i64) {
     let mut buf = [0u8; 20];
     let neg = n < 0;
-    let mut v = if neg { n.wrapping_neg() as u64 } else { n as u64 };
+    let mut v = if neg {
+        n.wrapping_neg() as u64
+    } else {
+        n as u64
+    };
     if v == 0 {
         out.push('0');
         return;

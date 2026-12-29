@@ -73,7 +73,10 @@ fn model_export_dir() -> Result<std::path::PathBuf, String> {
         if path.join("config.json").exists() && path.join("model.safetensors").exists() {
             return Ok(path);
         }
-        return Err(format!("NYXO_MODEL_DIR={} has no config.json/model.safetensors", path.display()));
+        return Err(format!(
+            "NYXO_MODEL_DIR={} has no config.json/model.safetensors",
+            path.display()
+        ));
     }
     let candidates = [
         std::path::PathBuf::from("benchmarks/ai/results/model_export"),

@@ -252,11 +252,22 @@ impl Dataset {
         dict_of(vec![
             ("n", Value::Int(self.n() as i64)),
             ("task", Value::str(self.task_name())),
-            ("x_shape", Value::list(self.x.shape().iter().map(|&d| Value::Int(d as i64)).collect())),
+            (
+                "x_shape",
+                Value::list(
+                    self.x
+                        .shape()
+                        .iter()
+                        .map(|&d| Value::Int(d as i64))
+                        .collect(),
+                ),
+            ),
             (
                 "y_shape",
                 match &self.y {
-                    Some(y) => Value::list(y.shape().iter().map(|&d| Value::Int(d as i64)).collect()),
+                    Some(y) => {
+                        Value::list(y.shape().iter().map(|&d| Value::Int(d as i64)).collect())
+                    }
                     None => Value::None,
                 },
             ),
@@ -513,11 +524,7 @@ fn names_from(v: Option<&Value>, what: &str) -> Result<Vec<String>, NyxError> {
     }
 }
 
-fn column_floats(
-    table: &nyx_data::Table,
-    name: &str,
-    n: usize,
-) -> Result<Vec<f64>, NyxError> {
+fn column_floats(table: &nyx_data::Table, name: &str, n: usize) -> Result<Vec<f64>, NyxError> {
     let col = table.column(name).map_err(derr)?;
     let mut out = Vec::with_capacity(n);
     match col.data_type() {
@@ -836,9 +843,9 @@ fn table_from_json_array(text: &str) -> Result<nyx_data::Table, NyxError> {
     }
     let mut names: Vec<String> = Vec::new();
     for item in items {
-        let obj = item.as_object().ok_or_else(|| {
-            NyxError::value_error("JSON dataset array must contain objects")
-        })?;
+        let obj = item
+            .as_object()
+            .ok_or_else(|| NyxError::value_error("JSON dataset array must contain objects"))?;
         for (k, _) in obj {
             if !names.contains(k) {
                 names.push(k.clone());
@@ -925,7 +932,12 @@ pub fn wrapping_dataset(ds: Dataset) -> Value {
     wrap_dataset(ds)
 }
 
-fn arrays_from_values(x: &Value, y: Option<&Value>, task: Option<&Value>, kwargs: &[(String, Value)]) -> Result<Dataset, NyxError> {
+fn arrays_from_values(
+    x: &Value,
+    y: Option<&Value>,
+    task: Option<&Value>,
+    kwargs: &[(String, Value)],
+) -> Result<Dataset, NyxError> {
     let feature_names = names_from(kwarg(kwargs, "feature_names"), "feature_names")?;
     let target_name = match kwarg(kwargs, "target_name") {
         None | Some(Value::None) => None,
@@ -990,8 +1002,9 @@ fn dataset_from_text(args: &[Value], kwargs: &[(String, Value)]) -> Result<Datas
     let fname = "Dataset.from_text";
     reject_unknown(kwargs, &["seq_len", "stride", "lowercase", "vocab"], fname)?;
     let path = as_string(
-        opt_arg(args, kwargs, 0, "path")
-            .ok_or_else(|| NyxError::type_error(format!("{}() missing required argument: 'path'", fname)))?,
+        opt_arg(args, kwargs, 0, "path").ok_or_else(|| {
+            NyxError::type_error(format!("{}() missing required argument: 'path'", fname))
+        })?,
         "path",
     )?;
     let seq_len = match kwarg(kwargs, "seq_len") {
@@ -1133,7 +1146,9 @@ fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dat
     )?;
     let root_v = opt_arg(args, kwargs, 0, "root")
         .or_else(|| kwarg(kwargs, "path"))
-        .ok_or_else(|| NyxError::type_error(format!("{}() missing required argument: 'root'", fname)))?;
+        .ok_or_else(|| {
+            NyxError::type_error(format!("{}() missing required argument: 'root'", fname))
+        })?;
     let root_s = as_string(root_v, "root")?;
     let width = match kwarg(kwargs, "width") {
         Some(v) if !matches!(v, Value::None) => as_usize(v, "width")?,
@@ -1144,10 +1159,14 @@ fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dat
         _ => 8,
     };
     if width == 0 || height == 0 {
-        return Err(NyxError::value_error("from_images(): width and height must be > 0"));
+        return Err(NyxError::value_error(
+            "from_images(): width and height must be > 0",
+        ));
     }
     if width > 1024 || height > 1024 {
-        return Err(NyxError::value_error("from_images(): width/height are capped at 1024"));
+        return Err(NyxError::value_error(
+            "from_images(): width/height are capped at 1024",
+        ));
     }
     let grayscale = match kwarg(kwargs, "grayscale") {
         Some(v) if !matches!(v, Value::None) => super::super::as_bool(v, "grayscale")?,
@@ -1161,7 +1180,9 @@ fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dat
         Some(v) if !matches!(v, Value::None) => {
             let m = as_usize(v, "max_per_class")?;
             if m == 0 {
-                return Err(NyxError::value_error("from_images(): max_per_class must be > 0"));
+                return Err(NyxError::value_error(
+                    "from_images(): max_per_class must be > 0",
+                ));
             }
             Some(m)
         }
@@ -1176,7 +1197,10 @@ fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dat
     }
     let mut class_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     let rd = std::fs::read_dir(root).map_err(|e| {
-        NyxError::new("OSError", format!("{}() cannot read '{}': {}", fname, root_s, e))
+        NyxError::new(
+            "OSError",
+            format!("{}() cannot read '{}': {}", fname, root_s, e),
+        )
     })?;
     for entry in rd.flatten() {
         let p = entry.path();
@@ -1192,7 +1216,10 @@ fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dat
     for (name, dir) in class_dirs {
         let mut files: Vec<std::path::PathBuf> = Vec::new();
         let entries = std::fs::read_dir(&dir).map_err(|e| {
-            NyxError::new("OSError", format!("from_images(): cannot read '{}': {}", dir.display(), e))
+            NyxError::new(
+                "OSError",
+                format!("from_images(): cannot read '{}': {}", dir.display(), e),
+            )
         })?;
         for entry in entries.flatten() {
             let p = entry.path();
@@ -1224,7 +1251,11 @@ fn dataset_from_images(args: &[Value], kwargs: &[(String, Value)]) -> Result<Dat
                     e
                 ))
             })?;
-            let mut img = if grayscale { img.to_grayscale() } else { img.to_rgb() };
+            let mut img = if grayscale {
+                img.to_grayscale()
+            } else {
+                img.to_rgb()
+            };
             if img.width() != width || img.height() != height {
                 img = img.resize_bilinear(width, height).map_err(|e| {
                     NyxError::value_error(format!(
@@ -1312,7 +1343,10 @@ pub fn static_dataset(
             let table = match name {
                 "from_csv" => {
                     let lower = path.to_ascii_lowercase();
-                    if lower.ends_with(".json") || lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
+                    if lower.ends_with(".json")
+                        || lower.ends_with(".jsonl")
+                        || lower.ends_with(".ndjson")
+                    {
                         return Err(NyxError::value_error(format!(
                             "from_csv() expects a CSV file, got '{}'; use from_json()/from_jsonl()",
                             path
@@ -1365,9 +1399,8 @@ pub fn construct_dataset(args: &[Value], kwargs: &[(String, Value)]) -> Result<V
     }
     let allowed = ["x", "y", "task", "feature_names", "target_name"];
     reject_unknown(kwargs, &allowed, "Dataset")?;
-    let x = opt_arg(args, kwargs, 0, "x").ok_or_else(|| {
-        NyxError::type_error("Dataset() missing required argument: 'x'")
-    })?;
+    let x = opt_arg(args, kwargs, 0, "x")
+        .ok_or_else(|| NyxError::type_error("Dataset() missing required argument: 'x'"))?;
     let y = opt_arg(args, kwargs, 1, "y");
     let ds = arrays_from_values(x, y, kwarg(kwargs, "task"), kwargs)?;
     Ok(wrap_dataset(ds))

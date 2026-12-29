@@ -1073,7 +1073,12 @@ impl CausalLM {
             out.push(pe.weight.data());
         }
         for b in &self.blocks {
-            for l in [&b.attn.q_proj, &b.attn.k_proj, &b.attn.v_proj, &b.attn.o_proj] {
+            for l in [
+                &b.attn.q_proj,
+                &b.attn.k_proj,
+                &b.attn.v_proj,
+                &b.attn.o_proj,
+            ] {
                 Self::push_linear_weights(l, &mut out);
             }
             Self::push_norm_weights(&b.norm1, &mut out);
@@ -1115,9 +1120,7 @@ impl CausalLM {
                 && no_lora(&b.attn.o_proj)
                 && match &b.mlp.mlp {
                     Mlp::Standard { fc1, fc2, .. } => no_lora(fc1) && no_lora(fc2),
-                    Mlp::SwiGlu { gate, up, down } => {
-                        no_lora(gate) && no_lora(up) && no_lora(down)
-                    }
+                    Mlp::SwiGlu { gate, up, down } => no_lora(gate) && no_lora(up) && no_lora(down),
                 }
         })
     }

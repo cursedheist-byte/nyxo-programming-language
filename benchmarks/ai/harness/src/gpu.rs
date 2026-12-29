@@ -59,12 +59,7 @@ fn f32_tensor(shape: &[usize], seed: u64, scale: f32) -> Result<Tensor, String> 
     Tensor::from_slice_f32(shape, &det_f32(seed, n, scale)).map_err(|e| e.to_string())
 }
 
-fn f32_scaled_tensor(
-    shape: &[usize],
-    seed: u64,
-    scale: f32,
-    add: f32,
-) -> Result<Tensor, String> {
+fn f32_scaled_tensor(shape: &[usize], seed: u64, scale: f32, add: f32) -> Result<Tensor, String> {
     let n: usize = shape.iter().product();
     let data: Vec<f32> = det_f32(seed, n, scale)
         .into_iter()
@@ -79,8 +74,14 @@ fn device_extras(info: &OpenClDeviceInfo) -> Vec<(String, Json)> {
         ("device".to_string(), Json::str(&info.name)),
         ("platform".to_string(), Json::str(&info.platform_name)),
         ("vendor".to_string(), Json::str(&info.vendor)),
-        ("driver_version".to_string(), Json::str(&info.driver_version)),
-        ("device_version".to_string(), Json::str(&info.device_version)),
+        (
+            "driver_version".to_string(),
+            Json::str(&info.driver_version),
+        ),
+        (
+            "device_version".to_string(),
+            Json::str(&info.device_version),
+        ),
         (
             "opencl_c_version".to_string(),
             Json::str(&info.opencl_c_version),
@@ -375,7 +376,10 @@ fn transfer_row(
     push_e2e_extras(&mut extra, timing);
     extra.push(("bytes_per_iter".to_string(), Json::int(bytes as i64)));
     extra.push(("roundtrip_exact".to_string(), Json::Bool(exact)));
-    extra.push(("reps".to_string(), Json::int(timing.kernel_raw_ms.len() as i64)));
+    extra.push((
+        "reps".to_string(),
+        Json::int(timing.kernel_raw_ms.len() as i64),
+    ));
     let kt = timing.kernel();
     let e2e = timing.e2e_stats();
     let rate = if kt.median_ms > 0.0 {
@@ -729,12 +733,18 @@ pub fn run_gpu() -> Result<Vec<BenchRow>, String> {
             "last_stage_kernel_event_ms_raw".to_string(),
             Json::Array(last_stage.iter().map(|x| Json::float(round6(*x))).collect()),
         ));
-        extra.push(("e2e_timing_source".to_string(), Json::str("same as headline (full op host wall time)")));
+        extra.push((
+            "e2e_timing_source".to_string(),
+            Json::str("same as headline (full op host wall time)"),
+        ));
         extra.push((
             "e2e_raw_timings_ms".to_string(),
             Json::Array(e2e_raw.iter().map(|x| Json::float(round6(*x))).collect()),
         ));
-        extra.push(("e2e_median_ms".to_string(), Json::float(round6(timing.median_ms))));
+        extra.push((
+            "e2e_median_ms".to_string(),
+            Json::float(round6(timing.median_ms)),
+        ));
         let e2e_st = describe_samples(&e2e_raw);
         let mut e2e_st_json = Json::obj();
         e2e_st_json.set("n", Json::int(e2e_st.n as i64));
@@ -756,8 +766,14 @@ pub fn run_gpu() -> Result<Vec<BenchRow>, String> {
             "verified_against".to_string(),
             Json::str("nyx_tensor::sum_all (CPU f64 accumulation, cast to f32)"),
         ));
-        extra.push(("max_abs_diff_vs_cpu".to_string(), Json::float(round6(diff as f64))));
-        extra.push(("verification_tolerance".to_string(), Json::float(round6(tol as f64))));
+        extra.push((
+            "max_abs_diff_vs_cpu".to_string(),
+            Json::float(round6(diff as f64)),
+        ));
+        extra.push((
+            "verification_tolerance".to_string(),
+            Json::float(round6(tol as f64)),
+        ));
         extra.push(("result_verified".to_string(), Json::Bool(verified)));
         let row = row_from_timing(
             "gpu.reduction.sum_1M_f32",

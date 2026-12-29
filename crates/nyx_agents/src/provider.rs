@@ -208,11 +208,7 @@ pub trait HttpTransport: Send + Sync {
         cancel: Option<&CancellationToken>,
         on_chunk: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<HttpResponse> {
-        let cancelled = || {
-            cancel
-                .map(|c| c.is_cancelled())
-                .unwrap_or(false)
-        };
+        let cancelled = || cancel.map(|c| c.is_cancelled()).unwrap_or(false);
         if cancelled() {
             return Err(AgentError::Cancelled("HTTP request cancelled".to_string()));
         }
@@ -269,11 +265,7 @@ struct ParsedUrl {
 /// NUL, so caller-supplied headers cannot inject additional header lines.
 pub(crate) fn validate_http_headers(headers: &[(String, String)]) -> Result<()> {
     for (name, value) in headers {
-        if name.is_empty()
-            || name
-                .bytes()
-                .any(|b| b <= 0x20 || b >= 0x7f || b == b':')
-        {
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b':') {
             return Err(AgentError::Transport(format!(
                 "invalid HTTP header name '{}'",
                 name
@@ -475,9 +467,9 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Ve
         )));
     }
     let status_text = parts.next().unwrap_or("");
-    let status: u16 = status_text.parse().map_err(|_| {
-        AgentError::Transport(format!("malformed HTTP status '{}'", status_line))
-    })?;
+    let status: u16 = status_text
+        .parse()
+        .map_err(|_| AgentError::Transport(format!("malformed HTTP status '{}'", status_line)))?;
     // HTTP status codes are three digits; reject out-of-range status lines so
     // mutated/hostile responses cannot smuggle e.g. `HTTP/1.1 0`.
     if !(100..=999).contains(&status) || status_text.len() != 3 {
@@ -786,7 +778,11 @@ impl ProviderRetryPolicy {
             ..ProviderRetryPolicy::default()
         }
     }
-    pub fn with_backoff_ms(mut self, base_backoff_ms: u64, max_backoff_ms: u64) -> ProviderRetryPolicy {
+    pub fn with_backoff_ms(
+        mut self,
+        base_backoff_ms: u64,
+        max_backoff_ms: u64,
+    ) -> ProviderRetryPolicy {
         self.base_backoff_ms = base_backoff_ms;
         self.max_backoff_ms = max_backoff_ms.max(base_backoff_ms);
         self
@@ -986,7 +982,11 @@ impl OpenAiCompatibleProvider {
     }
 
     /// Enable a client-side sliding-window rate limit on provider attempts.
-    pub fn with_rate_limit(mut self, max_requests: usize, window: Duration) -> OpenAiCompatibleProvider {
+    pub fn with_rate_limit(
+        mut self,
+        max_requests: usize,
+        window: Duration,
+    ) -> OpenAiCompatibleProvider {
         self.rate_limit = Some(RateLimit::new(max_requests, window));
         self
     }
@@ -1077,9 +1077,10 @@ impl OpenAiCompatibleProvider {
         loop {
             ctx.check()?;
             let wait = {
-                let mut guard = self.rate_window.lock().map_err(|_| {
-                    AgentError::Invalid("rate limiter lock poisoned".to_string())
-                })?;
+                let mut guard = self
+                    .rate_window
+                    .lock()
+                    .map_err(|_| AgentError::Invalid("rate limiter lock poisoned".to_string()))?;
                 let now = Instant::now();
                 while let Some(front) = guard.front() {
                     if now.duration_since(*front) >= window {
@@ -1099,7 +1100,11 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    fn status_failure(&self, response: &HttpResponse, streamed_body: Option<&str>) -> AttemptFailure {
+    fn status_failure(
+        &self,
+        response: &HttpResponse,
+        streamed_body: Option<&str>,
+    ) -> AttemptFailure {
         let body = match streamed_body {
             Some(b) if !b.trim().is_empty() => b,
             _ => response.body.as_str(),
@@ -1562,10 +1567,7 @@ mod tests {
         assert_eq!(parse_retry_after("1994-11-06T08:49:37Z"), None);
         // Sanity: a date one hour ahead is parsed as a positive delay below 2h.
         let when = SystemTime::now() + Duration::from_secs(3600);
-        let secs = when
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let secs = when.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let days = (secs / 86_400) as i64;
         let rem = secs % 86_400;
         // Convert days since epoch to civil date (Howard Hinnant's algorithm).
@@ -1606,7 +1608,9 @@ mod tests {
         assert_eq!(d.max_attempts, 1);
         let p = ProviderRetryPolicy::attempts(0);
         assert_eq!(p.max_attempts, 1);
-        let p = ProviderRetryPolicy::attempts(4).with_backoff_ms(10, 5).with_max_retry_after_ms(0);
+        let p = ProviderRetryPolicy::attempts(4)
+            .with_backoff_ms(10, 5)
+            .with_max_retry_after_ms(0);
         assert_eq!(p.max_attempts, 4);
         assert_eq!(p.base_backoff_ms, 10);
         assert_eq!(p.max_backoff_ms, 10); // never below base

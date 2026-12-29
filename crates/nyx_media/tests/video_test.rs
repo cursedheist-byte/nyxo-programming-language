@@ -1,4 +1,4 @@
-﻿use nyx_media::{Video, Wav};
+use nyx_media::{Video, Wav};
 
 fn test_video(frames: usize) -> Video {
     // 4x2 RGB frames with an identifiable gradient and frame-dependent red.
@@ -74,4 +74,3 @@ fn audio_video_sync_delta() {
     };
     assert!((v.av_duration_delta(&wav) - 0.5).abs() < 1e-9);
 }
-

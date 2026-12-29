@@ -23,16 +23,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{
-    agents, graph, method_value, native_rc, nn, tensor,
-};
+use super::{agents, graph, method_value, native_rc, nn, tensor};
 use crate::interp::Interp;
 use crate::value::{Dict, NyxError, Value};
 
 use dataset::{dataset_method, dataset_rc, static_dataset, wrap_dataset};
-use spec::{
-    construct_loss_spec, construct_opt_spec, LossKind, LossSpecObj, OptKind, OptSpecObj,
-};
+use spec::{construct_loss_spec, construct_opt_spec, LossKind, LossSpecObj, OptKind, OptSpecObj};
 
 /// Submodule namespaces exported by `nyxo.ai` (and aliased under `nyxo.*`).
 pub const SUBMODULES: &[&str] = &[
@@ -262,10 +258,7 @@ fn build_module(name: &str) -> Option<Value> {
         d.insert(Value::str("__nyx_module__"), Value::Bool(true));
         d.insert(Value::str("__name__"), Value::str("nyxo.ai"));
         for (public, dispatch) in ai_items() {
-            d.insert(
-                Value::str(public),
-                super::entry_value(public, dispatch),
-            );
+            d.insert(Value::str(public), super::entry_value(public, dispatch));
         }
         for sub in SUBMODULES {
             if let Some(v) = submodule(sub) {
@@ -433,9 +426,7 @@ pub fn construct(
         "nyxo.SGD" => Some(construct_opt_spec(OptKind::Sgd, args, kwargs)),
         "nyxo.Adam" => Some(construct_opt_spec(OptKind::Adam, args, kwargs)),
         "nyxo.AdamW" => Some(construct_opt_spec(OptKind::AdamW, args, kwargs)),
-        "nyxo.CrossEntropy" => {
-            Some(construct_loss_spec(LossKind::CrossEntropy, args, kwargs))
-        }
+        "nyxo.CrossEntropy" => Some(construct_loss_spec(LossKind::CrossEntropy, args, kwargs)),
         "nyxo.SoftmaxCrossEntropy" => Some(construct_loss_spec(
             LossKind::SoftmaxCrossEntropy,
             args,

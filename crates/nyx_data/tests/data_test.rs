@@ -6,9 +6,7 @@ use nyx_data::{
 };
 
 fn rows_of(t: &Table) -> Vec<Vec<Value>> {
-    (0..t.num_rows())
-        .map(|r| t.row(r).unwrap())
-        .collect()
+    (0..t.num_rows()).map(|r| t.row(r).unwrap()).collect()
 }
 
 fn cell_str(t: &Table, r: usize, c: &str) -> String {
@@ -62,10 +60,7 @@ fn csv_type_inference_and_nulls() {
     let t3 = read_csv(csv3).unwrap();
     assert_eq!(t3.schema_string(), "int,float,float");
     assert_eq!(t3.get(0, "i").unwrap(), Value::Int(-5));
-    assert_eq!(
-        t3.get(1, "i").unwrap(),
-        Value::Int(i64::MAX)
-    );
+    assert_eq!(t3.get(1, "i").unwrap(), Value::Int(i64::MAX));
     assert_eq!(t3.get(2, "i").unwrap(), Value::Int(i64::MIN));
     assert_eq!(t3.get(0, "f").unwrap(), Value::Float(1000.0));
     assert_eq!(t3.get(1, "f").unwrap(), Value::Float(-0.025));
@@ -147,11 +142,7 @@ fn csv_roundtrip_all_types() {
         ),
         (
             "s",
-            Column::from_opt_strs(vec![
-                Some("plain"),
-                Some("with,comma \"q\"\nnewline"),
-                None,
-            ]),
+            Column::from_opt_strs(vec![Some("plain"), Some("with,comma \"q\"\nnewline"), None]),
         ),
     ])
     .unwrap();
@@ -187,7 +178,10 @@ fn csv_errors() {
     assert!(matches!(read_csv(""), Err(DataError::Csv { .. })));
     assert!(matches!(read_csv("\u{feff}"), Err(DataError::Csv { .. })));
     assert!(matches!(read_csv("a,a\n1,2\n"), Err(DataError::Csv { .. })));
-    assert!(matches!(read_csv("a,,b\n1,2,3\n"), Err(DataError::Csv { .. })));
+    assert!(matches!(
+        read_csv("a,,b\n1,2,3\n"),
+        Err(DataError::Csv { .. })
+    ));
     match read_csv("a,b\n1,2\n3\n") {
         Err(DataError::Csv { line, message }) => {
             assert_eq!(line, 3);
@@ -195,7 +189,10 @@ fn csv_errors() {
         }
         other => panic!("expected csv error, got {:?}", other),
     }
-    assert!(matches!(read_csv("a\n\"unclosed\n"), Err(DataError::Csv { .. })));
+    assert!(matches!(
+        read_csv("a\n\"unclosed\n"),
+        Err(DataError::Csv { .. })
+    ));
     assert!(matches!(
         read_csv("a\n\"x\"y\n"),
         Err(DataError::Csv { .. })
@@ -227,7 +224,10 @@ fn column_ops() {
     assert!(matches!(c.take(&[3]), Err(DataError::Index(_))));
     let tn = c.take_nullable(&[Some(0), None, Some(2)]).unwrap();
     assert_eq!(tn.get(1), Value::Null);
-    assert!(matches!(c.take_nullable(&[Some(5)]), Err(DataError::Index(_))));
+    assert!(matches!(
+        c.take_nullable(&[Some(5)]),
+        Err(DataError::Index(_))
+    ));
 
     let fm = c.filter_mask(&[true, false, true]).unwrap();
     assert_eq!(fm.len(), 2);
@@ -243,7 +243,10 @@ fn column_ops() {
     let filled = c.fill_null(&Value::Int(9)).unwrap();
     assert_eq!(filled.get(1), Value::Int(9));
     assert_eq!(filled.null_count(), 0);
-    assert!(matches!(c.fill_null(&Value::Str("x".into())), Err(DataError::Type(_))));
+    assert!(matches!(
+        c.fill_null(&Value::Str("x".into())),
+        Err(DataError::Type(_))
+    ));
     assert!(matches!(c.fill_null(&Value::Null), Err(DataError::Type(_))));
 
     // Push API and type errors.
@@ -363,27 +366,79 @@ fn filter_predicates() {
             .collect()
     };
 
-    assert_eq!(ids(&t.filter("score", CmpOp::Gt, &Value::Float(2.5)).unwrap()), vec![2, 5]);
-    assert_eq!(ids(&t.filter("score", CmpOp::Ge, &Value::Float(2.5)).unwrap()), vec![2, 4, 5]);
-    assert_eq!(ids(&t.filter("score", CmpOp::Lt, &Value::Int(3)).unwrap()), vec![1, 4]);
-    assert_eq!(ids(&t.filter("score", CmpOp::Le, &Value::Float(2.5)).unwrap()), vec![1, 4]);
-    assert_eq!(ids(&t.filter("score", CmpOp::Eq, &Value::Float(4.0)).unwrap()), vec![2]);
-    assert_eq!(ids(&t.filter("score", CmpOp::Ne, &Value::Float(4.0)).unwrap()), vec![1, 4, 5]);
-    assert_eq!(ids(&t.filter("score", CmpOp::IsNull, &Value::Null).unwrap()), vec![3]);
-    assert_eq!(ids(&t.filter("score", CmpOp::IsNotNull, &Value::Null).unwrap()), vec![1, 2, 4, 5]);
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Gt, &Value::Float(2.5)).unwrap()),
+        vec![2, 5]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Ge, &Value::Float(2.5)).unwrap()),
+        vec![2, 4, 5]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Lt, &Value::Int(3)).unwrap()),
+        vec![1, 4]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Le, &Value::Float(2.5)).unwrap()),
+        vec![1, 4]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Eq, &Value::Float(4.0)).unwrap()),
+        vec![2]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Ne, &Value::Float(4.0)).unwrap()),
+        vec![1, 4, 5]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::IsNull, &Value::Null).unwrap()),
+        vec![3]
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::IsNotNull, &Value::Null).unwrap()),
+        vec![1, 2, 4, 5]
+    );
     // Comparing with a null literal is always false.
-    assert_eq!(ids(&t.filter("score", CmpOp::Eq, &Value::Null).unwrap()), Vec::<i64>::new());
-    assert_eq!(ids(&t.filter("score", CmpOp::Ne, &Value::Null).unwrap()), Vec::<i64>::new());
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Eq, &Value::Null).unwrap()),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        ids(&t.filter("score", CmpOp::Ne, &Value::Null).unwrap()),
+        Vec::<i64>::new()
+    );
 
     // Strings, bools; null cells never match.
-    assert_eq!(ids(&t.filter("name", CmpOp::Gt, &Value::Str("bob".into())).unwrap()), vec![3, 5]);
-    assert_eq!(ids(&t.filter("name", CmpOp::Eq, &Value::Str("ann".into())).unwrap()), vec![1]);
-    assert_eq!(ids(&t.filter("name", CmpOp::IsNull, &Value::Null).unwrap()), vec![4]);
-    assert_eq!(ids(&t.filter("ok", CmpOp::Eq, &Value::Bool(false)).unwrap()), vec![2, 5]);
+    assert_eq!(
+        ids(&t
+            .filter("name", CmpOp::Gt, &Value::Str("bob".into()))
+            .unwrap()),
+        vec![3, 5]
+    );
+    assert_eq!(
+        ids(&t
+            .filter("name", CmpOp::Eq, &Value::Str("ann".into()))
+            .unwrap()),
+        vec![1]
+    );
+    assert_eq!(
+        ids(&t.filter("name", CmpOp::IsNull, &Value::Null).unwrap()),
+        vec![4]
+    );
+    assert_eq!(
+        ids(&t.filter("ok", CmpOp::Eq, &Value::Bool(false)).unwrap()),
+        vec![2, 5]
+    );
 
     // Int column vs float literal and vice versa.
-    assert_eq!(ids(&t.filter("id", CmpOp::Eq, &Value::Float(3.0)).unwrap()), vec![3]);
-    assert_eq!(ids(&t.filter("id", CmpOp::Ge, &Value::Float(4.5)).unwrap()), vec![5]);
+    assert_eq!(
+        ids(&t.filter("id", CmpOp::Eq, &Value::Float(3.0)).unwrap()),
+        vec![3]
+    );
+    assert_eq!(
+        ids(&t.filter("id", CmpOp::Ge, &Value::Float(4.5)).unwrap()),
+        vec![5]
+    );
 
     // Type mismatch is an error.
     assert!(matches!(
@@ -447,7 +502,10 @@ fn select_sort_slice() {
 
     // Multi-key: group ascending (nulls last), then score descending.
     let multi = t
-        .sort_by(&[("group", SortOrder::Ascending), ("score", SortOrder::Descending)])
+        .sort_by(&[
+            ("group", SortOrder::Ascending),
+            ("score", SortOrder::Descending),
+        ])
         .unwrap();
     assert_eq!(ids(&multi), vec![2, 5, 1, 3, 4]);
 
@@ -516,17 +574,16 @@ fn vstack_drop_fill_distinct() {
     .unwrap();
     let d = dup.distinct().unwrap();
     assert_eq!(
-        (0..d.num_rows()).map(|r| d.get(r, "x").unwrap()).collect::<Vec<_>>(),
+        (0..d.num_rows())
+            .map(|r| d.get(r, "x").unwrap())
+            .collect::<Vec<_>>(),
         vec![Value::Int(1), Value::Int(2), Value::Null]
     );
 
     // distinct across two columns, null handling equal to null.
     let dup2 = Table::from_columns(vec![
         ("a", Column::from_opt_ints(vec![Some(1), Some(1), Some(1)])),
-        (
-            "b",
-            Column::from_opt_strs(vec![None, Some("x"), None]),
-        ),
+        ("b", Column::from_opt_strs(vec![None, Some("x"), None])),
     ])
     .unwrap();
     let d2 = dup2.distinct().unwrap();
@@ -612,7 +669,10 @@ fn group_by_aggregations() {
 
     // Int sums are Int, means are Float.
     let gi = t
-        .group_by(&["region"], &[Agg::new("qty", AggOp::Sum), Agg::new("qty", AggOp::Mean)])
+        .group_by(
+            &["region"],
+            &[Agg::new("qty", AggOp::Sum), Agg::new("qty", AggOp::Mean)],
+        )
         .unwrap();
     // north qty: 2, 3, 4, null (north/b) -> sum 9, mean 3.0 (null skipped).
     assert_eq!(gi.get(0, "sum_qty").unwrap(), Value::Int(9));
@@ -751,7 +811,11 @@ fn group_by_matches_bruteforce_reference() {
     let mut groups: BTreeMap<(Option<String>, Option<i64>), Ref> = BTreeMap::new();
     for r in 0..n {
         let key = (
-            table_builder.column("k1").unwrap().opt_str_at(r).map(|s| s.to_string()),
+            table_builder
+                .column("k1")
+                .unwrap()
+                .opt_str_at(r)
+                .map(|s| s.to_string()),
             match table_builder.get(r, "k2").unwrap() {
                 Value::Int(i) => Some(i),
                 _ => None,
@@ -841,16 +905,27 @@ fn group_by_matches_bruteforce_reference() {
         }
         match grouped.get(row, "min_vf").unwrap() {
             Value::Null => assert!(g.vf_vals.is_empty()),
-            Value::Float(x) => assert_eq!(x, g.vf_vals.iter().cloned().fold(f64::INFINITY, f64::min)),
+            Value::Float(x) => {
+                assert_eq!(x, g.vf_vals.iter().cloned().fold(f64::INFINITY, f64::min))
+            }
             other => panic!("{:?}", other),
         }
         match grouped.get(row, "max_vf").unwrap() {
             Value::Null => assert!(g.vf_vals.is_empty()),
-            Value::Float(x) => assert_eq!(x, g.vf_vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max)),
+            Value::Float(x) => assert_eq!(
+                x,
+                g.vf_vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            ),
             other => panic!("{:?}", other),
         }
-        assert_eq!(grouped.get(row, "count_vi").unwrap(), Value::Int(g.count_vi));
-        assert_eq!(grouped.get(row, "count_all").unwrap(), Value::Int(g.count_all));
+        assert_eq!(
+            grouped.get(row, "count_vi").unwrap(),
+            Value::Int(g.count_vi)
+        );
+        assert_eq!(
+            grouped.get(row, "count_all").unwrap(),
+            Value::Int(g.count_all)
+        );
         match grouped.get(row, "min_vs").unwrap() {
             Value::Null => assert!(g.vs_min.is_none()),
             Value::Str(s) => assert_eq!(Some(&s), g.vs_min.as_ref()),
@@ -870,15 +945,31 @@ fn group_by_matches_bruteforce_reference() {
 
 fn sample_left() -> Table {
     Table::from_columns(vec![
-        ("id", Column::from_opt_ints(vec![Some(1), Some(2), Some(2), Some(3), None, Some(5)])),
-        ("lval", Column::from_opt_strs(vec![Some("a"), Some("b"), Some("c"), Some("d"), Some("n"), Some("e")])),
+        (
+            "id",
+            Column::from_opt_ints(vec![Some(1), Some(2), Some(2), Some(3), None, Some(5)]),
+        ),
+        (
+            "lval",
+            Column::from_opt_strs(vec![
+                Some("a"),
+                Some("b"),
+                Some("c"),
+                Some("d"),
+                Some("n"),
+                Some("e"),
+            ]),
+        ),
     ])
     .unwrap()
 }
 
 fn sample_right() -> Table {
     Table::from_columns(vec![
-        ("id", Column::from_opt_ints(vec![Some(2), Some(1), Some(4), None, Some(2)])),
+        (
+            "id",
+            Column::from_opt_ints(vec![Some(2), Some(1), Some(4), None, Some(2)]),
+        ),
         ("rval", Column::from_ints(vec![20, 10, 40, 0, 21])),
         ("tag", Column::from_strs(["x", "y", "z", "w", "v"])),
     ])
@@ -890,10 +981,7 @@ fn join_inner_and_left() {
     let left = sample_left();
     let right = sample_right();
     let inner = left.join(&right, &["id"], JoinType::Inner).unwrap();
-    assert_eq!(
-        inner.column_names(),
-        &["id", "lval", "rval", "tag"]
-    );
+    assert_eq!(inner.column_names(), &["id", "lval", "rval", "tag"]);
     // left order: id=1 -> right row 1; id=2 -> right rows 0 then 4; id=5 none;
     // null left id matches null right row 3.
     let got: Vec<(Value, Value, Value, Value)> = (0..inner.num_rows())
@@ -909,12 +997,42 @@ fn join_inner_and_left() {
     assert_eq!(
         got,
         vec![
-            (Value::Int(1), Value::Str("a".into()), Value::Int(10), Value::Str("y".into())),
-            (Value::Int(2), Value::Str("b".into()), Value::Int(20), Value::Str("x".into())),
-            (Value::Int(2), Value::Str("b".into()), Value::Int(21), Value::Str("v".into())),
-            (Value::Int(2), Value::Str("c".into()), Value::Int(20), Value::Str("x".into())),
-            (Value::Int(2), Value::Str("c".into()), Value::Int(21), Value::Str("v".into())),
-            (Value::Null, Value::Str("n".into()), Value::Int(0), Value::Str("w".into())),
+            (
+                Value::Int(1),
+                Value::Str("a".into()),
+                Value::Int(10),
+                Value::Str("y".into())
+            ),
+            (
+                Value::Int(2),
+                Value::Str("b".into()),
+                Value::Int(20),
+                Value::Str("x".into())
+            ),
+            (
+                Value::Int(2),
+                Value::Str("b".into()),
+                Value::Int(21),
+                Value::Str("v".into())
+            ),
+            (
+                Value::Int(2),
+                Value::Str("c".into()),
+                Value::Int(20),
+                Value::Str("x".into())
+            ),
+            (
+                Value::Int(2),
+                Value::Str("c".into()),
+                Value::Int(21),
+                Value::Str("v".into())
+            ),
+            (
+                Value::Null,
+                Value::Str("n".into()),
+                Value::Int(0),
+                Value::Str("w".into())
+            ),
         ]
     );
 
@@ -949,26 +1067,35 @@ fn join_inner_and_left() {
     assert_eq!(m.get(0, "rv").unwrap(), Value::Int(200));
     assert_eq!(m.get(1, "lv").unwrap(), Value::Int(30));
     assert_eq!(m.get(1, "rv").unwrap(), Value::Int(300));
-    assert_eq!(
-        m.column_names(),
-        &["a", "b", "lv", "rv"]
-    );
+    assert_eq!(m.column_names(), &["a", "b", "lv", "rv"]);
 
     // Errors.
-    assert!(matches!(left.join(&right, &[], JoinType::Inner), Err(DataError::Schema(_))));
-    assert!(matches!(left.join(&right, &["missing"], JoinType::Inner), Err(DataError::Schema(_))));
+    assert!(matches!(
+        left.join(&right, &[], JoinType::Inner),
+        Err(DataError::Schema(_))
+    ));
+    assert!(matches!(
+        left.join(&right, &["missing"], JoinType::Inner),
+        Err(DataError::Schema(_))
+    ));
     let bad_type = Table::from_columns(vec![
         ("id", Column::from_floats(vec![1.0])),
         ("z", Column::from_ints(vec![1])),
     ])
     .unwrap();
-    assert!(matches!(left.join(&bad_type, &["id"], JoinType::Inner), Err(DataError::Type(_))));
+    assert!(matches!(
+        left.join(&bad_type, &["id"], JoinType::Inner),
+        Err(DataError::Type(_))
+    ));
     let dup_payload = Table::from_columns(vec![
         ("id", Column::from_ints(vec![1])),
         ("lval", Column::from_ints(vec![1])),
     ])
     .unwrap();
-    assert!(matches!(left.join(&dup_payload, &["id"], JoinType::Inner), Err(DataError::Schema(_))));
+    assert!(matches!(
+        left.join(&dup_payload, &["id"], JoinType::Inner),
+        Err(DataError::Schema(_))
+    ));
 
     // Left join with an empty right table produces all-null payloads.
     let empty_right = Table::from_columns(vec![
@@ -978,7 +1105,10 @@ fn join_inner_and_left() {
     .unwrap();
     let lj_empty = left.join(&empty_right, &["id"], JoinType::Left).unwrap();
     assert_eq!(lj_empty.num_rows(), left.num_rows());
-    assert_eq!(lj_empty.column("rval").unwrap().null_count(), left.num_rows());
+    assert_eq!(
+        lj_empty.column("rval").unwrap().null_count(),
+        left.num_rows()
+    );
 }
 
 #[test]
@@ -1010,10 +1140,7 @@ fn join_matches_nested_loop_reference() {
                 }
             })),
         ),
-        (
-            "rv",
-            Column::from_strs((0..rn).map(|i| format!("r{}", i))),
-        ),
+        ("rv", Column::from_strs((0..rn).map(|i| format!("r{}", i)))),
     ])
     .unwrap();
 
@@ -1035,7 +1162,14 @@ fn join_matches_nested_loop_reference() {
                     expected.push((
                         lk,
                         l as i64,
-                        Some(right.column("rv").unwrap().opt_str_at(r).unwrap().to_string()),
+                        Some(
+                            right
+                                .column("rv")
+                                .unwrap()
+                                .opt_str_at(r)
+                                .unwrap()
+                                .to_string(),
+                        ),
                     ));
                     matched = true;
                 }
@@ -1070,10 +1204,7 @@ fn jsonl_read_write() {
                 {\"id\":2,\"name\":\"b\",\"extra\":null}\n\
                 {\"id\":3,\"score\":2,\"ok\":false,\"name\":\"c\",\"extra\":\"z\"}\n";
     let t = read_jsonl(text).unwrap();
-    assert_eq!(
-        t.column_names(),
-        &["id", "score", "ok", "name", "extra"]
-    );
+    assert_eq!(t.column_names(), &["id", "score", "ok", "name", "extra"]);
     assert_eq!(t.schema_string(), "int,float,bool,str,str");
     assert_eq!(t.num_rows(), 3);
     assert_eq!(t.get(0, "score").unwrap(), Value::Float(1.5));
@@ -1093,7 +1224,10 @@ fn jsonl_read_write() {
         nyx_json::Json::Array(items) => assert_eq!(items.len(), 3),
         other => panic!("expected array, got {:?}", other),
     }
-    assert_eq!(t.row_to_json(0).unwrap().get("name").unwrap().as_str(), Some("a"));
+    assert_eq!(
+        t.row_to_json(0).unwrap().get("name").unwrap().as_str(),
+        Some("a")
+    );
     assert!(matches!(t.row_to_json(9), Err(DataError::Index(_))));
 
     // Mixed Bool + Int in one column becomes a Str column.
@@ -1108,7 +1242,10 @@ fn jsonl_read_write() {
         other => panic!("expected json error, got {:?}", other),
     }
     assert!(matches!(read_jsonl("[1,2]\n"), Err(DataError::Json(_))));
-    assert!(matches!(read_jsonl("{\"a\":1}\n{oops}\n"), Err(DataError::Json(_))));
+    assert!(matches!(
+        read_jsonl("{\"a\":1}\n{oops}\n"),
+        Err(DataError::Json(_))
+    ));
     let empty = read_jsonl("\n\n").unwrap();
     assert_eq!(empty.num_columns(), 0);
     assert_eq!(empty.num_rows(), 0);
@@ -1120,11 +1257,7 @@ fn jsonl_read_write() {
 
 #[test]
 fn split_deterministic() {
-    let t = Table::from_columns(vec![(
-        "id",
-        Column::from_ints(0..1000i64),
-    )])
-    .unwrap();
+    let t = Table::from_columns(vec![("id", Column::from_ints(0..1000i64))]).unwrap();
     let (tr1, te1) = t.split(0.7, 42).unwrap();
     let (tr2, te2) = t.split(0.7, 42).unwrap();
     assert_eq!(tr1.num_rows(), 700);
@@ -1195,8 +1328,18 @@ fn nan_and_negative_zero_grouping_and_sorting() {
     assert_eq!(ids, vec![4, 2, 1, 3]);
 
     // NaN filter comparisons follow IEEE: only Ne matches.
-    assert_eq!(t2.filter("x", CmpOp::Eq, &Value::Float(f64::NAN)).unwrap().num_rows(), 0);
-    assert_eq!(t2.filter("x", CmpOp::Ne, &Value::Float(f64::NAN)).unwrap().num_rows(), 3);
+    assert_eq!(
+        t2.filter("x", CmpOp::Eq, &Value::Float(f64::NAN))
+            .unwrap()
+            .num_rows(),
+        0
+    );
+    assert_eq!(
+        t2.filter("x", CmpOp::Ne, &Value::Float(f64::NAN))
+            .unwrap()
+            .num_rows(),
+        3
+    );
 }
 
 #[test]
@@ -1281,16 +1424,17 @@ fn large_benchmark_shaped_roundtrip_and_ops() {
         }
         assert_eq!(g.get(r, "count_note").unwrap(), Value::Int((n / 8) as i64));
     }
-    let direct_amount: f64 = (0..n)
-        .map(|i| ((i * 7919) % 100000) as f64 / 100.0)
-        .sum();
+    let direct_amount: f64 = (0..n).map(|i| ((i * 7919) % 100000) as f64 / 100.0).sum();
     assert!((total_amount - direct_amount).abs() <= 1e-6 * direct_amount.abs());
     let direct_qty: i64 = (0..n).map(|i| ((i * 13) % 50 + 1) as i64).sum();
     assert_eq!(total_qty, direct_qty);
 
     // Sort multi-key desc/asc matches a simple reference sort.
     let sorted = t
-        .sort_by(&[("amount", SortOrder::Descending), ("id", SortOrder::Ascending)])
+        .sort_by(&[
+            ("amount", SortOrder::Descending),
+            ("id", SortOrder::Ascending),
+        ])
         .unwrap();
     let mut ref_ids: Vec<usize> = (0..n).collect();
     ref_ids.sort_by(|&a, &b| {
@@ -1304,7 +1448,10 @@ fn large_benchmark_shaped_roundtrip_and_ops() {
             _ => unreachable!(),
         })
         .collect();
-    assert_eq!(got_ids, ref_ids.iter().map(|&i| i as i64).collect::<Vec<_>>());
+    assert_eq!(
+        got_ids,
+        ref_ids.iter().map(|&i| i as i64).collect::<Vec<_>>()
+    );
 
     // Inner join against a small lookup table.
     let right = Table::from_columns(vec![

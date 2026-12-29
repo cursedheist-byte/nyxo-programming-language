@@ -296,9 +296,8 @@ impl OpenAiStreamDecoder {
                 self.done = true;
                 continue;
             }
-            let json = Json::parse(data).map_err(|e| {
-                AgentError::Provider(format!("SSE data is not valid JSON: {}", e))
-            })?;
+            let json = Json::parse(data)
+                .map_err(|e| AgentError::Provider(format!("SSE data is not valid JSON: {}", e)))?;
             if let Some(err) = json.get("error") {
                 if !err.is_null() {
                     let msg = err
@@ -318,10 +317,7 @@ impl OpenAiStreamDecoder {
             if let Some(u) = json.get("usage") {
                 if !u.is_null() {
                     let get = |k: &str| -> u64 {
-                        u.get(k)
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0)
-                            .max(0) as u64
+                        u.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64
                     };
                     let p = get("prompt_tokens");
                     let c = get("completion_tokens");
@@ -342,9 +338,10 @@ impl OpenAiStreamDecoder {
                 Some(c) => c,
                 None => continue,
             };
-            let first = match choices.iter().find(|c| {
-                c.get("index").and_then(|v| v.as_i64()).unwrap_or(0) == 0
-            }) {
+            let first = match choices
+                .iter()
+                .find(|c| c.get("index").and_then(|v| v.as_i64()).unwrap_or(0) == 0)
+            {
                 Some(c) => c,
                 None => continue,
             };
@@ -499,7 +496,10 @@ mod tests {
             let s = ch.to_string();
             dec.feed(&s, &mut |d| deltas.push(d.to_string())).unwrap();
         }
-        let resp = dec.finish(&mut |d| deltas.push(d.to_string())).unwrap().unwrap();
+        let resp = dec
+            .finish(&mut |d| deltas.push(d.to_string()))
+            .unwrap()
+            .unwrap();
         assert!(dec.saw_sse());
         assert_eq!(deltas, vec!["Hel", "lo"]);
         assert_eq!(resp.message.content.as_deref(), Some("Hello"));
@@ -523,15 +523,27 @@ mod tests {
         .concat();
         let mut dec = OpenAiStreamDecoder::new();
         let mut deltas: Vec<String> = Vec::new();
-        dec.feed(&body[..37], &mut |d| deltas.push(d.to_string())).unwrap();
-        dec.feed(&body[37..], &mut |d| deltas.push(d.to_string())).unwrap();
-        let resp = dec.finish(&mut |d| deltas.push(d.to_string())).unwrap().unwrap();
+        dec.feed(&body[..37], &mut |d| deltas.push(d.to_string()))
+            .unwrap();
+        dec.feed(&body[37..], &mut |d| deltas.push(d.to_string()))
+            .unwrap();
+        let resp = dec
+            .finish(&mut |d| deltas.push(d.to_string()))
+            .unwrap()
+            .unwrap();
         assert!(deltas.is_empty());
         assert!(resp.message.content.is_none());
         assert_eq!(resp.message.tool_calls.len(), 2);
         assert_eq!(resp.message.tool_calls[0].id, "call_1");
         assert_eq!(resp.message.tool_calls[0].name, "add");
-        assert_eq!(resp.message.tool_calls[0].arguments.get("a").unwrap().as_i64(), Some(2));
+        assert_eq!(
+            resp.message.tool_calls[0]
+                .arguments
+                .get("a")
+                .unwrap()
+                .as_i64(),
+            Some(2)
+        );
         assert_eq!(resp.message.tool_calls[1].id, "call_2");
         assert_eq!(resp.message.tool_calls[1].name, "echo");
         assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));

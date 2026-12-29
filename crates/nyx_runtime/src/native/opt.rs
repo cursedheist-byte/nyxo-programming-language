@@ -174,9 +174,14 @@ pub(crate) fn remap_uses<F: FnMut(ValueId) -> ValueId>(inst: &mut InstKind, f: &
         InstKind::Un { a, .. } | InstKind::Truthy { val: a } | InstKind::Copy(a) => {
             *a = f(*a);
         }
-        InstKind::LoadGlobal { .. } | InstKind::ConstInt(_) | InstKind::ConstBigInt(_)
-        | InstKind::ConstFloat(_) | InstKind::ConstBool(_) | InstKind::ConstStr(_)
-        | InstKind::ConstNone | InstKind::Undef => {}
+        InstKind::LoadGlobal { .. }
+        | InstKind::ConstInt(_)
+        | InstKind::ConstBigInt(_)
+        | InstKind::ConstFloat(_)
+        | InstKind::ConstBool(_)
+        | InstKind::ConstStr(_)
+        | InstKind::ConstNone
+        | InstKind::Undef => {}
         InstKind::StoreGlobal { val, .. } => *val = f(*val),
         InstKind::Call { args, .. } | InstKind::Builtin { args, .. } => {
             for a in args.iter_mut() {
@@ -197,7 +202,9 @@ pub(crate) fn remap_uses<F: FnMut(ValueId) -> ValueId>(inst: &mut InstKind, f: &
                 *v = f(*v);
             }
         }
-        InstKind::AiMethod { obj, args, kwargs, .. } => {
+        InstKind::AiMethod {
+            obj, args, kwargs, ..
+        } => {
             *obj = f(*obj);
             for a in args.iter_mut() {
                 *a = f(*a);
@@ -269,9 +276,7 @@ fn fold_bin(f: &Func, op: BinOp, a: ValueId, b: ValueId) -> Option<InstKind> {
     let ta = f.values[a].ty.clone();
     let tb = f.values[b].ty.clone();
     // String constant folding
-    if let (InstKind::ConstStr(sa), InstKind::ConstStr(sb)) =
-        (f.insts.get(&a)?, f.insts.get(&b)?)
-    {
+    if let (InstKind::ConstStr(sa), InstKind::ConstStr(sb)) = (f.insts.get(&a)?, f.insts.get(&b)?) {
         if op == BinOp::Add {
             return Some(InstKind::ConstStr(format!("{}{}", sa, sb)));
         }
@@ -569,9 +574,17 @@ fn inline_small(module: &mut IrModule) {
 
 pub fn inline_pass(module: &mut IrModule) {
     for _ in 0..8 {
-        let before: usize = module.funcs.iter().map(|f| f.values.len()).fold(0usize, |a, b| a + b);
+        let before: usize = module
+            .funcs
+            .iter()
+            .map(|f| f.values.len())
+            .fold(0usize, |a, b| a + b);
         inline_small(module);
-        let after: usize = module.funcs.iter().map(|f| f.values.len()).fold(0usize, |a, b| a + b);
+        let after: usize = module
+            .funcs
+            .iter()
+            .map(|f| f.values.len())
+            .fold(0usize, |a, b| a + b);
         if after == before {
             break;
         }
@@ -892,15 +905,23 @@ fn fix_iter_builtins(module: &mut IrModule) {
                 .unwrap_or_default();
             for cv in cond_vals {
                 let bound = match f.insts.get(&cv) {
-                    Some(InstKind::Cmp { op: CmpOp::Lt, b, .. }) => Some(*b),
-                    Some(InstKind::Cmp { op: CmpOp::LtE, b, .. }) => Some(*b),
+                    Some(InstKind::Cmp {
+                        op: CmpOp::Lt, b, ..
+                    }) => Some(*b),
+                    Some(InstKind::Cmp {
+                        op: CmpOp::LtE, b, ..
+                    }) => Some(*b),
                     _ => None,
                 };
                 let bound = match bound {
                     Some(b) => b,
                     None => continue,
                 };
-                if let Some(InstKind::Builtin { kind: Builtin::Len, args }) = f.insts.get(&bound) {
+                if let Some(InstKind::Builtin {
+                    kind: Builtin::Len,
+                    args,
+                }) = f.insts.get(&bound)
+                {
                     if args.len() == 1 && args[0] == it && is_str {
                         changes.push((
                             bound,
@@ -933,7 +954,11 @@ fn lower_mods(module: &mut IrModule, ranges: &super::range::ModuleRanges) {
         let nvals = f.values.len();
         for v in 0..nvals {
             let (a, b) = match f.insts.get(&v) {
-                Some(InstKind::Bin { op: BinOp::Mod, a, b }) => (*a, *b),
+                Some(InstKind::Bin {
+                    op: BinOp::Mod,
+                    a,
+                    b,
+                }) => (*a, *b),
                 _ => continue,
             };
             let ra = match vr.get(a).copied().flatten() {
@@ -952,9 +977,7 @@ fn lower_mods(module: &mut IrModule, ranges: &super::range::ModuleRanges) {
                 // When both operands fit unsigned 32 bits, the remainder is
                 // exact in 32-bit unsigned arithmetic; this lets the C backend
                 // use narrower magic-multiply / SIMD-friendly sequences.
-                let u32_fit = !small
-                    && ra.hi <= u32::MAX as i128
-                    && rb.hi <= u32::MAX as i128;
+                let u32_fit = !small && ra.hi <= u32::MAX as i128 && rb.hi <= u32::MAX as i128;
                 changes.push((
                     v,
                     InstKind::Builtin {
@@ -1017,7 +1040,11 @@ fn fold_range_conds(module: &mut IrModule, ranges: &super::range::ModuleRanges) 
 /// `v` is `base * const` or `const * base`.
 fn as_small_mul(f: &Func, v: ValueId) -> Option<(ValueId, i64)> {
     match f.insts.get(&v)? {
-        InstKind::Bin { op: BinOp::Mul, a, b } => {
+        InstKind::Bin {
+            op: BinOp::Mul,
+            a,
+            b,
+        } => {
             if let Some(c) = const_int(f, *b) {
                 if matches!(f.values[*a].ty, Ty::Int) {
                     return Some((*a, c));
@@ -1211,10 +1238,7 @@ fn fuse_split_len(module: &mut IrModule) {
                 args: sargs,
             }) = f.insts.get(&sv)
             {
-                if method == "split"
-                    && sargs.len() == 1
-                    && matches!(f.values[*obj].rep, Rep::Str)
-                {
+                if method == "split" && sargs.len() == 1 && matches!(f.values[*obj].rep, Rep::Str) {
                     repl.push((v, sv, *obj, sargs[0]));
                 }
             }
@@ -1258,9 +1282,7 @@ fn fuse_char_cmp(module: &mut IrModule) {
         let mut changes: Vec<(ValueId, InstKind)> = Vec::new();
         for v in 0..n {
             let (op, a, b) = match f.insts.get(&v) {
-                Some(InstKind::Cmp { op, a, b })
-                    if matches!(op, CmpOp::Eq | CmpOp::NotEq) =>
-                {
+                Some(InstKind::Cmp { op, a, b }) if matches!(op, CmpOp::Eq | CmpOp::NotEq) => {
                     (*op, *a, *b)
                 }
                 _ => continue,
@@ -1544,18 +1566,43 @@ pub fn optimize_and_assign(module: &mut IrModule) -> Result<(), String> {
         for (fi, f) in module.funcs.iter().enumerate() {
             eprintln!("== func {} ==", f.name);
             for (v, info) in f.values.iter().enumerate() {
-                let r = ranges.per_func.get(fi).and_then(|fr| fr.get(v)).copied().flatten();
-                eprintln!("  v{} ty={:?} range={:?} inst={:?}", v, info.ty, r, f.insts.get(&v));
+                let r = ranges
+                    .per_func
+                    .get(fi)
+                    .and_then(|fr| fr.get(v))
+                    .copied()
+                    .flatten();
+                eprintln!(
+                    "  v{} ty={:?} range={:?} inst={:?}",
+                    v,
+                    info.ty,
+                    r,
+                    f.insts.get(&v)
+                );
             }
             for (li, m) in f.loops.iter().enumerate() {
-                eprintln!("  loop{} header={} exit={} trips={:?} range_iv={:?}", li, m.header, m.exit, m.trip_count, m.range_iv);
+                eprintln!(
+                    "  loop{} header={} exit={} trips={:?} range_iv={:?}",
+                    li, m.header, m.exit, m.trip_count, m.range_iv
+                );
             }
             for (bi, blk) in f.blocks.iter().enumerate() {
                 for v in &blk.insts {
                     match f.insts.get(v) {
-                        Some(InstKind::GetItem { obj, key }) | Some(InstKind::SetItem { obj, key, .. }) => {
-                            let br = ranges.block_vals.get(fi).and_then(|bv| bv.get(bi)).and_then(|m| m.get(key)).copied();
-                            let vr = ranges.per_func.get(fi).and_then(|fr| fr.get(*key)).copied().flatten();
+                        Some(InstKind::GetItem { obj, key })
+                        | Some(InstKind::SetItem { obj, key, .. }) => {
+                            let br = ranges
+                                .block_vals
+                                .get(fi)
+                                .and_then(|bv| bv.get(bi))
+                                .and_then(|m| m.get(key))
+                                .copied();
+                            let vr = ranges
+                                .per_func
+                                .get(fi)
+                                .and_then(|fr| fr.get(*key))
+                                .copied()
+                                .flatten();
                             eprintln!("  bb{} v{} item obj=v{} key=v{} block_key_range={:?} val_range={:?}", bi, v, obj, key, br, vr);
                         }
                         _ => {}

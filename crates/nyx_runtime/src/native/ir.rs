@@ -146,18 +146,46 @@ pub enum InstKind {
     /// Placeholder for a variable that is read before being assigned on some
     /// path.  Type inference unifies it away; codegen emits a zero value.
     Undef,
-    Bin { op: BinOp, a: ValueId, b: ValueId },
-    Un { op: UnOp, a: ValueId },
-    Cmp { op: CmpOp, a: ValueId, b: ValueId },
+    Bin {
+        op: BinOp,
+        a: ValueId,
+        b: ValueId,
+    },
+    Un {
+        op: UnOp,
+        a: ValueId,
+    },
+    Cmp {
+        op: CmpOp,
+        a: ValueId,
+        b: ValueId,
+    },
     /// Python truthiness conversion to Bool.
-    Truthy { val: ValueId },
-    LoadGlobal { name: String },
-    StoreGlobal { name: String, val: ValueId },
+    Truthy {
+        val: ValueId,
+    },
+    LoadGlobal {
+        name: String,
+    },
+    StoreGlobal {
+        name: String,
+        val: ValueId,
+    },
     /// Direct call of a user function by its IR name.
-    Call { func: String, args: Vec<ValueId> },
-    Builtin { kind: Builtin, args: Vec<ValueId> },
+    Call {
+        func: String,
+        args: Vec<ValueId>,
+    },
+    Builtin {
+        kind: Builtin,
+        args: Vec<ValueId>,
+    },
     /// Method call on a value (class method, list/str/dict/set/file method).
-    MethodCall { obj: ValueId, method: String, args: Vec<ValueId> },
+    MethodCall {
+        obj: ValueId,
+        method: String,
+        args: Vec<ValueId>,
+    },
     /// Call into the `nyx_ai` tensor runtime (constructor or module function).
     AiCall {
         name: String,
@@ -177,23 +205,78 @@ pub enum InstKind {
         inputs: Vec<ValueId>,
         ops: Vec<FusedOp>,
     },
-    MakeList { elems: Vec<ValueId> },
-    MakeDict { pairs: Vec<(ValueId, ValueId)> },
-    MakeSet { elems: Vec<ValueId> },
-    MakeObject { class: String, args: Vec<ValueId> },
-    GetAttr { obj: ValueId, name: String },
-    SetAttr { obj: ValueId, name: String, val: ValueId },
-    GetItem { obj: ValueId, key: ValueId },
-    SetItem { obj: ValueId, key: ValueId, val: ValueId },
+    MakeList {
+        elems: Vec<ValueId>,
+    },
+    MakeDict {
+        pairs: Vec<(ValueId, ValueId)>,
+    },
+    MakeSet {
+        elems: Vec<ValueId>,
+    },
+    MakeObject {
+        class: String,
+        args: Vec<ValueId>,
+    },
+    GetAttr {
+        obj: ValueId,
+        name: String,
+    },
+    SetAttr {
+        obj: ValueId,
+        name: String,
+        val: ValueId,
+    },
+    GetItem {
+        obj: ValueId,
+        key: ValueId,
+    },
+    SetItem {
+        obj: ValueId,
+        key: ValueId,
+        val: ValueId,
+    },
     /// List indexing proven in bounds by range + list-length analysis.
-    GetItemUnchecked { obj: ValueId, key: ValueId },
-    SetItemUnchecked { obj: ValueId, key: ValueId, val: ValueId },
-    DelItem { obj: ValueId, key: ValueId },
+    GetItemUnchecked {
+        obj: ValueId,
+        key: ValueId,
+    },
+    SetItemUnchecked {
+        obj: ValueId,
+        key: ValueId,
+        val: ValueId,
+    },
+    DelItem {
+        obj: ValueId,
+        key: ValueId,
+    },
     /// Low-bit-width arithmetic under a mask `(1 << bits) - 1` for BigInts.
-    BigMulLow { a: ValueId, b: ValueId, bits: u32, square: bool },
-    BigAddLow { a: ValueId, b: ValueId, bits: u32 },
-    BigMulSmallAddLow { a: ValueId, small: i64, add: ValueId, bits: u32, add_small: bool },
-    BigMulAddLow { a: ValueId, b: ValueId, add: ValueId, bits: u32, square: bool, add_small: bool },
+    BigMulLow {
+        a: ValueId,
+        b: ValueId,
+        bits: u32,
+        square: bool,
+    },
+    BigAddLow {
+        a: ValueId,
+        b: ValueId,
+        bits: u32,
+    },
+    BigMulSmallAddLow {
+        a: ValueId,
+        small: i64,
+        add: ValueId,
+        bits: u32,
+        add_small: bool,
+    },
+    BigMulAddLow {
+        a: ValueId,
+        b: ValueId,
+        add: ValueId,
+        bits: u32,
+        square: bool,
+        add_small: bool,
+    },
     /// Identity/reference copy inserted by optimisation passes.
     Copy(ValueId),
 }
@@ -560,9 +643,7 @@ impl Func {
     pub fn succs(&self, b: BlockId) -> Vec<BlockId> {
         match &self.blocks[b].term {
             Term::Goto(t) => vec![*t],
-            Term::Branch {
-                then_b, else_b, ..
-            } => vec![*then_b, *else_b],
+            Term::Branch { then_b, else_b, .. } => vec![*then_b, *else_b],
             _ => Vec::new(),
         }
     }
@@ -571,9 +652,7 @@ impl Func {
         for (b, blk) in self.blocks.iter().enumerate() {
             for s in match &blk.term {
                 Term::Goto(t) => vec![*t],
-                Term::Branch {
-                    then_b, else_b, ..
-                } => vec![*then_b, *else_b],
+                Term::Branch { then_b, else_b, .. } => vec![*then_b, *else_b],
                 _ => Vec::new(),
             } {
                 preds[s].push(b);

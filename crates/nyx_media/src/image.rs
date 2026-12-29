@@ -262,10 +262,10 @@ impl Image {
                 let p11 = (y1 * w + x1) * c;
                 let dst = (y * new_w + x) * c;
                 for ch in 0..c {
-                    let top = self.data[p00 + ch] as f32 * (1.0 - wx)
-                        + self.data[p01 + ch] as f32 * wx;
-                    let bot = self.data[p10 + ch] as f32 * (1.0 - wx)
-                        + self.data[p11 + ch] as f32 * wx;
+                    let top =
+                        self.data[p00 + ch] as f32 * (1.0 - wx) + self.data[p01 + ch] as f32 * wx;
+                    let bot =
+                        self.data[p10 + ch] as f32 * (1.0 - wx) + self.data[p11 + ch] as f32 * wx;
                     let v = top * (1.0 - wy) + bot * wy;
                     out[dst + ch] = (v + 0.5).floor().clamp(0.0, 255.0) as u8;
                 }
@@ -475,9 +475,7 @@ fn decode_png_impl(bytes: &[u8]) -> Result<Image> {
                 let bpp = ((bits_per_pixel + 7) / 8).max(1);
                 let stride = (width * bits_per_pixel + 7) / 8;
                 if stride.saturating_mul(height) > 400_000_000 {
-                    return Err(MediaError::Format(
-                        "PNG payload is too large".to_string(),
-                    ));
+                    return Err(MediaError::Format("PNG payload is too large".to_string()));
                 }
                 let _ = pixels;
                 header = Some(Header {
@@ -796,7 +794,12 @@ fn encode_png_impl(img: &Image) -> Vec<u8> {
     } else {
         (raw_len + STORED_CHUNK - 1) / STORED_CHUNK
     };
-    let z_len = 2 + if raw_len == 0 { 5 } else { raw_len + n_blocks * 5 } + 4;
+    let z_len =
+        2 + if raw_len == 0 {
+            5
+        } else {
+            raw_len + n_blocks * 5
+        } + 4;
     let mut out = Vec::with_capacity(8 + 25 + 12 + z_len + 12 + 32);
     out.extend_from_slice(&PNG_SIG);
     let mut ihdr = [0u8; 13];
@@ -836,8 +839,7 @@ fn encode_png_impl(img: &Image) -> Vec<u8> {
                 } else {
                     let data_col = col - 1;
                     let take = left.min(stride - data_col);
-                    let src = &img.data[row * stride + data_col
-                        ..row * stride + data_col + take];
+                    let src = &img.data[row * stride + data_col..row * stride + data_col + take];
                     out.extend_from_slice(src);
                     adler.update(src);
                     left -= take;
@@ -876,8 +878,12 @@ fn decode_bmp_impl(bytes: &[u8]) -> Result<Image> {
         return Err(MediaError::Format("not a BMP file".to_string()));
     }
     let le_u16 = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-    let le_u32 = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-    let le_i32 = |off: usize| i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let le_u32 = |off: usize| {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let le_i32 = |off: usize| {
+        i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
     let data_off = le_u32(10) as usize;
     let dib_size = le_u32(14) as usize;
     if dib_size < 40 || bytes.len() < 14 + dib_size {
@@ -994,7 +1000,9 @@ fn decode_ppm_impl(bytes: &[u8]) -> Result<Image> {
     pos += 1; // exactly one whitespace byte after maxval
     let (width, height, maxval) = (tokens[0], tokens[1], tokens[2]);
     if width == 0 || height == 0 {
-        return Err(MediaError::Format("PPM dimensions must be positive".to_string()));
+        return Err(MediaError::Format(
+            "PPM dimensions must be positive".to_string(),
+        ));
     }
     if maxval != 255 {
         return Err(MediaError::Unsupported(format!(
@@ -1010,7 +1018,9 @@ fn decode_ppm_impl(bytes: &[u8]) -> Result<Image> {
         .checked_mul(channels as usize)
         .ok_or_else(|| MediaError::Format("PPM size overflow".to_string()))?;
     if bytes.len() - pos < need {
-        return Err(MediaError::Format("PPM pixel data is truncated".to_string()));
+        return Err(MediaError::Format(
+            "PPM pixel data is truncated".to_string(),
+        ));
     }
     Image::new(width, height, channels, bytes[pos..pos + need].to_vec())
 }

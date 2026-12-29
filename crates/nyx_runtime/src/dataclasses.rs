@@ -61,14 +61,24 @@ pub fn field(
     let missing = missing_value(interp)?;
     {
         let mut b = inst.borrow_mut();
-        b.attrs.borrow_mut().insert_str("default", pick(0, "default", missing.clone()));
-        b.attrs.borrow_mut().insert_str("default_factory", pick(1, "default_factory", missing),
-        );
-        b.attrs.borrow_mut().insert_str("init", pick(2, "init", Value::Bool(true)));
-        b.attrs.borrow_mut().insert_str("repr", pick(3, "repr", Value::Bool(true)));
-        b.attrs.borrow_mut().insert_str("compare", pick(4, "compare", Value::Bool(true)));
-        b.attrs.borrow_mut().insert_str("kw_only", pick(5, "kw_only", Value::Bool(false)),
-        );
+        b.attrs
+            .borrow_mut()
+            .insert_str("default", pick(0, "default", missing.clone()));
+        b.attrs
+            .borrow_mut()
+            .insert_str("default_factory", pick(1, "default_factory", missing));
+        b.attrs
+            .borrow_mut()
+            .insert_str("init", pick(2, "init", Value::Bool(true)));
+        b.attrs
+            .borrow_mut()
+            .insert_str("repr", pick(3, "repr", Value::Bool(true)));
+        b.attrs
+            .borrow_mut()
+            .insert_str("compare", pick(4, "compare", Value::Bool(true)));
+        b.attrs
+            .borrow_mut()
+            .insert_str("kw_only", pick(5, "kw_only", Value::Bool(false)));
     }
     Ok(Value::Instance(inst))
 }
@@ -304,12 +314,22 @@ pub fn decorate(
         let obj = Rc::new(RefCell::new(Instance::new(Rc::clone(&marker))));
         {
             let mut b = obj.borrow_mut();
-            b.attrs.borrow_mut().insert_str("name", Value::str(&field.name));
+            b.attrs
+                .borrow_mut()
+                .insert_str("name", Value::str(&field.name));
             b.attrs.borrow_mut().insert_str("type", annotation.clone());
-            b.attrs.borrow_mut().insert_str("repr", Value::Bool(field.repr));
-            b.attrs.borrow_mut().insert_str("compare", Value::Bool(field.compare));
-            b.attrs.borrow_mut().insert_str("init", Value::Bool(field.init));
-            b.attrs.borrow_mut().insert_str("kw_only", Value::Bool(field.kw_only));
+            b.attrs
+                .borrow_mut()
+                .insert_str("repr", Value::Bool(field.repr));
+            b.attrs
+                .borrow_mut()
+                .insert_str("compare", Value::Bool(field.compare));
+            b.attrs
+                .borrow_mut()
+                .insert_str("init", Value::Bool(field.init));
+            b.attrs
+                .borrow_mut()
+                .insert_str("kw_only", Value::Bool(field.kw_only));
             let dflt = match &field.default {
                 Some(d) => d.clone(),
                 None => missing_value(interp)?,
@@ -624,7 +644,7 @@ pub fn compile(source: &str, name: &str) -> Result<Value, NyxError> {
                 has_yield: std::cell::Cell::new(None),
                 vm_chunk: RefCell::new(None),
                 jit_code: RefCell::new(None),
-            jit_dead: std::cell::Cell::new(false),
+                jit_dead: std::cell::Cell::new(false),
                 call_count: std::cell::Cell::new(0),
             };
             return Ok(Value::Function(Rc::new(func)));

@@ -915,7 +915,10 @@ impl Compiler {
         let fast_end_jump;
         match &s.kind {
             StmtKind::For {
-                target, body, orelse, ..
+                target,
+                body,
+                orelse,
+                ..
             } => {
                 self.emit(Instr::GetIter);
                 let head = self.here();
@@ -969,7 +972,10 @@ impl Compiler {
         }
         match &s.kind {
             StmtKind::For {
-                target, body, orelse, ..
+                target,
+                body,
+                orelse,
+                ..
             } => {
                 // The iterable evaluated above is still on the stack, so it is
                 // not evaluated a second time.
@@ -1339,10 +1345,7 @@ pub fn verify_chunk(chunk: &Chunk) -> Result<(), String> {
                     return Err(format!("ip {ip}: constant index {i} out of range"));
                 }
             }
-            Instr::LoadName(i)
-            | Instr::StoreName(i)
-            | Instr::LoadAttr(i)
-            | Instr::StoreAttr(i) => {
+            Instr::LoadName(i) | Instr::StoreName(i) | Instr::LoadAttr(i) | Instr::StoreAttr(i) => {
                 if i as usize >= chunk.names.len() {
                     return Err(format!("ip {ip}: name index {i} out of range"));
                 }
@@ -1670,7 +1673,10 @@ impl Interp {
             Value::Bytes(bytes) => Ok(IterState::Bytes { bytes, idx: 0 }),
             Value::Generator(_) | Value::Instance(_) => {
                 if let Some(it) = self.streaming_iterator(&v) {
-                    return Ok(IterState::Streaming { iter: it, done: false });
+                    return Ok(IterState::Streaming {
+                        iter: it,
+                        done: false,
+                    });
                 }
                 let items = self.iter_values(&v)?;
                 Ok(IterState::Items { items, idx: 0 })
@@ -1693,7 +1699,10 @@ impl Interp {
         slots: &mut [Option<Value>],
         globals: Option<&Env>,
     ) -> Result<Value, NyxError> {
-        let mut stack = self.stack_pool.pop().unwrap_or_else(|| Vec::with_capacity(16));
+        let mut stack = self
+            .stack_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(16));
         stack.clear();
         let result = self.run_chunk_inner(chunk, env, slots, globals, &mut stack);
         stack.clear();
@@ -2083,12 +2092,7 @@ impl Interp {
                         None
                     };
                     let obj = stack.pop().unwrap();
-                    let v = try_vm!(
-                        self,
-                        chunk,
-                        cur,
-                        self.slice_value(&obj, lower, upper, step)
-                    );
+                    let v = try_vm!(self, chunk, cur, self.slice_value(&obj, lower, upper, step));
                     stack.push(v);
                 }
                 Instr::Subscript => {
@@ -2465,7 +2469,6 @@ fn bind_params_slots(
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2720,7 +2723,8 @@ mod tests {
 
     #[test]
     fn short_circuit_boolean_operators() {
-        let src = "def f(a, b):\n    return a and b, a or b\nprint(f(0, 5), f(3, 5), f(0, 0), f(3, 0))\n";
+        let src =
+            "def f(a, b):\n    return a and b, a or b\nprint(f(0, 5), f(3, 5), f(0, 0), f(3, 0))\n";
         let (out, _) = run_program(src);
         assert_eq!(out, "(0, 5) (5, 3) (0, 0) (0, 3)\n");
     }
@@ -2836,7 +2840,9 @@ mod tests {
         let chunk = function_chunk(&interp, "add");
         let instrs = chunk.instrs_snapshot();
         assert!(
-            instrs.iter().any(|i| matches!(i, Instr::Binary(BinOp::Add))),
+            instrs
+                .iter()
+                .any(|i| matches!(i, Instr::Binary(BinOp::Add))),
             "{:?}",
             instrs
         );
@@ -2850,7 +2856,9 @@ mod tests {
         assert_eq!(out, "1225\nab\n4.0\n");
         let chunk = function_chunk(&interp, "add");
         let instrs = chunk.instrs_snapshot();
-        assert!(instrs.iter().any(|i| matches!(i, Instr::Binary(BinOp::Add))));
+        assert!(instrs
+            .iter()
+            .any(|i| matches!(i, Instr::Binary(BinOp::Add))));
         assert!(!instrs.iter().any(|i| matches!(i, Instr::BinaryInt(_))));
     }
 
@@ -2861,7 +2869,9 @@ mod tests {
         assert_eq!(out, "25 True\n");
         let chunk = function_chunk(&interp, "lt");
         let instrs = chunk.instrs_snapshot();
-        assert!(instrs.iter().any(|i| matches!(i, Instr::Compare(CmpOp::Lt))));
+        assert!(instrs
+            .iter()
+            .any(|i| matches!(i, Instr::Compare(CmpOp::Lt))));
         assert!(!instrs.iter().any(|i| matches!(i, Instr::CompareInt(_))));
     }
 

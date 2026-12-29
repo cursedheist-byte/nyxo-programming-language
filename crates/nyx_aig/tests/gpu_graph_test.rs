@@ -65,7 +65,9 @@ fn assert_close(a: &Tensor, b: &Tensor, rtol: f64, atol: f64, what: &str) {
 
 #[test]
 fn gpu_compiled_graph_matches_cpu_on_matmul_elementwise_softmax_reduce() {
-    let Some(ctx) = open_or_skip("gpu_compiled_graph_matches_cpu_on_matmul_elementwise_softmax_reduce") else {
+    let Some(ctx) =
+        open_or_skip("gpu_compiled_graph_matches_cpu_on_matmul_elementwise_softmax_reduce")
+    else {
         return;
     };
     let stream = ctx.default_stream();
@@ -96,7 +98,9 @@ fn gpu_compiled_graph_matches_cpu_on_matmul_elementwise_softmax_reduce() {
     assert_close(&gpu[0], &cpu[0], 2e-4, 2e-4, "softmax output");
     assert_close(&gpu[1], &cpu[1], 2e-4, 2e-4, "sum output");
     // Softmax rows sum to 1 within tolerance.
-    let row_sums = nyx_tensor::sum_axis(&gpu[0], 1, false).unwrap().to_vec_f64();
+    let row_sums = nyx_tensor::sum_axis(&gpu[0], 1, false)
+        .unwrap()
+        .to_vec_f64();
     for (i, s) in row_sums.iter().enumerate() {
         assert!((s - 1.0).abs() < 1e-4, "row {} sum = {}", i, s);
     }
@@ -234,7 +238,10 @@ fn expect_unsupported(g: &Graph, needles: &[&str]) {
                 );
             }
         }
-        other => panic!("expected UnsupportedOp containing {:?}, got {:?}", needles, other),
+        other => panic!(
+            "expected UnsupportedOp containing {:?}, got {:?}",
+            needles, other
+        ),
     }
 }
 
@@ -328,7 +335,10 @@ fn gpu_unsupported_ops_fail_explicitly_at_compile() {
     let a = g.add(Op::Unary(ElemUnary::Relu), &[x]).unwrap();
     let b = g.add(Op::Unary(ElemUnary::Sigmoid), &[a]).unwrap();
     g.set_outputs(&[b]).unwrap();
-    assert!(fuse_elementwise(&mut g) > 0, "expected a fused elementwise node");
+    assert!(
+        fuse_elementwise(&mut g) > 0,
+        "expected a fused elementwise node"
+    );
     expect_unsupported(&g, &["fused elementwise", "CPU-only"]);
     // The same graph compiles for the GPU when left unfused.
     let mut unfused = Graph::new();

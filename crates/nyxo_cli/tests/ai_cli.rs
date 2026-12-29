@@ -6,11 +6,7 @@ fn bin() -> &'static str {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "nyxo_ai_cli_{}_{}",
-        std::process::id(),
-        name
-    ));
+    let dir = std::env::temp_dir().join(format!("nyxo_ai_cli_{}_{}", std::process::id(), name));
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -60,7 +56,12 @@ fn ai_init_check_doctor_train_infer_roundtrip() {
     assert!(!again.status.success());
     // Rejects path-like names.
     let bad_name = run_in(&dir, &["ai", "init", "other", "--name", "../evil"]);
-    assert_eq!(bad_name.status.code(), Some(2), "stderr: {}", stderr(&bad_name));
+    assert_eq!(
+        bad_name.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr(&bad_name)
+    );
 
     // check: human and JSON forms, plus a failing file.
     let check = run_in(
@@ -75,7 +76,11 @@ fn ai_init_check_doctor_train_infer_roundtrip() {
     );
     assert!(check.status.success(), "stderr: {}", stderr(&check));
     let text = stdout(&check);
-    assert!(text.contains("ok: proj/main.nyx (uses nyxo.ai)"), "{}", text);
+    assert!(
+        text.contains("ok: proj/main.nyx (uses nyxo.ai)"),
+        "{}",
+        text
+    );
     assert_eq!(text.lines().count(), 3, "{}", text);
     let check_json = run_in(&dir, &["ai", "check", "proj/main.nyx", "--json"]);
     assert!(check_json.status.success());
@@ -129,7 +134,11 @@ fn ai_init_check_doctor_train_infer_roundtrip() {
     assert!(text.contains("Epoch 4/4"), "{}", text);
     assert!(text.contains("final loss:"), "{}", text);
     let timing = stderr(&train);
-    assert!(timing.contains("ai train: train.nyx completed in"), "{}", timing);
+    assert!(
+        timing.contains("ai train: train.nyx completed in"),
+        "{}",
+        timing
+    );
     assert!(proj.join("model.nyxk").is_file());
 
     // infer: loads the checkpoint through the runtime and prints a prediction.
@@ -148,15 +157,27 @@ fn ai_init_check_doctor_train_infer_roundtrip() {
     assert!(infer.status.success(), "stderr: {}", stderr(&infer));
     let text = stdout(&infer);
     let pred = text.trim();
-    assert!(pred == "0" || pred == "1", "unexpected prediction: {:?}", text);
+    assert!(
+        pred == "0" || pred == "1",
+        "unexpected prediction: {:?}",
+        text
+    );
     let timing = stderr(&infer);
-    assert!(timing.contains("ai infer: infer.nyx completed in"), "{}", timing);
+    assert!(
+        timing.contains("ai infer: infer.nyx completed in"),
+        "{}",
+        timing
+    );
 
     // Failing train entry points report a diagnostic and a non-zero exit.
     std::fs::write(proj.join("nofn.nyx"), "x = 1\n").unwrap();
     let nofn = run_in(&proj, &["ai", "train", "nofn.nyx", "--quiet"]);
     assert!(!nofn.status.success());
-    assert!(stderr(&nofn).contains("defines no top-level function `train`"), "{}", stderr(&nofn));
+    assert!(
+        stderr(&nofn).contains("defines no top-level function `train`"),
+        "{}",
+        stderr(&nofn)
+    );
     let usage = run_in(&proj, &["ai", "train", "train.nyx", "--epochs", "0"]);
     assert_eq!(usage.status.code(), Some(2));
 
@@ -169,7 +190,11 @@ fn ai_devices_and_benchmark_commands() {
     let devices = run_in(&dir, &["ai", "devices"]);
     assert!(devices.status.success());
     let text = stdout(&devices);
-    assert!(text.contains("usable training devices: cpu (best: cpu)"), "{}", text);
+    assert!(
+        text.contains("usable training devices: cpu (best: cpu)"),
+        "{}",
+        text
+    );
     let devices_json = run_in(&dir, &["ai", "devices", "--json"]);
     assert!(devices_json.status.success());
     let text = stdout(&devices_json);
@@ -191,10 +216,18 @@ fn ai_devices_and_benchmark_commands() {
 
     let unknown = run_in(&dir, &["ai", "frobnicate"]);
     assert_eq!(unknown.status.code(), Some(2));
-    assert!(stderr(&unknown).contains("unknown `nyxo ai` subcommand"), "{}", stderr(&unknown));
+    assert!(
+        stderr(&unknown).contains("unknown `nyxo ai` subcommand"),
+        "{}",
+        stderr(&unknown)
+    );
     let help = run_in(&dir, &["ai", "--help"]);
     assert!(help.status.success());
-    assert!(stdout(&help).contains("nyxo ai <subcommand>"), "{}", stdout(&help));
+    assert!(
+        stdout(&help).contains("nyxo ai <subcommand>"),
+        "{}",
+        stdout(&help)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

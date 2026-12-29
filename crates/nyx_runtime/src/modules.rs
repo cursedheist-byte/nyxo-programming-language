@@ -72,7 +72,10 @@ fn unary(op: UnaryOp, v: &Value) -> Result<Value, NyxError> {
             },
         },
         UnaryOp::Pos => match v {
-            Value::Int(_) | Value::Big(_) | Value::Float(_) | Value::Bool(_)
+            Value::Int(_)
+            | Value::Big(_)
+            | Value::Float(_)
+            | Value::Bool(_)
             | Value::Complex(_, _) => Ok(v.clone()),
             _ => Err(NyxError::type_error(format!(
                 "bad operand type for unary +: '{}'",
@@ -206,9 +209,9 @@ fn operator_call(name: &str, args: &[Value], interp: &mut Interp) -> Result<Valu
         // conversion a slice bound and a repeat count both perform.
         "index" => match args.first() {
             // `operator.index(True)` is the plain integer 1, not a bool.
-            Some(v) if crate::value::is_int_value(v) => Ok(
-                crate::value::int_value(crate::value::as_bigint(v).unwrap_or_default()),
-            ),
+            Some(v) if crate::value::is_int_value(v) => Ok(crate::value::int_value(
+                crate::value::as_bigint(v).unwrap_or_default(),
+            )),
             Some(other @ Value::Instance(_)) => {
                 for dunder in ["__index__", "__int__"] {
                     if let Ok(f) = interp.get_attr(other, dunder) {
@@ -682,7 +685,9 @@ fn template_call(args: &[Value], _interp: &mut Interp) -> Result<Value, NyxError
                 _ => String::new(),
             };
             inst.borrow_mut()
-                .attrs.borrow_mut().insert_str("template", Value::str(&text));
+                .attrs
+                .borrow_mut()
+                .insert_str("template", Value::str(&text));
             Ok(Value::None)
         }
         "get_identifiers" | "substitute" | "safe_substitute" => {

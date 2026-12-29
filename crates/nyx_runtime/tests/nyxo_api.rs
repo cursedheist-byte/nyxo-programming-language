@@ -22,12 +22,7 @@ struct Outcome {
 
 fn scratch_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "nyxo_api_{}_{}_{}",
-        std::process::id(),
-        tag,
-        n
-    ));
+    let dir = std::env::temp_dir().join(format!("nyxo_api_{}_{}_{}", std::process::id(), tag, n));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
@@ -75,11 +70,7 @@ fn run_err(tag: &str, source: &str) -> String {
     let dir = scratch_dir(tag);
     let out = run_in(&dir, source);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        !out.ok,
-        "program unexpectedly succeeded:\n{}",
-        out.output
-    );
+    assert!(!out.ok, "program unexpectedly succeeded:\n{}", out.output);
     out.error
 }
 
@@ -112,12 +103,12 @@ print(model.compiled, model.device)
 "#,
     );
     let lines: Vec<&str> = out.trim().lines().collect();
-    assert!(f(lines[0]) > 0.3, "initial loss should be high: {}", lines[0]);
     assert!(
-        f(lines[1]) < 0.05,
-        "final loss should be low: {}",
-        lines[1]
+        f(lines[0]) > 0.3,
+        "initial loss should be high: {}",
+        lines[0]
     );
+    assert!(f(lines[1]) < 0.05, "final loss should be low: {}", lines[1]);
     assert!(
         f(lines[2]) >= 0.99,
         "training accuracy should reach 1.0: {}",
@@ -673,7 +664,10 @@ fn errors_are_clear_and_never_silent() {
     assert!(msg.contains("not compiled"), "{}", msg);
     let msg = run_err("msg_spec", "import nyxo.ai as ai\nai.AdamW(params=[])\n");
     assert!(msg.contains("takes no 'params'"), "{}", msg);
-    let msg = run_err("msg_cuda", "import nyxo.ai as ai\nmodel = ai.Sequential([ai.Dense(2, 2)])\nmodel.to('cuda')\n");
+    let msg = run_err(
+        "msg_cuda",
+        "import nyxo.ai as ai\nmodel = ai.Sequential([ai.Dense(2, 2)])\nmodel.to('cuda')\n",
+    );
     assert!(msg.contains("CUDA") || msg.contains("cuda"), "{}", msg);
     let msg = run_err("msg_kwarg", "import nyxo.ai as ai\nmodel = ai.Sequential([ai.Dense(2, 2)])\nd = ai.Dataset.from_arrays([[1.0, 2.0]], [0])\nmodel.fit(d, epochs=1, bogus=1)\n");
     assert!(msg.contains("'bogus'"), "{}", msg);
@@ -780,18 +774,28 @@ print(s)
     );
 
     let lines: Vec<&str> = out.trim().lines().collect();
-    assert_eq!(lines[0], "BatchNorm1d(2, eps=0.00001, momentum=0.1, training=true)");
+    assert_eq!(
+        lines[0],
+        "BatchNorm1d(2, eps=0.00001, momentum=0.1, training=true)"
+    );
     assert_eq!(lines[1], "-1.3416 -0.4472 -1.3416");
     assert_eq!(lines[2], "0.25 2.5");
     assert_eq!(lines[3], "1.0667 17.5667");
     assert_eq!(lines[4], "False 0.7262 True");
-    assert_eq!(lines[5], "['bias', 'running_mean', 'running_var', 'weight']");
+    assert_eq!(
+        lines[5],
+        "['bias', 'running_mean', 'running_var', 'weight']"
+    );
     assert_eq!(lines[6], "6.5613 6.5613");
     assert_eq!(lines[7], "True 1.0");
     assert_eq!(lines[8], "(8,) True");
     assert_eq!(lines[9], "True");
     assert_eq!(lines[10], "True");
-    assert!(out.contains("BatchNorm1d"), "summary missing BatchNorm1d: {}", out);
+    assert!(
+        out.contains("BatchNorm1d"),
+        "summary missing BatchNorm1d: {}",
+        out
+    );
     assert!(out.contains("Total params: 58"), "summary params: {}", out);
 }
 
@@ -846,14 +850,21 @@ print(m.evaluate(data)["loss"] < smoothed_loss)
     );
     let lines: Vec<&str> = out.trim().lines().collect();
     assert_eq!(lines[0], "0.1");
-    assert_eq!(lines[1], "ai.CrossEntropy(reduction='mean', label_smoothing=0.1)");
+    assert_eq!(
+        lines[1],
+        "ai.CrossEntropy(reduction='mean', label_smoothing=0.1)"
+    );
     assert_eq!(lines[2], "0.1");
     assert_eq!(lines[3], "0.0");
     assert_eq!(lines[4], "range: True");
     assert_eq!(lines[5], "kind: True");
     assert_eq!(lines[6], "0");
     assert_eq!(lines[7], "True");
-    assert!(f(lines[8]) >= 0.875, "accuracy with smoothed loss: {}", lines[8]);
+    assert!(
+        f(lines[8]) >= 0.875,
+        "accuracy with smoothed loss: {}",
+        lines[8]
+    );
     assert_eq!(lines[9], "True");
     assert_eq!(lines[10], "True");
     assert_eq!(lines[11], "True");
@@ -1085,7 +1096,10 @@ except OSError as e:
     );
     let _ = std::fs::remove_dir_all(&dir);
     let lines: Vec<&str> = out.trim().lines().collect();
-    assert_eq!(lines[0], "(8, 1, 4, 4) (8,) ['bright', 'dark'] classification");
+    assert_eq!(
+        lines[0],
+        "(8, 1, 4, 4) (8,) ['bright', 'dark'] classification"
+    );
     assert_eq!(lines[1], "True True");
     assert_eq!(lines[2], "[0, 0, 0, 0, 1, 1, 1, 1]");
     assert_eq!(lines[3], "(4, 1, 4, 4) (4,) True");

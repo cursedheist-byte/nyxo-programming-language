@@ -244,7 +244,10 @@ fn build_loops(f: &Func) -> Vec<LoopInfo> {
             if i == j || !loops[j].blocks.contains(&h) {
                 continue;
             }
-            if best.map(|b| loops[j].blocks.len() < loops[b].blocks.len()).unwrap_or(true) {
+            if best
+                .map(|b| loops[j].blocks.len() < loops[b].blocks.len())
+                .unwrap_or(true)
+            {
                 best = Some(j);
             }
         }
@@ -310,13 +313,12 @@ fn compute_pts(f: &Func, site_info: &HashMap<ValueId, SiteInfo>) -> Vec<Pts> {
                         }
                     }
                 }
-                InstKind::Bin {
-                    op: BinOp::Mul, ..
-                } if site_info.contains_key(&v) => {
+                InstKind::Bin { op: BinOp::Mul, .. } if site_info.contains_key(&v) => {
                     p.locs.insert(Loc::Site(v));
                 }
                 InstKind::Builtin {
-                    kind: Builtin::ListRepeat, ..
+                    kind: Builtin::ListRepeat,
+                    ..
                 } if site_info.contains_key(&v) => {
                     p.locs.insert(Loc::Site(v));
                 }
@@ -397,7 +399,11 @@ fn compute_escape(
                         }
                     }
                 }
-                InstKind::Bin { op: BinOp::Mul, a, b } => {
+                InstKind::Bin {
+                    op: BinOp::Mul,
+                    a,
+                    b,
+                } => {
                     if let Some(SiteInfo::Repeat { src, .. }) = site_info.get(v) {
                         let c = Loc::Site(*v);
                         for l in &pts[*src].locs {
@@ -587,7 +593,9 @@ fn compute_escape(
                         }
                     }
                 }
-                InstKind::AiMethod { obj, args, kwargs, .. } => {
+                InstKind::AiMethod {
+                    obj, args, kwargs, ..
+                } => {
                     for x in std::iter::once(obj)
                         .chain(args.iter())
                         .chain(kwargs.iter().map(|(_, v2)| v2))
@@ -675,7 +683,11 @@ impl<'a> Bce<'a> {
                     Some(InstKind::MakeList { elems }) => {
                         site_info.insert(*v, SiteInfo::MakeList(elems.clone()));
                     }
-                    Some(InstKind::Bin { op: BinOp::Mul, a, b }) => {
+                    Some(InstKind::Bin {
+                        op: BinOp::Mul,
+                        a,
+                        b,
+                    }) => {
                         let al = is_list_val(f, *a);
                         let bl = is_list_val(f, *b);
                         if al && !bl {
@@ -684,9 +696,18 @@ impl<'a> Bce<'a> {
                             site_info.insert(*v, SiteInfo::Repeat { src: *b, count: *a });
                         }
                     }
-                    Some(InstKind::Builtin { kind: Builtin::ListRepeat, args }) => {
+                    Some(InstKind::Builtin {
+                        kind: Builtin::ListRepeat,
+                        args,
+                    }) => {
                         if args.len() >= 2 && is_list_val(f, args[0]) {
-                            site_info.insert(*v, SiteInfo::Repeat { src: args[0], count: args[1] });
+                            site_info.insert(
+                                *v,
+                                SiteInfo::Repeat {
+                                    src: args[0],
+                                    count: args[1],
+                                },
+                            );
                         }
                     }
                     Some(InstKind::MethodCall { obj, method, args })
@@ -824,8 +845,9 @@ impl<'a> Bce<'a> {
                     LenOp::Add(d) => {
                         if let Some(s) = st.len.get(l).cloned() {
                             let ns = match s {
-                                Sym::Const(r) => Rng::new(r.lo + d as i128, r.hi + d as i128)
-                                    .map(Sym::Const),
+                                Sym::Const(r) => {
+                                    Rng::new(r.lo + d as i128, r.hi + d as i128).map(Sym::Const)
+                                }
                                 Sym::Affine(base, rd) => {
                                     Rng::new(rd.lo + d as i128, rd.hi + d as i128)
                                         .map(|x| Sym::Affine(base, x))
@@ -950,7 +972,10 @@ impl<'a> Bce<'a> {
                 }
             }
             InstKind::Bin { op: BinOp::Mul, .. }
-            | InstKind::Builtin { kind: Builtin::ListRepeat, .. } => {
+            | InstKind::Builtin {
+                kind: Builtin::ListRepeat,
+                ..
+            } => {
                 if let Some(SiteInfo::Repeat { src, count }) = self.site_info.get(&v).cloned() {
                     self.step_repeat(st, v, src, count);
                 }
@@ -986,7 +1011,10 @@ impl<'a> Bce<'a> {
                     }
                 }
             }
-            InstKind::Builtin { kind: Builtin::ListAppend, args } => {
+            InstKind::Builtin {
+                kind: Builtin::ListAppend,
+                args,
+            } => {
                 if args.len() >= 2 {
                     let locs: Vec<Loc> = self.pts[args[0]].locs.iter().cloned().collect();
                     for c in &locs {
@@ -1049,11 +1077,10 @@ impl<'a> Bce<'a> {
                                     let added = match actual {
                                         Sym::Const(r) => Rng::new(r.lo + total.lo, r.hi + total.hi)
                                             .map(Sym::Const),
-                                        Sym::Affine(b, rd) => Rng::new(
-                                            rd.lo + total.lo,
-                                            rd.hi + total.hi,
-                                        )
-                                        .map(|x| Sym::Affine(b.clone(), x)),
+                                        Sym::Affine(b, rd) => {
+                                            Rng::new(rd.lo + total.lo, rd.hi + total.hi)
+                                                .map(|x| Sym::Affine(b.clone(), x))
+                                        }
                                     };
                                     if let Some(v) = added {
                                         out.len.insert(l.clone(), v);
@@ -1118,10 +1145,9 @@ impl<'a> Bce<'a> {
         }
         let mut body_entry = entry.clone();
         for l in entry.len.keys() {
-            body_entry.len.insert(
-                l.clone(),
-                Sym::Affine(l.clone(), Rng { lo: 0, hi: 0 }),
-            );
+            body_entry
+                .len
+                .insert(l.clone(), Sym::Affine(l.clone(), Rng { lo: 0, hi: 0 }));
         }
         let mut states: HashMap<BlockId, State> = HashMap::new();
         let mut queue: VecDeque<BlockId> = VecDeque::new();
@@ -1265,7 +1291,12 @@ impl<'a> Bce<'a> {
             }
         }
         if std::env::var("NYXO_DEBUG_BCE").is_ok() {
-            eprintln!("  slf li={} local keys={:?} exit={}", li, local.keys().collect::<Vec<_>>(), info_blocks.len());
+            eprintln!(
+                "  slf li={} local keys={:?} exit={}",
+                li,
+                local.keys().collect::<Vec<_>>(),
+                info_blocks.len()
+            );
         }
         for (b, st) in local {
             self.block_entry[b] = Some(st);
@@ -1325,12 +1356,7 @@ impl<'a> Bce<'a> {
     }
 
     fn key_range(&self, bi: usize, key: ValueId) -> Option<Rng> {
-        if let Some(m) = self
-            .ranges
-            .block_vals
-            .get(self.fi)
-            .and_then(|v| v.get(bi))
-        {
+        if let Some(m) = self.ranges.block_vals.get(self.fi).and_then(|v| v.get(bi)) {
             if let Some(r) = m.get(&key) {
                 return Some(*r);
             }
@@ -1389,7 +1415,11 @@ impl<'a> Bce<'a> {
                 );
             }
             for (b, e) in self.block_entry.iter().enumerate() {
-                eprintln!("entry bb{} = {:?}", b, e.as_ref().map(|s| (&s.len, &s.elem)));
+                eprintln!(
+                    "entry bb{} = {:?}",
+                    b,
+                    e.as_ref().map(|s| (&s.len, &s.elem))
+                );
             }
         }
         let mut rewrites = Vec::new();
@@ -1423,7 +1453,10 @@ impl<'a> Bce<'a> {
                         if self.check_unchecked(bi, &st, *obj, *key) {
                             rewrites.push((
                                 *v,
-                                InstKind::GetItemUnchecked { obj: *obj, key: *key },
+                                InstKind::GetItemUnchecked {
+                                    obj: *obj,
+                                    key: *key,
+                                },
                             ));
                         }
                     }
@@ -1458,7 +1491,11 @@ pub fn eliminate_bounds_checks(module: &mut IrModule, ranges: &ModuleRanges) {
         };
         if !rewrites.is_empty() {
             if std::env::var("NYXO_DEBUG_BCE").is_ok() {
-                eprintln!("bce: {} rewrites in {}", rewrites.len(), module.funcs[fi].name);
+                eprintln!(
+                    "bce: {} rewrites in {}",
+                    rewrites.len(),
+                    module.funcs[fi].name
+                );
             }
             let f = &mut module.funcs[fi];
             for (v, k) in rewrites {
@@ -1467,6 +1504,3 @@ pub fn eliminate_bounds_checks(module: &mut IrModule, ranges: &ModuleRanges) {
         }
     }
 }
-
-
-

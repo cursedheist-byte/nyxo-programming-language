@@ -91,7 +91,11 @@ fn tensor_of(v: &Value, what: &str) -> Result<Tensor, NyxError> {
         .ok_or_else(|| NyxError::type_error(format!("{} must be a tensor", what)))
 }
 
-fn reject_kwargs(kwargs: &[(String, Value)], allowed: &[&str], fname: &str) -> Result<(), NyxError> {
+fn reject_kwargs(
+    kwargs: &[(String, Value)],
+    allowed: &[&str],
+    fname: &str,
+) -> Result<(), NyxError> {
     for (k, _) in kwargs {
         if !allowed.contains(&k.as_str()) {
             return Err(NyxError::type_error(format!(
@@ -109,12 +113,17 @@ fn f32_list_arg(v: &Value, what: &str) -> Result<Vec<f32>, NyxError> {
 
 fn u32_arg(v: &Value, what: &str, fname: &str) -> Result<u32, NyxError> {
     let n = as_usize(v, what).map_err(|_| {
-        NyxError::value_error(format!("{}(): {} must be a non-negative integer", fname, what))
+        NyxError::value_error(format!(
+            "{}(): {} must be a non-negative integer",
+            fname, what
+        ))
     })?;
     if n == 0 || n > u32::MAX as usize {
         return Err(NyxError::value_error(format!(
             "{}(): {} must be in 1..={}",
-            fname, what, u32::MAX
+            fname,
+            what,
+            u32::MAX
         )));
     }
     Ok(n as u32)
@@ -320,7 +329,11 @@ fn summary_embedding_from_args(
         Some(v) => as_usize(v, "hop")?,
         None => 128,
     };
-    let mut sub = vec![Value::Int(n_mels as i64), Value::Int(n_fft as i64), Value::Int(hop as i64)];
+    let mut sub = vec![
+        Value::Int(n_mels as i64),
+        Value::Int(n_fft as i64),
+        Value::Int(hop as i64),
+    ];
     let mel = log_mel_from_args(wav, &sub, &[], fname, 0)?;
     let shape = mel.shape().to_vec();
     if shape.len() != 2 || shape[1] == 0 {
@@ -416,9 +429,8 @@ pub fn call_fn(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<Result<Value, NyxError>> {
-    let is_media = name.starts_with("vision_")
-        || name.starts_with("audio_")
-        || name.starts_with("video_");
+    let is_media =
+        name.starts_with("vision_") || name.starts_with("audio_") || name.starts_with("video_");
     if !is_media {
         return None;
     }
@@ -554,9 +566,8 @@ pub fn call_fn(
         "audio_save_wav" => (|| {
             let wav = wav_of(req_arg(args, kwargs, 0, "wav", name)?)?;
             let path = as_string(req_arg(args, kwargs, 1, "path", name)?, "path")?;
-            std::fs::write(&path, wav.wav.borrow().encode_pcm16()).map_err(|e| {
-                NyxError::new("OSError", format!("cannot write '{}': {}", path, e))
-            })?;
+            std::fs::write(&path, wav.wav.borrow().encode_pcm16())
+                .map_err(|e| NyxError::new("OSError", format!("cannot write '{}': {}", path, e)))?;
             Ok(Value::None)
         })(),
         "audio_wav_from_samples" => (|| {
@@ -590,7 +601,11 @@ pub fn call_fn(
         })(),
         "audio_resample" => (|| {
             let wav = wav_of(req_arg(args, kwargs, 0, "wav", name)?)?;
-            let rate = u32_arg(req_arg(args, kwargs, 1, "sample_rate", name)?, "sample_rate", name)?;
+            let rate = u32_arg(
+                req_arg(args, kwargs, 1, "sample_rate", name)?,
+                "sample_rate",
+                name,
+            )?;
             let out = wav.wav.borrow().resample_linear(rate).map_err(merr)?;
             Ok(wrap_wav(out))
         })(),
@@ -644,9 +659,8 @@ pub fn call_fn(
         "video_save_avi" => (|| {
             let v = video_of(req_arg(args, kwargs, 0, "video", name)?)?;
             let path = as_string(req_arg(args, kwargs, 1, "path", name)?, "path")?;
-            std::fs::write(&path, v.video.borrow().encode_avi()).map_err(|e| {
-                NyxError::new("OSError", format!("cannot write '{}': {}", path, e))
-            })?;
+            std::fs::write(&path, v.video.borrow().encode_avi())
+                .map_err(|e| NyxError::new("OSError", format!("cannot write '{}': {}", path, e)))?;
             Ok(Value::None)
         })(),
         "video_sample_temporal" => (|| {
@@ -885,7 +899,9 @@ pub fn call_method(
                     "sample_rate",
                     "resample",
                 )?;
-                Ok(wrap_wav(obj.wav.borrow().resample_linear(rate).map_err(merr)?))
+                Ok(wrap_wav(
+                    obj.wav.borrow().resample_linear(rate).map_err(merr)?,
+                ))
             })(),
             "to_mono" | "waveform" => (|| {
                 let mono = obj.wav.borrow().to_mono();
@@ -895,7 +911,9 @@ pub fn call_method(
             })(),
             "log_mel" => (|| {
                 let w = obj.wav.borrow();
-                Ok(wrap_tensor(log_mel_from_args(&w, rest, kwargs, "log_mel", 0)?))
+                Ok(wrap_tensor(log_mel_from_args(
+                    &w, rest, kwargs, "log_mel", 0,
+                )?))
             })(),
             "mfcc" => (|| {
                 let w = obj.wav.borrow();
@@ -962,11 +980,7 @@ pub fn call_method(
                     Image::rgb(v.width, v.height, raw.clone()).map_err(merr)?,
                 ))
             })(),
-            "to_tensor" => (|| {
-                Ok(wrap_tensor(
-                    obj.video.borrow().to_tensor().map_err(merr)?,
-                ))
-            })(),
+            "to_tensor" => (|| Ok(wrap_tensor(obj.video.borrow().to_tensor().map_err(merr)?)))(),
             "save_avi" => (|| {
                 let path = as_string(req_arg(rest, kwargs, 0, "path", "save_avi")?, "path")?;
                 std::fs::write(&path, obj.video.borrow().encode_avi()).map_err(|e| {
@@ -975,8 +989,10 @@ pub fn call_method(
                 Ok(Value::None)
             })(),
             "patch_embedding" => (|| {
-                let patch =
-                    as_usize(req_arg(rest, kwargs, 0, "patch", "patch_embedding")?, "patch")?;
+                let patch = as_usize(
+                    req_arg(rest, kwargs, 0, "patch", "patch_embedding")?,
+                    "patch",
+                )?;
                 Ok(wrap_tensor(
                     obj.video.borrow().patch_embedding(patch).map_err(merr)?,
                 ))
@@ -1026,7 +1042,9 @@ pub fn construct(
                 return Err(NyxError::value_error("Image fill must be in 0..=255"));
             }
             let data = vec![fill as u8; w * h * channels];
-            Ok(wrap_image(Image::new(w, h, channels as u8, data).map_err(merr)?))
+            Ok(wrap_image(
+                Image::new(w, h, channels as u8, data).map_err(merr)?,
+            ))
         })()),
         "nyxo.audio.Wav" => Some((|| {
             let samples = f32_list_arg(req_arg(args, kwargs, 0, "samples", "Wav")?, "samples")?;
@@ -1078,7 +1096,10 @@ pub fn static_call(
             Ok(wrap_image(Image::decode_file(&path).map_err(merr)?))
         })()),
         ("nyxo.vision.Image", "from_tensor") => Some((|| {
-            let x = tensor_of(req_arg(args, kwargs, 0, "tensor", "Image.from_tensor")?, "tensor")?;
+            let x = tensor_of(
+                req_arg(args, kwargs, 0, "tensor", "Image.from_tensor")?,
+                "tensor",
+            )?;
             let shape = x.shape().to_vec();
             if shape.len() != 3 {
                 return Err(NyxError::value_error(format!(
@@ -1106,7 +1127,10 @@ pub fn static_call(
             Ok(wrap_image(Image::new(w, h, c as u8, data).map_err(merr)?))
         })()),
         ("nyxo.audio.Wav", "from_samples") => Some((|| {
-            let samples = f32_list_arg(req_arg(args, kwargs, 0, "samples", "Wav.from_samples")?, "samples")?;
+            let samples = f32_list_arg(
+                req_arg(args, kwargs, 0, "samples", "Wav.from_samples")?,
+                "samples",
+            )?;
             let rate = match opt_arg(args, kwargs, 1, "sample_rate") {
                 Some(v) => u32_arg(v, "sample_rate", "Wav.from_samples")?,
                 None => 16000,
@@ -1133,7 +1157,9 @@ pub fn static_call(
             let path = as_string(req_arg(args, kwargs, 0, "path", "Wav.open")?, "path")?;
             Ok(wrap_wav(Wav::decode_file(&path).map_err(merr)?))
         })()),
-        ("nyxo.video.Video", "from_tensor") => Some(video_from_tensor(args, kwargs, "Video.from_tensor")),
+        ("nyxo.video.Video", "from_tensor") => {
+            Some(video_from_tensor(args, kwargs, "Video.from_tensor"))
+        }
         ("nyxo.video.Video", "open") => Some((|| {
             let path = as_string(req_arg(args, kwargs, 0, "path", "Video.open")?, "path")?;
             Ok(wrap_video(Video::decode_file(&path).map_err(merr)?))

@@ -18,9 +18,7 @@ pub fn ty_join(a: &Ty, b: &Ty) -> Ty {
         (Any, _) | (_, Any) => Any,
         (List(x), List(y)) => List(Box::new(ty_join(x, y))),
         (Set(x), Set(y)) => Set(Box::new(ty_join(x, y))),
-        (Dict(k1, v1), Dict(k2, v2)) => {
-            Dict(Box::new(ty_join(k1, k2)), Box::new(ty_join(v1, v2)))
-        }
+        (Dict(k1, v1), Dict(k2, v2)) => Dict(Box::new(ty_join(k1, k2)), Box::new(ty_join(v1, v2))),
         (Tuple(xs), Tuple(ys)) => {
             if xs.len() == ys.len() {
                 Tuple(xs.iter().zip(ys).map(|(x, y)| ty_join(x, y)).collect())
@@ -150,14 +148,12 @@ fn bin_type(op: BinOp, a: &Ty, b: &Ty) -> Ty {
             Some(Int) => Int,
             _ => Any,
         },
-        BinOp::LShift
-        | BinOp::RShift
-        | BinOp::BitOr
-        | BinOp::BitXor
-        | BinOp::BitAnd => match num(a, b) {
-            Some(_) => Int,
-            _ => Any,
-        },
+        BinOp::LShift | BinOp::RShift | BinOp::BitOr | BinOp::BitXor | BinOp::BitAnd => {
+            match num(a, b) {
+                Some(_) => Int,
+                _ => Any,
+            }
+        }
     }
 }
 
@@ -394,12 +390,12 @@ impl<'a> Infer<'a> {
             Ty::Str => match method {
                 "split" | "splitlines" | "rsplit" => Ty::list(Ty::Str),
                 "join" => Ty::Str,
-                "startswith" | "endswith" | "isdigit" | "isalpha" | "isspace"
-                | "isalnum" | "islower" | "isupper" => Ty::Bool,
+                "startswith" | "endswith" | "isdigit" | "isalpha" | "isspace" | "isalnum"
+                | "islower" | "isupper" => Ty::Bool,
                 "find" | "rfind" | "count" | "index" => Ty::Int,
-                "strip" | "lstrip" | "rstrip" | "lower" | "upper" | "replace"
-                | "title" | "capitalize" | "zfill" | "format" | "removeprefix"
-                | "removesuffix" | "encode" => Ty::Str,
+                "strip" | "lstrip" | "rstrip" | "lower" | "upper" | "replace" | "title"
+                | "capitalize" | "zfill" | "format" | "removeprefix" | "removesuffix"
+                | "encode" => Ty::Str,
                 _ => Ty::Undef,
             },
             Ty::File => match method {
@@ -422,7 +418,9 @@ impl<'a> Infer<'a> {
                         for (i, a) in args.iter().enumerate() {
                             if let Some(pv) = pvals.get(i + 1) {
                                 let ta = func.values[*a].ty.clone();
-                                if let Some(ci) = self.module.funcs.iter().position(|f| f.name == ir) {
+                                if let Some(ci) =
+                                    self.module.funcs.iter().position(|f| f.name == ir)
+                                {
                                     let _ = ci;
                                 }
                                 let _ = pv;
@@ -562,7 +560,9 @@ impl<'a> Infer<'a> {
                             let ta = func.values[*a].ty.clone();
                             if let Some(pv) = params.get(i + 1) {
                                 // Update callee param type directly.
-                                if let Some(ci) = self.module.funcs.iter().position(|f| f.name == init_ir) {
+                                if let Some(ci) =
+                                    self.module.funcs.iter().position(|f| f.name == init_ir)
+                                {
                                     let pval = *pv;
                                     let old = self.module.funcs[ci].values[pval].ty.clone();
                                     let new = ty_join(&old, &ta);

@@ -38,8 +38,8 @@ pub fn read_jsonl(text: &str) -> Result<Table> {
         if line.is_empty() {
             continue;
         }
-        let json = Json::parse(line)
-            .map_err(|e| DataError::Json(format!("line {}: {}", line_no, e)))?;
+        let json =
+            Json::parse(line).map_err(|e| DataError::Json(format!("line {}: {}", line_no, e)))?;
         let entries = match json {
             Json::Object(entries) => entries,
             _ => {

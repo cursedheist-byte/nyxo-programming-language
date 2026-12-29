@@ -27,7 +27,7 @@ use std::rc::Rc;
 use nyx_frontend::ast::Expr;
 
 use crate::interp::Interp;
-use crate::value::{rcstr, Builtin, Class, Dict, Instance, NyxError, RcStr, Value, StrMap};
+use crate::value::{rcstr, Builtin, Class, Dict, Instance, NyxError, RcStr, StrMap, Value};
 
 /// The class name a shadowing check and `type(display).__name__` report.
 pub const DISPLAY: &str = "display";
@@ -432,7 +432,9 @@ fn display_member(
                 )),
             };
             if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "capture_stderr") {
-                inst.attrs.borrow_mut().insert_str("__capture_stderr__", v.clone());
+                inst.attrs
+                    .borrow_mut()
+                    .insert_str("__capture_stderr__", v.clone());
             }
             inst.builtin = Some(Value::str(DISPLAY));
             Ok(Value::Instance(Rc::new(RefCell::new(inst))))
@@ -713,7 +715,7 @@ fn clone_function_shallow(f: &crate::value::Function) -> crate::value::Function 
         has_yield: std::cell::Cell::new(None),
         vm_chunk: RefCell::new(None),
         jit_code: RefCell::new(None),
-            jit_dead: std::cell::Cell::new(false),
+        jit_dead: std::cell::Cell::new(false),
         call_count: std::cell::Cell::new(0),
     }
 }

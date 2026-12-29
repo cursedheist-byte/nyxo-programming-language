@@ -139,10 +139,7 @@ pub fn cross_entropy_loss_smoothed(
     let wv = Var::leaf(w.cast(lp.dtype()));
     // Per-sample -log p[target] and mean_k(-log p_k).
     let nll = A::mul_scalar(&A::sum_axis(&A::mul(&lp, &wv)?, 1, false)?, -1.0)?;
-    let smooth = A::mul_scalar(
-        &A::sum_axis(&lp, 1, false)?,
-        -1.0 / classes as f64,
-    )?;
+    let smooth = A::mul_scalar(&A::sum_axis(&lp, 1, false)?, -1.0 / classes as f64)?;
     let mixed = A::add(
         &A::mul_scalar(&nll, 1.0 - label_smoothing)?,
         &A::mul_scalar(&smooth, label_smoothing)?,

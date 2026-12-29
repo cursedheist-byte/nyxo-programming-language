@@ -310,7 +310,10 @@ fn winhttp_plain_http_post_roundtrip_and_headers() {
     let transport = WinHttpTransport::new();
     let headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
-        ("Authorization".to_string(), "Bearer secret-token".to_string()),
+        (
+            "Authorization".to_string(),
+            "Bearer secret-token".to_string(),
+        ),
         ("X-Custom-Header".to_string(), "custom-value".to_string()),
     ];
     let resp = transport
@@ -328,11 +331,11 @@ fn winhttp_plain_http_post_roundtrip_and_headers() {
     let j = Json::parse(&resp.body).unwrap();
     assert_eq!(j.get("method").unwrap().as_str(), Some("POST"));
     assert_eq!(j.get("path").unwrap().as_str(), Some("/v1/echo?x=1"));
-    assert_eq!(j.get("body").unwrap().as_str(), Some(r#"{"hello":"world"}"#));
     assert_eq!(
-        j.get("auth").unwrap().as_str(),
-        Some("Bearer secret-token")
+        j.get("body").unwrap().as_str(),
+        Some(r#"{"hello":"world"}"#)
     );
+    assert_eq!(j.get("auth").unwrap().as_str(), Some("Bearer secret-token"));
     assert_eq!(j.get("custom").unwrap().as_str(), Some("custom-value"));
     assert_eq!(
         j.get("content_type").unwrap().as_str(),
@@ -427,9 +430,7 @@ fn winhttp_response_size_cap_is_enforced() {
 #[test]
 fn winhttp_streams_chunks_incrementally() {
     // 64 bytes streamed in 8-byte chunks with a delay between each chunk.
-    let body: String = (0..64)
-        .map(|i| (b'a' + (i % 26) as u8) as char)
-        .collect();
+    let body: String = (0..64).map(|i| (b'a' + (i % 26) as u8) as char).collect();
     let body_for_server = body.clone();
     let server = spawn_server(move |_| {
         ServerResponse::new(200, "OK", body_for_server.as_bytes())
@@ -462,7 +463,11 @@ fn winhttp_streams_chunks_incrementally() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, body);
     assert_eq!(collected, body);
-    assert!(callback_count >= 2, "expected incremental callbacks, got {}", callback_count);
+    assert!(
+        callback_count >= 2,
+        "expected incremental callbacks, got {}",
+        callback_count
+    );
     let first = first_callback.unwrap();
     // The first chunk must arrive well before the full 8 * 60ms transfer ends.
     assert!(
@@ -521,7 +526,11 @@ fn winhttp_timeout_maps_to_timeout_error() {
         .unwrap_err();
     let elapsed = started.elapsed();
     assert!(matches!(err, AgentError::Timeout(_)), "{:?}", err);
-    assert!(elapsed < Duration::from_millis(900), "elapsed {:?}", elapsed);
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "elapsed {:?}",
+        elapsed
+    );
 }
 
 #[test]
@@ -554,7 +563,11 @@ fn winhttp_cancel_interrupts_a_slow_stream() {
         .unwrap_err();
     let elapsed = started.elapsed();
     assert!(matches!(err, AgentError::Cancelled(_)), "{:?}", err);
-    assert!(elapsed < Duration::from_millis(1200), "elapsed {:?}", elapsed);
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "elapsed {:?}",
+        elapsed
+    );
 
     // A pre-cancelled token fails immediately without reading the body.
     let token2 = CancellationToken::new();
@@ -649,15 +662,22 @@ fn provider_complete_over_winhttp_uses_api_key_env_at_call_time() {
         let auth = req.header("authorization").unwrap_or("<none>").to_string();
         let j = req.json();
         let stream = j.get("stream").and_then(|v| v.as_bool());
-        let stream_flag = stream.map(|b| b.to_string()).unwrap_or("<absent>".to_string());
-        ServerResponse::json(200, completion_json(&format!("auth={} stream={}", auth, stream_flag)))
+        let stream_flag = stream
+            .map(|b| b.to_string())
+            .unwrap_or("<absent>".to_string());
+        ServerResponse::json(
+            200,
+            completion_json(&format!("auth={} stream={}", auth, stream_flag)),
+        )
     });
     let env_name = "NYXO_P6_TRANSPORT_KEY_COMPLETE";
     std::env::set_var(env_name, "sk-test-key-123");
-    let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "test-model")
-        .with_api_key_env(env_name);
+    let provider =
+        OpenAiCompatibleProvider::new(server.url("/v1"), "test-model").with_api_key_env(env_name);
     assert_eq!(provider.endpoint(), server.url("/v1/chat/completions"));
-    let resp = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap();
+    let resp = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap();
     assert_eq!(
         resp.message.content.as_deref(),
         Some("auth=Bearer sk-test-key-123 stream=<absent>")
@@ -669,13 +689,17 @@ fn provider_complete_over_winhttp_uses_api_key_env_at_call_time() {
     // what is sent on the next call, and unsetting it yields a Provider error
     // that names the variable but never a key value.
     std::env::set_var(env_name, "sk-test-key-456");
-    let resp2 = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap();
+    let resp2 = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap();
     assert_eq!(
         resp2.message.content.as_deref(),
         Some("auth=Bearer sk-test-key-456 stream=<absent>")
     );
     std::env::remove_var(env_name);
-    let err = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap_err();
+    let err = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap_err();
     match err {
         AgentError::Provider(m) => {
             assert!(m.contains(env_name), "{}", m);
@@ -693,11 +717,23 @@ fn provider_retries_transient_statuses_and_honours_capped_retry_after() {
     let server = spawn_server(move |_| {
         let n = a.fetch_add(1, Ordering::SeqCst) + 1;
         match n {
-            1 => ServerResponse::new(500, "Internal Server Error", r#"{"error":{"message":"boom 500"}}"#),
-            2 => ServerResponse::new(429, "Too Many Requests", r#"{"error":{"message":"slow down"}}"#)
-                .header("Retry-After", "5"),
-            3 => ServerResponse::new(503, "Service Unavailable", r#"{"error":{"message":"later"}}"#)
-                .header("Retry-After", "0"),
+            1 => ServerResponse::new(
+                500,
+                "Internal Server Error",
+                r#"{"error":{"message":"boom 500"}}"#,
+            ),
+            2 => ServerResponse::new(
+                429,
+                "Too Many Requests",
+                r#"{"error":{"message":"slow down"}}"#,
+            )
+            .header("Retry-After", "5"),
+            3 => ServerResponse::new(
+                503,
+                "Service Unavailable",
+                r#"{"error":{"message":"later"}}"#,
+            )
+            .header("Retry-After", "0"),
             _ => ServerResponse::json(200, completion_json("recovered")),
         }
     });
@@ -708,13 +744,23 @@ fn provider_retries_transient_statuses_and_honours_capped_retry_after() {
                 .with_max_retry_after_ms(60),
         );
     let started = Instant::now();
-    let resp = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap();
+    let resp = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(resp.message.content.as_deref(), Some("recovered"));
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
     // Attempt 2 asked for 5s but the cap (60ms) was applied.
-    assert!(elapsed >= Duration::from_millis(50), "elapsed {:?}", elapsed);
-    assert!(elapsed < Duration::from_millis(1500), "elapsed {:?}", elapsed);
+    assert!(
+        elapsed >= Duration::from_millis(50),
+        "elapsed {:?}",
+        elapsed
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "elapsed {:?}",
+        elapsed
+    );
 }
 
 #[test]
@@ -736,7 +782,9 @@ fn provider_default_policy_does_not_retry_and_non_transient_4xx_is_final() {
         ServerResponse::json(200, completion_json("ok"))
     });
     let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "test-model");
-    let err = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap_err();
+    let err = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap_err();
     match err {
         AgentError::ProviderHttp { status, message } => {
             assert_eq!(status, 500);
@@ -750,7 +798,9 @@ fn provider_default_policy_does_not_retry_and_non_transient_4xx_is_final() {
     // truncated to 300 characters.
     let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "test-model")
         .with_retry_policy(ProviderRetryPolicy::attempts(4).with_backoff_ms(1, 2));
-    let err = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap_err();
+    let err = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap_err();
     match err {
         AgentError::ProviderHttp { status, message } => {
             assert_eq!(status, 401);
@@ -780,8 +830,14 @@ fn provider_malformed_success_body_is_provider_error_not_retried() {
     });
     let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "test-model")
         .with_retry_policy(ProviderRetryPolicy::attempts(3).with_backoff_ms(1, 2));
-    let err = provider.complete(&user_req("hi"), &ctx_with_timeout(5000)).unwrap_err();
-    assert!(matches!(err, AgentError::Provider(ref m) if m.contains("not valid JSON")), "{:?}", err);
+    let err = provider
+        .complete(&user_req("hi"), &ctx_with_timeout(5000))
+        .unwrap_err();
+    assert!(
+        matches!(err, AgentError::Provider(ref m) if m.contains("not valid JSON")),
+        "{:?}",
+        err
+    );
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
@@ -826,7 +882,10 @@ fn provider_stream_sse_content_tool_calls_and_usage_over_http() {
     assert_eq!(resp.message.tool_calls[0].id, "call_1");
     assert_eq!(resp.message.tool_calls[0].name, "calc");
     assert_eq!(
-        resp.message.tool_calls[0].arguments.get("expr").and_then(|v| v.as_str()),
+        resp.message.tool_calls[0]
+            .arguments
+            .get("expr")
+            .and_then(|v| v.as_str()),
         Some("1+2")
     );
     assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
@@ -864,20 +923,30 @@ fn provider_stream_tool_call_only_and_non_sse_fallback() {
     let provider_tools = OpenAiCompatibleProvider::new(server.url("/tools"), "m");
     let mut deltas = Vec::new();
     let resp = provider_tools
-        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| deltas.push(d.to_string()))
+        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| {
+            deltas.push(d.to_string())
+        })
         .unwrap();
     assert!(deltas.is_empty());
     assert!(resp.message.content.is_none());
     assert_eq!(resp.message.tool_calls.len(), 1);
     assert_eq!(resp.message.tool_calls[0].id, "c9");
     assert_eq!(resp.message.tool_calls[0].name, "lookup");
-    assert_eq!(resp.message.tool_calls[0].arguments.get("id").and_then(|v| v.as_i64()), Some(7));
+    assert_eq!(
+        resp.message.tool_calls[0]
+            .arguments
+            .get("id")
+            .and_then(|v| v.as_i64()),
+        Some(7)
+    );
     assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
 
     let provider_plain = OpenAiCompatibleProvider::new(server.url("/plain"), "m");
     let mut deltas = Vec::new();
     let resp = provider_plain
-        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| deltas.push(d.to_string()))
+        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| {
+            deltas.push(d.to_string())
+        })
         .unwrap();
     assert_eq!(deltas, vec!["plain-json-answer"]);
     assert_eq!(resp.message.content.as_deref(), Some("plain-json-answer"));
@@ -904,22 +973,40 @@ fn provider_stream_malformed_sse_and_error_events_map_to_provider_errors() {
         .with_retry_policy(ProviderRetryPolicy::attempts(3).with_backoff_ms(1, 2));
     let mut deltas = Vec::new();
     let err = provider
-        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| deltas.push(d.to_string()))
+        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| {
+            deltas.push(d.to_string())
+        })
         .unwrap_err();
-    assert!(matches!(err, AgentError::Provider(ref m) if m.contains("not valid JSON")), "{:?}", err);
-    assert_eq!(attempts.load(Ordering::SeqCst), 1, "malformed SSE must not retry");
+    assert!(
+        matches!(err, AgentError::Provider(ref m) if m.contains("not valid JSON")),
+        "{:?}",
+        err
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "malformed SSE must not retry"
+    );
 
     let provider = OpenAiCompatibleProvider::new(server.url("/apierr"), "m");
     let err = provider
         .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |_| {})
         .unwrap_err();
-    assert!(matches!(err, AgentError::Provider(ref m) if m.contains("upstream overloaded")), "{:?}", err);
+    assert!(
+        matches!(err, AgentError::Provider(ref m) if m.contains("upstream overloaded")),
+        "{:?}",
+        err
+    );
 
     let provider = OpenAiCompatibleProvider::new(server.url("/empty"), "m");
     let err = provider
         .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |_| {})
         .unwrap_err();
-    assert!(matches!(err, AgentError::Provider(ref m) if m.contains("no SSE events")), "{:?}", err);
+    assert!(
+        matches!(err, AgentError::Provider(ref m) if m.contains("no SSE events")),
+        "{:?}",
+        err
+    );
 }
 
 #[test]
@@ -951,12 +1038,17 @@ fn provider_stream_retries_transient_error_before_any_sse_event() {
         .with_retry_policy(ProviderRetryPolicy::attempts(3).with_backoff_ms(5, 10));
     let mut deltas = Vec::new();
     let resp = provider
-        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| deltas.push(d.to_string()))
+        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| {
+            deltas.push(d.to_string())
+        })
         .unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     // Attempt 2 got a non-SSE JSON 200: that counts as success (no retry).
     assert_eq!(deltas, vec!["server ignored stream"]);
-    assert_eq!(resp.message.content.as_deref(), Some("server ignored stream"));
+    assert_eq!(
+        resp.message.content.as_deref(),
+        Some("server ignored stream")
+    );
 
     // Now with a third attempt needed through SSE.
     phase.store(1, Ordering::SeqCst);
@@ -965,7 +1057,9 @@ fn provider_stream_retries_transient_error_before_any_sse_event() {
         .with_retry_policy(ProviderRetryPolicy::attempts(4).with_backoff_ms(5, 10));
     let mut deltas = Vec::new();
     let resp = provider
-        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| deltas.push(d.to_string()))
+        .stream(&user_req("x"), &ctx_with_timeout(5000), &mut |d| {
+            deltas.push(d.to_string())
+        })
         .unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_eq!(deltas, vec!["streamed"]);
@@ -986,8 +1080,8 @@ fn provider_stream_cancel_mid_stream_stops_promptly() {
             .chunked(9, Duration::from_millis(40))
     });
     let transport = WinHttpTransport::new().with_stream_poll_interval(Duration::from_millis(10));
-    let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "m")
-        .with_transport(Arc::new(transport));
+    let provider =
+        OpenAiCompatibleProvider::new(server.url("/v1"), "m").with_transport(Arc::new(transport));
     let token = CancellationToken::new();
     let cancel_from_cb = token.clone();
     let ctx = CallContext::with_cancel(token);
@@ -1001,22 +1095,36 @@ fn provider_stream_cancel_mid_stream_stops_promptly() {
         .unwrap_err();
     let elapsed = started.elapsed();
     assert!(matches!(err, AgentError::Cancelled(_)), "{:?}", err);
-    assert!(!deltas.is_empty(), "first delta should have arrived before cancellation");
-    assert!(deltas.len() < 60, "stream should stop early, got {} deltas", deltas.len());
-    assert!(elapsed < Duration::from_millis(1500), "elapsed {:?}", elapsed);
+    assert!(
+        !deltas.is_empty(),
+        "first delta should have arrived before cancellation"
+    );
+    assert!(
+        deltas.len() < 60,
+        "stream should stop early, got {} deltas",
+        deltas.len()
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "elapsed {:?}",
+        elapsed
+    );
 
     // A deadline also aborts a slow stream.
-    let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "m")
-        .with_transport(Arc::new(
-            WinHttpTransport::new().with_stream_poll_interval(Duration::from_millis(10)),
-        ));
+    let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "m").with_transport(Arc::new(
+        WinHttpTransport::new().with_stream_poll_interval(Duration::from_millis(10)),
+    ));
     let started = Instant::now();
     let err = provider
         .stream(&user_req("x"), &ctx_with_timeout(250), &mut |_| {})
         .unwrap_err();
     let elapsed = started.elapsed();
     assert!(matches!(err, AgentError::Timeout(_)), "{:?}", err);
-    assert!(elapsed < Duration::from_millis(1500), "elapsed {:?}", elapsed);
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "elapsed {:?}",
+        elapsed
+    );
 }
 
 #[test]
@@ -1026,7 +1134,9 @@ fn provider_rate_limiter_spaces_attempts_and_is_cancellable() {
         .with_rate_limit(2, Duration::from_millis(220));
     let started = Instant::now();
     for _ in 0..3 {
-        let resp = provider.complete(&user_req("x"), &ctx_with_timeout(5000)).unwrap();
+        let resp = provider
+            .complete(&user_req("x"), &ctx_with_timeout(5000))
+            .unwrap();
         assert_eq!(resp.message.content.as_deref(), Some("ok"));
     }
     let elapsed = started.elapsed();
@@ -1039,9 +1149,13 @@ fn provider_rate_limiter_spaces_attempts_and_is_cancellable() {
     // A rate-limited wait is interruptible by the call deadline.
     let provider = OpenAiCompatibleProvider::new(server.url("/v1"), "m")
         .with_rate_limit(1, Duration::from_secs(30));
-    provider.complete(&user_req("x"), &ctx_with_timeout(5000)).unwrap();
+    provider
+        .complete(&user_req("x"), &ctx_with_timeout(5000))
+        .unwrap();
     let started = Instant::now();
-    let err = provider.complete(&user_req("x"), &ctx_with_timeout(120)).unwrap_err();
+    let err = provider
+        .complete(&user_req("x"), &ctx_with_timeout(120))
+        .unwrap_err();
     assert!(matches!(err, AgentError::Timeout(_)), "{:?}", err);
     assert!(started.elapsed() < Duration::from_millis(1000));
 }
@@ -1057,8 +1171,8 @@ fn winhttp_live_https_certificate_validation() {
         return;
     }
     let transport = WinHttpTransport::new();
-    let good_url = std::env::var("NYXO_LIVE_HTTPS_URL")
-        .unwrap_or_else(|_| "https://example.com/".to_string());
+    let good_url =
+        std::env::var("NYXO_LIVE_HTTPS_URL").unwrap_or_else(|_| "https://example.com/".to_string());
     // Any HTTP status proves the TLS handshake and certificate validation
     // succeeded; a certificate problem surfaces as a Transport error.
     let resp = transport

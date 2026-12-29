@@ -71,9 +71,7 @@ pub fn range_length(start: &BigInt, stop: &BigInt, step: &BigInt) -> BigInt {
 /// many (`len()` of a range is itself arbitrary precision, but materialising
 /// one is bounded to what the machine can hold).
 pub fn range_length_i64(start: &BigInt, stop: &BigInt, step: &BigInt) -> i64 {
-    range_length(start, stop, step)
-        .to_i64()
-        .unwrap_or(i64::MAX)
+    range_length(start, stop, step).to_i64().unwrap_or(i64::MAX)
 }
 
 /// Last item of a range of `len` items, used by range equality.
@@ -114,11 +112,7 @@ impl WideRange {
 /// Keeping the narrow form for the overwhelmingly common case means an ordinary
 /// loop pays nothing for the arbitrary-precision one.
 pub fn range_value(start: BigInt, stop: BigInt, step: BigInt) -> Value {
-    match (
-        start.to_i64(),
-        stop.to_i64(),
-        step.to_i64(),
-    ) {
+    match (start.to_i64(), stop.to_i64(), step.to_i64()) {
         (Some(a), Some(b), Some(c)) => Value::Range(a, b, c),
         _ => Value::WideRange(Rc::new(WideRange { start, stop, step })),
     }
@@ -374,7 +368,9 @@ pub fn builtin_hash(v: &Value, usage: HashUse) -> Result<Option<i64>, NyxError> 
         Value::Float(f) => float_hash(*f),
         // CPython hashes a complex as `hash(real) + 1000003 * hash(imag)`, so
         // `hash(3+0j) == hash(3)` and equal complexes hash alike.
-        Value::Complex(re, im) => float_hash(*re).wrapping_add(1_000_003i64.wrapping_mul(float_hash(*im))),
+        Value::Complex(re, im) => {
+            float_hash(*re).wrapping_add(1_000_003i64.wrapping_mul(float_hash(*im)))
+        }
         Value::Str(s) => fnv1a(s.bytes()),
         Value::Bytes(b) => fnv1a(b.iter().copied()),
         // These singletons and the keyword-only `slice` are immutable and
@@ -945,7 +941,10 @@ impl Dict {
             return true;
         }
         if self.index.is_some() {
-            let Some(bucket) = self.index.as_ref().and_then(|m| m.get(&fnv1a_bytes(name.bytes())))
+            let Some(bucket) = self
+                .index
+                .as_ref()
+                .and_then(|m| m.get(&fnv1a_bytes(name.bytes())))
             else {
                 return false;
             };
@@ -1786,7 +1785,11 @@ pub fn cmp_big_f64(n: &BigInt, f: f64) -> Option<std::cmp::Ordering> {
         return None;
     }
     if f.is_infinite() {
-        return Some(if f > 0.0 { Ordering::Less } else { Ordering::Greater });
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
     }
     let whole = f.trunc();
     // `from_f64` on a finite, integral float is exact: it reads the mantissa
@@ -2391,7 +2394,10 @@ impl Value {
             (Value::Builtin(a), Value::Builtin(b)) => a.name == b.name,
             // CPython compares the sequences two non-empty ranges generate, so
             // `range(0) == range(2, 2)`. Empty ranges are all equal.
-            (ra @ (Value::Range(..) | Value::WideRange(_)), rb @ (Value::Range(..) | Value::WideRange(_))) => {
+            (
+                ra @ (Value::Range(..) | Value::WideRange(_)),
+                rb @ (Value::Range(..) | Value::WideRange(_)),
+            ) => {
                 let r1 = range_parts(ra).expect("matched a range");
                 let r2 = range_parts(rb).expect("matched a range");
                 let n1 = r1.length();
@@ -2417,9 +2423,8 @@ impl Value {
             // The runtime spells the same type object two ways: the bare name
             // a program writes (`type`, `int`) is a `Builtin`, and what
             // `type(x)` returns is a `BuiltinType`. CPython has one object.
-            (Value::BuiltinType(a), Value::Builtin(b)) | (Value::Builtin(b), Value::BuiltinType(a)) => {
-                &**a == b.name
-            }
+            (Value::BuiltinType(a), Value::Builtin(b))
+            | (Value::Builtin(b), Value::BuiltinType(a)) => &**a == b.name,
             // A type parameter compares by identity, so `f.__type_params__[0]`
             // and the `T` its body returns are the same object.
             (Value::TypeVar(a), Value::TypeVar(b)) => Rc::ptr_eq(a, b),

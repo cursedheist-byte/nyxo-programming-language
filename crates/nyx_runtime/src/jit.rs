@@ -901,7 +901,13 @@ impl<'a> JitCompiler<'a> {
                 *assigned = before;
                 Ok(true)
             }
-            StmtKind::For { target, iter, body, orelse, is_async } => {
+            StmtKind::For {
+                target,
+                iter,
+                body,
+                orelse,
+                is_async,
+            } => {
                 if *is_async || !orelse.is_empty() {
                     return Err(());
                 }
@@ -1253,7 +1259,12 @@ fn collect_assigned(stmts: &[Stmt], order: &mut Vec<String>, locals: &mut HashMa
                 collect_assigned(body, order, locals);
                 collect_assigned(orelse, order, locals);
             }
-            StmtKind::For { target, body, orelse, .. } => {
+            StmtKind::For {
+                target,
+                body,
+                orelse,
+                ..
+            } => {
                 if let ExprKind::Name(n) = &target.kind {
                     if !locals.contains_key(n) {
                         locals.insert(n.clone(), order.len() as u16);
@@ -1420,8 +1431,7 @@ impl crate::interp::Interp {
                 jit.bailouts.set(b);
                 jit.counters.bailouts.fetch_add(1, Ordering::Relaxed);
                 if b >= MAX_BAILOUTS {
-                    jit.cooldown_until
-                        .set(calls.saturating_add(COOLDOWN_CALLS));
+                    jit.cooldown_until.set(calls.saturating_add(COOLDOWN_CALLS));
                     jit.counters.cooldowns.fetch_add(1, Ordering::Relaxed);
                 }
                 None
@@ -1429,7 +1439,6 @@ impl crate::interp::Interp {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

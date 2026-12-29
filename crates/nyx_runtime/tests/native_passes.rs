@@ -14,7 +14,11 @@ use nyx_frontend::source::SourceFile;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn source(name: &str, src: &str) -> SourceFile {
-    SourceFile::new(name.to_string(), src.to_string(), nyx_frontend::Dialect::Nyxo)
+    SourceFile::new(
+        name.to_string(),
+        src.to_string(),
+        nyx_frontend::Dialect::Nyxo,
+    )
 }
 
 fn optimize_dump(src: &str) -> String {
@@ -111,9 +115,21 @@ fn i8_list_storage_is_selected_only_for_proven_small_int_lists() {
 fn reciprocal_ap_loop_is_guarded_and_falls_back_for_non_matching_shapes() {
     let matching = "s = 0.0\nx = 1.0\nfor i in range(100):\n    s = s + 1.0 / (x + i)\n    x = x + 0.5\nprint(int(s * 1000000.0))\n";
     let dump = optimize_dump(matching);
-    assert!(dump.contains("RecipApOk"), "missing runtime guard:\n{}", dump);
-    assert!(dump.contains("RecipApSum"), "missing fast reciprocal sum:\n{}", dump);
-    assert!(dump.contains("recip_guard"), "missing guard block:\n{}", dump);
+    assert!(
+        dump.contains("RecipApOk"),
+        "missing runtime guard:\n{}",
+        dump
+    );
+    assert!(
+        dump.contains("RecipApSum"),
+        "missing fast reciprocal sum:\n{}",
+        dump
+    );
+    assert!(
+        dump.contains("recip_guard"),
+        "missing guard block:\n{}",
+        dump
+    );
 
     let subtracted = "s = 0.0\nx = 1.0\nfor i in range(100):\n    s = s - 1.0 / (x + i)\n    x = x + 0.5\nprint(int(s * 1000000.0))\n";
     let dump = optimize_dump(subtracted);
@@ -429,7 +445,11 @@ fn ai_passes_preserve_ordinary_program_outputs() {
 fn optimize_result(src: &str) -> Result<String, String> {
     let file = source("test.nyx", src);
     let parsed = nyx_frontend::parse(&file);
-    assert!(parsed.diagnostics.is_empty(), "parse diagnostics: {:?}", parsed.diagnostics);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
     let ir = nyx_runtime::native::lower_and_optimize(&file, &parsed.module)?;
     Ok(nyx_runtime::native::dump_ir(&ir))
 }
@@ -437,7 +457,11 @@ fn optimize_result(src: &str) -> Result<String, String> {
 fn interp_stdout(src: &str) -> String {
     let file = source("interp.nyx", src);
     let parsed = nyx_frontend::parse(&file);
-    assert!(parsed.diagnostics.is_empty(), "parse diagnostics: {:?}", parsed.diagnostics);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
     let mut interp = nyx_runtime::Interp::new(file.clone());
     interp
         .run_body(&parsed.module.body)
@@ -502,7 +526,12 @@ fn p3_aot_tensor_static_validation_rejects_known_errors() {
         if needle.is_empty() {
             // The eager runtime ignores extra positional arguments on unary
             // elementwise calls, so the compiler must accept them too.
-            assert!(got.is_ok(), "case {} should be accepted: {:?}", i, got.err());
+            assert!(
+                got.is_ok(),
+                "case {} should be accepted: {:?}",
+                i,
+                got.err()
+            );
         } else {
             let err = match got {
                 Ok(_) => panic!("case {} should be rejected (expected '{}')", i, needle),
@@ -551,9 +580,21 @@ print(z.tolist(), z.size(1))
         dump
     );
     assert!(dump.contains("ConstInt(4)"), "numel should fold:\n{}", dump);
-    assert!(dump.contains("ConstStr(\"float32\")"), "dtype should fold:\n{}", dump);
-    assert!(dump.contains("ConstStr(\"cpu\")"), "device should fold:\n{}", dump);
-    assert!(dump.contains("AiFused"), "elementwise chain should fuse:\n{}", dump);
+    assert!(
+        dump.contains("ConstStr(\"float32\")"),
+        "dtype should fold:\n{}",
+        dump
+    );
+    assert!(
+        dump.contains("ConstStr(\"cpu\")"),
+        "device should fold:\n{}",
+        dump
+    );
+    assert!(
+        dump.contains("AiFused"),
+        "elementwise chain should fuse:\n{}",
+        dump
+    );
     if let Some(out) = aot_run("p3_device", src) {
         assert_eq!(
             out,
@@ -599,7 +640,11 @@ print(p.tolist())
 print(q.tolist())
 "#;
     let dump = optimize_dump(src);
-    assert!(dump.contains("AiFused"), "expected fused regions:\n{}", dump);
+    assert!(
+        dump.contains("AiFused"),
+        "expected fused regions:\n{}",
+        dump
+    );
     assert!(
         dump.contains("ops: [Input(0), Const(2.0), Mul, Const(1.0), Add, Relu]"),
         "expected fused mul/add/relu program:\n{}",
@@ -624,7 +669,11 @@ c = maximum(2.0, x).tolist()
 print(a, b, c)
 "#;
     let dump = optimize_dump(excluded);
-    assert!(dump.contains("AiCall { name: \"maximum\""), "scalar maximum must stay eager:\n{}", dump);
+    assert!(
+        dump.contains("AiCall { name: \"maximum\""),
+        "scalar maximum must stay eager:\n{}",
+        dump
+    );
     if let Some(out) = aot_run("p3_reflected", excluded) {
         assert_eq!(out, interp_stdout(excluded));
     }
@@ -662,7 +711,11 @@ print(b.shape, b.dtype)
 print(c.shape, c.dtype)
 "#;
     let dump = optimize_dump(trans);
-    assert!(dump.contains("AiFused"), "transcendental chain should fuse:\n{}", dump);
+    assert!(
+        dump.contains("AiFused"),
+        "transcendental chain should fuse:\n{}",
+        dump
+    );
     if let Some(out) = aot_run("p3_trans", trans) {
         assert_eq!(out, "(2, 2) float32\n(2, 2) float32\n(2, 2) float32\n");
     }

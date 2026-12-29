@@ -35,15 +35,15 @@ fn string_escape_decoding_and_encoding() {
     // All simple escapes, a BMP escape, NUL/control escapes and a surrogate pair.
     let doc = r#""\"\\\/\b\f\n\r\t\u0000\u001f\u00e9\ud83d\ude80""#;
     let v = Json::parse(doc).unwrap();
-    assert_eq!(
-        v.as_str(),
-        Some("\"\\/\u{08}\u{0c}\n\r\t\u{0}\u{1f}é🚀")
-    );
+    assert_eq!(v.as_str(), Some("\"\\/\u{08}\u{0c}\n\r\t\u{0}\u{1f}é🚀"));
     // Re-encoding escapes quotes, backslashes and control characters with
     // lowercase \u00xx, while leaving non-ASCII UTF-8 untouched.
     let re = Json::Str("\u{0}\u{1f}\"\\\n\r\t\u{08}\u{0c}é🚀".to_string()).stringify();
     assert_eq!(re, r#""\u0000\u001f\"\\\n\r\t\b\fé🚀""#);
-    assert_eq!(Json::parse(&re).unwrap().as_str(), Some("\u{0}\u{1f}\"\\\n\r\t\u{08}\u{0c}é🚀"));
+    assert_eq!(
+        Json::parse(&re).unwrap().as_str(),
+        Some("\u{0}\u{1f}\"\\\n\r\t\u{08}\u{0c}é🚀")
+    );
     // Lone surrogates and a high surrogate followed by a non-low escape fail.
     for bad in [
         r#""\ud83d""#,
@@ -108,9 +108,38 @@ fn number_classification_and_serialization() {
 
     // Invalid numbers and malformed documents.
     for bad in [
-        "", " ", "-", "+1", ".5", "1.", "1e", "1e+", "1e-", "-a", "00", "01", "1..2", "--1",
-        "1e999", "-1e999", "NaN", "Infinity", "tru", "True", "nul", "falsey", "1 2", "[1,]",
-        "[1 2]", "{a:1}", "{\"a\" 1}", "{\"a\":}", "{\"a\":1,}", "\"x\" y", "[", "{",
+        "",
+        " ",
+        "-",
+        "+1",
+        ".5",
+        "1.",
+        "1e",
+        "1e+",
+        "1e-",
+        "-a",
+        "00",
+        "01",
+        "1..2",
+        "--1",
+        "1e999",
+        "-1e999",
+        "NaN",
+        "Infinity",
+        "tru",
+        "True",
+        "nul",
+        "falsey",
+        "1 2",
+        "[1,]",
+        "[1 2]",
+        "{a:1}",
+        "{\"a\" 1}",
+        "{\"a\":}",
+        "{\"a\":1,}",
+        "\"x\" y",
+        "[",
+        "{",
     ] {
         assert!(
             Json::parse(bad).is_err(),
@@ -149,10 +178,7 @@ fn objects_arrays_whitespace_duplicates_and_depth() {
     assert_eq!(Json::parse("[]").unwrap(), Json::Array(vec![]));
     let doc = " \t\r\n{ \"a\" : [ 1 , 2 , { \"b\" : null } ] , \"c\" : -3.5 }\n";
     let parsed = Json::parse(doc).unwrap();
-    assert_eq!(
-        parsed.stringify(),
-        "{\"a\":[1,2,{\"b\":null}],\"c\":-3.5}"
-    );
+    assert_eq!(parsed.stringify(), "{\"a\":[1,2,{\"b\":null}],\"c\":-3.5}");
     // Duplicate keys: last value wins, first position is preserved.
     let dup = Json::parse("{\"a\":1,\"b\":2,\"a\":3,\"c\":4,\"b\":5}").unwrap();
     assert_eq!(dup.stringify(), "{\"a\":3,\"b\":5,\"c\":4}");

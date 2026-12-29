@@ -225,7 +225,11 @@ fn read_usize(bytes: &[u8]) -> Option<usize> {
     Some(usize::from_ne_bytes(a))
 }
 
-unsafe fn platform_info_string(api: &OpenClApi, platform: ClHandle, param: ClUint) -> Option<String> {
+unsafe fn platform_info_string(
+    api: &OpenClApi,
+    platform: ClHandle,
+    param: ClUint,
+) -> Option<String> {
     let raw = cl_info_raw(|sz, p, r| (api.clGetPlatformInfo)(platform, param, sz, p, r))?;
     Some(cstring_from_bytes(&raw))
 }
@@ -632,9 +636,8 @@ impl GpuContextInner {
         cname.push(0);
         let mut rc: ClInt = 0;
         // SAFETY: valid program handle and NUL-terminated kernel name.
-        let raw = unsafe {
-            (self.api.clCreateKernel)(self.program as ClHandle, cname.as_ptr(), &mut rc)
-        };
+        let raw =
+            unsafe { (self.api.clCreateKernel)(self.program as ClHandle, cname.as_ptr(), &mut rc) };
         if raw.is_null() || rc != CL_SUCCESS {
             return Err(ocl(
                 "clCreateKernel",
@@ -1167,12 +1170,7 @@ impl GpuContext {
         let mut rc: ClInt = 0;
         // SAFETY: valid context/device handles.
         let queue_handle = unsafe {
-            (api.clCreateCommandQueue)(
-                ctx_handle,
-                raw.device,
-                CL_QUEUE_PROFILING_ENABLE,
-                &mut rc,
-            )
+            (api.clCreateCommandQueue)(ctx_handle, raw.device, CL_QUEUE_PROFILING_ENABLE, &mut rc)
         };
         if queue_handle.is_null() || rc != CL_SUCCESS {
             // SAFETY: clean up the context we just created.
@@ -1185,9 +1183,8 @@ impl GpuContext {
         let src_ptr = KERNEL_SOURCE.as_ptr();
         let src_len = KERNEL_SOURCE.len();
         // SAFETY: one source string with explicit byte length.
-        let program = unsafe {
-            (api.clCreateProgramWithSource)(ctx_handle, 1, &src_ptr, &src_len, &mut rc)
-        };
+        let program =
+            unsafe { (api.clCreateProgramWithSource)(ctx_handle, 1, &src_ptr, &src_len, &mut rc) };
         if program.is_null() || rc != CL_SUCCESS {
             let e = ocl("clCreateProgramWithSource", rc);
             // SAFETY: release handles created above.
@@ -1377,12 +1374,8 @@ impl GpuContext {
     pub fn verify_execution(&self) -> Result<GpuSelfTest, GpuError> {
         let stream = &self.default_stream;
         let n = 4096usize;
-        let a: Vec<f32> = (0..n)
-            .map(|i| ((i % 29) as f32 - 14.0) * 0.125)
-            .collect();
-        let b: Vec<f32> = (0..n)
-            .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
-            .collect();
+        let a: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.125).collect();
+        let b: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
         let expected: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
         let expected_sum: f32 = expected.iter().sum();
 
@@ -1562,7 +1555,9 @@ impl GpuBuffer {
             return Err(ocl("clEnqueueWriteBuffer", rc));
         }
         stream.record_event(ev as usize);
-        self.ctx.bytes_h2d.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.ctx
+            .bytes_h2d
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1602,7 +1597,9 @@ impl GpuBuffer {
             return Err(ocl("clEnqueueReadBuffer", rc));
         }
         stream.record_event(ev as usize);
-        self.ctx.bytes_d2h.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.ctx
+            .bytes_d2h
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -1712,7 +1709,13 @@ impl GpuTensor {
         })
     }
 
-    fn launch_fill(&self, out: &GpuBuffer, n: usize, value: f32, stream: &GpuStream) -> Result<(), GpuError> {
+    fn launch_fill(
+        &self,
+        out: &GpuBuffer,
+        n: usize,
+        value: f32,
+        stream: &GpuStream,
+    ) -> Result<(), GpuError> {
         let (global, local) = elementwise_config(n);
         let n32 = to_i32(n, "element count")?;
         self.ctx().launch(
@@ -2086,9 +2089,9 @@ impl GpuTensor {
         let rows32 = to_i32(rows, "rows")?;
         let cols32 = to_i32(cols, "cols")?;
         let out = alloc_buffer(&ctx, n * 4)?;
-        let global = rows
-            .checked_mul(SOFTMAX_LOCAL)
-            .ok_or_else(|| GpuError::InvalidArgument("softmax launch size overflows".to_string()))?;
+        let global = rows.checked_mul(SOFTMAX_LOCAL).ok_or_else(|| {
+            GpuError::InvalidArgument("softmax launch size overflows".to_string())
+        })?;
         ctx.launch(
             stream,
             "nyx_softmax_f32",
@@ -2165,9 +2168,9 @@ impl GpuTensor {
         let rows32 = to_i32(rows, "rows")?;
         let cols32 = to_i32(cols, "cols")?;
         let out = alloc_buffer(&ctx, n * 4)?;
-        let global = rows
-            .checked_mul(LAYERNORM_LOCAL)
-            .ok_or_else(|| GpuError::InvalidArgument("layernorm launch size overflows".to_string()))?;
+        let global = rows.checked_mul(LAYERNORM_LOCAL).ok_or_else(|| {
+            GpuError::InvalidArgument("layernorm launch size overflows".to_string())
+        })?;
         ctx.launch(
             stream,
             "nyx_layernorm_f32",
@@ -2243,7 +2246,9 @@ impl GpuTensor {
         let groups = heads
             .checked_mul(seq)
             .and_then(|g| g.checked_mul(ATTENTION_LOCAL))
-            .ok_or_else(|| GpuError::InvalidArgument("attention launch size overflows".to_string()))?;
+            .ok_or_else(|| {
+                GpuError::InvalidArgument("attention launch size overflows".to_string())
+            })?;
         let seq32 = to_i32(seq, "seq")?;
         let seq_kv32 = to_i32(seq_kv, "seq_kv")?;
         let dim32 = to_i32(dim, "dim")?;

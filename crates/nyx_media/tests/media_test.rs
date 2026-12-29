@@ -6,7 +6,9 @@ use nyx_media::inflate::{adler32, zlib_compress_stored, zlib_decompress};
 use nyx_media::{dct_ii, images_to_tensor, log_mel_spectrogram, Image, MediaError, Wav};
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
 }
 
 fn expected() -> Json {
@@ -49,7 +51,10 @@ fn approx(a: f64, b: f64, rel: f64, abs: f64) -> bool {
 }
 
 fn assert_json_fp(actual: (usize, f64, f64, f64), fp: &Json, tol: f64) {
-    assert_eq!(actual.0 as i64, fp.get("numel").unwrap().as_f64().unwrap() as i64);
+    assert_eq!(
+        actual.0 as i64,
+        fp.get("numel").unwrap().as_f64().unwrap() as i64
+    );
     for (name, value) in [
         ("first", actual.1),
         ("sum", actual.2),
@@ -87,8 +92,14 @@ fn image_decodes_png_bmp_ppm_exactly() {
         let want_raw = std::fs::read(fixtures().join(raw)).unwrap();
         assert_eq!(img.data(), &want_raw[..], "pixel mismatch for {}", name);
         let e = exp.get(name).unwrap();
-        assert_eq!(img.width() as i64, e.get("width").unwrap().as_i64().unwrap());
-        assert_eq!(img.height() as i64, e.get("height").unwrap().as_i64().unwrap());
+        assert_eq!(
+            img.width() as i64,
+            e.get("width").unwrap().as_i64().unwrap()
+        );
+        assert_eq!(
+            img.height() as i64,
+            e.get("height").unwrap().as_i64().unwrap()
+        );
         assert_eq!(
             img.channels() as i64,
             e.get("channels").unwrap().as_i64().unwrap()
@@ -124,13 +135,19 @@ fn image_bilinear_and_nearest_match_independent_numpy() {
     }
     assert_json_fp(
         fp_values(resized.data()),
-        exp.get("resize_rgb_64x48_to_23x17").unwrap().get("fp").unwrap(),
+        exp.get("resize_rgb_64x48_to_23x17")
+            .unwrap()
+            .get("fp")
+            .unwrap(),
         1e-9,
     );
     let down = img.resize_bilinear(13, 9).unwrap();
     assert_json_fp(
         fp_values(down.data()),
-        exp.get("resize_rgb_64x48_to_13x9").unwrap().get("fp").unwrap(),
+        exp.get("resize_rgb_64x48_to_13x9")
+            .unwrap()
+            .get("fp")
+            .unwrap(),
         1e-9,
     );
     let nearest = img.resize_nearest(13, 10).unwrap();
@@ -145,7 +162,10 @@ fn image_rejects_unsupported_and_corrupt_inputs() {
     let png16 = std::fs::read(fixtures().join("gray16_16x8.png")).unwrap();
     match Image::decode(&png16) {
         Err(MediaError::Unsupported(m)) => assert!(m.contains("16"), "message: {}", m),
-        other => panic!("expected unsupported 16-bit PNG, got {:?}", other.map(|i| (i.width(), i.height()))),
+        other => panic!(
+            "expected unsupported 16-bit PNG, got {:?}",
+            other.map(|i| (i.width(), i.height()))
+        ),
     }
     // Flip a byte inside the first chunk payload: CRC check must reject it.
     let mut bad = std::fs::read(fixtures().join("rgb_64x48.png")).unwrap();
@@ -166,7 +186,10 @@ fn image_rejects_unsupported_and_corrupt_inputs() {
     // BMP with unsupported bit depth (header patched to 16 bpp).
     let mut bmp = std::fs::read(fixtures().join("bmp24_40x30.bmp")).unwrap();
     bmp[28] = 16;
-    assert!(matches!(Image::decode_bmp(&bmp), Err(MediaError::Unsupported(_))));
+    assert!(matches!(
+        Image::decode_bmp(&bmp),
+        Err(MediaError::Unsupported(_))
+    ));
 }
 
 #[test]
@@ -191,7 +214,10 @@ fn image_encode_roundtrip_and_ops() {
     assert_eq!(pimg, back);
     let pgm = std::fs::read(fixtures().join("pgm_16x12.pgm")).unwrap();
     let gimg = Image::decode_ppm(&pgm).unwrap();
-    assert_eq!(gimg, Image::decode_ppm(&gimg.encode_ppm().unwrap()).unwrap());
+    assert_eq!(
+        gimg,
+        Image::decode_ppm(&gimg.encode_ppm().unwrap()).unwrap()
+    );
     assert!(rgb.resize_bilinear(2, 2).unwrap().encode_ppm().is_ok());
 
     // Grayscale conversion: check a known pixel.
@@ -216,7 +242,9 @@ fn image_encode_roundtrip_and_ops() {
     let expect0 = (rgb.data()[0] as f32 / 255.0 - 0.485) / 0.229;
     assert!((nv[0] - expect0).abs() < 1e-6);
     assert!(rgb.to_tensor_normalized(&[0.0], &[1.0]).is_err());
-    assert!(rgb.to_tensor_normalized(&[0.0, 0.0, 0.0], &[1.0, 0.0, 1.0]).is_err());
+    assert!(rgb
+        .to_tensor_normalized(&[0.0, 0.0, 0.0], &[1.0, 0.0, 1.0])
+        .is_err());
 
     // Center crop.
     let crop = rgb.center_crop(16, 8).unwrap();
@@ -224,7 +252,10 @@ fn image_encode_roundtrip_and_ops() {
     let x0 = (64 - 16) / 2;
     let y0 = (48 - 8) / 2;
     let src_off = (y0 * 64 + x0) * 3;
-    assert_eq!(&crop.data()[..16 * 3], &rgb.data()[src_off..src_off + 16 * 3]);
+    assert_eq!(
+        &crop.data()[..16 * 3],
+        &rgb.data()[src_off..src_off + 16 * 3]
+    );
     assert!(rgb.center_crop(65, 8).is_err());
 
     // Patchify [N, C, P, P].
@@ -272,7 +303,13 @@ fn image_decodes_large_benchmark_fixture() {
     assert_eq!(n, fp.get("numel").unwrap().as_f64().unwrap() as usize);
     for (name, value) in [("first", first), ("sum", sum), ("abs_sum", abs_sum)] {
         let want = fp.get(name).unwrap().as_f64().unwrap();
-        assert!(approx(value, want, 1e-9, 1e-6), "{}: {} vs {}", name, value, want);
+        assert!(
+            approx(value, want, 1e-9, 1e-6),
+            "{}: {} vs {}",
+            name,
+            value,
+            want
+        );
     }
     let resized = img.resize_bilinear(256, 192).unwrap();
     assert_eq!(resized.channels(), 3);
@@ -281,7 +318,13 @@ fn image_decodes_large_benchmark_fixture() {
     assert_eq!(rn, rf.get("numel").unwrap().as_f64().unwrap() as usize);
     for (name, value) in [("first", rfirst), ("sum", rsum), ("abs_sum", rabs)] {
         let want = rf.get(name).unwrap().as_f64().unwrap();
-        assert!(approx(value, want, 1e-9, 1e-6), "{}: {} vs {}", name, value, want);
+        assert!(
+            approx(value, want, 1e-9, 1e-6),
+            "{}: {} vs {}",
+            name,
+            value,
+            want
+        );
     }
 }
 
@@ -296,9 +339,18 @@ fn wav_decoders_match_reference() {
     ] {
         let wav = Wav::decode_file(fixtures().join(file)).unwrap();
         let e = exp.get(name).unwrap();
-        assert_eq!(wav.sample_rate as i64, e.get("sample_rate").unwrap().as_i64().unwrap());
-        assert_eq!(wav.channels as i64, e.get("channels").unwrap().as_i64().unwrap());
-        assert_eq!(wav.frames() as i64, e.get("frames").unwrap().as_i64().unwrap());
+        assert_eq!(
+            wav.sample_rate as i64,
+            e.get("sample_rate").unwrap().as_i64().unwrap()
+        );
+        assert_eq!(
+            wav.channels as i64,
+            e.get("channels").unwrap().as_i64().unwrap()
+        );
+        assert_eq!(
+            wav.frames() as i64,
+            e.get("frames").unwrap().as_i64().unwrap()
+        );
         let firsts = e.get("first_samples").unwrap().as_array().unwrap();
         for (i, want) in firsts.iter().enumerate() {
             let want = want.as_f64().unwrap();
@@ -373,7 +425,10 @@ fn wav_extensible_and_malformed_inputs() {
     assert!(Wav::decode(&bad_align).is_err());
     let mut bad_tag = orig.clone();
     bad_tag[20] = 6; // A-law
-    assert!(matches!(Wav::decode(&bad_tag), Err(MediaError::Unsupported(_))));
+    assert!(matches!(
+        Wav::decode(&bad_tag),
+        Err(MediaError::Unsupported(_))
+    ));
     let mut odd_data = orig[..orig.len() - 1].to_vec();
     let n = odd_data.len() as u32 - 44;
     odd_data[40..44].copy_from_slice(&n.to_le_bytes());
@@ -396,9 +451,24 @@ fn resample_fft_and_window_helpers() {
         sum += s as f64;
         abs_sum += (s as f64).abs();
     }
-    assert!(approx(rs.samples[0] as f64, fp.get("first").unwrap().as_f64().unwrap(), 1e-4, 1e-3));
-    assert!(approx(sum, fp.get("sum").unwrap().as_f64().unwrap(), 1e-3, 1e-2));
-    assert!(approx(abs_sum, fp.get("abs_sum").unwrap().as_f64().unwrap(), 1e-3, 1e-2));
+    assert!(approx(
+        rs.samples[0] as f64,
+        fp.get("first").unwrap().as_f64().unwrap(),
+        1e-4,
+        1e-3
+    ));
+    assert!(approx(
+        sum,
+        fp.get("sum").unwrap().as_f64().unwrap(),
+        1e-3,
+        1e-2
+    ));
+    assert!(approx(
+        abs_sum,
+        fp.get("abs_sum").unwrap().as_f64().unwrap(),
+        1e-3,
+        1e-2
+    ));
     assert_eq!(wav.resample_linear(16000).unwrap(), wav);
     assert!(wav.resample_linear(0).is_err());
 
@@ -418,8 +488,20 @@ fn resample_fft_and_window_helpers() {
             r += orig_re[t] as f64 * ang.cos();
             i += orig_re[t] as f64 * ang.sin();
         }
-        assert!((re[k] as f64 - r).abs() < 2e-3, "k={} real {} vs {}", k, re[k], r);
-        assert!((im[k] as f64 - i).abs() < 2e-3, "k={} imag {} vs {}", k, im[k], i);
+        assert!(
+            (re[k] as f64 - r).abs() < 2e-3,
+            "k={} real {} vs {}",
+            k,
+            re[k],
+            r
+        );
+        assert!(
+            (im[k] as f64 - i).abs() < 2e-3,
+            "k={} imag {} vs {}",
+            k,
+            im[k],
+            i
+        );
     }
     assert!(fft(&mut [0f32; 6], &mut [0f32; 6]).is_err());
     assert!(fft(&mut [0f32; 4], &mut [0f32; 8]).is_err());
@@ -463,16 +545,8 @@ fn logmel_and_mfcc_match_reference() {
     let wav = Wav::decode_file(fixtures().join("tone_16k_mono.wav")).unwrap();
     let params = exp.get("logmel_tone_params").unwrap();
     assert_eq!(params.get("n_fft").unwrap().as_i64().unwrap(), 512);
-    let mel = log_mel_spectrogram(
-        &wav.samples,
-        wav.sample_rate,
-        512,
-        160,
-        40,
-        0.0,
-        8000.0,
-    )
-    .unwrap();
+    let mel =
+        log_mel_spectrogram(&wav.samples, wav.sample_rate, 512, 160, 40, 0.0, 8000.0).unwrap();
     let frames = exp.get("logmel_tone_frames").unwrap().as_i64().unwrap() as usize;
     assert_eq!(mel.shape(), &[40, frames]);
     let mel_values = mel.to_vec_f32();
@@ -507,6 +581,8 @@ fn zlib_and_inflate_boundaries() {
     assert!(zlib_decompress(&[0x78, 0x9c, 0x03], 0).is_err());
     assert!(zlib_decompress(&[], 0).is_err());
     // Stored block with wrong LEN/NLEN complement.
-    let corrupt = [0x78u8, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, b'x', 0x00, 0x00, 0x00, 0x01];
+    let corrupt = [
+        0x78u8, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, b'x', 0x00, 0x00, 0x00, 0x01,
+    ];
     assert!(zlib_decompress(&corrupt, 1).is_err());
 }

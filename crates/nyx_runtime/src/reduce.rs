@@ -168,11 +168,7 @@ pub fn setstate(interp: &mut Interp, obj: &Value, state: &Value) -> Result<Value
         let pairs = map.borrow().entries.clone();
         for (k, v) in pairs {
             let Value::Str(name) = &k else { continue };
-            inst_rc
-                .borrow_mut()
-                .attrs
-                .borrow_mut()
-                .insert_name(name, v);
+            inst_rc.borrow_mut().attrs.borrow_mut().insert_name(name, v);
         }
     }
     if let Value::Dict(map) = &slot_state {
@@ -236,12 +232,7 @@ fn exception_reduce(obj: &Value) -> Value {
 
 /// The `__reduce__` a built-in container type defines itself, which
 /// `object.__reduce_ex__` calls before the generic shapes.
-fn container_reduce(
-    interp: &mut Interp,
-    obj: &Value,
-    ty: &TypeRef,
-    proto: i64,
-) -> Option<Value> {
+fn container_reduce(interp: &mut Interp, obj: &Value, ty: &TypeRef, proto: i64) -> Option<Value> {
     let name = ty.name();
     let base = match &name[..] {
         "set" | "frozenset" => "set",
@@ -435,7 +426,10 @@ fn reduce_newobj(interp: &mut Interp, obj: &Value, ty: &TypeRef) -> Result<Value
                 Some(Value::List(items)) => items.borrow().clone(),
                 _ => Vec::new(),
             };
-            (interp.make_list_iterator(items, "list_iterator"), Value::None)
+            (
+                interp.make_list_iterator(items, "list_iterator"),
+                Value::None,
+            )
         }
         Some("dict") => {
             let pairs = match payload(obj) {
@@ -479,7 +473,10 @@ fn reduce_newobj(interp: &mut Interp, obj: &Value, ty: &TypeRef) -> Result<Value
 
 /// `_PyObject_GetNewArguments`: `__getnewargs_ex__`, then `__getnewargs__`,
 /// then the built-in constructors whose argument is the value itself.
-fn new_arguments(interp: &mut Interp, obj: &Value) -> Result<(Vec<Value>, Vec<(String, Value)>), NyxError> {
+fn new_arguments(
+    interp: &mut Interp,
+    obj: &Value,
+) -> Result<(Vec<Value>, Vec<(String, Value)>), NyxError> {
     let Value::Instance(inst_rc) = obj else {
         return Ok((scalar_newargs(obj), Vec::new()));
     };
@@ -503,9 +500,9 @@ fn new_arguments(interp: &mut Interp, obj: &Value) -> Result<(Vec<Value>, Vec<(S
             Value::Tuple(items) => items.as_ref().clone(),
             other => {
                 return Err(NyxError::type_error(format!(
-                    "first item of the tuple returned by __getnewargs_ex__ must be a tuple, not '{}'",
-                    other.type_name()
-                )))
+                "first item of the tuple returned by __getnewargs_ex__ must be a tuple, not '{}'",
+                other.type_name()
+            )))
             }
         };
         let kwargs = match &pair[1] {
@@ -520,9 +517,9 @@ fn new_arguments(interp: &mut Interp, obj: &Value) -> Result<(Vec<Value>, Vec<(S
                 .collect(),
             other => {
                 return Err(NyxError::type_error(format!(
-                    "second item of the tuple returned by __getnewargs_ex__ must be a dict, not '{}'",
-                    other.type_name()
-                )))
+                "second item of the tuple returned by __getnewargs_ex__ must be a dict, not '{}'",
+                other.type_name()
+            )))
             }
         };
         return Ok((args, kwargs));

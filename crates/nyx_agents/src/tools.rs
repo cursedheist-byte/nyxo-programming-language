@@ -710,10 +710,7 @@ impl<'a> ToolArgs<'a> {
     fn required(&self, key: &str) -> Result<&'a Json> {
         match self.value.get(key) {
             Some(v) if !v.is_null() => Ok(v),
-            _ => Err(AgentError::Validation(format!(
-                "'{}' is required",
-                key
-            ))),
+            _ => Err(AgentError::Validation(format!("'{}' is required", key))),
         }
     }
 
@@ -1897,7 +1894,15 @@ impl ToolRegistry {
                     err: AgentError|
          -> (Result<Json>, Option<ToolEvent>) {
             let ms = started.elapsed().as_secs_f64() * 1000.0;
-            let ev = self.record_event(run, name, args, outcome, attempts, ms, Some(err.to_string()));
+            let ev = self.record_event(
+                run,
+                name,
+                args,
+                outcome,
+                attempts,
+                ms,
+                Some(err.to_string()),
+            );
             (Err(err), Some(ev))
         };
 
@@ -2031,7 +2036,8 @@ impl ToolRegistry {
             match entry.tool.call(args, &sub_ctx) {
                 Ok(value) => {
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let ev = self.record_event(run, name, args, AuditOutcome::Ok, attempts, ms, None);
+                    let ev =
+                        self.record_event(run, name, args, AuditOutcome::Ok, attempts, ms, None);
                     return (Ok(value), Some(ev));
                 }
                 Err(e) => {

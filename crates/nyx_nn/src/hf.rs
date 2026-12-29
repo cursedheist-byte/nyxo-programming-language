@@ -210,10 +210,12 @@ impl ModelConfig {
         match j.get("torch_dtype").and_then(|v| v.as_str()) {
             None => {}
             Some("float32") | Some("float16") | Some("bfloat16") => {}
-            Some(other) => return Err(NnError::Format(format!(
+            Some(other) => {
+                return Err(NnError::Format(format!(
                 "unsupported HF torch_dtype '{}' (supported: float32, float16, bfloat16 or null)",
                 other
-            ))),
+            )))
+            }
         }
         let cfg = ModelConfig {
             vocab_size,

@@ -207,14 +207,8 @@ pub fn binary_op(a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor> {
             let a_full = a.shape == out_shape && a.is_contiguous();
             let b_full = b.shape == out_shape && b.is_contiguous();
             let cols = out_shape.last().copied().unwrap_or(0);
-            let b_bias = a_full
-                && b.ndim() == 1
-                && b.shape[0] == cols
-                && b.is_contiguous();
-            let a_bias = b_full
-                && a.ndim() == 1
-                && a.shape[0] == cols
-                && a.is_contiguous();
+            let b_bias = a_full && b.ndim() == 1 && b.shape[0] == cols && b.is_contiguous();
+            let a_bias = b_full && a.ndim() == 1 && a.shape[0] == cols && a.is_contiguous();
             if a_full && b_full {
                 if let Some(bop) = f32_bin_op(op) {
                     cpu::binary_f32(bop, &av[oa..oa + n], &bv[ob..ob + n], out);
@@ -776,7 +770,6 @@ fn matmul_generic_2d(
     out
 }
 
-
 // ---------------------------------------------------------------------------
 // Bounded cache of packed 16-column B panels for repeated matmul weights
 // ---------------------------------------------------------------------------
@@ -825,15 +818,9 @@ fn get_packed_b(
     }
     let ptr = b.as_ptr() as usize;
     {
-        let mut guard = packed_b_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = packed_b_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|e| {
-            e.ptr == ptr
-                && e.elems == elems
-                && e.k == k
-                && e.n == n
-                && e.transposed == transposed
+            e.ptr == ptr && e.elems == elems && e.k == k && e.n == n && e.transposed == transposed
         }) {
             let entry = guard.remove(pos);
             let packed = Arc::clone(&entry.packed);
@@ -846,15 +833,9 @@ fn get_packed_b(
     } else {
         cpu::pack_b_panels_f32(&b[..elems], k, n)
     });
-    let mut guard = packed_b_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = packed_b_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = guard.iter().position(|e| {
-        e.ptr == ptr
-            && e.elems == elems
-            && e.k == k
-            && e.n == n
-            && e.transposed == transposed
+        e.ptr == ptr && e.elems == elems && e.k == k && e.n == n && e.transposed == transposed
     }) {
         let entry = guard.remove(pos);
         let existing = Arc::clone(&entry.packed);
@@ -919,19 +900,9 @@ fn matmul_2d_dtype(
             let mut done = false;
             if b_contig {
                 let bslice = &bfull[b.offset..b.offset + k * n];
-                if let Some(packed) =
-                    get_packed_b(Arc::clone(&b.storage), bslice, k, n, false)
-                {
+                if let Some(packed) = get_packed_b(Arc::clone(&b.storage), bslice, k, n, false) {
                     if a_transposed {
-                        cpu::gemm_f32_a_transposed_packed(
-                            afull,
-                            a.offset,
-                            &packed,
-                            out,
-                            m,
-                            k,
-                            n,
-                        );
+                        cpu::gemm_f32_a_transposed_packed(afull, a.offset, &packed, out, m, k, n);
                     } else {
                         let ac = a.contiguous();
                         let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");

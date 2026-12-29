@@ -712,9 +712,7 @@ impl BatchNorm1d {
         if shape.len() < 2 || shape[1] != self.num_features {
             return Err(NnError::Shape(format!(
                 "BatchNorm expects [N, {}] or [N, {}, ...], got {:?}",
-                self.num_features,
-                self.num_features,
-                shape
+                self.num_features, self.num_features, shape
             )));
         }
         let n = shape[0];
@@ -722,9 +720,7 @@ impl BatchNorm1d {
         let spatial: usize = shape[2..].iter().product();
         let count = (n * spatial) as f64;
         if count == 0.0 {
-            return Err(NnError::Shape(
-                "BatchNorm over an empty batch".to_string(),
-            ));
+            return Err(NnError::Shape("BatchNorm over an empty batch".to_string()));
         }
         let vals = x.contiguous().to_vec_f64();
         let old_mean = self.running_mean.borrow().to_vec_f64();
@@ -757,10 +753,8 @@ impl BatchNorm1d {
             new_var[ch] = (1.0 - m) * old_var[ch] + m * unbiased;
         }
         let dt = self.running_mean.borrow().dtype();
-        *self.running_mean.borrow_mut() =
-            Tensor::from_slice_with_dtype(&[c], &new_mean, dt)?;
-        *self.running_var.borrow_mut() =
-            Tensor::from_slice_with_dtype(&[c], &new_var, dt)?;
+        *self.running_mean.borrow_mut() = Tensor::from_slice_with_dtype(&[c], &new_mean, dt)?;
+        *self.running_var.borrow_mut() = Tensor::from_slice_with_dtype(&[c], &new_var, dt)?;
         Ok(())
     }
 
@@ -769,9 +763,7 @@ impl BatchNorm1d {
         if shape.len() < 2 || shape[1] != self.num_features {
             return Err(NnError::Shape(format!(
                 "BatchNorm expects [N, {}] or [N, {}, ...], got {:?}",
-                self.num_features,
-                self.num_features,
-                shape
+                self.num_features, self.num_features, shape
             )));
         }
         let training = self.training.get();
@@ -1555,11 +1547,7 @@ impl Module for Sequential {
             }
             layer.load_buffers(&sub)?;
         }
-        if let Some((_, (k, _))) = tensors
-            .iter()
-            .enumerate()
-            .find(|(j, _)| !used[*j])
-        {
+        if let Some((_, (k, _))) = tensors.iter().enumerate().find(|(j, _)| !used[*j]) {
             return Err(NnError::Invalid(format!(
                 "unexpected tensor '{}' in state dict",
                 k

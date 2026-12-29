@@ -335,10 +335,7 @@ fn byte_table_inverse_and_fast_byte_paths() {
     assert_eq!(tok.decode(&[0xF0, 0x9F, 0x9A, 0x80]).unwrap(), "🚀");
     assert_eq!(tok.decode(&[0xC3]).unwrap(), "\u{FFFD}");
     assert_eq!(tok.decode(&[0xC3, b'A' as u32]).unwrap(), "\u{FFFD}A");
-    assert_eq!(
-        tok.decode(&[b'A' as u32, 0xE2, 0x82]).unwrap(),
-        "A\u{FFFD}"
-    );
+    assert_eq!(tok.decode(&[b'A' as u32, 0xE2, 0x82]).unwrap(), "A\u{FFFD}");
     assert_eq!(
         tok.decode(&[0xE2, 0x82, b'B' as u32]).unwrap(),
         String::from_utf8_lossy(&[0xE2, 0x82, b'B'])
@@ -371,12 +368,9 @@ fn byte_table_inverse_and_fast_byte_paths() {
 fn specials_and_bpe_mix_with_byte_fast_paths() {
     // Special tokens are split out before the byte fast path, including at the
     // start/end and when adjacent to multi-byte UTF-8.
-    let tok = Tokenizer::byte_level_with_special(&["<|endoftext|>"], Some("<|endoftext|>"))
-        .unwrap();
-    assert_eq!(
-        tok.encode("a<|endoftext|>b").unwrap(),
-        vec![97, 256, 98]
-    );
+    let tok =
+        Tokenizer::byte_level_with_special(&["<|endoftext|>"], Some("<|endoftext|>")).unwrap();
+    assert_eq!(tok.encode("a<|endoftext|>b").unwrap(), vec![97, 256, 98]);
     for text in [
         "",
         "<|endoftext|>",

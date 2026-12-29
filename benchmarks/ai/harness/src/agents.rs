@@ -1152,21 +1152,13 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
             }
             for j in 0..16usize {
                 let id = format!("ins-{}-{:02}", r, j);
-                inc.upsert(
-                    id,
-                    &queries[(r + j) % ANN_QUERIES],
-                    hot_meta(j),
-                )
-                .expect("ANN incremental insert");
+                inc.upsert(id, &queries[(r + j) % ANN_QUERIES], hot_meta(j))
+                    .expect("ANN incremental insert");
             }
             for j in 0..16usize {
                 let id = format!("hot-{:02}", j);
-                inc.upsert(
-                    id,
-                    &queries[(r * 3 + j) % ANN_QUERIES],
-                    hot_meta(j),
-                )
-                .expect("ANN incremental replace");
+                inc.upsert(id, &queries[(r * 3 + j) % ANN_QUERIES], hot_meta(j))
+                    .expect("ANN incremental replace");
             }
         });
         let total_reps = warmup + iters;
@@ -1376,7 +1368,12 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
         .map_err(|e| e.to_string())?;
         let mut reg = ToolRegistry::new();
         reg.register_fn(
-            ToolSpec::new("sleepy", "Sleep 2ms then double input", schema, vec![Capability::Compute]),
+            ToolSpec::new(
+                "sleepy",
+                "Sleep 2ms then double input",
+                schema,
+                vec![Capability::Compute],
+            ),
             ToolPolicy::compute(),
             |args, _ctx| {
                 let a = ToolArgs::new(args);
@@ -1423,14 +1420,25 @@ pub fn run_agents() -> Result<Vec<BenchRow>, String> {
                 }
             }
             if mismatches != 0 {
-                return Err(format!("tool batch verification failed: {} mismatches", mismatches));
+                return Err(format!(
+                    "tool batch verification failed: {} mismatches",
+                    mismatches
+                ));
             }
             Ok(run.tool_calls.len())
         };
         let _ = run_batch(4)?;
         for (workers, name, category_note) in [
-            (1usize, "agent.tool_batch.mock8_sleep2ms_sequential", "sequential (max_parallel_tools=1)"),
-            (4usize, "agent.tool_batch.mock8_sleep2ms_workers4", "bounded parallel (max_parallel_tools=4)"),
+            (
+                1usize,
+                "agent.tool_batch.mock8_sleep2ms_sequential",
+                "sequential (max_parallel_tools=1)",
+            ),
+            (
+                4usize,
+                "agent.tool_batch.mock8_sleep2ms_workers4",
+                "bounded parallel (max_parallel_tools=4)",
+            ),
         ] {
             let (warmup, iters) = (2usize, 30usize);
             let timing = time_reps(warmup, iters, || {

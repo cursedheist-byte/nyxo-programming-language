@@ -118,8 +118,7 @@ impl Adler32 {
                 let x6 = chunk[i + 6] as u32;
                 let x7 = chunk[i + 7] as u32;
                 let s = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
-                let weighted =
-                    8 * x0 + 7 * x1 + 6 * x2 + 5 * x3 + 4 * x4 + 3 * x5 + 2 * x6 + x7;
+                let weighted = 8 * x0 + 7 * x1 + 6 * x2 + 5 * x3 + 4 * x4 + 3 * x5 + 2 * x6 + x7;
                 b = b.wrapping_add(8 * a + weighted);
                 a = a.wrapping_add(s);
                 i += 8;
@@ -166,9 +165,15 @@ unsafe fn adler32_update_ssse3(chunk: &[u8], a_in: u32, b_in: u32) -> (u32, u32)
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    let w0 = _mm_setr_epi8(64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49);
-    let w1 = _mm_setr_epi8(48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33);
-    let w2 = _mm_setr_epi8(32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17);
+    let w0 = _mm_setr_epi8(
+        64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+    );
+    let w1 = _mm_setr_epi8(
+        48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
+    );
+    let w2 = _mm_setr_epi8(
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+    );
     let w3 = _mm_setr_epi8(16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
     let zero = _mm_setzero_si128();
     let ones16 = _mm_set1_epi16(1);
@@ -189,8 +194,8 @@ unsafe fn adler32_update_ssse3(chunk: &[u8], a_in: u32, b_in: u32) -> (u32, u32)
         let sad2 = _mm_sad_epu8(v2, zero);
         let sad3 = _mm_sad_epu8(v3, zero);
         let sad = _mm_add_epi64(_mm_add_epi64(sad0, sad1), _mm_add_epi64(sad2, sad3));
-        let s = (_mm_cvtsi128_si64(sad) as u64
-            + _mm_cvtsi128_si64(_mm_srli_si128(sad, 8)) as u64) as u32;
+        let s = (_mm_cvtsi128_si64(sad) as u64 + _mm_cvtsi128_si64(_mm_srli_si128(sad, 8)) as u64)
+            as u32;
         let q0 = _mm_madd_epi16(_mm_maddubs_epi16(v0, w0), ones16);
         let q1 = _mm_madd_epi16(_mm_maddubs_epi16(v1, w1), ones16);
         let q2 = _mm_madd_epi16(_mm_maddubs_epi16(v2, w2), ones16);
@@ -207,8 +212,8 @@ unsafe fn adler32_update_ssse3(chunk: &[u8], a_in: u32, b_in: u32) -> (u32, u32)
         // SAFETY: `i + 16 <= n`.
         let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
         let sad = _mm_sad_epu8(v, zero);
-        let s = (_mm_cvtsi128_si64(sad) as u64
-            + _mm_cvtsi128_si64(_mm_srli_si128(sad, 8)) as u64) as u32;
+        let s = (_mm_cvtsi128_si64(sad) as u64 + _mm_cvtsi128_si64(_mm_srli_si128(sad, 8)) as u64)
+            as u32;
         let q = _mm_madd_epi16(_mm_maddubs_epi16(v, w3), ones16);
         let q = _mm_add_epi32(q, _mm_srli_si128(q, 8));
         let q = _mm_add_epi32(q, _mm_srli_si128(q, 4));
@@ -315,7 +320,9 @@ impl<'a> BitReader<'a> {
     fn refill(&mut self) {
         if self.bitcnt <= 56 && self.pos + 8 <= self.data.len() {
             let src = &self.data[self.pos..self.pos + 8];
-            let v = u64::from_le_bytes([src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7]]);
+            let v = u64::from_le_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
             let take_bytes = (64 - self.bitcnt) >> 3; // 1..=8 whole bytes fit
             let take_bits = take_bytes * 8;
             let masked = if take_bits == 64 {
@@ -725,11 +732,7 @@ fn inflate_codes(
                     // SAFETY: source and destination ranges are disjoint and
                     // both inside the reserved `max_out` buffer.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            base.add(start),
-                            base.add(written),
-                            length,
-                        );
+                        std::ptr::copy_nonoverlapping(base.add(start), base.add(written), length);
                     }
                     written += length;
                 } else if distance == 1 {
