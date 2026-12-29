@@ -1,0 +1,48 @@
+# Multimodal pipeline: PNG image -> tensor/patches, WAV -> log-mel/MFCC,
+# AVI video -> temporal sampling, tensor, patch embeddings and A/V sync.
+import math
+import nyxo.ai as ai
+
+# --- vision ---
+img = ai.vision.Image(8, 8, 3)
+for y in range(8):
+    for x in range(8):
+        img.set_pixel(x, y, [x / 7.0, y / 7.0, 0.5])
+img.save("m4_grid.png")
+reloaded = ai.vision.Image.open("m4_grid.png")
+print("image:", str(reloaded), reloaded.width, reloaded.height, reloaded.channels)
+print("pixel:", reloaded.pixel(3, 4))
+px = reloaded.to_tensor()
+print("tensor:", px.shape, round(px[0, 0, 0].item(), 4), round(px[1, 0, 0].item(), 4))
+patches = ai.vision.patchify(reloaded, 4)
+print("patches:", patches.shape)
+batch = ai.vision.images_to_tensor([reloaded, reloaded])
+pt = ai.vision.patchify_tensor(batch, 4)
+print("vit input:", batch.shape, pt.shape)
+
+# --- audio ---
+samples = [0.5 * math.sin(2.0 * math.pi * 440.0 * i / 8000.0) for i in range(4000)]
+wav = ai.audio.Wav.from_samples(samples, sample_rate=8000)
+print("wav:", wav.sample_rate, wav.channels, wav.frames)
+up = wav.resample(16000)
+mel = wav.log_mel(n_mels=16, n_fft=256, hop=64)
+mfcc = wav.mfcc(n_mfcc=8, n_mels=16, n_fft=256, hop=64)
+emb = wav.summary_embedding(n_mels=16, n_fft=256, hop=64)
+print("features:", up.frames, mel.shape, mfcc.shape, emb.shape)
+wav.save("m4_tone.wav")
+wav2 = ai.audio.load_wav("m4_tone.wav")
+print("waveform:", wav2.frames, round(wav2.duration, 3), wav2.to_mono().shape)
+
+# --- video ---
+frames = [reloaded, reloaded, reloaded, reloaded]
+clip = ai.video.Video.from_tensor(ai.vision.images_to_tensor(frames), fps=4.0)
+clip.save_avi("m4_clip.avi")
+back = ai.video.load_avi("m4_clip.avi")
+print("video:", back.width, back.height, back.num_frames, round(back.fps, 3))
+sampled = back.sample_temporal(2)
+vt = back.to_tensor()
+print("sampled:", sampled.num_frames, vt.shape)
+print("video embedding:", back.patch_embedding(4).shape,
+      ai.video.embed(back, patch=4, num_frames=2).shape)
+print("av sync delta:", round(back.av_delta(wav), 3))
+print("frame:", str(back.frame(0)))

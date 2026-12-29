@@ -117,6 +117,7 @@ dependencies = [
  "nyx_data",
  "nyx_frontend",
  "nyx_json",
+ "nyx_media",
  "nyx_nn",
  "nyx_tensor",
 ]

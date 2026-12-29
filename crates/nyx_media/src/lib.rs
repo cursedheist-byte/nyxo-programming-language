@@ -10,6 +10,7 @@
 pub mod audio;
 pub mod image;
 pub mod inflate;
+pub mod video;
 
 use std::fmt;
 
@@ -17,6 +18,7 @@ pub use audio::{
     dct_ii, fft, hann_window, log_mel_spectrogram, mel_filterbank, stft_magnitude, Wav,
 };
 pub use image::{tensor_f32_shape, Image, MAX_IMAGE_PIXELS};
+pub use video::{Video, MAX_VIDEO_FRAMES};
 
 /// Errors from media decoding, encoding and preprocessing.
 #[derive(Clone, Debug, PartialEq)]

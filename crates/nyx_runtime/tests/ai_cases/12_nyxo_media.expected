@@ -1,0 +1,13 @@
+image: Image(8x8, channels=3) 8 8 3
+pixel: [109, 146, 128]
+tensor: (3, 8, 8) 0.0 0.0
+patches: (4, 3, 4, 4)
+vit input: (2, 3, 8, 8) (2, 4, 48)
+wav: 8000 1 4000
+features: 8000 (16, 59) (8, 59) (32,)
+waveform: 4000 0.5 (4000,)
+video: 8 8 4 4.0
+sampled: 2 (4, 3, 8, 8)
+video embedding: (4, 4, 48) (2, 4, 48)
+av sync delta: -0.5
+frame: Image(8x8, channels=3)

@@ -14,5 +14,6 @@ nyx_json = { path = "../nyx_json" }
 nyx_agents = { path = "../nyx_agents" }
 nyx_aig = { path = "../nyx_aig" }
 nyx_data = { path = "../nyx_data" }
+nyx_media = { path = "../nyx_media" }
 num-bigint = "0.4"
 num-traits = "0.2"

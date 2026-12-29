@@ -15,6 +15,7 @@
 
 pub mod dataset;
 pub mod device;
+pub mod media;
 pub mod spec;
 pub mod train;
 
@@ -49,6 +50,9 @@ pub const SUBMODULES: &[&str] = &[
     "device",
     "graph",
     "formats",
+    "vision",
+    "audio",
+    "video",
 ];
 
 /// Names of the items directly on `nyxo.ai`.
@@ -192,6 +196,7 @@ pub fn sub_items(name: &str) -> Option<Vec<(&'static str, &'static str)>> {
         "device" => device::items(),
         "graph" => graph::api_items(),
         "formats" => nn::formats_items(),
+        "vision" | "audio" | "video" => media::items(name)?,
         _ => return None,
     };
     Some(items)
@@ -332,6 +337,9 @@ pub fn get_attr(value: &Value, name: &str) -> Option<Result<Value, NyxError>> {
     if dataset_rc(value).is_some() {
         return dataset::dataset_get_attr(value, name);
     }
+    if let Some(r) = media::get_attr(value, name) {
+        return Some(r);
+    }
     None
 }
 
@@ -373,6 +381,9 @@ pub fn call_method(
         let ds = rc.ds.borrow().clone();
         return Some(dataset_method(name, &ds, &args[1..], kwargs));
     }
+    if let Some(r) = media::call_method(name, args, kwargs) {
+        return Some(r);
+    }
     None
 }
 
@@ -390,6 +401,9 @@ pub fn static_call(
             })
         }));
     }
+    if let Some(r) = media::static_call(key, name, args, kwargs) {
+        return Some(r);
+    }
     None
 }
 
@@ -399,6 +413,9 @@ pub fn construct(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<Result<Value, NyxError>> {
+    if let Some(r) = media::construct(key, args, kwargs) {
+        return Some(r);
+    }
     match key {
         "nyxo.SGD" => Some(construct_opt_spec(OptKind::Sgd, args, kwargs)),
         "nyxo.Adam" => Some(construct_opt_spec(OptKind::Adam, args, kwargs)),
@@ -436,7 +453,10 @@ pub fn call_fn(
     if let Some(r) = train::call_fn(name, args, kwargs, interp) {
         return Some(r);
     }
-    device::call_fn(name, args, kwargs, interp)
+    if let Some(r) = device::call_fn(name, args, kwargs, interp) {
+        return Some(r);
+    }
+    media::call_fn(name, args, kwargs)
 }
 
 /// Re-exported so `train.rs` can wrap datasets without importing dataset
