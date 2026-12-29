@@ -545,6 +545,14 @@ fn layer_arch(layer: &Layer) -> Result<Json, NyxError> {
             o.set("eps", Json::float(l.eps));
             o.set("dtype", dstr(&l.weight.dtype()));
         }
+        Layer::BatchNorm1d(l) => {
+            let l = l.borrow();
+            o.set("type", Json::str("BatchNorm1d"));
+            o.set("num_features", Json::Int(l.num_features as i64));
+            o.set("eps", Json::float(l.eps));
+            o.set("momentum", Json::float(l.momentum));
+            o.set("dtype", dstr(&l.weight.dtype()));
+        }
         Layer::ReLU => o.set("type", Json::str("ReLU")),
         Layer::Sigmoid => o.set("type", Json::str("Sigmoid")),
         Layer::Tanh => o.set("type", Json::str("Tanh")),
@@ -681,6 +689,27 @@ fn layer_from_arch(j: &Json) -> Result<Layer, NyxError> {
                 },
                 kw,
             )
+        }
+        "BatchNorm1d" => {
+            let kw = vec![
+                (
+                    "num_features".to_string(),
+                    Value::Int(jusize(j, "num_features")? as i64),
+                ),
+                (
+                    "eps".to_string(),
+                    Value::Float(j.get("eps").and_then(|v| v.as_f64()).unwrap_or(1e-5)),
+                ),
+                (
+                    "momentum".to_string(),
+                    Value::Float(j.get("momentum").and_then(|v| v.as_f64()).unwrap_or(0.1)),
+                ),
+                (
+                    "dtype".to_string(),
+                    Value::str(jdtype(j, "dtype", DType::F32)?.name()),
+                ),
+            ];
+            wrap("nn.BatchNorm1d", kw)
         }
         "ReLU" => wrap("nn.ReLU", vec![]),
         "Sigmoid" => wrap("nn.Sigmoid", vec![]),
@@ -1388,6 +1417,20 @@ fn summary_string(layers: &[Layer]) -> Result<String, NyxError> {
                 }
                 last = Some(prod);
                 ("RmsNorm".to_string(), shape_str(last, None), 0)
+            }
+            Layer::BatchNorm1d(l) => {
+                let l = l.borrow();
+                if let Some(prev) = last {
+                    if prev != l.num_features {
+                        return Err(NyxError::value_error(format!(
+                            "shape mismatch at layer {} (BatchNorm1d): expects {} input features \
+                             but the previous layer outputs {}",
+                            i, l.num_features, prev
+                        )));
+                    }
+                }
+                last = Some(l.num_features);
+                ("BatchNorm1d".to_string(), shape_str(last, None), 0)
             }
             Layer::ReLU => ("ReLU".to_string(), shape_str(last, None), 0),
             Layer::Sigmoid => ("Sigmoid".to_string(), shape_str(last, None), 0),

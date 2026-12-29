@@ -48,6 +48,7 @@ pub enum Layer {
     Embedding(Rc<RefCell<L::Embedding>>),
     LayerNorm(Rc<RefCell<L::LayerNorm>>),
     RmsNorm(Rc<RefCell<L::RmsNorm>>),
+    BatchNorm1d(Rc<RefCell<L::BatchNorm1d>>),
     ReLU,
     Sigmoid,
     Tanh,
@@ -83,6 +84,7 @@ impl Layer {
             Layer::Embedding(_) => ("nn.Embedding", "Embedding"),
             Layer::LayerNorm(_) => ("nn.LayerNorm", "LayerNorm"),
             Layer::RmsNorm(_) => ("nn.RmsNorm", "RmsNorm"),
+            Layer::BatchNorm1d(_) => ("nn.BatchNorm1d", "BatchNorm1d"),
             Layer::ReLU => ("nn.ReLU", "ReLU"),
             Layer::Sigmoid => ("nn.Sigmoid", "Sigmoid"),
             Layer::Tanh => ("nn.Tanh", "Tanh"),
@@ -107,6 +109,7 @@ impl Module for Layer {
             Layer::Embedding(l) => l.borrow().forward(x),
             Layer::LayerNorm(l) => l.borrow().forward(x),
             Layer::RmsNorm(l) => l.borrow().forward(x),
+            Layer::BatchNorm1d(l) => l.borrow().forward(x),
             Layer::ReLU => L::ReLU.forward(x),
             Layer::Sigmoid => L::Sigmoid.forward(x),
             Layer::Tanh => L::Tanh.forward(x),
@@ -136,6 +139,7 @@ impl Module for Layer {
             Layer::Embedding(l) => l.borrow().parameters(),
             Layer::LayerNorm(l) => l.borrow().parameters(),
             Layer::RmsNorm(l) => l.borrow().parameters(),
+            Layer::BatchNorm1d(l) => l.borrow().parameters(),
             Layer::Conv2d(c) => c.borrow().parameters(),
             Layer::Rnn(r) => r.borrow().parameters(),
             Layer::Lstm(l) => l.borrow().parameters(),
@@ -153,9 +157,68 @@ impl Module for Layer {
         }
     }
 
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        match self {
+            Layer::BatchNorm1d(l) => l.borrow().buffers(),
+            Layer::Sequential(s) => {
+                let b = s.borrow();
+                let mut out = Vec::new();
+                for (i, layer) in b.layers.iter().enumerate() {
+                    for (k, t) in layer.buffers() {
+                        out.push((format!("{}.{}", i, k), t));
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn load_buffers(&mut self, tensors: &[(String, Tensor)]) -> nyx_nn::Result<()> {
+        match self {
+            Layer::BatchNorm1d(l) => l.borrow_mut().load_buffers(tensors),
+            Layer::Sequential(s) => {
+                let mut b = s.borrow_mut();
+                let mut used = vec![false; tensors.len()];
+                for (i, layer) in b.layers.iter_mut().enumerate() {
+                    let prefix = format!("{}.", i);
+                    let mut sub: Vec<(String, Tensor)> = Vec::new();
+                    for (j, (k, t)) in tensors.iter().enumerate() {
+                        if let Some(rest) = k.strip_prefix(&prefix) {
+                            sub.push((rest.to_string(), t.clone()));
+                            used[j] = true;
+                        }
+                    }
+                    layer.load_buffers(&sub)?;
+                }
+                if let Some((_, (k, _))) = tensors
+                    .iter()
+                    .enumerate()
+                    .find(|(j, _)| !used[*j])
+                {
+                    return Err(nyx_nn::NnError::Invalid(format!(
+                        "unexpected tensor '{}' in state dict",
+                        k
+                    )));
+                }
+                Ok(())
+            }
+            _ => {
+                if let Some((k, _)) = tensors.first() {
+                    return Err(nyx_nn::NnError::Invalid(format!(
+                        "unexpected tensor '{}' in state dict",
+                        k
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn set_training(&mut self, training: bool) {
         match self {
             Layer::Dropout(d) => d.borrow_mut().set_training(training),
+            Layer::BatchNorm1d(l) => l.borrow_mut().set_training(training),
             Layer::Sequential(s) => {
                 let mut b = s.borrow_mut();
                 b.training = training;
@@ -170,6 +233,7 @@ impl Module for Layer {
     fn training(&self) -> bool {
         match self {
             Layer::Dropout(d) => d.borrow().training(),
+            Layer::BatchNorm1d(l) => l.borrow().training(),
             Layer::Sequential(s) => s.borrow().training,
             _ => true,
         }
@@ -207,6 +271,16 @@ pub(crate) fn fmt_layer(layer: &Layer) -> String {
         Layer::RmsNorm(l) => {
             let l = l.borrow();
             format!("RmsNorm({:?}, eps={})", l.normalized_shape, l.eps)
+        }
+        Layer::BatchNorm1d(l) => {
+            let l = l.borrow();
+            format!(
+                "BatchNorm1d({}, eps={}, momentum={}, training={})",
+                l.num_features,
+                l.eps,
+                l.momentum,
+                l.training()
+            )
         }
         Layer::ReLU => "ReLU()".to_string(),
         Layer::Sigmoid => "Sigmoid()".to_string(),
@@ -528,6 +602,30 @@ pub(crate) fn construct_layer(
                 Ok(wrap_layer(Layer::RmsNorm(Rc::new(RefCell::new(l)))))
             }
         }
+        "nn.BatchNorm1d" => {
+            let num_features = as_usize(
+                req_arg(args, kwargs, 0, "num_features", "BatchNorm1d")?,
+                "num_features",
+            )?;
+            let eps = match opt_arg(args, kwargs, 1, "eps") {
+                Some(v) if !matches!(v, Value::None) => as_f64(v, "eps")?,
+                _ => 1e-5,
+            };
+            let momentum = match opt_arg(args, kwargs, 2, "momentum") {
+                Some(v) if !matches!(v, Value::None) => as_f64(v, "momentum")?,
+                _ => 0.1,
+            };
+            let dtype = opt_dtype(kwarg(kwargs, "dtype"), DType::F32)?;
+            let name = match kwarg(kwargs, "name") {
+                Some(v) if !matches!(v, Value::None) => Some(as_string(v, "name")?),
+                _ => None,
+            };
+            let mut l = L::BatchNorm1d::new(num_features, eps, momentum, dtype).map_err(nerr)?;
+            if let Some(n) = name {
+                l = l.with_name(n);
+            }
+            Ok(wrap_layer(Layer::BatchNorm1d(Rc::new(RefCell::new(l)))))
+        }
         "nn.ReLU" => Ok(wrap_layer(Layer::ReLU)),
         "nn.Sigmoid" => Ok(wrap_layer(Layer::Sigmoid)),
         "nn.Tanh" => Ok(wrap_layer(Layer::Tanh)),
@@ -783,6 +881,20 @@ fn layer_attr(layer: &Layer, name: &str) -> Option<Result<Value, NyxError>> {
                 "eps" => Some(Ok(Value::Float(l.eps))),
                 "weight" => Some(Ok(wrap_var(l.weight.clone()))),
                 "bias" => Some(Ok(wrap_var(l.bias.clone()))),
+                _ => None,
+            }
+        }
+        Layer::BatchNorm1d(l) => {
+            let l = l.borrow();
+            match name {
+                "num_features" => Some(Ok(Value::Int(l.num_features as i64))),
+                "eps" => Some(Ok(Value::Float(l.eps))),
+                "momentum" => Some(Ok(Value::Float(l.momentum))),
+                "weight" => Some(Ok(wrap_var(l.weight.clone()))),
+                "bias" => Some(Ok(wrap_var(l.bias.clone()))),
+                "running_mean" => Some(Ok(wrap_tensor(l.running_mean()))),
+                "running_var" => Some(Ok(wrap_tensor(l.running_var()))),
+                "training" => Some(Ok(Value::Bool(l.training()))),
                 _ => None,
             }
         }
@@ -3806,6 +3918,7 @@ fn is_layer_key(key: &str) -> bool {
             | "nn.Embedding"
             | "nn.LayerNorm"
             | "nn.RmsNorm"
+            | "nn.BatchNorm1d"
             | "nn.ReLU"
             | "nn.Sigmoid"
             | "nn.Tanh"
@@ -4884,6 +4997,8 @@ pub fn nn_items() -> Vec<(&'static str, &'static str)> {
         ("Embedding", "@nn.Embedding"),
         ("LayerNorm", "@nn.LayerNorm"),
         ("RmsNorm", "@nn.RmsNorm"),
+        ("BatchNorm1d", "@nn.BatchNorm1d"),
+        ("BatchNorm", "@nn.BatchNorm1d"),
         ("ReLU", "@nn.ReLU"),
         ("Sigmoid", "@nn.Sigmoid"),
         ("Tanh", "@nn.Tanh"),

@@ -690,9 +690,9 @@ from nyxo.ai import Sequential, Dense, AdamW, CrossEntropy, Dataset
 from nyxo.ai import tensor, autograd as ag, nn as nnn, optim, losses, data, models, inference, agents, vector, train, device, graph, formats
 
 print(nyxo.ai.Sequential is ai.Sequential)
-print(hasattr(ai, "tensor"), hasattr(ai, "vision"), hasattr(ai, "train"))
+print(hasattr(ai, "tensor"), hasattr(ai, "vision"), hasattr(ai, "train"), hasattr(ai, "audio"), hasattr(ai, "video"))
 print(hasattr(tensor, "Tensor"), hasattr(tensor, "randn"), hasattr(ag, "no_grad"))
-print(hasattr(nnn, "Linear"), hasattr(nnn, "LayerNorm"), hasattr(optim, "AdamW"),
+print(hasattr(nnn, "Linear"), hasattr(nnn, "LayerNorm"), hasattr(nnn, "BatchNorm1d"), hasattr(ai, "BatchNorm"), hasattr(optim, "AdamW"),
       hasattr(losses, "cross_entropy_loss"), hasattr(data, "Dataset"))
 print(hasattr(models, "load_model"), hasattr(inference, "generate"), hasattr(agents, "Agent"),
       hasattr(vector, "VectorIndex"), hasattr(train, "clip_grad_norm"), hasattr(device, "best"),
@@ -710,9 +710,9 @@ print(type(m).__name__)
     );
     let lines: Vec<&str> = out.trim().lines().collect();
     assert_eq!(lines[0], "True");
-    assert_eq!(lines[1], "True False True");
+    assert_eq!(lines[1], "True True True True True");
     assert_eq!(lines[2], "True True True");
-    assert_eq!(lines[3], "True True True True True");
+    assert_eq!(lines[3], "True True True True True True True");
     assert_eq!(lines[4], "True True True True True True True True");
     assert_eq!(lines[5], "2");
     assert_eq!(
@@ -721,4 +721,76 @@ print(type(m).__name__)
     );
     assert_eq!(lines[7], "2.0 0.9 0.0");
     assert_eq!(lines[8], "BCEWithLogits True");
+}
+
+#[test]
+fn batchnorm_training_eval_buffers_and_checkpoint() {
+    let out = run_ok(
+        "bn",
+        r#"
+import nyxo.ai as ai
+
+x = ai.tensor.Tensor([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0], [4.0, 40.0]])
+bn = ai.BatchNorm1d(2)
+y = bn(x)
+print(str(bn))
+print(round(y[0, 0].item(), 4), round(y[1, 0].item(), 4), round(y[0, 1].item(), 4))
+print(round(bn.running_mean[0].item(), 4), round(bn.running_mean[1].item(), 4))
+print(round(bn.running_var[0].item(), 4), round(bn.running_var[1].item(), 4))
+rm = bn.running_mean.tolist()
+bn.eval()
+ye = bn(x)
+print(bn.training, round(ye[0, 0].item(), 4), bn.running_mean.tolist() == rm)
+sd = bn.state_dict()
+print(sorted(sd.keys()))
+bn2 = ai.BatchNorm1d(2)
+bn2.load_state_dict(sd)
+bn2.eval()
+print(round(bn2(x)[2, 1].item(), 4), round(ye[2, 1].item(), 4))
+
+model = ai.Sequential([ai.Dense(2, 8, seed=3), ai.BatchNorm(8), ai.ReLU(), ai.Dense(8, 2, seed=4)])
+model.compile(optimizer=ai.Adam(lr=0.02), loss=ai.CrossEntropy())
+data = ai.Dataset.from_arrays(
+    [[0.0, 0.0], [0.2, 0.1], [0.1, 0.3], [0.3, 0.0],
+     [1.0, 1.0], [1.1, 0.9], [0.9, 1.2], [1.2, 1.0]],
+    [0, 0, 0, 0, 1, 1, 1, 1],
+)
+h = model.fit(data, epochs=30, batch_size=4, verbose=False, seed=7)
+print(round(h["loss"][0], 3) > round(h["loss"][-1], 3), h["accuracy"][-1])
+print(model.layers[1].running_mean.shape, model.layers[1].training)
+model.eval()
+p_before = model.predict(data).tolist()
+model.save("bn.nyxk")
+loaded = ai.load_model("bn.nyxk")
+loaded.eval()
+p_after = loaded.predict(data).tolist()
+diff = 0.0
+for i in range(len(p_before)):
+    for j in range(len(p_before[i])):
+        d = p_before[i][j] - p_after[i][j]
+        if d < 0.0:
+            d = -d
+        if d > diff:
+            diff = d
+print(diff < 0.00001)
+print(loaded.layers[1].running_var.tolist() == model.layers[1].running_var.tolist())
+s = model.summary()
+print(s)
+"#,
+    );
+
+    let lines: Vec<&str> = out.trim().lines().collect();
+    assert_eq!(lines[0], "BatchNorm1d(2, eps=0.00001, momentum=0.1, training=true)");
+    assert_eq!(lines[1], "-1.3416 -0.4472 -1.3416");
+    assert_eq!(lines[2], "0.25 2.5");
+    assert_eq!(lines[3], "1.0667 17.5667");
+    assert_eq!(lines[4], "False 0.7262 True");
+    assert_eq!(lines[5], "['bias', 'running_mean', 'running_var', 'weight']");
+    assert_eq!(lines[6], "6.5613 6.5613");
+    assert_eq!(lines[7], "True 1.0");
+    assert_eq!(lines[8], "(8,) True");
+    assert_eq!(lines[9], "True");
+    assert_eq!(lines[10], "True");
+    assert!(out.contains("BatchNorm1d"), "summary missing BatchNorm1d: {}", out);
+    assert!(out.contains("Total params: 58"), "summary params: {}", out);
 }

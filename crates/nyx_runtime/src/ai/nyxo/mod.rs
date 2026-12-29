@@ -64,6 +64,8 @@ pub fn ai_items() -> Vec<(&'static str, &'static str)> {
         ("Linear", "@nn.Linear"),
         ("Embedding", "@nn.Embedding"),
         ("LayerNorm", "@nn.LayerNorm"),
+        ("BatchNorm1d", "@nn.BatchNorm1d"),
+        ("BatchNorm", "@nn.BatchNorm1d"),
         ("RMSNorm", "@nn.RmsNorm"),
         ("RmsNorm", "@nn.RmsNorm"),
         ("ReLU", "@nn.ReLU"),

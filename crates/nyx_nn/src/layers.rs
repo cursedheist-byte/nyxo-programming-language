@@ -5,7 +5,7 @@
 //! at the same underlying variable, so an optimizer that updates the leaf's
 //! data is immediately visible to the module that owns it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use nyx_autograd::ops as A;
 use nyx_autograd::{with_no_grad, Var};
@@ -82,16 +82,38 @@ pub trait Module {
         true
     }
 
-    /// Flattened named parameter tensors (a `state_dict`).
-    fn state_dict(&self) -> Vec<(String, Tensor)> {
-        self.named_parameters()
-            .into_iter()
-            .map(|(name, p)| (name, p.data()))
-            .collect()
+    /// Persistent non-trainable tensors (for example BatchNorm running
+    /// statistics) stored alongside parameters in a `state_dict`.
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        Vec::new()
     }
 
-    /// Load a strict `state_dict` into the live parameters.  Names, shapes and
-    /// dtypes must match exactly; missing or extra keys are errors.
+    /// Restore buffers from the tensors of a `state_dict` that are not
+    /// parameters.  The default accepts none so extra keys stay an error.
+    fn load_buffers(&mut self, tensors: &[(String, Tensor)]) -> Result<()> {
+        if let Some((k, _)) = tensors.first() {
+            return Err(NnError::Invalid(format!(
+                "unexpected tensor '{}' in state dict",
+                k
+            )));
+        }
+        Ok(())
+    }
+
+    /// Flattened named parameter and buffer tensors (a `state_dict`).
+    fn state_dict(&self) -> Vec<(String, Tensor)> {
+        let mut out: Vec<(String, Tensor)> = self
+            .named_parameters()
+            .into_iter()
+            .map(|(name, p)| (name, p.data()))
+            .collect();
+        out.extend(self.buffers());
+        out
+    }
+
+    /// Load a strict `state_dict` into the live parameters and buffers.
+    /// Names, shapes and dtypes must match exactly; missing or extra keys are
+    /// errors.
     fn load_state_dict(&mut self, tensors: &[(String, Tensor)]) -> Result<()> {
         let params = self.named_parameters();
         let mut used = vec![false; tensors.len()];
@@ -122,15 +144,13 @@ pub trait Module {
             used[idx] = true;
             p.var.set_data(t.clone())?;
         }
-        for (i, (k, _)) in tensors.iter().enumerate() {
-            if !used[i] {
-                return Err(NnError::Invalid(format!(
-                    "unexpected tensor '{}' in state dict",
-                    k
-                )));
-            }
-        }
-        Ok(())
+        let remaining: Vec<(String, Tensor)> = tensors
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !used[*i])
+            .map(|(_, t)| t.clone())
+            .collect();
+        self.load_buffers(&remaining)
     }
 }
 
@@ -149,6 +169,12 @@ impl<T: Module + ?Sized> Module for Box<T> {
     }
     fn training(&self) -> bool {
         (**self).training()
+    }
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        (**self).buffers()
+    }
+    fn load_buffers(&mut self, tensors: &[(String, Tensor)]) -> Result<()> {
+        (**self).load_buffers(tensors)
     }
 }
 
@@ -618,6 +644,237 @@ impl Module for RmsNorm {
             },
             var: self.weight.clone(),
         }]
+    }
+}
+
+/// Batch normalisation over `[N, C]` or `[N, C, ...]` inputs.
+///
+/// Training uses batch statistics and updates the exponential moving average
+/// of the per-channel mean and unbiased variance; evaluation (`set_training(false)`)
+/// normalises with those running statistics.
+#[derive(Clone)]
+pub struct BatchNorm1d {
+    pub num_features: usize,
+    pub weight: Var,
+    pub bias: Var,
+    running_mean: RefCell<Tensor>,
+    running_var: RefCell<Tensor>,
+    pub momentum: f64,
+    pub eps: f64,
+    training: Cell<bool>,
+    name: String,
+}
+
+impl BatchNorm1d {
+    pub fn new(num_features: usize, eps: f64, momentum: f64, dtype: DType) -> Result<BatchNorm1d> {
+        if num_features == 0 {
+            return Err(NnError::Invalid(
+                "BatchNorm num_features must be positive".to_string(),
+            ));
+        }
+        if !(eps > 0.0 && eps.is_finite()) {
+            return Err(NnError::Invalid(format!("invalid BatchNorm eps {}", eps)));
+        }
+        if !(0.0..=1.0).contains(&momentum) {
+            return Err(NnError::Invalid(format!(
+                "BatchNorm momentum must be in [0, 1], got {}",
+                momentum
+            )));
+        }
+        Ok(BatchNorm1d {
+            num_features,
+            weight: Var::leaf_requires_grad(Tensor::ones(&[num_features], dtype))?,
+            bias: Var::leaf_requires_grad(Tensor::zeros(&[num_features], dtype))?,
+            running_mean: RefCell::new(Tensor::zeros(&[num_features], dtype)),
+            running_var: RefCell::new(Tensor::ones(&[num_features], dtype)),
+            momentum,
+            eps,
+            training: Cell::new(true),
+            name: String::new(),
+        })
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    pub fn running_mean(&self) -> Tensor {
+        self.running_mean.borrow().clone()
+    }
+
+    pub fn running_var(&self) -> Tensor {
+        self.running_var.borrow().clone()
+    }
+
+    fn update_running(&self, x: &Tensor) -> Result<()> {
+        let shape = x.shape();
+        if shape.len() < 2 || shape[1] != self.num_features {
+            return Err(NnError::Shape(format!(
+                "BatchNorm expects [N, {}] or [N, {}, ...], got {:?}",
+                self.num_features,
+                self.num_features,
+                shape
+            )));
+        }
+        let n = shape[0];
+        let c = self.num_features;
+        let spatial: usize = shape[2..].iter().product();
+        let count = (n * spatial) as f64;
+        if count == 0.0 {
+            return Err(NnError::Shape(
+                "BatchNorm over an empty batch".to_string(),
+            ));
+        }
+        let vals = x.contiguous().to_vec_f64();
+        let old_mean = self.running_mean.borrow().to_vec_f64();
+        let old_var = self.running_var.borrow().to_vec_f64();
+        let mut new_mean = vec![0f64; c];
+        let mut new_var = vec![0f64; c];
+        let m = self.momentum;
+        for ch in 0..c {
+            let mut mean = 0.0f64;
+            for ni in 0..n {
+                for s in 0..spatial {
+                    mean += vals[(ni * c + ch) * spatial + s];
+                }
+            }
+            mean /= count;
+            let mut var = 0.0f64;
+            for ni in 0..n {
+                for s in 0..spatial {
+                    let d = vals[(ni * c + ch) * spatial + s] - mean;
+                    var += d * d;
+                }
+            }
+            var /= count;
+            let unbiased = if count > 1.0 {
+                var * count / (count - 1.0)
+            } else {
+                var
+            };
+            new_mean[ch] = (1.0 - m) * old_mean[ch] + m * mean;
+            new_var[ch] = (1.0 - m) * old_var[ch] + m * unbiased;
+        }
+        let dt = self.running_mean.borrow().dtype();
+        *self.running_mean.borrow_mut() =
+            Tensor::from_slice_with_dtype(&[c], &new_mean, dt)?;
+        *self.running_var.borrow_mut() =
+            Tensor::from_slice_with_dtype(&[c], &new_var, dt)?;
+        Ok(())
+    }
+
+    pub fn normalized(&self, x: &Var) -> Result<Var> {
+        let shape = x.shape();
+        if shape.len() < 2 || shape[1] != self.num_features {
+            return Err(NnError::Shape(format!(
+                "BatchNorm expects [N, {}] or [N, {}, ...], got {:?}",
+                self.num_features,
+                self.num_features,
+                shape
+            )));
+        }
+        let training = self.training.get();
+        if training {
+            self.update_running(&x.data())?;
+        }
+        let rm = self.running_mean.borrow();
+        let rv = self.running_var.borrow();
+        Ok(A::batch_norm(
+            x,
+            Some(&self.weight),
+            Some(&self.bias),
+            Some(&rm),
+            Some(&rv),
+            training,
+            self.momentum,
+            self.eps,
+        )?)
+    }
+}
+
+impl Module for BatchNorm1d {
+    fn forward(&self, x: &Var) -> Result<Var> {
+        self.normalized(x)
+    }
+
+    fn parameters(&self) -> Vec<Parameter> {
+        let nm = |s: &str| {
+            if self.name.is_empty() {
+                s.to_string()
+            } else {
+                format!("{}.{}", self.name, s)
+            }
+        };
+        vec![
+            Parameter::new(nm("weight"), self.weight.clone()),
+            Parameter::new(nm("bias"), self.bias.clone()),
+        ]
+    }
+
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        let nm = |s: &str| {
+            if self.name.is_empty() {
+                s.to_string()
+            } else {
+                format!("{}.{}", self.name, s)
+            }
+        };
+        vec![
+            (nm("running_mean"), self.running_mean.borrow().clone()),
+            (nm("running_var"), self.running_var.borrow().clone()),
+        ]
+    }
+
+    fn load_buffers(&mut self, tensors: &[(String, Tensor)]) -> Result<()> {
+        let nm = |s: &str| {
+            if self.name.is_empty() {
+                s.to_string()
+            } else {
+                format!("{}.{}", self.name, s)
+            }
+        };
+        let mean_name = nm("running_mean");
+        let var_name = nm("running_var");
+        let mut seen_mean = false;
+        let mut seen_var = false;
+        for (k, t) in tensors {
+            if t.shape() != [self.num_features] {
+                return Err(NnError::Shape(format!(
+                    "buffer '{}' expects shape [{}], got {:?}",
+                    k,
+                    self.num_features,
+                    t.shape()
+                )));
+            }
+            if *k == mean_name {
+                *self.running_mean.borrow_mut() = t.clone();
+                seen_mean = true;
+            } else if *k == var_name {
+                *self.running_var.borrow_mut() = t.clone();
+                seen_var = true;
+            } else {
+                return Err(NnError::Invalid(format!(
+                    "unexpected tensor '{}' in state dict",
+                    k
+                )));
+            }
+        }
+        if !seen_mean || !seen_var {
+            return Err(NnError::NotFound(format!(
+                "BatchNorm state dict is missing '{}' or '{}'",
+                mean_name, var_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn set_training(&mut self, training: bool) {
+        self.training.set(training);
+    }
+
+    fn training(&self) -> bool {
+        self.training.get()
     }
 }
 
@@ -1275,6 +1532,40 @@ impl Module for Sequential {
             out.extend(p);
         }
         out
+    }
+    fn buffers(&self) -> Vec<(String, Tensor)> {
+        let mut out = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            for (k, t) in layer.buffers() {
+                out.push((format!("{}.{}", i, k), t));
+            }
+        }
+        out
+    }
+    fn load_buffers(&mut self, tensors: &[(String, Tensor)]) -> Result<()> {
+        let mut used = vec![false; tensors.len()];
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let prefix = format!("{}.", i);
+            let mut sub: Vec<(String, Tensor)> = Vec::new();
+            for (j, (k, t)) in tensors.iter().enumerate() {
+                if let Some(rest) = k.strip_prefix(&prefix) {
+                    sub.push((rest.to_string(), t.clone()));
+                    used[j] = true;
+                }
+            }
+            layer.load_buffers(&sub)?;
+        }
+        if let Some((_, (k, _))) = tensors
+            .iter()
+            .enumerate()
+            .find(|(j, _)| !used[*j])
+        {
+            return Err(NnError::Invalid(format!(
+                "unexpected tensor '{}' in state dict",
+                k
+            )));
+        }
+        Ok(())
     }
     fn set_training(&mut self, training: bool) {
         self.training = training;
