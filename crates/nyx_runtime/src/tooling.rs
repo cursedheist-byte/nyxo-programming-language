@@ -1483,7 +1483,9 @@ pub fn ai_doctor_report(path: Option<&Path>) -> (Json, bool) {
             "media".into(),
             Json::Array(vec![
                 Json::str("png"),
-                Json::str("jpeg"),
+                Json::str("bmp"),
+                Json::str("ppm"),
+                Json::str("pgm"),
                 Json::str("wav"),
                 Json::str("avi"),
             ]),
@@ -1494,7 +1496,7 @@ pub fn ai_doctor_report(path: Option<&Path>) -> (Json, bool) {
                 Json::str("tensor/autograd/training execution is CPU-only in this build"),
                 Json::str("no compiled CUDA tensor kernels; CUDA is probe-only"),
                 Json::str("OpenCL is an inference-only graph backend (nyx_ai.graph.compile_gpu)"),
-                Json::str("video decoding supports uncompressed 24-bit AVI only"),
+                Json::str("images: PNG/BMP/PPM/PGM only (JPEG/WebP/GIF unsupported); audio: WAV only; video: uncompressed 24-bit AVI only"),
             ]),
         ),
     ]);
@@ -1892,8 +1894,13 @@ mod tests {
         assert!(modules.len() >= 15);
         let devices = ai.get("devices").and_then(|v| v.as_array()).expect("devices");
         assert!(!devices.is_empty());
+        let media = ai.get("media").and_then(|v| v.as_array()).expect("media");
+        let names: Vec<&str> = media.iter().filter_map(|v| v.as_str()).collect();
+        assert!(names.contains(&"png") && names.contains(&"wav") && names.contains(&"avi"));
+        assert!(!names.contains(&"jpeg"), "JPEG is rejected by nyx_media and must not be advertised");
         let text = ai_doctor_text(&report);
         assert!(text.contains("ai runtime: nyxo.ai"));
+        assert!(text.contains("images: PNG/BMP/PPM/PGM only (JPEG/WebP/GIF unsupported)"));
         // JSON round-trips through the stringifier.
         assert!(report.stringify().starts_with('{'));
     }
