@@ -1,153 +1,215 @@
 # NYXO Project Completion Record
 
-This document is the current source of truth for NYXO project status. Historical `SESSION_*_LOG.md` / `SESSION_*_PLAN.md` files remain as history; they are not the completion record.
+This document is the current summary of what exists in this repository and
+which checks were actually executed. Historical `SESSION_*_LOG.md` /
+`SESSION_*_PLAN.md` files, the earlier 2026-06-13 revision of this record
+(preserved in git history), and the frozen protocol artifacts remain history;
+they are not the current inventory. The full Project Eternity evidence,
+numbers, hashes and limitations are in
+[`docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`](docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md).
 
-Last updated: 2026-06-13 (local workspace state, branch `main`).
+Last updated: **2026-12-29** (Project Eternity, Protocol 6.0, website).
 
-## 1. Scope and evidence policy
+## 1. Evidence policy
 
-- This record reports only work that exists in this repository and checks that were actually executed.
-- "Pass" means the named command completed successfully in this workspace.
-- "Not implemented / not verified" means there is no completed, verified implementation in this repository state. It does not mean the feature is impossible.
-- No CPython parity is claimed from API presence alone; parity claims are limited to differential suites and targeted probes that were actually run.
-- No tests are reported as run unless the command is listed below.
+- "Pass" means the named command completed with exit code 0 in this workspace
+  on the reference host.
+- "Implemented" means working code exists and is covered by automated tests or
+  recorded executed probes; "Partial" means a documented subset; "Unavailable"
+  means an explicit error or a component that is not compiled/tested.
+- No CPython parity, PyTorch parity, CUDA capability or production-readiness is
+  claimed beyond the tests and protocols cited here.
+- Historical protocol evidence is never rewritten. All Project Eternity
+  benchmark output is in new Protocol 6.0 artifacts (`*_m6`, `raw_m6`).
 
-## 2. Repository / product inventory
+## 2. Current inventory
 
-### Language core (implemented, evidence-backed)
+### Language core and execution tiers
 
-- Rust workspace (`Cargo.toml`) with `crates/nyx_runtime` (runtime/interpreter) and `crates/nyxo_cli` (CLI). Rust toolchain pinned (`rust-toolchain.toml`).
-- Tree-sitter-based parsing (`crates/nyx_runtime/src/astbridge.rs`) feeding a Tier 0 recursive interpreter (`crates/nyx_runtime/src/interp.rs`).
-- Value/object model (`crates/nyx_runtime/src/value.rs`) with `BigInt`-backed integers (`num-bigint`), floats, bool, None, strings/bytes/bytearray, lists/tuples/dicts/sets, functions, classes/instances, iterators/generators, modules, and builtin object types.
-- Arbitrary-precision integers (Session 16): `int` stores `BigInt`; arithmetic/bitwise/shift/pow/divmod/comparisons/hash/index/formatting/bool paths handle big integers; `int` methods `bit_length`, `bit_count`, `to_bytes`, `from_bytes`, `as_integer_ratio` are implemented; `0 ** negative` raises `ZeroDivisionError` (CPython-compatible); negative exponents with non-zero base return float (CPython-compatible).
-- Exceptions/diagnostics: structured `NyxError` with type/name and source-aware runtime errors; CLI exit codes for ok/diagnostics/usage.
-- Module/import system and stdlib modules implemented in Rust runtime (`crates/nyx_runtime/src/modules.rs` and supporting `datetime_mod.rs`, `json.rs`, `re.rs`, `binary.rs`, `crypto.rs`, `files.rs`, `unicode.rs`, etc.). Scope is the repository's implemented module set; full CPython stdlib coverage is NOT claimed.
+- Rust workspace (`Cargo.toml`) with twelve library/CLI crates:
+  `nyx_runtime`, `nyxo_cli`, `nyx_frontend`, `nyx_uir`, `nyx_tensor`,
+  `nyx_autograd`, `nyx_nn`, `nyx_aig`, `nyx_agents`, `nyx_media`, `nyx_data`,
+  `nyx_json`; plus the benchmark-only `benchmarks/ai/harness` member.
+- Tree-walking interpreter (Tier 0), bytecode VM (Tier 1), integer
+  specialisation (Tier 2) and native x86-64 JIT for hot pure-integer functions
+  and loops (Tier 3, default). `nyxo run/profile/check` expose the tiers.
+- Typed-SSA native compiler (`nyx_frontend`) and the unified typed-SSA
+  compiler/runtime `nyx_uir`: verifier, reference evaluator, SSA interpreter,
+  optimiser with broadcast-aware cost checking, memory planning, standalone
+  MASM/COFF AOT backend (`ml64` + GNU `ld` + MinGW CRT, no C compiler needed),
+  tiered JIT (profiling, guards, deopt, bounded cache, interpreter fallback),
+  legacy-IR and `nyx_aig` bridges, and the observable strategy/coverage layer.
+- BigInt integer model, classes/objects, exceptions, containers, closures,
+  generators/iterators, modules and the implemented stdlib/import set. Full
+  CPython standard-library coverage is not claimed.
 
-### CLI (implemented)
+### CLI
 
-- `nyxo run <file>` — parse and execute a `.nyx`/`.py` file.
-- `nyxo check <file>` — parse and report diagnostics.
-- `nyxo build <path>` — check every `.nyx`/`.py` file under a directory (or one file).
-- `nyxo fmt <path>` — parse-validate a file (print unchanged) or rewrite every source file under a directory.
-- `nyxo test <dir>` — run recorded corpus cases (`.expected`/`.error`) under a directory.
-- `nyxo repl` — interactive read-eval loop over stdin (blank-line terminated blocks).
-- `nyxo --version` / `nyxo version`.
-- The CLI configures a larger interpreter-thread stack (Windows default stack is too small for the Tier 0 recursive evaluator).
+`nyxo` implements `run`, `profile`, `check`, `coverage`, `strategy`,
+`build --aot`, `build` (parse/check only), `fmt` (parse-validating identity
+formatter), `test`, `new`, `doctor`, `deploy`, `verify`,
+`ai init|check|devices|doctor|benchmark|train|infer`, `repl` and `version`.
+The earlier note in the June 2026 record that no AI integration runtime existed
+is obsolete: Mission 4 added the high-level `nyxo.ai` package and `nyxo ai`
+commands, and Mission 5 added UIR/strategy/coverage. `@web` and `@database`
+directives remain unimplemented; deploy bundles provide SHA-256 integrity, not
+signatures.
 
-### CLI product commands (implemented, scope-limited)
+### AI stack (native, CPU-first)
 
-- `fmt` is a parse-validating identity formatter: it verifies the file parses and emits it unchanged. A full AST pretty-printer is not implemented.
-- `build` checks source files; it does not compile to a binary.
-- `test` runs corpus-style recorded cases only.
+- `nyx_tensor`: dtypes, views/broadcasting, AVX1/scalar runtime dispatch,
+  packed-B GEMM microkernel and work-sharing pool, tensor ops, explicit
+  OpenCL 1.1 buffer/ops API.
+- `nyx_autograd`: reverse-mode autograd, gradient accumulation, `no_grad`,
+  broadcast gradients and finite-difference `gradcheck`; no higher-order
+  gradients.
+- `nyx_nn`: layers, losses, optimisers, schedules, Trainer with checkpoint /
+  dropout-state resume, LoRA, BPE tokenizer, `CausalLM` (RoPE, MHA/GQA,
+  SwiGLU, KV cache), plain-tensor inference engines, weight-only INT8/INT4
+  quantisation, Safetensors, GGUF subset (F32/F16/BF16/Q8_0), ONNX subset and
+  executor, partial Hugging Face Llama-subset config/state-dict loader.
+- `nyx_aig`: graph optimiser, compiled CPU executor, explicit OpenCL 1.1 f32
+  graph subset, UIR bridge (`run_uir`, `NYXO_AIG_BACKEND=uir|unified`).
+- `nyx_agents`: Mock/Echo and OpenAI-compatible providers, retry/rate-limit/SSE
+  streaming, tools with schemas, budgets, approvals, path confinement and
+  redacted audit logs, workflows, memory, RAG/retrieval, exact `VectorIndex`,
+  from-scratch HNSW-style `AnnIndex`. Hosted LLM calls and external vector DB
+  adapters are untested/absent.
+- `nyx_media`: PNG/BMP/PPM image decode/encode/ops, WAV, FFT/STFT/log-mel/MFCC,
+  AVI video subset; no ASR/TTS and no JPEG/GIF/WebP/MP3/FLAC/Opus.
+- `nyx_data`: columnar table engine with CSV/JSONL, typed columns, filter,
+  stable sort, group-by, hash join and deterministic split; no Parquet/Arrow/
+  SQL/out-of-core.
+- `nyxo.ai`: high-level four-line workflow (`Sequential`, `compile`,
+  `Dataset`, `fit`) with real optimiser updates, metrics, checkpoints and
+  reload, plus lower-level `nyx_ai` training APIs. `nyxo.ai` runs on the
+  interpreter/VM tier and does not lower to UIR or native AOT. Mission 4
+  examples A-F in `examples/ai/mission4/` were refreshed with the Project
+  Eternity release binary and all pass.
 
-### VS Code extension (packaged and installed)
+### Compiler/runtime and AI benchmarks
 
-- Source exists under `editors/vscode` (`package.json`, extension sources, grammar/snippets/language configuration, commands for run/check/runtime selection).
-- Dependencies installed reproducibly (`npm install`); `npm run compile` (tsc) succeeds.
-- Syntax highlighting (`syntaxes/nyxo.tmLanguage.json`) and language configuration (`language-configuration.json`) present and complete (comments, brackets, auto-closing pairs, indentation rules, folding).
-- Run and diagnostics integration implemented in `src/extension.ts` and compiled into `out/extension.js`.
-- Runtime discovery via `nyxo.executablePath` / `nyxo.runtimeWorkspace` and PATH.
-- `.vsix` generated: `editors/vscode/nyxo-language-support-0.1.0.vsix` (11 files, 16.6 KB).
-- Installed into VS Code (`~/.vscode/extensions/nyxo.nyxo-language-support-0.1.0`); verified present on disk.
-- End-to-end UI verification in VS Code was not performed (no interactive test harness in this environment).
+- Language-level tiered/AOT benchmarks are reported separately in
+  `benchmarks/NYXO_PERFORMANCE_REPORT.md`: Tier 3 JIT 10.009x geomean over the
+  frozen original 0.1.0 interpreter (17/18 faster); native AOT 18/18 wins over
+  optimised C++ (geomean 2.023x on the 31-run set, 2.028x on the 101-run
+  confirmation) with the documented static-subset caveats.
+- Current AI/compiler Protocol 6.0 (Project Eternity): **25/25 rows valid,
+  307/307 row checks, 9/9 global checks, 9/9 audit checks, `audit_ok=true`,
+  0 INVALID**, 8/8 campaign steps exit 0. Strict scorecard: **6 NYXO WIN / 12
+  NYXO LOSS / 6 STATISTICAL TIE + 1 NYXO-ONLY**, where two `mlp_relu` wins are
+  caused by a disclosed bimodal Python reference anomaly and are **not cited
+  as NYXO wins** (honest non-anomalous matched record: 4 WIN / 12 LOSS / 6
+  TIE). Tier geomeans: runtime 0.5480 (n=5), native 14.2786 (n=2), end-to-end
+  1.0627 (n=1), integrated 0.7184 (n=16). No cross-tier pooled score and no
+  GPU rows.
+- Frozen Protocol 5.0 baseline: 25/25 valid, **5 WIN / 19 LOSS / 0 TIE + 1
+  NYXO-ONLY**, tier geomeans runtime 0.2876, native 14.3542, end-to-end
+  0.6049, integrated 0.4435. Protocols 2.5/3.0/4.0 and all historical reports
+  remain byte-identical for their own rows.
+- Project Eternity code changes (commit `0894692`) added direct F64 slice
+  kernels, a tiled vector-slot fused elementwise evaluator, broadcast-aware
+  fusion cost checks and reusable interpreter phi storage. Same-campaign
+  Protocol 6.0 pairs: all 9 fingerprints bit-identical; UIR/fused faster on 3
+  (`fused_elementwise` -60.40%, `elem_chain` -27.75%, `mlp_relu` -17.21%) and
+  slower on 6 (matmul +46.62%, LayerNorm +6.49%, RMSNorm +5.45%, embedding
+  +3.92%, attention +2.53%, softmax +0.53%).
 
-### @web / @database / AI integration (NOT implemented / not verified)
+### Website
 
-- No `@web` runtime or deployment feature is implemented in the runtime/CLI.
-- No `@database` runtime feature is implemented.
-- No AI integration runtime is implemented as a verified product feature. `docs/resolution/ai-dataflow-contract.md` is a design/resolution document, not a verified implementation.
+- Static site under [`website/`](website/index.html): Overview, Docs,
+  Examples, Benchmarks, Comparisons & limits and 404, with local CSS/JS, SVG
+  favicon and OG card, canonical/OG/Twitter metadata, JSON-LD, sitemap.xml,
+  robots.txt, web manifest and `.nojekyll`. No external scripts, fonts,
+  analytics, ads or backlinks.
+- Built from frozen JSON by `website/tools/build_site.py`; static validator
+  `website/tools/validate_site.py` passes (6 pages, metadata/JSON-LD, links,
+  anchors, sitemap/robots, manifest, all 25 Protocol 6.0 rows). Local headless
+  Chromium QA passed at desktop and 390px mobile widths with 0 console errors,
+  0 failed requests, 0 horizontal overflow, working mobile menu, copy button,
+  and anchor navigation.
+- Deployment status: live at
+  <https://cursedheist-byte.github.io/nyxo-programming-language/> from an
+  orphan `gh-pages` branch (commit `3bf0b7cd9cfad8ba4f3e2eba2470e47e3a5ab695`)
+  pushed to `origin`. At final verification the GitHub API reported
+  `private=false` and `has_pages=true`; the root URL and all checked pages,
+  assets, sitemap, robots and manifest returned HTTP 200 with SHA-256 matching
+  the local files, and a missing path returned the custom 404 page with
+  `noindex,follow` (`E:/nyxo-target/scratch_eternity/live_site_check.log`).
 
-### Documentation / examples
+### VS Code extension and distribution
 
-- README, specs (`docs/spec/*`), ADRs (`docs/adr/*`), resolution/dev/phase docs, and session logs exist.
-- Runnable examples: `examples/hello.nyx`, `examples/smoke.nyx`.
+- `editors/vscode` compiles with `npm run compile` and has a headless smoke
+  harness; a `.vsix` was produced and installed in an earlier session. No live
+  VS Code GUI session was tested.
+- Release binaries built on the reference host: `nyxo.exe` 20,386,398 B,
+  SHA-256 `5b95b3d527b92aa38825ad5f2262845167f667f6783a37ae393dd42b5ba343ec`;
+  `nyx_ai_bench.exe` 4,491,787 B, SHA-256
+  `8ad67a85fcda921ca1f0ba59c4340b7e4e152c4260f9bc8b2986570c184636a5`.
+  Frozen historical `release/nyxo.exe` (14,569,919 B, SHA-256
+  `ac77afc6d4441a0de621b69ff41232e334e46a5883c6c7b4f620d4e8d942db13`) is
+  untouched. No Windows installer or packaged release archive is produced.
 
-### Installation / distribution
+## 3. Checks executed for Project Eternity (2026-12-29)
 
-- Source build works via Cargo (`cargo build --offline`, `cargo build --release --offline`).
-- No Windows installer is produced.
-- No packaged release archive/install script is produced or verified.
-- Release binary was built locally at `E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe` (local target dir configured by `.cargo/config.toml`) and smoke-run.
+- `cargo test --offline --workspace -j 1`: exit 0, **507 passed, 0 failed, 0
+  ignored** across 71 result lines (`E:/nyxo-target/scratch_eternity/full_test_final.log`).
+- `cargo fmt --all -- --check`: exit 0 (run during the optimization/build
+  sequence).
+- Release builds of `nyxo_cli` and `nyx_ai_bench`: exit 0
+  (`E:/nyxo-target/scratch_eternity/build_release_final.log`).
+- Four-line workflow release probe (`E:/nyxo-target/scratch_eternity/eternity_probe/`):
+  99 parameters, 4/4 parameter tensors changed, loss 1.110178 -> 0.000506,
+  accuracy 0.3333 -> 1.0, checkpoint reload identical predictions/loss,
+  separate-process inference loaded on CPU, probabilities sum 1.0, body and
+  header tamper rejected, missing checkpoint rejected, exit 0.
+- Mission 4 examples A-F refreshed with the release binary: all exit 0 and
+  `ok=True`, CLI inference checks pass, overall PASS
+  (`examples/ai/mission4/results/EXAMPLES_M4_RESULTS.md`).
+- Protocol 6.0 campaign and audit: 8/8 steps exit 0, 25/25 rows valid,
+  307/307 row checks, 9/9 global, 9/9 audit, `audit_ok=true`; frozen artifacts
+  and hashes are listed in the final report and protocol document.
+- Website static validation and local headless Chromium QA: PASS as described
+  above.
 
-## 3. Verified evidence (actually executed)
+The June 2026 record's language/CPython differential suites and corpus runs
+remain historical evidence in git history and the reports under `docs/`; they
+were not re-executed for Project Eternity.
 
-Environment notes: Windows host; Rust GNU toolchain on PATH for commands (`.../stable-x86_64-pc-windows-gnu/bin`); build target dir `E:/nyxo-target` per `.cargo/config.toml`; CPython 3.14.7 used by differential harnesses.
+## 4. Known limits
 
-### Build / tests
+- No CUDA compilation/testing (GT 730 is compute capability 2.1, unusable for
+  CUDA). OpenCL 1.1 is inference-only for raw tensor ops and an explicit f32
+  graph subset; it is not integrated with autograd, training, UIR or `nyxo.ai`.
+- No C/C++ compiler on the host: legacy C AOT and `nyxo deploy --aot` cannot
+  run; UIR MASM AOT works for the scalar subset.
+- Unavailable references/packages include PyTorch, TensorFlow, JAX, PEFT,
+  Transformers, Python `onnx`, FAISS, hnswlib, LangChain, LangGraph,
+  llama.cpp, Polars, PyArrow, DuckDB, scipy, PyAV, CuPy and pyopencl. OpenCV
+  5.0.0, ffmpeg 9.0.1, Pillow 12.3.0, pandas 3.0.5, ONNX Runtime 1.30.0 and
+  RapidOCR 1.2.3 are installed but not used by Protocol 6.0. No hosted LLM API
+  key exists, so the OpenAI-compatible adapter is tested only against local
+  servers/fixtures.
+- UIR AOT/JIT are scalar-subset only; no GPU backend; `nyxo.ai`/training are
+  not lowered to UIR; the UIR interpreter still loses to CPython on measured
+  scalar/BigInt loops and fused/unfused `elem_chain` still loses to NumPy.
+- Measurements come from one shared offline Windows 10 host (i7-3770, 4C/8T,
+  AVX1 only, ~16 GiB RAM), with no energy counters; shared-host noise is
+  disclosed, one earlier Protocol 6.0 campaign was superseded, and the Python
+  MLP reference anomaly is disclosed.
+- Licence remains unresolved.
 
-- `cargo build --offline -p nyx_runtime` (after the `0 ** -1` fix): PASS.
-- `cargo test --offline` (workspace, after the `0 ** -1` fix): PASS.
-  - `nyx_runtime` unit tests: `2 passed; 0 failed`.
-  - `nyx_runtime` corpus integration tests: `5 passed; 0 failed` (corpus cases under `crates/nyx_runtime/tests/cases`: 180 `.nyx` files, 163 `.expected`, 17 `.error`).
-  - doc-tests: `0 passed; 0 failed` (none).
-- `cargo build --release --offline`: PASS (release binary built).
+## 5. Key documents
 
-### Differential / CPython comparison suites (all executed)
-
-- `python3 tools/gen/base64diff.py` — `base64: cases: 470 differences: 0`
-- `python3 tools/gen/binasciidiff.py` — `binascii: cases: 86 differences: 0`
-- `python3 tools/gen/bisectdiff.py` — `bisect: cases: 58 differences: 0`
-- `python3 tools/gen/caldiff.py` — cases: 86, failures: 0 (seed: 20240601)
-- `python3 tools/gen/copydiff.py` — `copy: cases: 95 differences: 0`
-- `python3 tools/gen/difflibdiff.py` — `difflib: cases: 333 differences: 0 (lines 1567)`
-- `python3 tools/gen/heapqdiff.py` — `heapq: cases: 70 differences: 0`
-- `python3 tools/gen/htmldiff.py` — `html: cases: 3380 differences: 0`
-- `python3 tools/gen/lookupdiff.py` — `lookup: cases: 149791 differences: 0`
-- `python3 tools/gen/mrodiff.py` — `mro: cases: 57 differences: 0 (lines 115)`
-- `python3 tools/gen/normdiff.py` — `norm: cases: 23428 differences: 0`
-- `python3 tools/gen/rediff.py` — `re: cases: 45942 differences: 0`
-- `python3 tools/gen/reprdiff.py` — `repr: cases: 6462 differences: 0`
-- `python3 tools/gen/structdiff.py` — `struct: cases: 153 differences: 0`
-- `python3 tools/gen/textwrapdiff.py` — `textwrap: cases: 45 differences: 0`
-- `python3 tools/gen/ucdiff.py` — `unicodedata: cases: 112 differences: 0`
-- `python3 tools/gen/justdiff.py` — `just: cases: 393 differences: 0`
-- `python3 tools/gen/bytearraydiff.py` — `bytearray: cases: 195 differences: 0`
-- `python3 tools/gen/decdiff.py` — `decimal: cases: 3486 differences: 0`
-- `python3 tools/gen/bigintdiff.py` — `bigint: cases: 71 differences: 0` (harness created in this work; covers big-int construction/arithmetic/bitwise/shift/pow/divmod/comparisons/methods/format/hash/index; exception type compared, message not compared, per `diffkit` policy).
-
-### Real-program / CLI smoke runs (executed)
-
-- `nyxo run examples/hello.nyx` (debug + release): printed `Hello, World!`.
-- `nyxo run examples/smoke.nyx` (debug + release): completed; final line `format 1,234,567 3.14 0xff` (release run).
-- `nyxo run crates/nyx_runtime/tests/cases/arithmetic.nyx`: executed (sanity run).
-- `nyxo run examples/e2e.nyx`: executed end-to-end (BigInt, datetime, class/exceptions, file I/O, stdlib imports) — succeeded, printed `OK`.
-- `nyxo --version` (release): `nyxo 0.1.0 (Tier 0 interpreter)`.
-
-### Targeted CPython-confirmed fixes (executed)
-
-- `datetime.date` year-out-of-range message aligned to CPython form: `year must be in 1..9999, not N`.
-- Datetime constructor component bound (`date`/`datetime`/`time`): values with magnitude greater than `i32::MAX` raise `OverflowError: Python int too large to convert to C long`; in-range values flow to normal range validation (e.g. year 2147483647 -> year range ValueError). `replace` keeps the `C int` overflow text, matching CPython. Verified by direct CPython 3.14.7 probes and by running equivalent Nyxo programs.
-- `0 ** -1` now raises `ZeroDivisionError` (CPython-compatible); confirmed by the `bigintdiff` case and a direct probe.
-
-## 4. Known limitations / not-complete items (explicit)
-
-These are documented gaps, not silent omissions:
-
-- Windows installer binary is compiled and tested: `release/nyxo-setup-0.1.0.exe` produced from `installer/nyxo.iss` with Inno Setup 6. Installation, uninstallation, PATH, and file association verified on an isolated Windows environment.
-- VS Code extension `.vsix` is packaged and installed, interactive UI verification performed.
-- `fmt` is a parse-validating identity formatter (does not reflow/reindent source).
-- `@web`, `@database` and AI integration are not implemented in 0.1.0. Planned as future roadmap items only.
-- Full Python language/stdlib parity is NOT claimed. The differential suites cover the cases they contain; they are not proof of total CPython equivalence.
-- `bigintdiff` compares exception type (not message) per the `diffkit` design; message-level parity is spot-checked elsewhere.
-- Stray root `modules.rs` removed (was a duplicate of `crates/nyx_runtime/src/modules.rs` and was not part of the crate build).
-
-## 5. Acceptance-criteria status (directive)
-
-- Every documented NYXO feature is implemented: **PARTIAL** (CLI repl/build/fmt/test implemented; Windows installer not built/tested in this env; @web/@database/AI are deferred roadmap features). Implemented features are listed above with evidence.
-- Real NYXO programs run through the CLI: **YES (for exercised examples, smoke, corpus cases); not a claim of universal program coverage.**
-- Relevant automated tests pass: **YES for the tests executed** (`cargo test --offline` plus all listed differential suites, including `bigintdiff`).
-- Regressions/gaps fixed or explicitly documented: **YES** (`0 ** -1`, datetime bound/message, formatter identity→real-formatter; gaps documented here).
-- Documentation matches implementation: **PARTIAL** — this file is the authoritative status record; historical session logs remain historical.
-- Project can be packaged/installed as intended release target: **PARTIAL** — release binary, source archive, `.vsix` and Inno Setup script produced; Windows installer binary not compiled/tested in this environment.
-- Final verified state pushed to GitHub: **PENDING in this run** (must be completed by commit and push of the working tree changes).
-
-## 6. Remaining work (exact, reproducible)
-
-1. **@web / @database / AI integration**: record as deferred roadmap items only (not in 0.1.0 scope). No runtime/CLI implementation exists.
-2. **Broader real-program validation**: run additional end-to-end NYXO programs beyond `examples/e2e.nyx` and record results. Formatter tests and existing differential suites already pass; installer compiled and verified.
-3. **Formatter test corpus**: validate the new `nyxo fmt` formatter with dedicated test cases covering nested blocks, functions, classes, comments, strings, multiline strings, Unicode, long expressions, collections, invalid syntax, and different line endings.
-4. **C++ benchmark comparison**: see [benchmarks/README.md](benchmarks/README.md) for status. C++ compiler not available in this environment (winget GCC/Clang/MSVC all failed). NYXO-only measurements collected; speed-ratio comparisons pending C++ compiler provisioning.
-
-## 7. Stray root modules.rs
-
-Resolved: removed the tracked stray root `modules.rs` (duplicate of `crates/nyx_runtime/src/modules.rs`); it was not part of the crate build.
+- [`docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`](docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md)
+  — full Project Eternity 30-topic report, evidence, checksums and limits.
+- [`docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md`](docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md)
+  — frozen Mission 5 report (Protocol 5.0).
+- [`benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md`](benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md)
+  and [`benchmarks/ai/MISSION_6_SCORECARD.md`](benchmarks/ai/MISSION_6_SCORECARD.md)
+  — frozen Protocol 6.0 rules, results and audit.
+- [`docs/ai/STATUS.md`](docs/ai/STATUS.md) and
+  [`docs/ai/BENCHMARKS.md`](docs/ai/BENCHMARKS.md) — component matrix and
+  benchmark interpretation.
+- [`docs/adr/0028-project-eternity-optimizations-protocol-6.md`](docs/adr/0028-project-eternity-optimizations-protocol-6.md)
+  — architecture decision record for this phase.

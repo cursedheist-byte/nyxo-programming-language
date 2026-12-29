@@ -19,12 +19,13 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
    into native payloads for objects tagged with native AI class markers.
 4. **Everything claimed is tested.** Each crate has its own integration tests;
    the runtime has 12 byte-for-byte `.nyx` AI cases (Mission 4 adds
-   `11_nyxo_four_line` and `12_nyxo_media`); Protocol 5.0
-   (`benchmarks/ai/compare_results_m5.py`) is the current protocol and
-   validates numerical equivalence/parity for UIR scalar, tensor, training and
-   AIG rows (24 matched manual Python/NumPy references + 1 AOT NYXO-ONLY) plus
-   protocol-declared self-checks; Protocol 4.0 and the historical
-   `compare_results.py`/`compare_results_m3.py` checks remain authoritative for
+   `11_nyxo_four_line` and `12_nyxo_media`); Protocol 6.0
+   (`benchmarks/ai/compare_results_m6.py`, Project Eternity) is the current
+   protocol and validates numerical equivalence/parity for the 25 inherited
+   UIR scalar, tensor, training and AIG rows (24 matched against the pinned
+   manual Python/NumPy reference generator + 1 AOT NYXO-ONLY) plus
+   protocol-declared self-checks; Protocol 5.0 (frozen pre-optimization
+   baseline) and the historical 4.0/3.0/2.5 checks remain authoritative for
    their own rows. Independently produced format fixtures
    (`crates/nyx_nn/tests/fixtures/p4/`) validate the format readers.
 
@@ -465,9 +466,10 @@ CPU-only, single-threaded and return `Result` with explicit `DataError`s.
   `unified`, while the legacy executor stays the default without the switch
   and is available explicitly as `CompiledGraph::run_legacy`. Input
   validation, device errors, kernel cache and `last_stats` are preserved. In
-  Protocol 5.0 all 8 legacy/UIR pairs match bit-for-bit, but 7 of 8 UIR runs
-  are currently slower than legacy (the matmul pair is 6.03% faster but not
-  statistically significant); the UIR interpreter is CPU-only.
+  Protocol 6.0 all 8 AIG legacy/UIR pairs match bit-for-bit; UIR is faster on
+  `fused_elementwise` (-60.40%) and `mlp_relu` (-17.21%), and slower on 6
+  (matmul +46.62%, LayerNorm +6.49%, RMSNorm +5.45%, embedding +3.92%,
+  attention +2.53%, softmax +0.53%); the UIR interpreter is CPU-only.
 
 ## Runtime bridge (`nyx_runtime::ai`)
 
@@ -638,14 +640,18 @@ subset described above (no BigInt, tensors, containers, closures, exceptions
 or general I/O; float `Mod` unsupported; no interpreter fallback inside AOT
 output; float-to-Int conversion uses `cvttsd2si`, which differs from Rust's
 saturating cast for out-of-range values). The UIR interpreter is slower than
-CPython on the measured scalar loops/BigInt workloads and executes tensors
-through `nyx_tensor` on the CPU only. UIR has no GPU backend: `gpu` overrides
-record a CPU fallback; OpenCL remains the separate f32 `nyx_tensor`/`nyx_aig`
-inference path and CUDA is not compiled. Automatic fusion is limited to F64
-non-quantised single-use elementwise chains and currently measures 35.69%
-slower on `elem_chain`. Switching AIG execution to UIR is 6.03% faster on
-`matmul` (not statistically significant) and slower on the other 7 measured
-workloads. Training (`nyx_nn`/`nyx_autograd`, and `nyxo.ai`) does not lower to
-UIR; `lowered_to_uir=false` is recorded in Protocol 5.0. Legacy range analysis
+CPython on the measured scalar loops/BigInt workloads (Protocol 6.0:
+`sum_loop` 51.238 vs 20.82185 ms, S = 0.4064; BigInt factorial 0.0266 vs
+0.0062 ms, S = 0.2331) and executes tensors through `nyx_tensor` on the CPU
+only. UIR has no GPU backend: `gpu` overrides record a CPU fallback; OpenCL
+remains the separate f32 `nyx_tensor`/`nyx_aig` inference path and CUDA is
+not compiled. Automatic fusion is limited to F64 non-quantised single-use
+elementwise chains whose leaves are same-shape or scalar-broadcast;
+Project Eternity's tiled vector-slot evaluator makes `elem_chain` fusion
+27.75% faster than unfused (bit-identical), though both fused and unfused
+rows still lose to NumPy. Switching AIG execution to UIR is faster on 2 of 8
+workloads (`fused_elementwise`, `mlp_relu`) and slower on 6 in Protocol 6.0.
+Training (`nyx_nn`/`nyx_autograd`, and `nyxo.ai`) does not lower to UIR;
+`lowered_to_uir=false` is recorded in Protocol 5.0 and 6.0. Legacy range analysis
 marks unproven integer parameters as `Rep::Big`, so parameterised source
 functions are interpreter-only through the bridge.

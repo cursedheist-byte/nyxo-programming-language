@@ -2,18 +2,47 @@
 
 Permanent AI benchmark suite for NYXO's native AI stack.
 
-**Current campaign: Protocol 4.0 (Mission 4 — Project Apollo).** 11 rows = 10
-matched against executable manual NumPy 2.5.2 / OpenBLAS 0.3.34 float32
-references + 1 NYXO-ONLY native AVI-encode row. Official Protocol 4.0
-scorecard (4 ABBA-interleaved blocks, 30 reps/run, independent
-comparator/auditor): **3 NYXO WIN / 4 NYXO LOSS / 3 STATISTICAL TIE /
-1 NYXO-ONLY / 0 INVALID**; 125/125 row checks, 7/7 global checks, 7/7 audit
-checks, `audit_ok=true`. Current files: `benchmark_protocol_m4.json`,
-`AI_BENCHMARK_PROTOCOL_4.md`, `MISSION_4_SCORECARD.md`,
-`mission4_manifest.json`, `results/comparison_m4.{json,md}`,
-`results/methodology_audit_m4.json`, `results/raw_m4/`, and the narrative
-`docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`. Protocol 2.5 and 3.0 artifacts, raw
-data and reports remain byte-for-byte untouched.
+**Current campaign: Protocol 6.0 (Project Eternity).** This new frozen
+protocol re-measures the 25 compiler/runtime/tensor/training rows inherited
+unchanged from Protocol 5.0 after the Project Eternity optimizations (commit
+`0894692`): 24 matched against the pinned executable manual CPython 3.14.7 /
+NumPy 2.5.2 / OpenBLAS 0.3.34 reference generator `python_baseline_m5.py`
+(fresh in each block) + 1 standalone-AOT row NYXO-ONLY. Official Protocol 6.0
+scorecard (4 ABBA blocks, 30 reps/run, 8/8 steps exit 0, independent
+comparator/auditor): **6 NYXO WIN / 12 NYXO LOSS / 6 STATISTICAL TIE /
+1 NYXO-ONLY / 0 INVALID** across 24 matched rows; 25/25 rows valid, 307/307
+row checks, 9/9 global checks, 9/9 audit checks, `audit_ok=true`. The two
+`mlp_relu` wins are caused by a disclosed bimodal Python reference timing
+anomaly (0.6-39.3 ms samples) and are **not cited as NYXO performance wins**;
+the honest non-anomalous matched record is 4 WIN / 12 LOSS / 6 TIE. Current
+files: `benchmark_protocol_m6.json` (SHA-256
+`30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79`),
+`AI_BENCHMARK_PROTOCOL_6.md`, `MISSION_6_SCORECARD.md`,
+`mission6_manifest.json`, `results/comparison_m6.{json,md}`,
+`results/methodology_audit_m6.json`, `results/raw_m6/`,
+`run_campaign_m6.py`, `compare_results_m6.py`, and the narrative
+`docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`. Protocol 2.5, 3.0, 4.0 and 5.0
+artifacts, raw data and reports remain byte-for-byte untouched.
+
+**Frozen pre-optimization baseline: Protocol 5.0 (Mission 5 — Project
+Omega).** 25 rows = 24 matched against executable manual CPython 3.14.7 /
+NumPy 2.5.2 / OpenBLAS 0.3.34 references + 1 standalone-AOT row NYXO-ONLY.
+Official scorecard: **5 NYXO WIN / 19 NYXO LOSS / 0 STATISTICAL TIE /
+1 NYXO-ONLY / 0 INVALID**; 307/307 row checks, 9/9 global, 9/9 audit,
+`audit_ok=true`. Files: `benchmark_protocol_m5.json`, `AI_BENCHMARK_PROTOCOL_5.md`,
+`MISSION_5_SCORECARD.md`, `mission5_manifest.json`,
+`results/comparison_m5.{json,md}`, `results/methodology_audit_m5.json`,
+`results/raw_m5/`, and `docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md`.
+
+**Historical campaign: Protocol 4.0 (Mission 4 — Project Apollo)** — 11 rows =
+10 matched against executable manual NumPy 2.5.2 / OpenBLAS 0.3.34 float32
+references + 1 NYXO-ONLY native AVI-encode row. Official scorecard: **3 NYXO
+WIN / 4 NYXO LOSS / 3 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**; 125/125 row
+checks, 7/7 global, 7/7 audit, `audit_ok=true`. Files:
+`benchmark_protocol_m4.json`, `AI_BENCHMARK_PROTOCOL_4.md`,
+`MISSION_4_SCORECARD.md`, `mission4_manifest.json`,
+`results/comparison_m4.{json,md}`, `results/methodology_audit_m4.json`,
+`results/raw_m4/`, and `docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`.
 
 **Historical campaign: Protocol 3.0 (Mission 3 — Operation Dominance)** — 75
 rows = **63 matched** against executable external/manual references (38
@@ -26,7 +55,7 @@ now wins). New 25 rows: 23 WIN / 1 LOSS / 1 TIE. GPU 12 remain NYXO-only and
 are never counted as wins.
 
 - Historical Protocol 3.0 files (preserved byte-for-byte; superseded for new
-  measurements by Protocol 4.0): `benchmark_protocol_m3.json` (SHA-256
+  measurements by Protocol 6.0): `benchmark_protocol_m3.json` (SHA-256
   `572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c`) and
   `AI_BENCHMARK_PROTOCOL_3.md`; outputs `MISSION_3_SCORECARD.md`,
   `mission3_manifest.json`, `results/comparison_m3.json`,
@@ -134,6 +163,24 @@ historical artifacts: Protocol 2.5 files must not be overwritten.
   `OnnxCausalLM` wrapper that executes it with ONNX Runtime 1.30.0
   (`CPUExecutionProvider`). Used for all `model.*` and `model.engine.*`
   matched rows; never used by NYXO itself.
+- `benchmark_protocol_m6.json` / `AI_BENCHMARK_PROTOCOL_6.md` - current frozen
+  Protocol 6.0 (Project Eternity): 25 inherited `m5.*` rows, 24 matched
+  against the pinned `python_baseline_m5.py` reference + 1 AOT row NYXO-ONLY,
+  strict classification, pair deltas, contamination/rerun disclosure.
+  `run_campaign_m6.py` runs 4 ABBA blocks into `results/raw_m6/`;
+  `compare_results_m6.py` audits and writes `results/comparison_m6.{json,md}`,
+  `results/methodology_audit_m6.json`, `mission6_manifest.json` and
+  `MISSION_6_SCORECARD.md`.
+- `benchmark_protocol_m5.json` / `AI_BENCHMARK_PROTOCOL_5.md` - frozen
+  Protocol 5.0 (Mission 5) pre-optimization baseline (25 rows, 5 WIN / 19 LOSS
+  / 0 TIE + 1 NYXO-ONLY), with `harness/src/m5.rs`, `python_baseline_m5.py`,
+  `run_campaign_m5.py`, `compare_results_m5.py`, `results/raw_m5/`,
+  `MISSION_5_SCORECARD.md` and `results/comparison_m5.{json,md}`.
+- `benchmark_protocol_m4.json` / `AI_BENCHMARK_PROTOCOL_4.md` - historical
+  Protocol 4.0 (Mission 4), with `MISSION_4_SCORECARD.md`,
+  `mission4_manifest.json`, `results/comparison_m4.{json,md}`,
+  `results/methodology_audit_m4.json`, `results/raw_m4/` and
+  `docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`.
 - `benchmark_protocol.json` - static per-benchmark protocol (version 2.5, 75
   rows): ID, domain, workload, framework, backend, dims, dtype, precision,
   batch, algorithm, thread policy, warmup, reps, expected output, per-row
@@ -178,7 +225,7 @@ historical artifacts: Protocol 2.5 files must not be overwritten.
   17 tensors, 1,183,832 bytes) and `onnx_crosscheck/` (exported ONNX MLP,
   638 bytes + inputs/expected).
 - `RESULTS.md` - Protocol 3.0 results (historical, superseded for new
-  measurements by Protocol 4.0; with per-domain summaries A-F, never combined,
+  measurements by Protocol 6.0; with per-domain summaries A-F, never combined,
   wins/losses/ties, NYXO-only rows, environment, methodology and limitations),
   followed by the preserved, clearly labelled historical protocol-2.5 results.
 - `AI_BENCHMARK_PROTOCOL_3.md` and `benchmark_protocol_m3.json` - historical

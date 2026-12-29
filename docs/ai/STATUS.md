@@ -1,31 +1,95 @@
 # AI component status matrix
 
-Status is per component as of **Mission 5** (Protocol 5.0 / ADR-0027) on the
+Status is per component as of **Project Eternity** (Protocol 6.0 / ADR-0028,
+building on Mission 5 / Protocol 5.0 / ADR-0027) on the
 reference host (Windows 10 Pro x86_64 build 19045, Intel i7-3770 4 cores / 8
 logical CPUs, AVX1 only, 17,133,076,480 B RAM, no CUDA toolkit, no usable CUDA
 GPU, no C/C++ compiler, offline; MSVC `ml64`, GNU `ld` and the Rust GNU
 toolchain MinGW-w64 CRT are available; real OpenCL 1.1 GPU inference-only
 backend through the NVIDIA driver 391.35 on a GeForce GT 730; Python 3.14.7
-with NumPy 2.5.2/OpenBLAS 0.3.34, ONNX Runtime 1.30.0, pandas 3.0.5 and
-Pillow 12.3.0; PyTorch, TensorFlow, JAX, PEFT, FAISS, hnswlib, llama.cpp and
-other external DL frameworks are not installed). "Tested" means automated
-tests exist and pass; "benchmarked" means measured results are in the current
-Protocol 5.0 artifacts (or the labelled historical Protocol 4.0/3.0/2.5
-artifacts); "externally validated" means checked against an independent
-implementation/tool, which is called out where it did not happen. Mission 4,
-Mission 3 and Protocol 2.5 figures kept below are labelled historical and
-preserved for traceability; Mission 5 adds the `nyx_uir` crate and bridges
-from the legacy native pipeline and `nyx_aig` into it, plus `nyx_runtime`
-unified/CLI commands, without rewriting the inherited AI subsystems
-(`nyx_tensor`, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_media`, `nyx_data`,
-`nyx_json`, `nyx_frontend`; `nyx_aig` gains only the UIR bridge and backend
-selection).
+with NumPy 2.5.2/OpenBLAS 0.3.34, ONNX Runtime 1.30.0, pandas 3.0.5,
+Pillow 12.3.0, OpenCV 5.0.0, ffmpeg 9.0.1 and RapidOCR 1.2.3; PyTorch,
+TensorFlow, JAX, PEFT, FAISS, hnswlib, llama.cpp and other external DL
+frameworks are not installed). "Tested" means automated tests exist and pass;
+"benchmarked" means measured results are in the current Protocol 6.0 artifacts
+(or the labelled historical Protocol 5.0/4.0/3.0/2.5 artifacts); "externally
+validated" means checked against an independent implementation/tool, which is
+called out where it did not happen. Project Eternity adds targeted UIR
+fused-elementwise/interpreter optimizations (commit `0894692`), a frozen
+Protocol 6.0 re-measurement, a static public website and documentation
+reconciliation; it does not rewrite the inherited AI subsystems or any frozen
+protocol. Mission 5 added the `nyx_uir` crate and bridges from the legacy
+native pipeline and `nyx_aig` into it, plus `nyx_runtime` unified/CLI
+commands. Mission 4, Mission 3 and Protocol 2.5 figures kept below are
+labelled historical and preserved for traceability.
 
 Legend: **Implemented** = real working code with automated tests; **Partial**
 = working subset with documented gaps; **Unavailable** = explicit error or not
 compiled, never silently substituted.
 
-## Current benchmark status (Protocol 5.0, Mission 5)
+## Current benchmark status (Protocol 6.0, Project Eternity)
+
+Official Protocol 6.0 campaign (`benchmarks/ai/results/raw_m6/`, 4 ABBA blocks
+at 30 measured reps/run, 8/8 steps exit 0, independent comparator/auditor
+`compare_results_m6.py`): **25/25 rows valid, 307/307 row checks, 9/9 global
+checks, 9/9 protocol audit checks, `audit_ok=true`, 0 INVALID**. The 25 rows
+are inherited unchanged from Protocol 5.0: 24 matched against the pinned
+executable **manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34** reference
+generator plus 1 standalone-AOT row NYXO-ONLY. Strict scorecard: **6 NYXO WIN /
+12 NYXO LOSS / 6 STATISTICAL TIE**, plus 1 NYXO-ONLY (never a win/loss) over
+24 matched rows. The two `mlp_relu` wins are caused by a disclosed bimodal
+Python reference timing anomaly and are **not cited as NYXO wins**; excluding
+them the honest non-anomalous record is 4 WIN / 12 LOSS / 6 TIE. No
+cross-tier pooled headline is produced. The 9 NYXO-internal pairs (8 AIG
+legacy-vs-UIR + `elem_chain` unfused-vs-fused) are supplementary timing deltas
+only and never counted as WIN/LOSS.
+
+| Tier | Rows | Matched | NYXO-ONLY | WIN | LOSS | TIE | INVALID | Geomean S (matched verified, n) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| runtime | 5 | 5 | 0 | 1 | 4 | 0 | 0 | 0.5480 (n=5) |
+| native | 2 | 2 | 0 | 2 | 0 | 0 | 0 | 14.2786 (n=2) |
+| end-to-end | 2 | 1 | 1 | 0 | 0 | 1 | 0 | 1.0627 (n=1) |
+| integrated | 16 | 16 | 0 | 3 | 8 | 5 | 0 | 0.7184 (n=16) |
+
+Domain geomeans: G unified compiler/runtime 1.3910 (n=7), B ML training
+1.0627 (n=1), A numerical computing 0.7184 (n=16).
+
+Winners (S = median T_ref / median T_NYXO): JIT `sum_loop` S = 17.4591
+(1.13405 vs 19.7995 ms); JIT `float_loop` S = 11.6774 (1.67865 vs 19.6023 ms);
+cross-domain scalar/tensor S = 1.5591 (0.00635 vs 0.0099 ms); LayerNorm UIR
+S = 1.1629 (0.19525 vs 0.22705 ms); plus two contaminated `mlp_relu` rows
+(legacy S = 6.1770, UIR S = 3.6850) **not cited**. Losses: interpreter
+`sum_loop` S = 0.4064 (51.238 vs 20.82185 ms); BigInt factorial50 interpreter
+S = 0.2331 (0.0266 vs 0.0062 ms); `elem_chain` unfused S = 0.4829 (1.6774 vs
+0.8101 ms) and fused S = 0.6930 (1.2119 vs 0.8398 ms); AIG legacy/UIR matmul
+S = 0.6721/0.5867, RMSNorm 0.5312/0.4730, embedding 0.2100/0.1995,
+fused_elementwise 0.1678/0.2957. Ties: training step S = 1.0627 (0.1156 vs
+0.12285 ms; 4,160 params; loss 0.4343302547931671 -> 0.3816714882850647;
+`lowered_to_uir=false`); softmax 1.0941/0.9395; legacy LayerNorm 1.1126;
+attention 0.9461/0.8528. NYXO-ONLY AOT `sum_loop`: 6.2666 ms, 9 AOT
+instructions, stdout `20000100000`. All 9 pair fingerprints are bit-identical.
+`elem_chain` fusion is now **-27.75% faster** (ratio 0.722487, p = 0.0),
+reversed from Protocol 5.0's +35.69% slower. UIR/fused is faster on 3 pairs
+(`fused_elementwise` -60.40%, `elem_chain` -27.75%, `mlp_relu` -17.21%) and
+slower on 6 (matmul +46.62%, LayerNorm +6.49%, RMSNorm +5.45%, embedding
++3.92%, attention +2.53%, softmax +0.53%).
+
+Artifacts: protocol `benchmarks/ai/benchmark_protocol_m6.json` (SHA-256
+`30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79`),
+campaign `2026-12-29T17:35:49.250805Z` to `17:36:22.186469Z` with harness
+SHA-256 `8ad67a85fcda921ca1f0ba59c4340b7e4e152c4260f9bc8b2986570c184636a5`,
+`benchmarks/ai/MISSION_6_SCORECARD.md`,
+`benchmarks/ai/results/comparison_m6.md`/`.json`,
+`benchmarks/ai/mission6_manifest.json`,
+`benchmarks/ai/results/methodology_audit_m6.json`,
+`benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md`,
+`docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`. Protocols 2.5/3.0/4.0/5.0 and
+the frozen `release/nyxo.exe` are unchanged. Full contamination/rerun
+disclosure (one earlier campaign superseded; Python MLP anomaly 0.6-39.3 ms
+samples; unchanged rows moved by shared-host noise) is in the protocol and
+final report.
+
+## Protocol 5.0 benchmark status (Mission 5, preserved historical baseline)
 
 Official Protocol 5.0 campaign (`benchmarks/ai/results/raw_m5/`, 4 ABBA blocks
 at 30 measured reps/run, 8 raw blocks, independent comparator/auditor
@@ -93,7 +157,7 @@ frozen `release/nyxo.exe` are unchanged.
 | Tiered JIT (`jit.rs`) | Implemented (scalar subset) | `uir_backends.rs` JIT/guard/deopt/fallback tests; Protocol 5.0 two native rows WIN | Profiling, `hot_threshold`, optional argument guards + deopt/invalidate/reprofile, bounded cache, interpreter fallback; BigInt/tensor/container/closure/print functions ineligible |
 | Strategy + coverage (`strategy.rs`, `nyx_runtime::unified`) | Implemented | `uir_backends.rs` strategy test; `nyxo_cli/tests/unified_cli.rs` 8 tests | Observable plans, overrides with recorded fallback, captured output/steps; CPU-only UIR, `Gpu` override falls back on CPU with note |
 | Legacy IR -> UIR bridge + AOT backend selection | Implemented | `nyx_runtime/tests/uir_pipeline.rs` 6 tests | `NYXO_AOT_BACKEND=uir` or no C compiler selects UIR/MASM; C backend kept when available; unproven integer params become `BigInt` -> interpreter-only, truthfully reported |
-| `nyx_aig` -> UIR bridge + backend switch | Implemented | `nyx_aig/tests/uir_bridge_test.rs` 4 tests, `uir_backend_env.rs` 1 test; Protocol 5.0 16 AIG rows + 8 pairs | All mapped AIG ops lower and match legacy bit-for-bit; `run_uir` explicit, `NYXO_AIG_BACKEND=uir\|unified` selects it, `run_legacy` explicit; UIR currently slower on 7/8 workloads |
+| `nyx_aig` -> UIR bridge + backend switch | Implemented | `nyx_aig/tests/uir_bridge_test.rs` 4 tests, `uir_backend_env.rs` 1 test; Protocol 5.0 + 6.0 16 AIG rows + 8 pairs | All mapped AIG ops lower and match legacy bit-for-bit; `run_uir` explicit, `NYXO_AIG_BACKEND=uir\|unified` selects it, `run_legacy` explicit; Protocol 6.0: UIR faster on 2/8 workloads (`fused_elementwise`, `mlp_relu`) and slower on 6; Protocol 5.0 was slower on 7/8 |
 | `nyxo coverage` / `nyxo strategy` CLI | Implemented | 8 `unified_cli.rs` tests; rebuilt release CLI probes | `--override auto\|interpreter\|jit\|tensor\|gpu\|aot`, `--run`, `--json`, `--specialize`, `--hot N`, `--no-native`, `-o`; AOT override compiles/runs a standalone executable |
 | Protocol 5.0 | Implemented and audited | 25 rows (24 matched + 1 NYXO-ONLY), 307 checks, 0 failed, 4 ABBA blocks, `audit_ok=true` | 5 WIN / 19 LOSS / 0 TIE; all losses and pair regressions disclosed; historical protocols byte-identical |
 
@@ -107,6 +171,30 @@ ignored** across 71 result lines (+41 over the Mission 4 464-test baseline: 22
 `coverage`, `strategy --override jit|aot|gpu --run` and `ai doctor --json`
 probes; the 180-case corpus, 12 AI `.nyx` cases and Mission 4 examples remain
 intact.
+
+## Project Eternity additions (ADR-0028)
+
+| Component | Status | Tests / evidence | Notes |
+|---|---|---|---|
+| Direct F64 tensor slice kernels (`nyx_tensor`) | Implemented | F64 slice/view assertions added to `random_determinism_and_misc_ops` (`tensor_tests.rs`); Protocol 6.0 tensor/training rows | Borrowed contiguous `as_f64_slice`/`as_f64_slice_mut`, direct F64 `scalar_op`/`unary_map`/`map_f64`; no dtype dispatch per element |
+| Tiled vector-slot fused elementwise evaluator (`nyx_uir::eval`) | Implemented | `fused_evaluator_handles_borrowed_scalar_broadcast_and_f32_leaves` (`uir_core.rs`); Protocol 6.0 rows/pairs | Compiles supported expression trees to flat slot ops, evaluates tiles of 256 elements over at most 64 slots; falls back to recursive tree for unsupported forms |
+| Broadcast-aware fusion cost check (`nyx_uir::opt`) | Implemented | `fusion_cost_model_skips_multi_dim_broadcast_but_keeps_scalar_broadcast` (`uir_core.rs`) | Declines fusion when any leaf requires multi-dimensional broadcasting; keeps same-shape/scalar-broadcast fusion |
+| Reusable interpreter phi buffer (`nyx_uir::interp`) | Implemented | Existing loop/recursion tests exercise phi installation; Protocol 6.0 interpreter row | Replaces per-back-edge `HashMap<ValueId, Value>` allocation with reusable `Vec<Value>` + `prepare_phis`; interpreter `sum_loop` now 51.24 ms vs 84.17 ms in Protocol 5.0 (still loses to CPython at S = 0.4064) |
+| Protocol 6.0 + final report + website | Implemented and verified | 25/25 rows, 307 checks, 9/9 global, 9/9 audit, `audit_ok=true`; 507 workspace tests; website static validator + headless Chromium QA + live byte-identity check | `docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md`; `website/`; live at <https://cursedheist-byte.github.io/nyxo-programming-language/> from `gh-pages` (`has_pages=true`; 15/15 checked URLs HTTP 200 and byte-identical to local files; missing path custom 404 with `noindex,follow`) |
+
+Regression gate after Project Eternity: `cargo test --offline --workspace -j 1`
+exits 0 with **507 passed, 0 failed, 0 ignored** across 71 result lines (+2
+over the Mission 5 505-test baseline: the two new `nyx_uir` tests for the
+tiled fused evaluator and broadcast-aware fusion cost model; F64 slice
+assertions were added inside an existing `nyx_tensor` test and the phi buffer
+is covered by existing loop/recursion tests); `cargo fmt --all -- --check` exits 0; release CLI
+rebuilt at 20,386,398 B, SHA-256
+`5b95b3d527b92aa38825ad5f2262845167f667f6783a37ae393dd42b5ba343ec`;
+`nyx_ai_bench.exe` rebuilt at 4,491,787 B, SHA-256
+`8ad67a85fcda921ca1f0ba59c4340b7e4e152c4260f9bc8b2986570c184636a5`;
+Mission 4 examples A-F all pass with the rebuilt binary; four-line workflow
+probe verified parameter updates, loss decrease, checkpoint reload, separate
+process inference and tamper rejection.
 
 ## Protocol 4.0 benchmark status (Mission 4, preserved historical)
 
@@ -212,13 +300,16 @@ and CPython stdlib references. Full data:
 | Media runtime (`nyxo.ai.vision/audio/video`, `ai/nyxo/media.rs`) | Implemented subset | 4 `nyxo_media.rs` tests, 2 audio/image `nyxo_api.rs` tests, 4 `nyx_media/tests/video_test.rs` tests | Images PNG/BMP/PPM/PGM only; WAV audio only (features, resample, log-mel/MFCC); video uncompressed 24-bit AVI only (new `nyx_media/src/video.rs` 540 lines); `audio.transcribe`/`audio.speak` deliberately raise `NotImplementedError` (no ASR/TTS model); no JPEG/WebP/GIF/MP3/FLAC/video codecs |
 | CLI `nyxo ai` (`crates/nyxo_cli/src/main.rs:659-1150`) | Implemented | 2 `nyxo_cli/tests/ai_cli.rs` tests; released binary probes recorded in report | `init`, `check`, `devices`, `doctor`, `benchmark`, `train`, `infer`; real `--json`/quick/full options where documented; `doctor` reports honest CPU/SIMD/JIT/OpenCL/CUDA/AOT/backend/format/media/limitations; rebuilt release binary 19,524,519 B, not the frozen `release/nyxo.exe` |
 | VS Code AI support (`editors/vscode`) | Implemented; headless smoke only | `node editors/vscode/test/extension_smoke.js` → 16 commands, 5 `nyxo.ai*`; package.json 21 snippets incl. `nyxai4` | AI commands, completions, hovers, snippets and diagnostics; no live GUI session; shape/dtype diagnostics are syntax/pattern-based, not a type checker |
-| Protocol 4.0 | Implemented and audited | 11 rows, 125 checks, 0 failed; 4 ABBA blocks; `audit_ok=true` | Current benchmark evidence for M4 only; Protocol 2.5/3.0 preserved untouched; manual NumPy float32 references, 1 AVI NYXO-ONLY; no GPU rows, no PyTorch/TensorFlow/JAX/PEFT/C++ baselines (unavailable) |
+| Protocol 4.0 | Implemented and audited | 11 rows, 125 checks, 0 failed; 4 ABBA blocks; `audit_ok=true` | Historical benchmark evidence for Mission 4 only; Protocols 2.5/3.0/5.0/6.0 preserved separately; manual NumPy float32 references, 1 AVI NYXO-ONLY; no GPU rows, no PyTorch/TensorFlow/JAX/PEFT/C++ baselines (unavailable) |
 
-The rows below describe the inherited stack and remain the state after Mission
-5 unless explicitly superseded in the tables above (notably `nyx_media` and
-`nyx_data` have `nyxo.ai` training/media bindings, `nyx_nn` has the M4
-components, and the Mission 5 UIR crate/bridges/CLI are separate additions;
-Mission 5 did not modify the tensor/autograd/nn/media/data/agents algorithms).
+The rows below describe the inherited stack and remain the state after Project
+Eternity unless explicitly superseded in the tables above (notably `nyx_media`
+and `nyx_data` have `nyxo.ai` training/media bindings, `nyx_nn` has the M4
+components, the Mission 5 UIR crate/bridges/CLI are separate additions, and
+Project Eternity changed only the `nyx_tensor` F64 slice kernels and
+`nyx_uir` fused-elementwise/interpreter/optimiser paths; Mission 5 and Project
+Eternity did not modify the tensor/autograd/nn/media/data/agents algorithms,
+and `nyxo.ai`/training still do not lower to UIR).
 
 ## Core numerics and autograd
 
@@ -458,3 +549,14 @@ the `coverage` and `strategy` probes recorded in the Mission 5 final report;
 the frozen `release/nyxo.exe` (14,569,919 B, SHA-256
 `ac77afc6d4441a0de621b69ff41232e334e46a5883c6c7b4f620d4e8d942db13`) is
 untouched.
+
+Total workspace tests after Project Eternity (Protocol 6.0, ADR-0028):
+**507 passed, 0 failed, 0 ignored** across 71 result lines
+(`cargo test --offline --workspace -j 1`; +2 over the Mission 5 505-test
+baseline: two new `nyx_uir` tests for the tiled fused evaluator and the
+broadcast-aware fusion cost model). F64 slice assertions were added inside an
+existing `nyx_tensor` test and the reusable phi buffer is exercised by existing
+loop/recursion tests. The 180-case corpus, 12 AI `.nyx` cases and Mission 4 examples
+(A-F, refreshed with the release binary) pass. `cargo fmt --all -- --check`
+exits 0; release CLI and harness binaries are listed above; frozen
+`release/nyxo.exe` remains untouched.
