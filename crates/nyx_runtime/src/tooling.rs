@@ -1245,6 +1245,566 @@ pub fn doctor_text(report: &Json) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// `nyxo ai ...`: project scaffold, diagnostics and native benchmark suite
+// ---------------------------------------------------------------------------
+
+const AI_POINTS_CSV: &str = "x1,x2,label\n\
+0.0,0.0,0\n0.1,0.2,0\n0.2,0.1,0\n0.3,0.0,0\n0.0,0.3,0\n0.2,0.3,0\n0.1,0.1,0\n0.3,0.2,0\n\
+1.0,1.0,1\n1.1,0.9,1\n0.9,1.1,1\n1.2,1.0,1\n1.0,1.2,1\n1.1,1.1,1\n0.9,0.9,1\n1.2,0.8,1\n";
+
+const AI_MAIN_TEMPLATE: &str = r#"# {NAME}: the NYXO four-line AI workflow.
+import nyxo.ai as ai
+
+model = ai.Sequential([ai.Dense(2, 16), ai.ReLU(), ai.Dense(16, 2)])
+model.compile(optimizer=ai.AdamW(lr=0.02), loss=ai.CrossEntropy())
+data = ai.Dataset.from_csv("data/points.csv", target="label")
+history = model.fit(data, epochs=40, batch_size=8, verbose=False)
+print("final loss:", round(history["loss"][-1], 4))
+print("accuracy:", history["accuracy"][-1])
+model.save("model.nyxk")
+"#;
+
+const AI_TRAIN_TEMPLATE: &str = r#"# {NAME}: training entry point for `nyxo ai train train.nyx --epochs 5 ...`.
+import nyxo.ai as ai
+
+
+def train(epochs=40, batch_size=8, lr=0.02, checkpoint=None, resume=None, quiet=False):
+    model = ai.Sequential([ai.Dense(2, 16), ai.ReLU(), ai.Dense(16, 2)])
+    model.compile(optimizer=ai.AdamW(lr=lr), loss=ai.CrossEntropy())
+    data = ai.Dataset.from_csv("data/points.csv", target="label")
+    history = model.fit(
+        data,
+        epochs=epochs,
+        batch_size=batch_size,
+        verbose=(not quiet),
+        checkpoint=checkpoint,
+        resume=resume,
+    )
+    final_loss = history["loss"][-1]
+    final_acc = history["accuracy"][-1]
+    if checkpoint is not None:
+        model.save(checkpoint)
+    print("final loss:", round(final_loss, 4))
+    print("accuracy:", final_acc)
+    return {"loss": final_loss, "accuracy": final_acc}
+"#;
+
+const AI_INFER_TEMPLATE: &str = r#"# {NAME}: inference entry point for `nyxo ai infer infer.nyx --input "0.1,0.1"`.
+import nyxo.ai as ai
+
+
+def infer(input="0.1,0.1", checkpoint="model.nyxk"):
+    model = ai.load_model(checkpoint)
+    parts = input.split(",")
+    if len(parts) != 2:
+        raise ValueError("input must be two comma-separated numbers, e.g. 0.1,0.1")
+    row = [float(parts[0].strip()), float(parts[1].strip())]
+    data = ai.Dataset.from_arrays([row], [0])
+    proba = model.predict_proba(data).tolist()[0]
+    if proba[1] > proba[0]:
+        return 1
+    return 0
+"#;
+
+const AI_TEST_NYX: &str = r#"import nyxo.ai as ai
+assert hasattr(ai, "Sequential")
+assert hasattr(ai, "Dataset")
+print("ai ok")
+"#;
+
+fn ai_project_readme(name: &str) -> String {
+    AI_README_TEMPLATE.replace("{NAME}", name)
+}
+
+const AI_README_TEMPLATE: &str = r#"# {NAME}
+
+A NYXO AI project created with `nyxo ai init`.
+
+## The four-line workflow
+
+```python
+import nyxo.ai as ai
+model = ai.Sequential([ai.Dense(2, 16), ai.ReLU(), ai.Dense(16, 2)])
+model.compile(optimizer=ai.AdamW(lr=0.02), loss=ai.CrossEntropy())
+data = ai.Dataset.from_csv("data/points.csv", target="label")
+history = model.fit(data, epochs=40, batch_size=8, verbose=False)
+```
+
+## Layout
+
+- `nyxo.json` - project manifest (`format: nyxo.project`, format version 1)
+- `main.nyx` - the four-line workflow; trains and writes `model.nyxk`
+- `train.nyx` - defines `train(epochs=..., batch_size=..., lr=..., checkpoint=..., resume=..., quiet=False)`
+- `infer.nyx` - defines `infer(input="0.1,0.1", checkpoint="model.nyxk")`
+- `data/points.csv` - small two-class tabular dataset
+- `tests/api.nyx` - recorded-output case for `nyxo test tests`
+
+## Commands
+
+```sh
+nyxo ai check main.nyx train.nyx infer.nyx
+nyxo run main.nyx
+nyxo ai train train.nyx --epochs 5 --checkpoint model.nyxk
+nyxo ai infer infer.nyx --input "0.1,0.2" --checkpoint model.nyxk
+nyxo ai devices
+nyxo ai doctor .
+nyxo ai benchmark --quick
+```
+"#;
+
+/// Create a minimal AI project for `nyxo ai init`.  Writes `nyxo.json`,
+/// `main.nyx`, `train.nyx`, `infer.nyx`, `data/points.csv`, `tests/api.nyx` +
+/// `tests/api.expected`, `README.md` and `.gitignore`.
+pub fn ai_scaffold(dir: &Path, name: Option<&str>) -> Result<ScaffoldResult, String> {
+    let final_name = match name {
+        Some(n) => {
+            validate_name(n)?;
+            n.to_string()
+        }
+        None => derive_name(
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("nyxo-ai"),
+        ),
+    };
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!("`{}` exists and is not a directory", dir.display()));
+        }
+        let mut entries = fs::read_dir(dir)
+            .map_err(|e| format!("cannot read `{}`: {}", dir.display(), e))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "directory `{}` already exists and is not empty",
+                dir.display()
+            ));
+        }
+    }
+    fs::create_dir_all(dir.join("data"))
+        .map_err(|e| format!("cannot create `{}`: {}", dir.display(), e))?;
+    fs::create_dir_all(dir.join("tests"))
+        .map_err(|e| format!("cannot create `{}`: {}", dir.display(), e))?;
+
+    let manifest = ProjectManifest {
+        name: final_name.clone(),
+        version: "0.1.0".to_string(),
+        description: format!("{} AI project", final_name),
+        entry: "main.nyx".to_string(),
+    };
+    let files: Vec<(&str, String)> = vec![
+        (MANIFEST_FILE, manifest.to_json_string()),
+        ("main.nyx", AI_MAIN_TEMPLATE.replace("{NAME}", &final_name)),
+        (
+            "train.nyx",
+            AI_TRAIN_TEMPLATE.replace("{NAME}", &final_name),
+        ),
+        (
+            "infer.nyx",
+            AI_INFER_TEMPLATE.replace("{NAME}", &final_name),
+        ),
+        ("data/points.csv", AI_POINTS_CSV.to_string()),
+        ("tests/api.nyx", AI_TEST_NYX.to_string()),
+        ("tests/api.expected", "ai ok\n".to_string()),
+        ("README.md", ai_project_readme(&final_name)),
+        (".gitignore", "dist/\n.nyxo/\n__pycache__/\n".to_string()),
+    ];
+    let mut written: Vec<String> = Vec::new();
+    for (rel, content) in &files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create `{}`: {}", parent.display(), e))?;
+        }
+        fs::write(&path, content)
+            .map_err(|e| format!("cannot write `{}`: {}", path.display(), e))?;
+        written.push(rel.to_string());
+    }
+    Ok(ScaffoldResult {
+        dir: dir.to_path_buf(),
+        name: final_name,
+        files: written,
+    })
+}
+
+/// `nyxo ai doctor`: the base environment report plus an honest `ai` section
+/// (modules, devices, backends, formats and media support).
+pub fn ai_doctor_report(path: Option<&Path>) -> (Json, bool) {
+    use crate::ai::nyxo::device::device_records;
+    let (base, ok) = doctor_report(path);
+    let opencl_available = base
+        .get("opencl_gpu")
+        .and_then(|g| g.get("available"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let devices: Vec<Json> = device_records()
+        .into_iter()
+        .map(|d| {
+            Json::Object(vec![
+                ("name".into(), Json::str(d.name)),
+                ("type".into(), Json::str(d.kind)),
+                ("usable_for_training".into(), Json::Bool(d.usable_for_training)),
+                ("reason".into(), Json::str(d.reason)),
+            ])
+        })
+        .collect();
+    let modules: Vec<Json> = crate::ai::nyxo::SUBMODULES
+        .iter()
+        .map(|m| Json::str(*m))
+        .collect();
+    let ai = Json::Object(vec![
+        ("api".into(), Json::str("nyxo.ai")),
+        ("schema_version".into(), Json::int(1)),
+        ("four_line_workflow".into(), Json::Bool(true)),
+        ("training_device".into(), Json::str("cpu")),
+        ("modules".into(), Json::Array(modules)),
+        ("devices".into(), Json::Array(devices)),
+        (
+            "backends".into(),
+            Json::Object(vec![
+                ("native_cpu".into(), Json::Bool(true)),
+                ("opencl_inference".into(), Json::Bool(opencl_available)),
+                ("cuda_tensors".into(), Json::Bool(false)),
+                ("vulkan".into(), Json::Bool(false)),
+                ("directml".into(), Json::Bool(false)),
+            ]),
+        ),
+        (
+            "formats".into(),
+            Json::Object(vec![
+                ("nyxo_checkpoint".into(), Json::str("nyxo.model.v1")),
+                ("safetensors".into(), Json::Bool(true)),
+                ("gguf".into(), Json::Bool(true)),
+                ("onnx".into(), Json::Bool(true)),
+                ("tokenizer_json".into(), Json::Bool(true)),
+            ]),
+        ),
+        (
+            "media".into(),
+            Json::Array(vec![
+                Json::str("png"),
+                Json::str("jpeg"),
+                Json::str("wav"),
+                Json::str("avi"),
+            ]),
+        ),
+        (
+            "limitations".into(),
+            Json::Array(vec![
+                Json::str("tensor/autograd/training execution is CPU-only in this build"),
+                Json::str("no compiled CUDA tensor kernels; CUDA is probe-only"),
+                Json::str("OpenCL is an inference-only graph backend (nyx_ai.graph.compile_gpu)"),
+                Json::str("video decoding supports uncompressed 24-bit AVI only"),
+            ]),
+        ),
+    ]);
+    let report = match base {
+        Json::Object(mut entries) => {
+            entries.push(("ai".into(), ai));
+            Json::Object(entries)
+        }
+        other => other,
+    };
+    (report, ok)
+}
+
+fn json_str_list(j: &Json, key: &str) -> String {
+    match j.get(key) {
+        Some(Json::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    }
+}
+
+/// Human-readable rendering of [`ai_doctor_report`].
+pub fn ai_doctor_text(report: &Json) -> String {
+    let mut out = doctor_text(report);
+    if let Some(ai) = report.get("ai") {
+        out.push_str("ai runtime: nyxo.ai (four-line workflow: ");
+        out.push_str(if json_bool(ai, "four_line_workflow").unwrap_or(false) {
+            "yes"
+        } else {
+            "no"
+        });
+        out.push_str(")\n");
+        out.push_str(&format!(
+            "ai modules: {}\n",
+            json_str_list(ai, "modules")
+        ));
+        out.push_str(&format!(
+            "ai training device: {}\n",
+            json_str(ai, "training_device").unwrap_or("?")
+        ));
+        if let Some(Json::Object(entries)) = ai.get("backends") {
+            out.push_str("ai backends:");
+            for (k, v) in entries {
+                out.push_str(&format!(
+                    " {}={}",
+                    k,
+                    if v.as_bool().unwrap_or(false) { "yes" } else { "no" }
+                ));
+            }
+            out.push('\n');
+        }
+        if let Some(Json::Object(entries)) = ai.get("formats") {
+            out.push_str("ai formats:");
+            for (k, v) in entries {
+                match v {
+                    Json::Str(s) => out.push_str(&format!(" {}={}", k, s)),
+                    other => out.push_str(&format!(
+                        " {}={}",
+                        k,
+                        if other.as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    )),
+                }
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!("ai media: {}\n", json_str_list(ai, "media")));
+        out.push_str(&format!(
+            "ai limitations: {}\n",
+            json_str_list(ai, "limitations")
+        ));
+    }
+    out
+}
+
+fn bench_timing(
+    reps: usize,
+    mut f: impl FnMut() -> Result<(), String>,
+) -> Result<(f64, f64), String> {
+    f()?;
+    let mut total = 0.0f64;
+    let mut best = f64::MAX;
+    for _ in 0..reps {
+        let start = std::time::Instant::now();
+        f()?;
+        let dt = start.elapsed().as_secs_f64();
+        total += dt;
+        if dt < best {
+            best = dt;
+        }
+    }
+    let n = reps.max(1) as f64;
+    Ok((total / n * 1000.0, best * 1000.0))
+}
+
+fn bench_row(
+    name: &str,
+    reps: usize,
+    mean_ms: f64,
+    min_ms: f64,
+    metric: &str,
+    value: f64,
+    unit: &str,
+) -> Json {
+    Json::Object(vec![
+        ("name".into(), Json::str(name)),
+        ("reps".into(), Json::int(reps as i64)),
+        ("mean_ms".into(), Json::float(mean_ms)),
+        ("min_ms".into(), Json::float(min_ms)),
+        ("metric".into(), Json::str(metric)),
+        ("value".into(), Json::float(value)),
+        ("unit".into(), Json::str(unit)),
+    ])
+}
+
+fn bench_matmul(n: usize, reps: usize) -> Result<Json, String> {
+    use nyx_autograd::{ops, Var};
+    use nyx_tensor::Tensor;
+    let size = n * n;
+    let mut av = vec![0f32; size];
+    let mut bv = vec![0f32; size];
+    for i in 0..size {
+        av[i] = (((i * 37) % 101) as f32 - 50.0) / 64.0;
+        bv[i] = (((i * 53 + 7) % 97) as f32 - 48.0) / 64.0;
+    }
+    let a = Var::leaf(Tensor::from_slice_f32(&[n, n], &av).map_err(|e| e.to_string())?);
+    let b = Var::leaf(Tensor::from_slice_f32(&[n, n], &bv).map_err(|e| e.to_string())?);
+    let (mean, min) = bench_timing(reps, || {
+        let out = ops::matmul(&a, &b).map_err(|e| e.to_string())?;
+        std::hint::black_box(out.data().shape());
+        Ok(())
+    })?;
+    let gflops = (2.0 * (n as f64).powi(3)) / (mean / 1000.0) / 1e9;
+    Ok(bench_row(
+        &format!("matmul.f32.{}x{}", n, n),
+        reps,
+        mean,
+        min,
+        "throughput",
+        gflops,
+        "GFLOP/s",
+    ))
+}
+
+fn bench_softmax(rows: usize, cols: usize, reps: usize) -> Result<Json, String> {
+    use nyx_autograd::{ops, Var};
+    use nyx_tensor::Tensor;
+    let mut xv = vec![0f32; rows * cols];
+    for (i, slot) in xv.iter_mut().enumerate() {
+        *slot = (((i * 17) % 89) as f32 - 44.0) / 16.0;
+    }
+    let x = Var::leaf(Tensor::from_slice_f32(&[rows, cols], &xv).map_err(|e| e.to_string())?);
+    let (mean, min) = bench_timing(reps, || {
+        let out = ops::softmax(&x, -1).map_err(|e| e.to_string())?;
+        std::hint::black_box(out.data().shape());
+        Ok(())
+    })?;
+    let rate = (rows * cols) as f64 / (mean / 1000.0) / 1e6;
+    Ok(bench_row(
+        &format!("softmax.f32.{}x{}", rows, cols),
+        reps,
+        mean,
+        min,
+        "throughput",
+        rate,
+        "M element/s",
+    ))
+}
+
+fn bench_layernorm(rows: usize, cols: usize, reps: usize) -> Result<Json, String> {
+    use nyx_autograd::{ops, Var};
+    use nyx_tensor::Tensor;
+    let mut xv = vec![0f32; rows * cols];
+    for (i, slot) in xv.iter_mut().enumerate() {
+        *slot = (((i * 13) % 83) as f32 - 41.0) / 16.0;
+    }
+    let x = Var::leaf(Tensor::from_slice_f32(&[rows, cols], &xv).map_err(|e| e.to_string())?);
+    let (mean, min) = bench_timing(reps, || {
+        let out = ops::layer_norm(&x, &[cols], None, None, 1e-5).map_err(|e| e.to_string())?;
+        std::hint::black_box(out.data().shape());
+        Ok(())
+    })?;
+    let rate = (rows * cols) as f64 / (mean / 1000.0) / 1e6;
+    Ok(bench_row(
+        &format!("layernorm.f32.{}x{}", rows, cols),
+        reps,
+        mean,
+        min,
+        "throughput",
+        rate,
+        "M element/s",
+    ))
+}
+
+fn bench_mlp_step(reps: usize) -> Result<Json, String> {
+    use nyx_autograd::Var;
+    use nyx_nn::layers::{Linear, Module, ReLU, Sequential};
+    use nyx_nn::losses;
+    use nyx_nn::optim::{AdamW, Optimizer};
+    use nyx_tensor::{DType, Tensor};
+    let batch = 32usize;
+    let layers: Vec<Box<dyn Module>> = vec![
+        Box::new(Linear::new(32, 64, true, DType::F32, 11).map_err(|e| e.to_string())?),
+        Box::new(ReLU),
+        Box::new(Linear::new(64, 10, true, DType::F32, 12).map_err(|e| e.to_string())?),
+    ];
+    let model = Sequential::new(layers);
+    let params = model.parameters();
+    let mut opt = AdamW::new(params, 0.001).map_err(|e| e.to_string())?;
+    let mut xv = vec![0f32; batch * 32];
+    for (i, slot) in xv.iter_mut().enumerate() {
+        *slot = (((i * 29) % 67) as f32 - 33.0) / 32.0;
+    }
+    let x = Var::leaf(Tensor::from_slice_f32(&[batch, 32], &xv).map_err(|e| e.to_string())?);
+    let yv: Vec<i64> = (0..batch).map(|i| (i % 10) as i64).collect();
+    let targets = Tensor::from_slice_i64(&[batch], &yv).map_err(|e| e.to_string())?;
+    let (mean, min) = bench_timing(reps, || {
+        opt.zero_grad();
+        let logits = model.forward(&x).map_err(|e| e.to_string())?;
+        let loss = losses::cross_entropy_loss(&logits, &targets, None, "mean")
+            .map_err(|e| e.to_string())?;
+        loss.backward().map_err(|e| e.to_string())?;
+        opt.step();
+        std::hint::black_box(loss.item_f64().unwrap_or(0.0));
+        Ok(())
+    })?;
+    let sps = batch as f64 / (mean / 1000.0);
+    Ok(bench_row(
+        "mlp.train_step.b32",
+        reps,
+        mean,
+        min,
+        "throughput",
+        sps,
+        "samples/s",
+    ))
+}
+
+/// Compact native benchmark suite behind `nyxo ai benchmark`
+/// (quick: 5 timed reps per row; full: 30 reps plus a 512x512 matmul).
+pub fn ai_benchmark_report(quick: bool) -> Json {
+    let mut rows: Vec<Json> = Vec::new();
+    let mut errors: Vec<Json> = Vec::new();
+    let reps = if quick { 5 } else { 30 };
+    let mut push = |res: Result<Json, String>, rows: &mut Vec<Json>, errors: &mut Vec<Json>| {
+        match res {
+            Ok(r) => rows.push(r),
+            Err(e) => errors.push(Json::str(e)),
+        }
+    };
+    push(bench_matmul(256, reps), &mut rows, &mut errors);
+    push(bench_softmax(256, 512, reps), &mut rows, &mut errors);
+    push(bench_layernorm(256, 512, reps), &mut rows, &mut errors);
+    push(bench_mlp_step(reps), &mut rows, &mut errors);
+    if !quick {
+        push(bench_matmul(512, 10), &mut rows, &mut errors);
+    }
+    Json::Object(vec![
+        ("suite".into(), Json::str("nyxo.ai native benchmark")),
+        ("mode".into(), Json::str(if quick { "quick" } else { "full" })),
+        ("warmup".into(), Json::int(1)),
+        ("rows".into(), Json::Array(rows)),
+        ("errors".into(), Json::Array(errors)),
+    ])
+}
+
+/// Human-readable table for [`ai_benchmark_report`].
+pub fn ai_benchmark_text(report: &Json) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{} ({}, 1 warm-up iteration per row, single-threaded default pool)\n",
+        json_str(report, "suite").unwrap_or("nyxo.ai native benchmark"),
+        json_str(report, "mode").unwrap_or("quick")
+    ));
+    out.push_str(&format!(
+        "{:<24} {:>5} {:>10} {:>10} {:>12} {:>14}\n",
+        "benchmark", "reps", "mean ms", "min ms", "metric", "value"
+    ));
+    if let Some(Json::Array(rows)) = report.get("rows") {
+        for row in rows {
+            let mean = row.get("mean_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let min = row.get("min_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let reps = row.get("reps").and_then(|v| v.as_i64()).unwrap_or(0);
+            let value = row.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            out.push_str(&format!(
+                "{:<24} {:>5} {:>10.3} {:>10.3} {:>12} {:>8.3} {}\n",
+                json_str(row, "name").unwrap_or(""),
+                reps,
+                mean,
+                min,
+                json_str(row, "metric").unwrap_or(""),
+                value,
+                json_str(row, "unit").unwrap_or("")
+            ));
+        }
+    }
+    if let Some(Json::Array(errs)) = report.get("errors") {
+        for e in errs {
+            out.push_str(&format!("error: {}\n", e.as_str().unwrap_or("?")));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,4 +1861,58 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+
+    #[test]
+    fn ai_scaffold_writes_project_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!("nyxo_ai_scaffold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = ai_scaffold(&dir, Some("demo-ai")).expect("scaffold");
+        assert_eq!(r.name, "demo-ai");
+        for f in ["nyxo.json", "main.nyx", "train.nyx", "infer.nyx", "data/points.csv", "tests/api.nyx", "README.md", ".gitignore"] {
+            assert!(r.files.iter().any(|x| x == f), "missing scaffold file {}", f);
+            assert!(dir.join(f).exists());
+        }
+        let main = std::fs::read_to_string(dir.join("main.nyx")).unwrap();
+        assert!(main.contains("import nyxo.ai as ai"));
+        assert!(main.contains("model.fit("));
+        let again = ai_scaffold(&dir, None);
+        assert!(again.is_err());
+        let bad = std::env::temp_dir().join("nyxo_ai_scaffold_bad");
+        assert!(ai_scaffold(&bad, Some("../evil")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_doctor_reports_ai_section() {
+        let (report, _ok) = ai_doctor_report(None);
+        let ai = report.get("ai").expect("ai object");
+        assert_eq!(ai.get("api").and_then(|v| v.as_str()), Some("nyxo.ai"));
+        assert_eq!(ai.get("four_line_workflow").and_then(|v| v.as_bool()), Some(true));
+        let modules = ai.get("modules").and_then(|v| v.as_array()).expect("modules");
+        assert!(modules.len() >= 15);
+        let devices = ai.get("devices").and_then(|v| v.as_array()).expect("devices");
+        assert!(!devices.is_empty());
+        let text = ai_doctor_text(&report);
+        assert!(text.contains("ai runtime: nyxo.ai"));
+        // JSON round-trips through the stringifier.
+        assert!(report.stringify().starts_with('{'));
+    }
+
+    #[test]
+    fn ai_benchmark_quick_reports_rows() {
+        let report = ai_benchmark_report(true);
+        assert_eq!(report.get("mode").and_then(|v| v.as_str()), Some("quick"));
+        let rows = report.get("rows").and_then(|v| v.as_array()).expect("rows");
+        assert!(rows.len() >= 4, "expected at least four benchmark rows");
+        for r in rows {
+            assert!(r.get("name").is_some());
+            assert!(r.get("reps").and_then(|v| v.as_i64()) == Some(5));
+            assert!(r.get("unit").is_some());
+        }
+        let errors = report.get("errors").and_then(|v| v.as_array()).expect("errors");
+        assert!(errors.is_empty(), "benchmark errors: {:?}", errors);
+        let text = ai_benchmark_text(&report);
+        assert!(text.contains("matmul.f32.256x256"));
+    }
 }
+

@@ -39,55 +39,157 @@ fn cuda_usable() -> bool {
     false
 }
 
-fn all_devices_dict() -> Value {
+/// One device visible to the runtime, in plain Rust form for CLI/tooling output.
+#[derive(Clone, Debug)]
+pub struct DeviceRecord {
+    pub name: String,
+    pub kind: String,
+    pub index: usize,
+    pub device_name: Option<String>,
+    pub total_memory_bytes: Option<u64>,
+    pub detected: bool,
+    pub usable_for_training: bool,
+    pub reason: String,
+}
+
+/// Every device the runtime can see, whether or not this build can execute on
+/// it.  `usable_for_training` is the honest answer for tensor/training work.
+pub fn device_records() -> Vec<DeviceRecord> {
     let cuda = nyx_tensor::cpu::probe_cuda();
     let opencl = nyx_tensor::gpu::probe_opencl();
-    let mut items: Vec<Value> = Vec::new();
-    items.push(dict_of(vec![
-        ("name", Value::str("cpu")),
-        ("type", Value::str("cpu")),
-        ("index", Value::Int(0)),
-        ("detected", Value::Bool(true)),
-        ("usable_for_training", Value::Bool(true)),
-        ("reason", Value::str("native tensor engine (CPU)")),
-    ]));
+    let mut out = Vec::new();
+    out.push(DeviceRecord {
+        name: "cpu".to_string(),
+        kind: "cpu".to_string(),
+        index: 0,
+        device_name: None,
+        total_memory_bytes: None,
+        detected: true,
+        usable_for_training: true,
+        reason: "native tensor engine (CPU)".to_string(),
+    });
     for d in &cuda.devices {
-        items.push(dict_of(vec![
-            ("name", Value::str(&format!("cuda:{}", d.index))),
-            ("type", Value::str("cuda")),
-            ("index", Value::Int(d.index as i64)),
-            ("device_name", Value::str(&d.name)),
-            ("total_memory_bytes", Value::Int(d.total_memory_bytes as i64)),
-            ("detected", Value::Bool(true)),
-            ("usable_for_training", Value::Bool(cuda_usable())),
-            (
-                "reason",
-                Value::str(if cuda_usable() {
-                    "CUDA kernels available"
-                } else {
-                    "detected via driver but this build has no compiled CUDA tensor kernels; \
-                     use 'cpu' (OpenCL inference is available via nyx_ai.graph.compile_gpu)"
-                }),
-            ),
-        ]));
+        out.push(DeviceRecord {
+            name: format!("cuda:{}", d.index),
+            kind: "cuda".to_string(),
+            index: d.index,
+            device_name: Some(d.name.clone()),
+            total_memory_bytes: Some(d.total_memory_bytes),
+            detected: true,
+            usable_for_training: cuda_usable(),
+            reason: if cuda_usable() {
+                "CUDA kernels available".to_string()
+            } else {
+                "detected via driver but this build has no compiled CUDA tensor kernels; \
+                 use 'cpu' (OpenCL inference is available via nyx_ai.graph.compile_gpu)"
+                    .to_string()
+            },
+        });
     }
     for (i, d) in opencl.devices.iter().enumerate() {
-        items.push(dict_of(vec![
-            ("name", Value::str(&format!("opencl:{}", i))),
-            ("type", Value::str("opencl")),
-            ("index", Value::Int(i as i64)),
-            ("device_name", Value::str(&d.name)),
-            ("detected", Value::Bool(true)),
-            ("usable_for_training", Value::Bool(false)),
-            (
-                "reason",
-                Value::str(
-                    "OpenCL is a separate static-shape float32 inference backend (nyx_ai.graph.\
-                     compile_gpu), not a tensor/training device",
-                ),
-            ),
-        ]));
+        out.push(DeviceRecord {
+            name: format!("opencl:{}", i),
+            kind: "opencl".to_string(),
+            index: i,
+            device_name: Some(d.name.clone()),
+            total_memory_bytes: Some(d.global_memory_bytes),
+            detected: true,
+            usable_for_training: false,
+            reason: "OpenCL is a separate static-shape float32 inference backend (nyx_ai.graph.\
+                     compile_gpu), not a tensor/training device"
+                .to_string(),
+        });
     }
+    out
+}
+
+/// JSON array describing every device (backs `nyxo ai devices --json`).
+pub fn devices_json() -> nyx_json::Json {
+    nyx_json::Json::Array(
+        device_records()
+            .into_iter()
+            .map(|d| {
+                nyx_json::Json::Object(vec![
+                    ("name".into(), nyx_json::Json::str(d.name)),
+                    ("type".into(), nyx_json::Json::str(d.kind)),
+                    ("index".into(), nyx_json::Json::int(d.index as i64)),
+                    (
+                        "device_name".into(),
+                        match d.device_name {
+                            Some(s) => nyx_json::Json::str(s),
+                            None => nyx_json::Json::Null,
+                        },
+                    ),
+                    (
+                        "total_memory_bytes".into(),
+                        match d.total_memory_bytes {
+                            Some(n) => nyx_json::Json::int(n as i64),
+                            None => nyx_json::Json::Null,
+                        },
+                    ),
+                    ("detected".into(), nyx_json::Json::Bool(d.detected)),
+                    (
+                        "usable_for_training".into(),
+                        nyx_json::Json::Bool(d.usable_for_training),
+                    ),
+                    ("reason".into(), nyx_json::Json::str(d.reason)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Human-readable lines describing every detected device.
+pub fn devices_text() -> String {
+    let recs = device_records();
+    let mut out = String::from("device    type    index  training  detected  details\n");
+    for d in &recs {
+        let mut details = d.reason.clone();
+        if let Some(n) = &d.device_name {
+            details = format!("{}; memory={} MB; {}", n, d.total_memory_bytes.unwrap_or(0) / (1024 * 1024), d.reason);
+        }
+        out.push_str(&format!(
+            "{:<9} {:<7} {:<6} {:<9} {:<9} {}\n",
+            d.name,
+            d.kind,
+            d.index,
+            if d.usable_for_training { "yes" } else { "no" },
+            if d.detected { "yes" } else { "no" },
+            details
+        ));
+    }
+    out.push_str("\nusable training devices: ");
+    let usable: Vec<&str> = recs
+        .iter()
+        .filter(|d| d.usable_for_training)
+        .map(|d| d.name.as_str())
+        .collect();
+    out.push_str(&usable.join(", "));
+    out.push_str(" (best: cpu)\n");
+    out
+}
+
+fn all_devices_dict() -> Value {
+    let items: Vec<Value> = device_records()
+        .into_iter()
+        .map(|d| {
+            let mut pairs: Vec<(&str, Value)> = vec![
+                ("name", Value::str(&d.name)),
+                ("type", Value::str(&d.kind)),
+                ("index", Value::Int(d.index as i64)),
+            ];
+            if let Some(dn) = &d.device_name {
+                pairs.push(("device_name", Value::str(dn)));
+            }
+            if let Some(m) = d.total_memory_bytes {
+                pairs.push(("total_memory_bytes", Value::Int(m as i64)));
+            }
+            pairs.push(("detected", Value::Bool(d.detected)));
+            pairs.push(("usable_for_training", Value::Bool(d.usable_for_training)));
+            pairs.push(("reason", Value::str(&d.reason)));
+            dict_of(pairs)
+        })
+        .collect();
     Value::list(items)
 }
 

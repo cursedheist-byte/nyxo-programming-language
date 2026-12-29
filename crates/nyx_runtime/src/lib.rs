@@ -184,6 +184,61 @@ pub fn run_file(path: &Path) -> i32 {
         }
     }
 }
+/// Run a file and then call a top-level function it defines.
+///
+/// Used by `nyxo ai train` / `nyxo ai infer`: the file runs normally (imports,
+/// helpers and any top-level statements), then `function(*args, **kwargs)` is
+/// invoked in the interpreter's global scope.  When `print_result` is set and
+/// the function returns something other than `None`, the result is printed.
+pub fn run_file_call(
+    path: &Path,
+    function: &str,
+    args: Vec<Value>,
+    kwargs: Vec<(String, Value)>,
+    print_result: bool,
+) -> i32 {
+    let file = match load(path) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("error[NYX0001]: {}", msg);
+            return EXIT_USAGE;
+        }
+    };
+    let parsed = nyx_frontend::parse(&file);
+    if !parsed.diagnostics.is_empty() {
+        for d in &parsed.diagnostics {
+            eprint!("{}", d.render(&file));
+        }
+        return EXIT_DIAGNOSTICS;
+    }
+    let mut interp = Interp::new(file.clone());
+    interp.flush_output = true;
+    if let Err(err) = interp.run_body(&parsed.module.body) {
+        eprint!("{}", render_error(&file, &err));
+        return EXIT_DIAGNOSTICS;
+    }
+    let Some(func) = interp.globals.get(function) else {
+        eprintln!(
+            "error[NYX0001]: {} defines no top-level function `{}` (expected `def {}(...)`; \
+             run `nyxo ai init <dir>` for a template)",
+            file.path, function, function
+        );
+        return EXIT_DIAGNOSTICS;
+    };
+    match interp.call_value(&func, args, kwargs) {
+        Ok(v) => {
+            if print_result && !matches!(v, Value::None) {
+                println!("{}", v.to_display());
+            }
+            EXIT_OK
+        }
+        Err(err) => {
+            eprint!("{}", render_error(&file, &err));
+            EXIT_DIAGNOSTICS
+        }
+    }
+}
+
 /// Ahead-of-time compiles `path` to a native executable (see [`aot`]).
 /// Returns the process exit code.
 pub fn aot_file(path: &Path, output: Option<&Path>) -> i32 {

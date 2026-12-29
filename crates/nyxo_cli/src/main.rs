@@ -16,6 +16,7 @@ commands:\n\
   doctor [path]     report tool/CPU/GPU/AOT environment and validate a project or bundle\n\
   deploy <path>     build a deployment bundle (app/, launchers, SHA-256 manifest)\n\
   verify <dir>      verify a deployment bundle manifest, sizes and SHA-256 checksums\n\
+  ai <cmd>          AI workflow: init, check, devices, doctor, benchmark, train, infer\n\
   repl              interactive read-eval loop over stdin\n\
   version           print the tool version\n\
 \n\
@@ -264,6 +265,7 @@ fn run(args: Vec<String>) -> i32 {
         "doctor" => cmd_doctor(&args),
         "deploy" => cmd_deploy(&args),
         "verify" => cmd_verify(&args),
+        "ai" => cmd_ai(&args),
         "repl" => run_repl(),
         other => {
             eprintln!("error[NYX0001]: unknown command `{}`", other);
@@ -648,4 +650,502 @@ fn run_repl() -> i32 {
         }
     }
     nyx_runtime::EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// `nyxo ai ...`
+// ---------------------------------------------------------------------------
+
+const AI_USAGE: &str = "usage: nyxo ai <subcommand> [options]\n\
+\n\
+subcommands:\n\
+  init [dir]              create an AI project (four-line workflow, data, train/infer entries)\n\
+  check <file>...         parse AI source files and report diagnostics\n\
+  devices                 list detected devices and which ones can run tensor/training work\n\
+  doctor [path]           environment + nyxo.ai diagnostics, optionally validate a project\n\
+  benchmark               run the native nyxo.ai benchmark suite\n\
+  train <file>            run a file's top-level `train(...)` entry point\n\
+  infer <file>            run a file's top-level `infer(...)` entry point and print its result\n\
+\n\
+options:\n\
+  --json                  with `check`, `devices`, `doctor`, `benchmark`: print JSON\n\
+  --quick                 with `benchmark`: 5 timed reps per row (full: 30 reps + 512x512 matmul)\n\
+  --name NAME             with `init`: project name\n\
+  train options: --epochs N  --batch-size N  --lr F  --checkpoint PATH  --resume PATH  --quiet\n\
+  infer options: --input TEXT  --checkpoint PATH  --max-new-tokens N  --temperature F\n\
+                 --top-k N  --top-p F  --seed N  --quiet\n\
+\n\
+`--flag=value` is accepted as well as `--flag value`.";
+
+fn cmd_ai(args: &[String]) -> i32 {
+    let Some(sub) = args.get(1).map(|s| s.as_str()) else {
+        eprintln!("{}", AI_USAGE);
+        return nyx_runtime::EXIT_USAGE;
+    };
+    // Expand `--flag=value` into `--flag value` once for every subcommand.
+    let mut rest: Vec<String> = Vec::new();
+    for a in &args[2..] {
+        if a.starts_with("--") {
+            if let Some((k, v)) = a.split_once('=') {
+                rest.push(k.to_string());
+                rest.push(v.to_string());
+                continue;
+            }
+        }
+        rest.push(a.clone());
+    }
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!("{}", AI_USAGE);
+            nyx_runtime::EXIT_OK
+        }
+        "init" => ai_init(&rest),
+        "check" => ai_check(&rest),
+        "devices" => ai_devices(&rest),
+        "doctor" => ai_doctor(&rest),
+        "benchmark" | "bench" => ai_benchmark(&rest),
+        "train" => ai_train(&rest),
+        "infer" => ai_infer(&rest),
+        other => {
+            eprintln!("error[NYX0001]: unknown `nyxo ai` subcommand `{}`", other);
+            eprintln!("{}", AI_USAGE);
+            nyx_runtime::EXIT_USAGE
+        }
+    }
+}
+
+fn ai_init(rest: &[String]) -> i32 {
+    let mut name: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        if a == "--name" {
+            i += 1;
+            match rest.get(i) {
+                Some(n) => name = Some(n.clone()),
+                None => {
+                    eprintln!("error[NYX0001]: `--name` needs a value");
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if a == "-h" || a == "--help" {
+            println!("{}", AI_USAGE);
+            return nyx_runtime::EXIT_OK;
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if dir.is_none() {
+            dir = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
+        eprintln!("error[NYX0001]: `nyxo ai init` needs a directory");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    match nyx_runtime::tooling::ai_scaffold(&PathBuf::from(&dir), name.as_deref()) {
+        Ok(r) => {
+            println!("created AI project `{}` in {}", r.name, r.dir.display());
+            for f in &r.files {
+                println!("  {}", f);
+            }
+            nyx_runtime::EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("error[NYX0001]: {}", e);
+            if e.contains("invalid name") {
+                nyx_runtime::EXIT_USAGE
+            } else {
+                nyx_runtime::EXIT_DIAGNOSTICS
+            }
+        }
+    }
+}
+
+fn ai_check(rest: &[String]) -> i32 {
+    let mut json = false;
+    let mut files: Vec<String> = Vec::new();
+    for a in rest {
+        if a == "--json" {
+            json = true;
+        } else if a == "-h" || a == "--help" {
+            println!("{}", AI_USAGE);
+            return nyx_runtime::EXIT_OK;
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else {
+            files.push(a.clone());
+        }
+    }
+    if files.is_empty() {
+        eprintln!("error[NYX0001]: `nyxo ai check` needs at least one file");
+        return nyx_runtime::EXIT_USAGE;
+    }
+    let mut ok_all = true;
+    let mut json_parts: Vec<String> = Vec::new();
+    for f in &files {
+        let path = PathBuf::from(f);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let uses_ai = text.contains("nyxo.ai");
+        let clean = nyx_runtime::check_file(&path);
+        if !clean {
+            ok_all = false;
+        }
+        if json {
+            json_parts.push(format!(
+                "{{\"path\": \"{}\", \"ok\": {}, \"nyxo_ai\": {}}}",
+                json_escape(f),
+                clean,
+                uses_ai
+            ));
+        } else if clean {
+            println!(
+                "ok: {} ({})",
+                f,
+                if uses_ai {
+                    "uses nyxo.ai"
+                } else {
+                    "no nyxo.ai import"
+                }
+            );
+        }
+    }
+    if json {
+        println!("[{}]", json_parts.join(", "));
+    }
+    if ok_all {
+        nyx_runtime::EXIT_OK
+    } else {
+        nyx_runtime::EXIT_DIAGNOSTICS
+    }
+}
+
+fn ai_devices(rest: &[String]) -> i32 {
+    let mut json = false;
+    for a in rest {
+        if a == "--json" {
+            json = true;
+        } else if a == "-h" || a == "--help" {
+            println!("{}", AI_USAGE);
+            return nyx_runtime::EXIT_OK;
+        } else {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            nyx_runtime::ai::nyxo::device::devices_json().stringify()
+        );
+    } else {
+        print!("{}", nyx_runtime::ai::nyxo::device::devices_text());
+    }
+    nyx_runtime::EXIT_OK
+}
+
+fn ai_doctor(rest: &[String]) -> i32 {
+    let mut json = false;
+    let mut target: Option<String> = None;
+    for a in rest {
+        if a == "--json" {
+            json = true;
+        } else if a == "-h" || a == "--help" {
+            println!("{}", AI_USAGE);
+            return nyx_runtime::EXIT_OK;
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+    }
+    let target_path = target.as_deref().map(PathBuf::from);
+    let (report, ok) = nyx_runtime::tooling::ai_doctor_report(target_path.as_deref());
+    if json {
+        println!("{}", report.stringify());
+    } else {
+        print!("{}", nyx_runtime::tooling::ai_doctor_text(&report));
+    }
+    if ok {
+        nyx_runtime::EXIT_OK
+    } else {
+        nyx_runtime::EXIT_DIAGNOSTICS
+    }
+}
+
+fn ai_benchmark(rest: &[String]) -> i32 {
+    let mut json = false;
+    let mut quick = false;
+    for a in rest {
+        if a == "--json" {
+            json = true;
+        } else if a == "--quick" {
+            quick = true;
+        } else if a == "-h" || a == "--help" {
+            println!("{}", AI_USAGE);
+            return nyx_runtime::EXIT_OK;
+        } else {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+    }
+    let report = nyx_runtime::tooling::ai_benchmark_report(quick);
+    if json {
+        println!("{}", report.stringify());
+    } else {
+        print!("{}", nyx_runtime::tooling::ai_benchmark_text(&report));
+    }
+    nyx_runtime::EXIT_OK
+}
+
+fn ai_next_value(rest: &[String], i: &mut usize, flag: &str) -> Result<String, i32> {
+    *i += 1;
+    match rest.get(*i) {
+        Some(v) => Ok(v.clone()),
+        None => {
+            eprintln!("error[NYX0001]: `{}` needs a value", flag);
+            Err(nyx_runtime::EXIT_USAGE)
+        }
+    }
+}
+
+fn ai_train(rest: &[String]) -> i32 {
+    let mut target: Option<String> = None;
+    let mut kwargs: Vec<(String, nyx_runtime::Value)> = Vec::new();
+    let mut quiet = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{}", AI_USAGE);
+                return nyx_runtime::EXIT_OK;
+            }
+            "--epochs" | "--batch-size" => {
+                let v = match ai_next_value(rest, &mut i, a) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                match v.parse::<i64>() {
+                    Ok(n) if n > 0 => kwargs.push((
+                        if a == "--epochs" {
+                            "epochs"
+                        } else {
+                            "batch_size"
+                        }
+                        .to_string(),
+                        nyx_runtime::Value::Int(n),
+                    )),
+                    _ => {
+                        eprintln!(
+                            "error[NYX0001]: `{}` expects a positive integer, got `{}`",
+                            a, v
+                        );
+                        return nyx_runtime::EXIT_USAGE;
+                    }
+                }
+            }
+            "--lr" => {
+                let v = match ai_next_value(rest, &mut i, a) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                match v.parse::<f64>() {
+                    Ok(x) if x > 0.0 && x.is_finite() => {
+                        kwargs.push(("lr".to_string(), nyx_runtime::Value::Float(x)))
+                    }
+                    _ => {
+                        eprintln!(
+                            "error[NYX0001]: `--lr` expects a positive number, got `{}`",
+                            v
+                        );
+                        return nyx_runtime::EXIT_USAGE;
+                    }
+                }
+            }
+            "--checkpoint" | "--resume" => {
+                let v = match ai_next_value(rest, &mut i, a) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                kwargs.push((
+                    if a == "--checkpoint" {
+                        "checkpoint"
+                    } else {
+                        "resume"
+                    }
+                    .to_string(),
+                    nyx_runtime::Value::str(&v),
+                ));
+            }
+            "--quiet" => {
+                quiet = true;
+                kwargs.push(("quiet".to_string(), nyx_runtime::Value::Bool(true)));
+            }
+            other if other.starts_with("--") => {
+                eprintln!("error[NYX0001]: unknown option `{}`", other);
+                return nyx_runtime::EXIT_USAGE;
+            }
+            other => {
+                if target.is_none() {
+                    target = Some(other.to_string());
+                } else {
+                    eprintln!("error[NYX0001]: unexpected argument `{}`", other);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("error[NYX0001]: `nyxo ai train` needs a file");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    nyx_runtime::set_tier(3);
+    let start = std::time::Instant::now();
+    let code = nyx_runtime::run_file_call(
+        &PathBuf::from(&target),
+        "train",
+        Vec::new(),
+        kwargs,
+        false,
+    );
+    if !quiet {
+        let secs = start.elapsed().as_secs_f64();
+        if code == nyx_runtime::EXIT_OK {
+            eprintln!("ai train: {} completed in {:.3}s", target, secs);
+        } else {
+            eprintln!(
+                "ai train: {} failed (exit {}) after {:.3}s",
+                target, code, secs
+            );
+        }
+    }
+    code
+}
+
+fn ai_infer(rest: &[String]) -> i32 {
+    let mut target: Option<String> = None;
+    let mut kwargs: Vec<(String, nyx_runtime::Value)> = Vec::new();
+    let mut quiet = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{}", AI_USAGE);
+                return nyx_runtime::EXIT_OK;
+            }
+            "--input" | "--checkpoint" => {
+                let v = match ai_next_value(rest, &mut i, a) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                kwargs.push((
+                    if a == "--input" {
+                        "input"
+                    } else {
+                        "checkpoint"
+                    }
+                    .to_string(),
+                    nyx_runtime::Value::str(&v),
+                ));
+            }
+            "--max-new-tokens" | "--top-k" | "--seed" => {
+                let v = match ai_next_value(rest, &mut i, a) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                let name = match a.as_str() {
+                    "--max-new-tokens" => "max_new_tokens",
+                    "--top-k" => "top_k",
+                    _ => "seed",
+                };
+                match v.parse::<i64>() {
+                    Ok(n) if n >= 0 => kwargs.push((name.to_string(), nyx_runtime::Value::Int(n))),
+                    _ => {
+                        eprintln!(
+                            "error[NYX0001]: `{}` expects a non-negative integer, got `{}`",
+                            a, v
+                        );
+                        return nyx_runtime::EXIT_USAGE;
+                    }
+                }
+            }
+            "--temperature" | "--top-p" => {
+                let v = match ai_next_value(rest, &mut i, a) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                let name = if a == "--temperature" {
+                    "temperature"
+                } else {
+                    "top_p"
+                };
+                match v.parse::<f64>() {
+                    Ok(x) if x >= 0.0 && x.is_finite() => {
+                        kwargs.push((name.to_string(), nyx_runtime::Value::Float(x)))
+                    }
+                    _ => {
+                        eprintln!(
+                            "error[NYX0001]: `{}` expects a non-negative number, got `{}`",
+                            a, v
+                        );
+                        return nyx_runtime::EXIT_USAGE;
+                    }
+                }
+            }
+            "--quiet" => {
+                quiet = true;
+                kwargs.push(("quiet".to_string(), nyx_runtime::Value::Bool(true)));
+            }
+            other if other.starts_with("--") => {
+                eprintln!("error[NYX0001]: unknown option `{}`", other);
+                return nyx_runtime::EXIT_USAGE;
+            }
+            other => {
+                if target.is_none() {
+                    target = Some(other.to_string());
+                } else {
+                    eprintln!("error[NYX0001]: unexpected argument `{}`", other);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("error[NYX0001]: `nyxo ai infer` needs a file");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    nyx_runtime::set_tier(3);
+    let start = std::time::Instant::now();
+    let code = nyx_runtime::run_file_call(
+        &PathBuf::from(&target),
+        "infer",
+        Vec::new(),
+        kwargs,
+        true,
+    );
+    if !quiet {
+        let secs = start.elapsed().as_secs_f64();
+        if code == nyx_runtime::EXIT_OK {
+            eprintln!("ai infer: {} completed in {:.3}s", target, secs);
+        } else {
+            eprintln!(
+                "ai infer: {} failed (exit {}) after {:.3}s",
+                target, code, secs
+            );
+        }
+    }
+    code
 }
