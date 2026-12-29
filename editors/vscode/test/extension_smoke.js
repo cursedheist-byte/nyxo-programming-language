@@ -15,9 +15,14 @@ const Module = require('node:module');
 const { execFileSync } = require('node:child_process');
 
 function findNyxoExe() {
+  // Prefer a fresh cargo build (release, then debug) over the frozen historical
+  // release/nyxo.exe, which predates the `nyxo ai` commands used by this smoke test.
   const candidates = [
     process.env.NYXO_TEST_EXE,
+    'E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyxo.exe',
     'E:\\nyxo-target\\x86_64-pc-windows-gnu\\debug\\nyxo.exe',
+    path.resolve(__dirname, '..', '..', '..', 'target', 'release', 'nyxo.exe'),
+    path.resolve(__dirname, '..', '..', '..', 'target', 'debug', 'nyxo.exe'),
     path.resolve(__dirname, '..', '..', '..', 'release', 'nyxo.exe'),
   ].filter(Boolean);
   for (const c of candidates) if (fs.existsSync(c)) return c;
