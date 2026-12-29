@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://cursedheist-byte.github.io/nyxo-programming-language/sitemap.xml

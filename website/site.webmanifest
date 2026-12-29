@@ -1,0 +1,17 @@
+{
+  "name": "NYXO Programming Language",
+  "short_name": "NYXO",
+  "description": "Documentation, examples, audited benchmark results and honest limitations for the NYXO language and AI stack.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#07111f",
+  "theme_color": "#0e7490",
+  "icons": [
+    {
+      "src": "favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NYXO: Python-compatible language and AI stack</title>
+<meta name="description" content="NYXO is a Python-compatible language with a Rust runtime, typed JIT/MASM AOT compiler and CPU-first AI stack: four-line training, agents, RAG and audited benchmarks.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://cursedheist-byte.github.io/nyxo-programming-language/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="NYXO Programming Language">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="NYXO: Python-compatible language and AI stack">
+<meta property="og:description" content="NYXO is a Python-compatible language with a Rust runtime, typed JIT/MASM AOT compiler and CPU-first AI stack: four-line training, agents, RAG and audited benchmarks.">
+<meta property="og:url" content="https://cursedheist-byte.github.io/nyxo-programming-language/">
+<meta property="og:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="NYXO - One typed compiler. A real CPU-first AI stack. Protocol 6.0: 25/25 rows valid.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="NYXO: Python-compatible language and AI stack">
+<meta name="twitter:description" content="NYXO is a Python-compatible language with a Rust runtime, typed JIT/MASM AOT compiler and CPU-first AI stack: four-line training, agents, RAG and audited benchmarks.">
+<meta name="twitter:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta name="theme-color" content="#07111f">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="site.webmanifest">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "WebSite", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/", "name": "NYXO Programming Language", "description": "Documentation, examples, audited benchmark results and limitations for NYXO 0.1.0.", "inLanguage": "en"}, {"@type": "WebPage", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/", "name": "NYXO: Python-compatible language and AI stack", "description": "NYXO is a Python-compatible language with a Rust runtime, typed JIT/MASM AOT compiler and CPU-first AI stack: four-line training, agents, RAG and audited benchmarks.", "isPartOf": {"@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website"}, "dateModified": "2026-12-29", "inLanguage": "en"}, {"@type": "SoftwareSourceCode", "name": "NYXO", "version": "0.1.0", "codeRepository": "https://github.com/cursedheist-byte/nyxo-programming-language", "programmingLanguage": ["Rust", "Python"], "description": "Python-compatible language runtime, typed SSA compiler (UIR), x86-64 MASM AOT/JIT backends and a CPU-first AI stack with a four-line training workflow."}]}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="index.html" aria-label="NYXO home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2dd4bf"/><path d="M8.5 23.5V8.5l15 15v-15" fill="none" stroke="#04222b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>NYXO<small>0.1.0 &middot; Project Eternity</small></span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Primary">
+      <ul>
+        <li><a href="index.html" aria-current="page">Overview</a></li><li><a href="docs.html">Docs</a></li><li><a href="examples.html">Examples</a></li><li><a href="benchmarks.html">Benchmarks</a></li><li><a href="comparisons.html">Comparisons &amp; limits</a></li><li><a class="nav-ext" href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub &#8599;</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main">
+
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div>
+      <p class="eyebrow">NYXO 0.1.0 &middot; Project Eternity</p>
+      <h1>A Python-compatible language and AI stack that runs on your CPU.</h1>
+      <p class="lead">NYXO pairs a Rust runtime and tiered execution (interpreter, bytecode VM, x86-64 JIT) with a unified typed-SSA compiler, a working x86-64 MASM AOT backend, and a CPU-first AI stack: tensors, autograd, neural networks, transformers, a four-line training workflow, agents, RAG, media tools and validated checkpoints.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="docs.html">Read the documentation</a>
+        <a class="btn btn-ghost" href="benchmarks.html">Protocol 6.0 results</a>
+        <a class="btn btn-ghost" href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub repository</a>
+      </div>
+      <div class="hero-facts">
+        <span class="pill">25/25 audited benchmark rows valid</span>
+        <span class="pill">307/307 row checks</span>
+        <span class="pill">Four-line real training</span>
+        <span class="pill">No GPU or DL-framework parity claims</span>
+      </div>
+    </div>
+    <aside class="hero-panel" aria-label="Four-line training workflow">
+      <h2>The four-line AI workflow</h2>
+      <pre><code>model = ai.Sequential([ai.Dense(2, 16, seed=1), ai.GELU(), ai.Dense(16, 3, seed=2)])
+model.compile(optimizer=ai.AdamW(lr=0.05), loss=ai.CrossEntropy(), metrics=[&quot;accuracy&quot;])
+data = ai.Dataset.from_csv(&quot;toy.csv&quot;, target=&quot;label&quot;, normalize=True)
+history = model.fit(data, epochs=40, batch_size=4, verbose=False, seed=7)</code></pre>
+      <p class="small" style="color:#b6c8dc;margin:0.8rem 0 0">The four statements really forward, backward and update parameters. Measured probe: 99 parameters, 4 of 4 parameter tensors changed, loss 1.110178 &rarr; 0.000506, checkpoint reload produced identical predictions. <a href="examples.html" style="color:#7dd3e8">See the evidence &rarr;</a></p>
+    </aside>
+  </div>
+</section>
+
+<section class="section tight" aria-label="Key protocol facts">
+  <div class="wrap grid cols-4">
+    <div class="stat"><span class="num">25 / 25</span><span class="lbl">Protocol 6.0 rows valid (24 matched + 1 NYXO-ONLY); 307/307 row checks, audit_ok=true</span></div>
+    <div class="stat"><span class="num">6 / 12 / 6</span><span class="lbl">Strict matched verdicts: WIN / LOSS / TIE. Two WINs are a disclosed Python MLP anomaly, not NYXO wins.</span></div>
+    <div class="stat"><span class="num">17.46x</span><span class="lbl">UIR sum loop on the tiered JIT vs CPython: 1.134 ms vs 19.799 ms (S)</span></div>
+    <div class="stat"><span class="num">1.6&times;</span><span class="lbl">Faster sum-loop interpreter in our own series (84.17 ms in Protocol 5.0 &rarr; 51.24 ms in Protocol 6.0; cross-campaign, still a loss to CPython)</span></div>
+  </div>
+</section>
+
+<section class="section" id="inside">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker">What is inside</p>
+      <h2>One workspace: language, compiler, AI runtime and evidence</h2>
+      <p class="lead-sm">Twelve Rust crates under <code>crates/</code>, a Python-compatible front end including BigInt and classes, a typed SSA layer shared by the native pipeline and the AI graph engine, and a high-level <code>nyxo.ai</code> stdlib. Everything below is implemented in this repository and covered by tests; the edges are listed on the <a href="comparisons.html">comparisons &amp; limits</a> page.</p>
+    </div>
+    <div class="grid cols-3">
+      <article class="card">
+        <span class="icon">01</span>
+        <h3>Language runtime &amp; tiers</h3>
+        <p>Tree-walking interpreter (Tier 0), bytecode VM (Tier 1), integer specialization (Tier 2) and a native x86-64 JIT for hot pure-integer functions and loops (Tier 3, default). <code>nyxo run/profile/check</code> expose the tiers.</p>
+      </article>
+      <article class="card">
+        <span class="icon">02</span>
+        <h3>Unified compiler (UIR)</h3>
+        <p>A typed SSA over scalars and tensors with a verifier, reference evaluator, interpreter, optimizer, cost-aware fusion, memory planning, a standalone MASM/COFF AOT backend and a tiered JIT with guards, deopt and a bounded cache.</p>
+      </article>
+      <article class="card">
+        <span class="icon">03</span>
+        <h3>Tensors, autograd, networks</h3>
+        <p>F16/BF16/F32/F64/Int/Bool tensors on CPU, reverse-mode autograd, finite-difference gradcheck, Linear/Conv2d/RNN/LSTM, BatchNorm, LoRA, and a tiny GPT-style <code>CausalLM</code> with RoPE, GQA, SwiGLU and KV cache.</p>
+      </article>
+      <article class="card">
+        <span class="icon">04</span>
+        <h3>Four-line training workflow</h3>
+        <p><code>Sequential</code>, <code>compile</code>, <code>Dataset</code>, <code>fit</code>: real optimizer steps, metrics, schedules, early stopping, LoRA, and checkpoint save/load with SHA-256 integrity checks.</p>
+      </article>
+      <article class="card">
+        <span class="icon">05</span>
+        <h3>Agents, RAG &amp; data</h3>
+        <p>Mock/Echo/OpenAI-compatible providers, tool registry with budgets, sandboxing and redacted audit logs, workflows, memory, exact and HNSW-style vector indexes, retriever, CSV/JSON/JSONL loaders and a columnar table engine.</p>
+      </article>
+      <article class="card">
+        <span class="icon">06</span>
+        <h3>Interop, media &amp; tooling</h3>
+        <p>Safetensors, GGUF Q8_0 subset, ONNX MLP subset, Hugging Face Llama-style config/state-dict subset, weight-only INT8/INT4 inference, PNG/BMP/PPM/WAV/FFT/log-mel tools, <code>nyxo doctor/deploy/verify</code> and a VS Code extension.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="section alt" id="benchmarks-preview">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker">Protocol 6.0</p>
+      <h2>Measured, audited, and reported with the losses intact</h2>
+      <p class="lead-sm">Protocol 6.0 re-measured the 25 compiler/runtime/tensor/training rows from frozen Protocol 5.0 after Project Eternity's optimizations, using fresh 4-block ABBA campaigns against the pinned manual CPython 3.14.7 / NumPy 2.5.2 reference. Strict rules: seeded bootstrap 95% CI for S plus Mann-Whitney U at &alpha; = 0.01; ties are never wins; NYXO-ONLY rows are neither wins nor losses.</p>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Tier</th><th scope="col" class="num">Rows</th><th scope="col" class="num">Matched</th><th scope="col" class="num">WIN</th><th scope="col" class="num">LOSS</th><th scope="col" class="num">TIE</th><th scope="col" class="num">NYXO-ONLY</th><th scope="col" class="num">INVALID</th><th scope="col" class="num">Geomean S (n)</th></tr></thead><tbody><tr><th scope="row">runtime</th><td class="num">5</td><td class="num">5</td><td class="num">1</td><td class="num">4</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.5480</td></tr>
+<tr><th scope="row">native</th><td class="num">2</td><td class="num">2</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">14.2786</td></tr>
+<tr><th scope="row">end-to-end</th><td class="num">2</td><td class="num">1</td><td class="num">0</td><td class="num">0</td><td class="num">1</td><td class="num">1</td><td class="num">0</td><td class="num">1.0627</td></tr>
+<tr><th scope="row">integrated</th><td class="num">16</td><td class="num">16</td><td class="num">3</td><td class="num">8</td><td class="num">5</td><td class="num">0</td><td class="num">0</td><td class="num">0.7184</td></tr></tbody></table></div><p class="table-note">Protocol 6.0 tier summary from <code>benchmarks/ai/results/comparison_m6.json</code>. No cross-tier pooled score is produced. The two <code>integrated</code> WIN rows are <code>mlp_relu</code> rows hit by a Python reference timing anomaly (section 8 of the protocol); they are not cited as NYXO performance wins.</p>
+    <div class="grid cols-3 mt-2">
+      <div class="callout ok mb-0" style="margin:0">
+        <strong class="title">What improved</strong>
+        <p>Fused F64 elementwise now beats unfused in the same campaign (&minus;27.75%) and <code>elem_chain</code> S rose from 0.1671 to 0.6930; the sum-loop interpreter time dropped from 84.17 ms to 51.24 ms.</p>
+      </div>
+      <div class="callout warn mb-0" style="margin:0">
+        <strong class="title">What is still slower</strong>
+        <p>Both <code>elem_chain</code> rows still lose to NumPy; the scalar/BigInt interpreters lose; 8 integrated AIG rows lose. The UIR path is faster on 3 of 9 internal pairs and slower on 6.</p>
+      </div>
+      <div class="callout warn mb-0" style="margin:0">
+        <strong class="title">What is contaminated</strong>
+        <p>The Python MLP reference produced 0.6&ndash;38.7 ms bimodal samples, handing two apparent NYXO wins to rows that lost in Protocol 5.0. We do not cite those as wins.</p>
+      </div>
+    </div>
+    <p class="mt-2"><a href="benchmarks.html">Read all 25 rows and the audit &rarr;</a> &nbsp;&middot;&nbsp; <a href="comparisons.html">See comparisons and limits &rarr;</a></p>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap two-col">
+    <div>
+      <p class="kicker">Start</p>
+      <h2>Build and run from source</h2>
+      <p>The reference environment is Windows 10 Pro x86_64 with the GNU Rust target, MASM <code>ml64</code>, GNU <code>ld</code> and the MinGW-w64 CRT. The workspace <code>.cargo/config.toml</code> redirects the target directory to <code>E:/nyxo-target</code>.</p>
+      <div class="code-block"><span class="code-label">PowerShell</span><pre><code># Windows x86_64 reference host, from the repository root
+$env:CARGO_TARGET_DIR = &#x27;E:/nyxo-target&#x27;
+cargo build --release --offline -p nyxo_cli -j 1
+E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe run examples/hello.nyx
+E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe run examples/ai/mission4/a_classification.nyx</code></pre></div>
+      <p class="small">Linux/macOS builds and other targets are not verified by this campaign. The frozen <code>release/nyxo.exe</code> is a historical 0.1.0 build without the AI features; use a freshly built binary.</p>
+    </div>
+    <div>
+      <p class="kicker">Honest status</p>
+      <h2>What we explicitly do not claim</h2>
+      <ul class="clean-list">
+        <li><strong>No CUDA or GPU training.</strong> CUDA is not compiled; the GeForce GT 730 (cc 2.1) is unusable for CUDA. OpenCL 1.1 exists for inference-only ops and an explicit f32 graph subset, not autograd, training, or UIR.</li>
+        <li><strong>No PyTorch/TensorFlow/JAX parity claim.</strong> Those packages were unavailable offline; references are manual CPython/NumPy and (historically) ONNX Runtime.</li>
+        <li><strong>No GPU benchmark headline.</strong> Protocol 6.0 has no GPU rows; earlier GPU rows were NYXO-ONLY kernel measurements.</li>
+        <li><strong>No full Python parity.</strong> CPython syntax/object model are broadly supported within the documented subset; full stdlib coverage is not claimed.</li>
+        <li><strong>No single cross-tier score.</strong> Tiers and domains are reported separately. Shared-host noise is disclosed in the protocol.</li>
+      </ul>
+      <p><a href="comparisons.html">Full limitations &rarr;</a></p>
+    </div>
+  </div>
+</section>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div>
+        <h2>NYXO 0.1.0</h2>
+        <p class="small" style="color:#b6c8dc">A Python-compatible language runtime, unified typed-SSA compiler and CPU-first AI stack. Built in Rust; verified on one offline Windows x86-64 host.</p>
+      </div>
+      <div>
+        <h2>Explore</h2>
+        <ul class="footer-links">
+          <li><a href="docs.html">Documentation</a></li>
+          <li><a href="examples.html">Examples</a></li>
+          <li><a href="benchmarks.html">Protocol 6.0 benchmarks</a></li>
+          <li><a href="comparisons.html">Comparisons &amp; limits</a></li>
+          <li><a href="sitemap.xml">Sitemap</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>Source &amp; evidence</h2>
+        <ul class="footer-links">
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub repository</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md" rel="noopener">Protocol 6.0 document</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/ai/STATUS.md" rel="noopener">AI status matrix</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md" rel="noopener">Project Eternity final report</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      Static site with no cookies, analytics, ads, sponsored links or external fonts. Numbers come from frozen, audited artifacts in the repository; read the limitations before quoting them. Licence unresolved &mdash; see the repository.
+    </div>
+  </div>
+</footer>
+</body>
+</html>

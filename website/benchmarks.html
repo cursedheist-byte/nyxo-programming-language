@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks: audited Protocol 6.0, losses included | NYXO</title>
+<meta name="description" content="Frozen Protocol 6.0 results for 25 compiler, runtime, tensor and training rows: 25/25 valid, 307/307 checks, 6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY, with disclosures.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://cursedheist-byte.github.io/nyxo-programming-language/benchmarks.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="NYXO Programming Language">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="Benchmarks: audited Protocol 6.0, losses included | NYXO">
+<meta property="og:description" content="Frozen Protocol 6.0 results for 25 compiler, runtime, tensor and training rows: 25/25 valid, 307/307 checks, 6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY, with disclosures.">
+<meta property="og:url" content="https://cursedheist-byte.github.io/nyxo-programming-language/benchmarks.html">
+<meta property="og:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="NYXO - One typed compiler. A real CPU-first AI stack. Protocol 6.0: 25/25 rows valid.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Benchmarks: audited Protocol 6.0, losses included | NYXO">
+<meta name="twitter:description" content="Frozen Protocol 6.0 results for 25 compiler, runtime, tensor and training rows: 25/25 valid, 307/307 checks, 6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY, with disclosures.">
+<meta name="twitter:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta name="theme-color" content="#07111f">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="site.webmanifest">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "WebSite", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/", "name": "NYXO Programming Language", "description": "Documentation, examples, audited benchmark results and limitations for NYXO 0.1.0.", "inLanguage": "en"}, {"@type": "WebPage", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/benchmarks.html", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/benchmarks.html", "name": "Benchmarks: audited Protocol 6.0, losses included | NYXO", "description": "Frozen Protocol 6.0 results for 25 compiler, runtime, tensor and training rows: 25/25 valid, 307/307 checks, 6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY, with disclosures.", "isPartOf": {"@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website"}, "dateModified": "2026-12-29", "inLanguage": "en"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "Overview", "item": "https://cursedheist-byte.github.io/nyxo-programming-language/"}, {"@type": "ListItem", "position": 2, "name": "Benchmarks", "item": "https://cursedheist-byte.github.io/nyxo-programming-language/benchmarks.html"}]}]}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="index.html" aria-label="NYXO home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2dd4bf"/><path d="M8.5 23.5V8.5l15 15v-15" fill="none" stroke="#04222b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>NYXO<small>0.1.0 &middot; Project Eternity</small></span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Primary">
+      <ul>
+        <li><a href="index.html">Overview</a></li><li><a href="docs.html">Docs</a></li><li><a href="examples.html">Examples</a></li><li><a href="benchmarks.html" aria-current="page">Benchmarks</a></li><li><a href="comparisons.html">Comparisons &amp; limits</a></li><li><a class="nav-ext" href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub &#8599;</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main">
+
+<section class="hero compact">
+  <div class="wrap">
+    <p class="eyebrow">Benchmarks &middot; Protocol 6.0</p>
+    <h1>Measured, audited, and reported with the losses left in.</h1>
+    <p class="lead">A new frozen protocol re-ran the 25 Protocol 5.0 compiler/runtime/tensor/training rows after Project Eternity's optimizations. No Protocol 2.5&ndash;5.0 artifact was modified.</p>
+  </div>
+</section>
+
+<section class="section tight">
+  <div class="wrap grid cols-4">
+    <div class="stat"><span class="num">25 / 25</span><span class="lbl">rows valid (24 matched + 1 NYXO-ONLY)</span></div>
+    <div class="stat"><span class="num">307 / 307</span><span class="lbl">row-level validation checks passed; 9/9 global; 9/9 audit</span></div>
+    <div class="stat"><span class="num">4 &times; 30</span><span class="lbl">ABBA blocks &times; measured repetitions per row, 3 warm-ups</span></div>
+    <div class="stat"><span class="num">0</span><span class="lbl">INVALID verdicts; audit_ok=true</span></div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2>Method in one paragraph</h2>
+    <p>Each of 4 fresh-process blocks runs NYXO and the reference in ABBA order (8 process steps). Every row does 3 unmeasured warm-ups and 30 individually timed repetitions per process, pooled to 120 samples per side. The primary location is the pooled median; 95% CIs for S = median(T_ref)/median(T_NYXO) use seeded percentile bootstrap (2,000 resamples per side), and the two-sided Mann-Whitney U p-value is evaluated at &alpha; = 0.01. A row is <strong>NYXO WIN</strong> only if S &gt; 1, the bootstrap CI lower bound &gt; 1 and p &lt; 0.01; <strong>NYXO LOSS</strong> if the mirror conditions hold; otherwise it is a <strong>STATISTICAL TIE</strong>. Rows without a reference are <strong>NYXO-ONLY</strong> and are never counted as wins or losses. Output fingerprints and semantic checks must pass before timing is eligible. References are executable manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34 code from the pinned <code>python_baseline_m5.py</code> generator.</p>
+    <div class="callout info">
+      <strong class="title">Verdict totals: 6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY</strong>
+      <p>Strict per-tier verdicts across 24 matched rows. Prose must exclude the two <code>mlp_relu</code> WINs (disclosed Python reference anomaly), leaving 4 wins, 12 losses and 6 ties + 1 NYXO-ONLY; the machine verdicts stand as computed.</p>
+    </div>
+    <h3>Tier summary</h3>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Tier</th><th scope="col" class="num">Rows</th><th scope="col" class="num">Matched</th><th scope="col" class="num">WIN</th><th scope="col" class="num">LOSS</th><th scope="col" class="num">TIE</th><th scope="col" class="num">NYXO-ONLY</th><th scope="col" class="num">INVALID</th><th scope="col" class="num">Geomean S (n)</th></tr></thead><tbody><tr><th scope="row">runtime</th><td class="num">5</td><td class="num">5</td><td class="num">1</td><td class="num">4</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0.5480</td></tr>
+<tr><th scope="row">native</th><td class="num">2</td><td class="num">2</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">14.2786</td></tr>
+<tr><th scope="row">end-to-end</th><td class="num">2</td><td class="num">1</td><td class="num">0</td><td class="num">0</td><td class="num">1</td><td class="num">1</td><td class="num">0</td><td class="num">1.0627</td></tr>
+<tr><th scope="row">integrated</th><td class="num">16</td><td class="num">16</td><td class="num">3</td><td class="num">8</td><td class="num">5</td><td class="num">0</td><td class="num">0</td><td class="num">0.7184</td></tr></tbody></table></div><p class="table-note">Protocol 6.0 tier summary from <code>benchmarks/ai/results/comparison_m6.json</code>. No cross-tier pooled score is produced. The two <code>integrated</code> WIN rows are <code>mlp_relu</code> rows hit by a Python reference timing anomaly (section 8 of the protocol); they are not cited as NYXO performance wins.</p>
+    <h3>Domain summary</h3>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Domain</th><th scope="col" class="num">Rows</th><th scope="col" class="num">WIN</th><th scope="col" class="num">LOSS</th><th scope="col" class="num">TIE</th><th scope="col" class="num">NYXO-ONLY</th><th scope="col" class="num">Geomean S (matched)</th></tr></thead><tbody><tr><th scope="row">G &middot; unified compiler/runtime</th><td class="num">8</td><td class="num">3</td><td class="num">4</td><td class="num">0</td><td class="num">1</td><td class="num">1.3910</td></tr>
+<tr><th scope="row">B &middot; machine-learning training</th><td class="num">1</td><td class="num">0</td><td class="num">0</td><td class="num">1</td><td class="num">0</td><td class="num">1.0627</td></tr>
+<tr><th scope="row">A &middot; numerical computing</th><td class="num">16</td><td class="num">3</td><td class="num">8</td><td class="num">5</td><td class="num">0</td><td class="num">0.7184</td></tr></tbody></table></div>
+  </div>
+</section>
+
+<section class="section alt">
+  <div class="wrap">
+    <h2>All 25 rows</h2>
+    <p class="small">Row IDs retain the <code>m5.</code> prefix because Protocol 6.0 inherits the workload definitions unchanged for direct row-by-row comparison.</p>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Row</th><th scope="col">Verdict</th><th scope="col" class="num">T_NYXO (ms)</th><th scope="col" class="num">T_ref (ms)</th><th scope="col" class="num">S</th></tr></thead><tbody><tr><td><code>m5.uir.scalar.sum_loop.interpreter</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">51.2380</td><td class="num">20.8219</td><td class="num">0.4064</td></tr>
+<tr><td><code>m5.uir.scalar.sum_loop.jit</code></td><td><span class="badge win">NYXO WIN</span></td><td class="num">1.1341</td><td class="num">19.7995</td><td class="num">17.4591</td></tr>
+<tr><td><code>m5.uir.scalar.sum_loop.aot</code></td><td><span class="badge only">NYXO-ONLY</span></td><td class="num">6.2666</td><td class="num">&mdash;</td><td class="num">&mdash;</td></tr>
+<tr><td><code>m5.uir.bigint.factorial50.interpreter</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.0266</td><td class="num">0.0062</td><td class="num">0.2331</td></tr>
+<tr><td><code>m5.uir.scalar.float_loop.jit</code></td><td><span class="badge win">NYXO WIN</span></td><td class="num">1.6786</td><td class="num">19.6023</td><td class="num">11.6774</td></tr>
+<tr><td><code>m5.uir.cross_domain.scalar_tensor_mix</code></td><td><span class="badge win">NYXO WIN</span></td><td class="num">0.0063</td><td class="num">0.0099</td><td class="num">1.5591</td></tr>
+<tr><td><code>m5.uir.tensor.elem_chain.unfused</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">1.6774</td><td class="num">0.8101</td><td class="num">0.4829</td></tr>
+<tr><td><code>m5.uir.tensor.elem_chain.fused</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">1.2119</td><td class="num">0.8398</td><td class="num">0.6930</td></tr>
+<tr><td><code>m5.train.linear_mse_step.b32x64_f32</code></td><td><span class="badge tie">STATISTICAL TIE</span></td><td class="num">0.1156</td><td class="num">0.1229</td><td class="num">1.0627</td></tr>
+<tr><td><code>m5.aig_legacy.matmul.256x256_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.7836</td><td class="num">0.5266</td><td class="num">0.6721</td></tr>
+<tr><td><code>m5.aig_uir.matmul.256x256_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">1.1489</td><td class="num">0.6741</td><td class="num">0.5867</td></tr>
+<tr><td><code>m5.aig_legacy.softmax.64x512_f32</code></td><td><span class="badge tie">STATISTICAL TIE</span></td><td class="num">0.6391</td><td class="num">0.6993</td><td class="num">1.0941</td></tr>
+<tr><td><code>m5.aig_uir.softmax.64x512_f32</code></td><td><span class="badge tie">STATISTICAL TIE</span></td><td class="num">0.6425</td><td class="num">0.6037</td><td class="num">0.9395</td></tr>
+<tr><td><code>m5.aig_legacy.layernorm.64x256_f32</code></td><td><span class="badge tie">STATISTICAL TIE</span></td><td class="num">0.1834</td><td class="num">0.2040</td><td class="num">1.1126</td></tr>
+<tr><td><code>m5.aig_uir.layernorm.64x256_f32</code></td><td><span class="badge win">NYXO WIN</span></td><td class="num">0.1953</td><td class="num">0.2271</td><td class="num">1.1629</td></tr>
+<tr><td><code>m5.aig_legacy.rmsnorm.64x256_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.1772</td><td class="num">0.0941</td><td class="num">0.5312</td></tr>
+<tr><td><code>m5.aig_uir.rmsnorm.64x256_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.1868</td><td class="num">0.0883</td><td class="num">0.4730</td></tr>
+<tr><td><code>m5.aig_legacy.mlp_relu.32x256x512_f32</code> <abbr title="Python reference timing anomaly; not cited as a NYXO win">&#8224;</abbr></td><td><span class="badge win">NYXO WIN</span></td><td class="num">2.3670</td><td class="num">14.6209</td><td class="num">6.1770</td></tr>
+<tr><td><code>m5.aig_uir.mlp_relu.32x256x512_f32</code> <abbr title="Python reference timing anomaly; not cited as a NYXO win">&#8224;</abbr></td><td><span class="badge win">NYXO WIN</span></td><td class="num">1.9595</td><td class="num">7.2210</td><td class="num">3.6850</td></tr>
+<tr><td><code>m5.aig_legacy.embedding.1024x64_idx32x8_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.1124</td><td class="num">0.0236</td><td class="num">0.2100</td></tr>
+<tr><td><code>m5.aig_uir.embedding.1024x64_idx32x8_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.1168</td><td class="num">0.0233</td><td class="num">0.1995</td></tr>
+<tr><td><code>m5.aig_legacy.attention_single_head.64x64_f32</code></td><td><span class="badge tie">STATISTICAL TIE</span></td><td class="num">0.2627</td><td class="num">0.2485</td><td class="num">0.9461</td></tr>
+<tr><td><code>m5.aig_uir.attention_single_head.64x64_f32</code></td><td><span class="badge tie">STATISTICAL TIE</span></td><td class="num">0.2693</td><td class="num">0.2297</td><td class="num">0.8528</td></tr>
+<tr><td><code>m5.aig_legacy.fused_elementwise.64x256_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">2.2643</td><td class="num">0.3800</td><td class="num">0.1678</td></tr>
+<tr><td><code>m5.aig_uir.fused_elementwise.64x256_f32</code></td><td><span class="badge loss">NYXO LOSS</span></td><td class="num">0.8966</td><td class="num">0.2651</td><td class="num">0.2957</td></tr></tbody></table></div><p class="table-note">S = median T_ref / median T_NYXO; S &gt; 1 favours NYXO. 24 matched rows against the pinned manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34 reference plus 1 standalone AOT row NYXO-ONLY. &#8224; Python reference anomaly: not counted as a NYXO win in prose.</p>
+    <h3>What changed since Protocol 5.0</h3>
+    <p>The optimization commit <code>0894692</code> changed only the code paths below; cross-campaign comparisons are not controlled A/B runs, so read the same-campaign pair as the primary evidence.</p>
+    <div class="table-wrap"><table><thead><tr><th scope="col" rowspan="2">Workload</th><th scope="colgroup" colspan="3" style="text-align:center">Protocol 5.0 (frozen)</th><th scope="colgroup" colspan="3" style="text-align:center">Protocol 6.0 (frozen)</th></tr><tr><th scope="col" class="num">NYXO ms</th><th scope="col" class="num">Ref ms</th><th scope="col" class="num">S</th><th scope="col" class="num">NYXO ms</th><th scope="col" class="num">Ref ms</th><th scope="col" class="num">S</th></tr></thead><tbody><tr><th scope="row">UIR scalar sum loop, interpreter</th><td class="num">84.1705</td><td class="num">17.3053</td><td class="num">0.2056</td><td class="num">51.2380</td><td class="num">20.8219</td><td class="num">0.4064</td></tr>
+<tr><th scope="row">UIR BigInt factorial-50, interpreter</th><td class="num">0.0340</td><td class="num">0.0074</td><td class="num">0.2173</td><td class="num">0.0266</td><td class="num">0.0062</td><td class="num">0.2331</td></tr>
+<tr><th scope="row">UIR F64 elementwise chain, unfused</th><td class="num">2.4134</td><td class="num">0.5520</td><td class="num">0.2287</td><td class="num">1.6774</td><td class="num">0.8101</td><td class="num">0.4829</td></tr>
+<tr><th scope="row">UIR F64 elementwise chain, fused</th><td class="num">3.2748</td><td class="num">0.5474</td><td class="num">0.1671</td><td class="num">1.2119</td><td class="num">0.8398</td><td class="num">0.6930</td></tr>
+<tr><th scope="row">UIR scalar sum loop, tiered JIT</th><td class="num">1.0349</td><td class="num">17.4513</td><td class="num">16.8636</td><td class="num">1.1341</td><td class="num">19.7995</td><td class="num">17.4591</td></tr>
+<tr><th scope="row">UIR float loop, tiered JIT</th><td class="num">1.6524</td><td class="num">20.1900</td><td class="num">12.2183</td><td class="num">1.6786</td><td class="num">19.6023</td><td class="num">11.6774</td></tr>
+<tr><th scope="row">Cross-domain scalar+tensor mix</th><td class="num">0.0066</td><td class="num">0.0076</td><td class="num">1.1515</td><td class="num">0.0063</td><td class="num">0.0099</td><td class="num">1.5591</td></tr>
+<tr><th scope="row">Standalone MASM AOT, sum loop</th><td class="num">5.8879</td><td class="num">&mdash;</td><td class="num">&mdash;</td><td class="num">6.2666</td><td class="num">&mdash;</td><td class="num">&mdash;</td></tr>
+<tr><th scope="row">Linear+MSE+SGD training step (4,160 params)</th><td class="num">0.1349</td><td class="num">0.0816</td><td class="num">0.6049</td><td class="num">0.1156</td><td class="num">0.1229</td><td class="num">1.0627</td></tr>
+<tr><th scope="row">AIG LayerNorm 64x256, legacy</th><td class="num">0.1181</td><td class="num">0.1359</td><td class="num">1.1507</td><td class="num">0.1834</td><td class="num">0.2040</td><td class="num">1.1126</td></tr>
+<tr><th scope="row">AIG LayerNorm 64x256, UIR</th><td class="num">0.1191</td><td class="num">0.1270</td><td class="num">1.0668</td><td class="num">0.1953</td><td class="num">0.2271</td><td class="num">1.1629</td></tr></tbody></table></div>
+    <p class="table-note">Frozen Protocol 5.0 and Protocol 6.0 values side by side. Rows not listed here did not change in code path but still moved with shared-host noise; all 25 are in the JSON.</p>
+    <div class="grid cols-3">
+      <div class="callout ok" style="margin:0">
+        <strong class="title">Fusion now helps</strong>
+        <p>Protocol 5.0: fused <code>elem_chain</code> was +35.69% slower than unfused (2.4134 &rarr; 3.2748 ms). Protocol 6.0: fused is &minus;27.75% faster (1.6774 &rarr; 1.2119 ms, p = 0.0, bit-identical output).</p>
+      </div>
+      <div class="callout ok" style="margin:0">
+        <strong class="title">Interpreter hot path</strong>
+        <p>Sum-loop interpreter dropped from 84.17 ms (S 0.2056) in Protocol 5.0 to 51.24 ms (S 0.4064) in Protocol 6.0, about 1.6&times; cross-campaign and 2.0&times; in the earlier scratch comparison; it remains a loss to CPython's 20.82 ms.</p>
+      </div>
+      <div class="callout warn" style="margin:0">
+        <strong class="title">Still losing</strong>
+        <p>Both <code>elem_chain</code> rows (S 0.4829 / 0.6930), both interpreters (S 0.4064 / 0.2331), training tie (S 1.0627), and 8 integrated rows. UIR (<code>aig_uir</code>) still loses more often than legacy AIG.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2>Supplementary pairs (NYXO-internal)</h2>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Pair (baseline &rarr; candidate)</th><th scope="col" class="num">Baseline ms</th><th scope="col" class="num">Candidate ms</th><th scope="col" class="num">Candidate time delta</th><th scope="col" class="num">MW p</th><th scope="col">Fingerprints identical</th></tr></thead><tbody><tr><td><code>attention_single_head.64x64_f32</code></td><td class="num">0.2627</td><td class="num">0.2693</td><td class="num">+2.53% (slower)</td><td class="num">0.0076</td><td>yes</td></tr>
+<tr><td><code>elem_chain</code></td><td class="num">1.6774</td><td class="num">1.2119</td><td class="num">-27.75% (faster)</td><td class="num">0.0000</td><td>yes</td></tr>
+<tr><td><code>embedding.1024x64_idx32x8_f32</code></td><td class="num">0.1124</td><td class="num">0.1168</td><td class="num">+3.92% (slower)</td><td class="num">0.0759</td><td>yes</td></tr>
+<tr><td><code>fused_elementwise.64x256_f32</code></td><td class="num">2.2643</td><td class="num">0.8966</td><td class="num">-60.40% (faster)</td><td class="num">0.0000</td><td>yes</td></tr>
+<tr><td><code>layernorm.64x256_f32</code></td><td class="num">0.1834</td><td class="num">0.1953</td><td class="num">+6.49% (slower)</td><td class="num">0.0024</td><td>yes</td></tr>
+<tr><td><code>matmul.256x256_f32</code></td><td class="num">0.7836</td><td class="num">1.1489</td><td class="num">+46.62% (slower)</td><td class="num">0.0000</td><td>yes</td></tr>
+<tr><td><code>mlp_relu.32x256x512_f32</code></td><td class="num">2.3670</td><td class="num">1.9595</td><td class="num">-17.21% (faster)</td><td class="num">0.0000</td><td>yes</td></tr>
+<tr><td><code>rmsnorm.64x256_f32</code></td><td class="num">0.1772</td><td class="num">0.1868</td><td class="num">+5.45% (slower)</td><td class="num">0.0004</td><td>yes</td></tr>
+<tr><td><code>softmax.64x512_f32</code></td><td class="num">0.6391</td><td class="num">0.6425</td><td class="num">+0.53% (slower)</td><td class="num">0.7378</td><td>yes</td></tr></tbody></table></div><p class="table-note">Supplementary NYXO-internal pairs: never counted as WIN/LOSS or matched verdicts. <code>elem_chain</code> compares unfused &rarr; fused; the other eight compare legacy AIG &rarr; UIR.</p>
+
+    <h2>Disclosures you must read before quoting a number</h2>
+    <div class="callout warn">
+      <strong class="title">1. Python reference MLP anomaly</strong>
+      <p>The pinned NumPy MLP reference produced bimodal samples in this campaign (roughly 0.6 ms fast samples mixed with 15&ndash;39 ms slow samples), giving reference medians of 5.33&ndash;32.23 ms in the four blocks versus 0.43&ndash;0.79 ms in Protocol 5.0. A manual re-execution right after the campaign reproduced it: <code>m5.aig_legacy.mlp_relu</code> median 12.29 ms (raw 0.60&ndash;38.66 ms), <code>m5.aig_uir.mlp_relu</code> median 14.97 ms (raw 0.60&ndash;39.26 ms). This is a shared-host OpenBLAS thread-scheduling artifact; no changed NYXO code participates in those MLP graph rows. The two MLP rows therefore pass the strict rule as NYXO WINs but are <strong>not cited as NYXO performance wins</strong>; Protocol 5.0 recorded MLP losses (S 0.3970 / 0.3612).</p>
+    </div>
+    <div class="callout warn">
+      <strong class="title">2. Shared-host noise and an honest rerun</strong>
+      <p>One earlier complete Protocol 6.0 campaign was executed and superseded before freezing because it showed the same reference MLP anomaly and concurrent desktop/browser processes were consuming CPU. The frozen <code>raw_m6/</code> directory is the second complete ABBA campaign, run with the same binaries and scripts. Several unchanged rows still shifted versus Protocol 5.0 (for example both softmax pairs moved from losses to ties; training moved from S 0.6049 loss to S 1.0627 tie). Trust same-campaign comparisons and large repeated effects over small cross-campaign deltas.</p>
+    </div>
+    <div class="callout info">
+      <strong class="title">3. What was not measured</strong>
+      <p>No PyTorch, TensorFlow, JAX, PEFT, Transformers, FAISS, hnswlib, LangChain, llama.cpp, CUDA, C++ or Rust baseline exists in Protocol 6.0. GPU execution is not benchmarked here. No energy counters, no single cross-tier score and no pooled headline are produced.</p>
+    </div>
+
+    <h2>Raw artifacts, hashes and reproduction</h2>
+    <div class="code-block"><span class="code-label">PowerShell</span><pre><code>$env:CARGO_TARGET_DIR = &#x27;E:/nyxo-target&#x27;
+cargo build --release --offline -p nyx_ai_bench -j 1
+python benchmarks/ai/run_campaign_m6.py --harness E:/nyxo-target/x86_64-pc-windows-gnu/release/nyx_ai_bench.exe
+python benchmarks/ai/compare_results_m6.py</code></pre></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Artifact</th><th scope="col">SHA-256</th></tr></thead>
+      <tbody>
+        <tr><td><code>benchmarks/ai/benchmark_protocol_m6.json</code></td><td><code>30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79</code></td></tr>
+        <tr><td><code>benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md</code></td><td><code>e60ef49f87da563a42d58daa3ee836a304a450a80845ad55c8dfd82ad1bc7c58</code></td></tr>
+        <tr><td><code>benchmarks/ai/results/comparison_m6.json</code></td><td><code>eab47fdd0aa8a70419f6438017b592b7d202b21dc56b2b0d45476e393e675575</code></td></tr>
+        <tr><td><code>benchmarks/ai/results/comparison_m6.md</code></td><td><code>b8d105c9822630f9c39dfd936306a7dde6f485297b917cc7c8aaea82efd2e87f</code></td></tr>
+        <tr><td><code>benchmarks/ai/results/methodology_audit_m6.json</code></td><td><code>f6c262436b09bcd9739f435dd35d5b3579456a3e9c2407474db5ed19e0372360</code></td></tr>
+        <tr><td><code>benchmarks/ai/mission6_manifest.json</code></td><td><code>bacd52f15d3661933b8423ce67983bd44a7cda0a37b2a504a15dcd7ccae60dca</code></td></tr>
+        <tr><td><code>benchmarks/ai/MISSION_6_SCORECARD.md</code></td><td><code>f8aeeed08f019498f47b1da394b9abe8c7511dc637f408b43918e0bd98bbd0ae</code></td></tr>
+        <tr><td><code>nyx_ai_bench.exe</code> (release harness)</td><td><code>8ad67a85fcda921ca1f0ba59c4340b7e4e152c4260f9bc8b2986570c184636a5</code></td></tr>
+      </tbody>
+    </table></div>
+    <p class="small">Campaign window: 2026-12-29T17:35:49Z &rarr; 17:36:22Z, 8/8 steps exit 0. Raw data and logs: <code>benchmarks/ai/results/raw_m6/</code>. The comparator verifies recomputed statistics, record hashes, campaign source hashes, harness hash, and the unchanged hashes of Protocol 2.5/3.0/4.0/5.0 before writing new outputs. <code>methodology_audit_m6.json</code> cannot contain its own hash; the comparator re-reads and hashes the other outputs from disk.</p>
+
+    <h2>Frozen Protocol 5.0 (historical)</h2>
+    <p>Protocol 5.0 remains byte-identical as the pre-optimization baseline: <strong>5 NYXO WIN / 19 NYXO LOSS / 0 TIE / 1 NYXO-ONLY / 0 INVALID</strong>; tier geomean S: runtime 0.2876 (n=5), native 14.3542 (n=2), end-to-end 0.6049 (n=1), integrated 0.4435 (n=16). The 9 internal pairs then showed <code>elem_chain</code> fusion +35.69% slower and 7 of 8 AIG rows slower on UIR (matmul &minus;6.03%, p = 0.092, not significant). Protocol 5.0 protocol JSON SHA-256 <code>9b7fa42722656cf57326f130d8134bdc2d820a79897d96bcb68f6036427db18e</code>; comparison JSON <code>ffe43df41d1e3a0332fcb198516eb00680a5b76f44001c3dc3c3fedf319b3bbb</code>.</p>
+
+    <h2>Language benchmarks (separate suite, separate protocol)</h2>
+    <p>The numbers above are the AI compiler/runtime protocol. The language-level 18-suite benchmarks are a different suite measured in earlier sessions; they are summarized here for context and are not pooled with Protocol 6.0.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Comparison</th><th scope="col">Result</th><th scope="col">Source</th></tr></thead>
+      <tbody>
+        <tr><td>Tier 3 JIT vs frozen original 0.1.0 interpreter</td><td>10.009&times; geomean, 17/18 suites faster (0.889&times;&ndash;421.56&times;); <code>file_io</code> 12.5% slower vs committed baseline, 1.022&times; vs same-session frozen original</td><td><code>benchmarks/NYXO_PERFORMANCE_REPORT.md</code></td></tr>
+        <tr><td>Tier 3 JIT vs CPython 3.14.7</td><td>0.664&times; geomean; faster on 4/18 (<code>fibonacci_recursive</code> 19.14&times;, <code>loops_nested</code> 1.53&times;, <code>integer_arithmetic</code> 1.41&times;, <code>branch_heavy</code> 1.24&times;), tie <code>set_ops</code>, slower on 13; startup 5.12&times;/7.15&times; faster</td><td><code>benchmarks/NYXO_PERFORMANCE_REPORT.md</code></td></tr>
+        <tr><td>Tier 3 JIT vs optimized C++ / Rust</td><td>Slower on all 18; geomean 0.011&times; vs C++, 0.012&times; vs Rust</td><td><code>benchmarks/NYXO_PERFORMANCE_REPORT.md</code></td></tr>
+        <tr><td>Native AOT vs optimized C++ (31-run set)</td><td>18/18 wins, geomean 2.023&times;; 101-run confirmation 18/18, geomean 2.028&times;, all paired-bootstrap CI lower bounds &gt; 1.0, permutation p = 0.0001</td><td><code>benchmarks/NYXO_PERFORMANCE_REPORT.md</code></td></tr>
+        <tr><td>Native AOT vs CPython / Rust</td><td>18/18 wins vs CPython (geomean 121.012&times;); 15/18 vs Rust (geomean 2.217&times;; losses <code>branch_heavy</code> 0.95&times;, <code>object_alloc</code> 0.43&times;, <code>string_ops</code> 0.84&times;)</td><td><code>benchmarks/NYXO_PERFORMANCE_REPORT.md</code></td></tr>
+        <tr><td>Native AOT subset limits</td><td>No <code>try/except</code>, closures, generators, comprehensions or arbitrary imports; non-freeing arena; dict iteration in table order; thin margins on <code>branch_heavy</code> (1.03&times;), BigInt (1.06&ndash;1.07&times;), <code>matrix_multiply</code> (1.07&ndash;1.08&times;), <code>file_io</code> (1.08&ndash;1.13&times;); <code>fibonacci_recursive</code> 57.34&times; uses memoisation of pure self-recursion</td><td><code>README.md</code>, performance report</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div>
+        <h2>NYXO 0.1.0</h2>
+        <p class="small" style="color:#b6c8dc">A Python-compatible language runtime, unified typed-SSA compiler and CPU-first AI stack. Built in Rust; verified on one offline Windows x86-64 host.</p>
+      </div>
+      <div>
+        <h2>Explore</h2>
+        <ul class="footer-links">
+          <li><a href="docs.html">Documentation</a></li>
+          <li><a href="examples.html">Examples</a></li>
+          <li><a href="benchmarks.html">Protocol 6.0 benchmarks</a></li>
+          <li><a href="comparisons.html">Comparisons &amp; limits</a></li>
+          <li><a href="sitemap.xml">Sitemap</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>Source &amp; evidence</h2>
+        <ul class="footer-links">
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub repository</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md" rel="noopener">Protocol 6.0 document</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/ai/STATUS.md" rel="noopener">AI status matrix</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md" rel="noopener">Project Eternity final report</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      Static site with no cookies, analytics, ads, sponsored links or external fonts. Numbers come from frozen, audited artifacts in the repository; read the limitations before quoting them. Licence unresolved &mdash; see the repository.
+    </div>
+  </div>
+</footer>
+</body>
+</html>
