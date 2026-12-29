@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comparisons and honest limitations | NYXO</title>
+<meta name="description" content="What NYXO compares against (manual CPython/NumPy, legacy vs UIR, language baselines), what is unavailable, and the GPU, training, UIR and deployment limits.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://cursedheist-byte.github.io/nyxo-programming-language/comparisons.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="NYXO Programming Language">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="Comparisons and honest limitations | NYXO">
+<meta property="og:description" content="What NYXO compares against (manual CPython/NumPy, legacy vs UIR, language baselines), what is unavailable, and the GPU, training, UIR and deployment limits.">
+<meta property="og:url" content="https://cursedheist-byte.github.io/nyxo-programming-language/comparisons.html">
+<meta property="og:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="NYXO - One typed compiler. A real CPU-first AI stack. Protocol 6.0: 25/25 rows valid.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Comparisons and honest limitations | NYXO">
+<meta name="twitter:description" content="What NYXO compares against (manual CPython/NumPy, legacy vs UIR, language baselines), what is unavailable, and the GPU, training, UIR and deployment limits.">
+<meta name="twitter:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta name="theme-color" content="#07111f">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="site.webmanifest">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "WebSite", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/", "name": "NYXO Programming Language", "description": "Documentation, examples, audited benchmark results and limitations for NYXO 0.1.0.", "inLanguage": "en"}, {"@type": "WebPage", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/comparisons.html", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/comparisons.html", "name": "Comparisons and honest limitations | NYXO", "description": "What NYXO compares against (manual CPython/NumPy, legacy vs UIR, language baselines), what is unavailable, and the GPU, training, UIR and deployment limits.", "isPartOf": {"@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website"}, "dateModified": "2026-12-29", "inLanguage": "en"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "Overview", "item": "https://cursedheist-byte.github.io/nyxo-programming-language/"}, {"@type": "ListItem", "position": 2, "name": "Comparisons and honest limitations | NYXO", "item": "https://cursedheist-byte.github.io/nyxo-programming-language/comparisons.html"}]}]}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="index.html" aria-label="NYXO home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2dd4bf"/><path d="M8.5 23.5V8.5l15 15v-15" fill="none" stroke="#04222b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>NYXO<small>0.1.0 &middot; Project Eternity</small></span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Primary">
+      <ul>
+        <li><a href="index.html">Overview</a></li><li><a href="docs.html">Docs</a></li><li><a href="examples.html">Examples</a></li><li><a href="benchmarks.html">Benchmarks</a></li><li><a href="comparisons.html" aria-current="page">Comparisons &amp; limits</a></li><li><a class="nav-ext" href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub &#8599;</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main">
+
+<section class="hero compact">
+  <div class="wrap">
+    <p class="eyebrow">Comparisons &amp; limitations</p>
+    <h1>What NYXO is compared against, and what it cannot do yet.</h1>
+    <p class="lead">A benchmark is only as useful as its attribution. This page states every comparison class, what was unavailable on the reference host, and the limits we will not paper over.</p>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2>How NYXO compares (Protocol 6.0)</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Class</th><th scope="col">Reference</th><th scope="col">What the evidence says</th></tr></thead>
+      <tbody>
+        <tr><td>Scalar JIT</td><td>CPython 3.14.7</td><td><strong>Wins both rows</strong>: sum loop S 17.4591 (1.134 vs 19.799 ms), float loop S 11.6774 (1.679 vs 19.602 ms).</td></tr>
+        <tr><td>UIR interpreter &amp; BigInt</td><td>CPython 3.14.7</td><td><strong>Losses</strong>: sum loop S 0.4064 (51.238 vs 20.822 ms); BigInt factorial-50 S 0.2331 (0.0266 vs 0.0062 ms).</td></tr>
+        <tr><td>Cross-domain scalar+tensor mix</td><td>CPython/NumPy</td><td><strong>Win</strong> S 1.5591 (0.00635 vs 0.0099 ms).</td></tr>
+        <tr><td>F64 elementwise chains</td><td>NumPy 2.5.2</td><td><strong>Losses</strong>: unfused S 0.4829 (1.6774 vs 0.8101 ms); fused S 0.6930 (1.2119 vs 0.8398 ms). Internally, fusion now beats unfused by 27.75% with identical fingerprints.</td></tr>
+        <tr><td>Training step</td><td>Manual NumPy</td><td><strong>Statistical tie</strong> S 1.0627 (0.1156 vs 0.12285 ms, 4,160 params, loss 0.43433 &rarr; 0.38167, exact match; <code>lowered_to_uir=false</code>).</td></tr>
+        <tr><td>8 AIG tensor graphs (legacy &amp; UIR)</td><td>NumPy 2.5.2</td><td><strong>Mixed losses</strong>: matmul 0.6721/0.5867, softmax 1.0941/0.9395 (ties), LayerNorm 1.1126 (tie) / 1.1629 (win), RMSNorm 0.5312/0.4730, MLP S 6.1770/3.6850&dagger;, embedding 0.2100/0.1995, attention 0.9461/0.8528 (ties), fused elementwise 0.1678/0.2957. &dagger;Python reference anomaly, not a win.</td></tr>
+        <tr><td>Standalone AOT</td><td>No reference</td><td><strong>NYXO-ONLY</strong> 6.2666 ms, exit 0, stdout <code>20000100000</code>; never counted as a win or loss.</td></tr>
+        <tr><td>UIR vs legacy AIG (internal)</td><td>Same-campaign NYXO</td><td>UIR faster on 3 of 9 supplementary pairs (fused elementwise &minus;60.40%, MLP &minus;17.21%, fused <code>elem_chain</code> &minus;27.75%); slower on 6 (matmul +46.62%, LayerNorm +6.49%, RMSNorm +5.45%, embedding +3.92%, attention +2.53%, softmax +0.53%). All fingerprints bit-identical.</td></tr>
+      </tbody>
+    </table></div>
+    <p class="small">Excluding the disclosed MLP anomaly, the strict scorecard is 4 wins, 12 losses and 6 ties across 22 matched rows, plus the 2 contaminated MLP rows and 1 NYXO-ONLY row. Distinct tiers (5 runtime, 2 native, 1 matched end-to-end, 16 integrated) are never pooled.</p>
+
+    <h2>What was not available or not measured</h2>
+    <div class="grid cols-2">
+      <div class="card">
+        <h3>Unavailable on the reference host</h3>
+        <ul class="clean-list">
+          <li><strong>PyTorch, TensorFlow, JAX, PEFT, Transformers:</strong> not installed offline. No framework parity claim is made; references are manual CPython/NumPy and, in historical Protocol 3.0, ONNX Runtime 1.30.0 (CPU).</li>
+          <li><strong>CUDA GPU:</strong> the GeForce GT 730 is compute capability 2.1 and CUDA is not compiled. OpenCL 1.1 on the same GPU is inference-only and limited to raw tensor ops and an explicit f32 graph subset; it is not integrated with autograd, training, UIR or <code>nyxo.ai</code>.</li>
+          <li><strong>External AI tooling:</strong> FAISS, hnswlib, LangChain, LangGraph, llama.cpp, Python ONNX, PyTorch, scipy, PyAV, CuPy, PyOpenCL, Polars, PyArrow, DuckDB, Parquet were not available. No comparison against them exists.</li>
+          <li><strong>Hosted LLM APIs:</strong> no API key. The OpenAI-compatible adapter, retries, rate limits and SSE streaming are tested against local servers/fixtures only; no hosted call was executed.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Present on the host but not in Protocol 6.0</h3>
+        <ul class="clean-list">
+          <li>NumPy 2.5.2 / OpenBLAS 0.3.34 is the reference side.</li>
+          <li>ONNX Runtime 1.30.0, pandas 3.0.5, Pillow 12.3.0, rapidocr_onnxruntime 1.2.3, OpenCV 5.0.0 and ffmpeg 9.0.1 exist; they were used by earlier protocols (2.5&ndash;3.0) where documented, not by Protocol 6.0.</li>
+          <li>Node.js 24 / npm are installed for the VS Code extension build; no live VS Code GUI was available for end-to-end UI testing.</li>
+          <li>No C/C++ compiler (<code>cl</code>, <code>gcc</code>, <code>g++</code>, <code>clang</code>) or <code>nvcc</code>: legacy C AOT and <code>deploy --aot</code> cannot run here; UIR&rsquo;s MASM/COFF AOT works.</li>
+          <li>No energy counters or GPU hardware counters; no power numbers are reported.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section alt">
+  <div class="wrap">
+    <h2>Language-level comparisons (separate suite)</h2>
+    <p>These numbers come from the 18-suite language benchmark report, a different suite measured in earlier sessions &mdash; not from Protocol 6.0.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Baseline</th><th scope="col">Tier 3 JIT (default)</th><th scope="col">Native AOT</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Frozen original NYXO interpreter</th><td>10.009&times; geomean (17/18 faster)</td><td>Not compared in this report</td></tr>
+        <tr><th scope="row">CPython 3.14.7</th><td>0.664&times; geomean; 4/18 faster, 1 tie, 13 slower</td><td>18/18 wins, 121.012&times; geomean</td></tr>
+        <tr><th scope="row">Optimized C++</th><td>Slower on 18/18; 0.011&times; geomean</td><td>18/18 wins; 2.023&times; (31-run) and 2.028&times; (101-run confirmation, p = 0.0001)</td></tr>
+        <tr><th scope="row">Optimized Rust</th><td>Slower on 18/18; 0.012&times; geomean</td><td>15/18 wins, 2.217&times; geomean; losses <code>branch_heavy</code> 0.95&times;, <code>object_alloc</code> 0.43&times;, <code>string_ops</code> 0.84&times;</td></tr>
+      </tbody>
+    </table></div>
+    <p class="small">Caveats from the report: AOT covers a documented static subset, uses a non-freeing arena, iterates dicts in table order and lacks <code>try/except</code>, closures, generators and comprehensions; the 57.34&times; <code>fibonacci_recursive</code> margin uses memoisation of pure self-recursive integer functions; margins on <code>branch_heavy</code>, BigInt, <code>matrix_multiply</code> and <code>file_io</code> are thin. Source: <code>benchmarks/NYXO_PERFORMANCE_REPORT.md</code> and <code>docs/performance/</code>.</p>
+
+    <h2>Historical protocol line</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Protocol</th><th scope="col">Status</th><th scope="col">Headline (for that protocol only)</th><th scope="col">Frozen artifact</th></tr></thead>
+      <tbody>
+        <tr><td>2.5</td><td>Historical, untouched</td><td>75 rows, 38 matched, 13 wins; 12 GPU rows NYXO-ONLY</td><td><code>benchmark_protocol.json</code> <code>ebcefe0a...</code></td></tr>
+        <tr><td>3.0</td><td>Historical, untouched</td><td>75 rows, 63 matched: 59 WIN / 1 LOSS / 3 TIE + 12 GPU NYXO-ONLY</td><td><code>benchmark_protocol_m3.json</code> <code>572005a9...</code></td></tr>
+        <tr><td>4.0</td><td>Historical, untouched</td><td>11 rows, 10 matched: 3 WIN / 4 LOSS / 3 TIE + 1 AVI NYXO-ONLY</td><td><code>benchmark_protocol_m4.json</code> <code>559eec70...</code></td></tr>
+        <tr><td>5.0</td><td>Frozen baseline for 6.0</td><td>25 rows, 24 matched: 5 WIN / 19 LOSS / 0 TIE + 1 NYXO-ONLY</td><td><code>benchmark_protocol_m5.json</code> <code>9b7fa427...</code></td></tr>
+        <tr><td>6.0</td><td>Current (Project Eternity)</td><td>25 rows, 24 matched: 6 WIN / 12 LOSS / 6 TIE + 1 NYXO-ONLY (2 MLP wins contaminated)</td><td><code>benchmark_protocol_m6.json</code> <code>30e56e5f...</code></td></tr>
+      </tbody>
+    </table></div>
+    <p class="small">Protocols are never pooled or re-labelled. Each protocol&rsquo;s own documents are authoritative for its rows.</p>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2>Honest limitations by area</h2>
+    <div class="grid cols-2">
+      <div class="card">
+        <h3>Compiler &amp; runtime</h3>
+        <ul class="check-list cross-list">
+          <li>AOT/JIT are scalar-subset only; BigInt, tensors, containers, closures, exceptions and general I/O are ineligible.</li>
+          <li>UIR has no GPU backend; <code>Gpu</code> overrides record a CPU fallback.</li>
+          <li>The UIR interpreter is still 2&ndash;4&times; slower than CPython on the measured scalar sum and BigInt loops.</li>
+          <li><code>elem_chain</code> fused and unfused both still lose to NumPy.</li>
+          <li><code>nyxo.ai</code> and training do not lower to UIR.</li>
+          <li>Legacy C AOT and <code>deploy --aot</code> require a C compiler that is absent here.</li>
+          <li>Full CPython parity and full standard-library coverage are not claimed; the formatter is parse-validating, not a pretty-printer.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>AI, models &amp; training</h3>
+        <ul class="check-list cross-list">
+          <li>Training is CPU-only, F32-only; mixed precision/AMP, fp16/bf16 compute and loss scaling are unavailable.</li>
+          <li>No GPU autograd, no CUDA kernels, no OpenCL path in <code>nyx_nn</code>/<code>nyxo.ai</code>/UIR/training.</li>
+          <li>No PyTorch/TensorFlow/JAX/PEFT integration; LoRA exists but no QLoRA/PEFT tooling.</li>
+          <li>OpenCL 1.1 on the GT 730 is slower than NYXO CPU on GEMM/attention and no GPU speed claim is made.</li>
+          <li>No bundled pretrained LLM weights and no hosted-API execution; transformers are small CPU models with random-seeded tests.</li>
+          <li>No FlashAttention, paged attention, beam search or activation quantization; quantization is weight-only inference.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Agents, data, media &amp; interop</h3>
+        <ul class="check-list cross-list">
+          <li>No hosted LLM provider request has been executed; only local mock/HTTP/TLS test servers.</li>
+          <li>No external vector DB adapters; vector search is exact brute force plus an in-crate HNSW-style Rust index (not exposed through <code>nyx_ai.agents</code> persistence).</li>
+          <li>Sandboxing is path canonicalisation, not an OS sandbox; deploy checksums are integrity, not signatures.</li>
+          <li>GGUF/ONNX/HF/tokenizer support are explicitly partial subsets; no GGUF quant types beyond Q8_0 and no <code>llama.cpp</code> cross-check.</li>
+          <li>Media support is limited to documented PNG/BMP/PPM/WAV/FFT/log-mel features; no JPEG/WebP/GIF, MP3/FLAC/Opus, speech recognition or synthesis.</li>
+          <li><code>nyx_data</code> has no Parquet/Arrow/SQL/out-of-core support.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Project, website &amp; licence</h3>
+        <ul class="check-list cross-list">
+          <li>The licence remains unresolved; do not assume an OSI licence.</li>
+          <li>All measurements come from one shared offline Windows 10 host (i7-3770, 4C/8T, AVX1 only, no AVX2/FMA); cross-platform scaling is unmeasured.</li>
+          <li>Cross-campaign deltas are not controlled single-process A/B comparisons; shared-host noise moved unchanged rows.</li>
+          <li>The Python MLP reference anomaly is disclosed and its apparent NYXO wins are not claimed.</li>
+          <li>This website is static documentation generated from repository artifacts; it has no analytics, trackers, ads, backlink schemes or ranking claims.</li>
+          <li>Website publication depends on GitHub Pages being enabled for this repository; page content is verified locally with a headless browser, and deployment status is recorded in the repository&rsquo;s final report.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section alt">
+  <div class="wrap">
+    <h2>Reference host and software</h2>
+    <div class="grid cols-2">
+      <div class="table-wrap" style="margin-top:0"><table>
+        <thead><tr><th scope="col">Hardware</th><th scope="col">Detail</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">OS</th><td>Windows 10 Pro 10.0.19045, x86_64</td></tr>
+          <tr><th scope="row">CPU</th><td>Intel Core i7-3770, 4 cores / 8 threads, AVX1 only (no AVX2/FMA)</td></tr>
+          <tr><th scope="row">RAM</th><td>17,133,076,480 B (~16 GiB)</td></tr>
+          <tr><th scope="row">GPU</th><td>NVIDIA GeForce GT 730, OpenCL 1.1 (2 compute units); CUDA cc 2.1 unusable, not compiled</td></tr>
+          <tr><th scope="row">Toolchain</th><td>rustc/cargo 1.101.0, target <code>x86_64-pc-windows-gnu</code>; MASM <code>ml64</code>, GNU <code>ld</code>, MinGW-w64 CRT; no C/C++ compiler, no CUDA toolkit</td></tr>
+        </tbody>
+      </table></div>
+      <div class="table-wrap" style="margin-top:0"><table>
+        <thead><tr><th scope="col">Software on host</th><th scope="col">Version / note</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Python</th><td>CPython 3.14.7</td></tr>
+          <tr><th scope="row">NumPy / OpenBLAS</th><td>2.5.2 / 0.3.34 (Protocol 6.0 reference)</td></tr>
+          <tr><th scope="row">ONNX Runtime</th><td>1.30.0 (Protocol 3.0 reference; not in 6.0)</td></tr>
+          <tr><th scope="row">pandas / Pillow</th><td>3.0.5 / 12.3.0 (historical protocol references; not in 6.0)</td></tr>
+          <tr><th scope="row">OpenCV / ffmpeg</th><td>5.0.0 / 9.0.1 present, not used by Protocol 6.0</td></tr>
+          <tr><th scope="row">Absent</th><td>torch, tensorflow, jax, peft, transformers, Python onnx, faiss, hnswlib, langchain, llama.cpp, polars, pyarrow, duckdb, scipy, av, cupy, pyopencl; no hosted LLM API key</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </div>
+</section>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div>
+        <h2>NYXO 0.1.0</h2>
+        <p class="small" style="color:#b6c8dc">A Python-compatible language runtime, unified typed-SSA compiler and CPU-first AI stack. Built in Rust; verified on one offline Windows x86-64 host.</p>
+      </div>
+      <div>
+        <h2>Explore</h2>
+        <ul class="footer-links">
+          <li><a href="docs.html">Documentation</a></li>
+          <li><a href="examples.html">Examples</a></li>
+          <li><a href="benchmarks.html">Protocol 6.0 benchmarks</a></li>
+          <li><a href="comparisons.html">Comparisons &amp; limits</a></li>
+          <li><a href="sitemap.xml">Sitemap</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>Source &amp; evidence</h2>
+        <ul class="footer-links">
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub repository</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md" rel="noopener">Protocol 6.0 document</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/ai/STATUS.md" rel="noopener">AI status matrix</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md" rel="noopener">Project Eternity final report</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      Static site with no cookies, analytics, ads, sponsored links or external fonts. Numbers come from frozen, audited artifacts in the repository; read the limitations before quoting them. Licence unresolved &mdash; see the repository.
+    </div>
+  </div>
+</footer>
+</body>
+</html>

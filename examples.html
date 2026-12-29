@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Examples: language, compiler and AI programs | NYXO</title>
+<meta name="description" content="Runnable NYXO examples: tiered JIT and MASM AOT, the four-line AI workflow with real parameter updates and checkpoints, and six recorded Mission 4 examples A-F.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://cursedheist-byte.github.io/nyxo-programming-language/examples.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="NYXO Programming Language">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="Examples: language, compiler and AI programs | NYXO">
+<meta property="og:description" content="Runnable NYXO examples: tiered JIT and MASM AOT, the four-line AI workflow with real parameter updates and checkpoints, and six recorded Mission 4 examples A-F.">
+<meta property="og:url" content="https://cursedheist-byte.github.io/nyxo-programming-language/examples.html">
+<meta property="og:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="NYXO - One typed compiler. A real CPU-first AI stack. Protocol 6.0: 25/25 rows valid.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Examples: language, compiler and AI programs | NYXO">
+<meta name="twitter:description" content="Runnable NYXO examples: tiered JIT and MASM AOT, the four-line AI workflow with real parameter updates and checkpoints, and six recorded Mission 4 examples A-F.">
+<meta name="twitter:image" content="https://cursedheist-byte.github.io/nyxo-programming-language/assets/og-card.png">
+<meta name="theme-color" content="#07111f">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="site.webmanifest">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "WebSite", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/", "name": "NYXO Programming Language", "description": "Documentation, examples, audited benchmark results and limitations for NYXO 0.1.0.", "inLanguage": "en"}, {"@type": "WebPage", "@id": "https://cursedheist-byte.github.io/nyxo-programming-language/examples.html", "url": "https://cursedheist-byte.github.io/nyxo-programming-language/examples.html", "name": "Examples: language, compiler and AI programs | NYXO", "description": "Runnable NYXO examples: tiered JIT and MASM AOT, the four-line AI workflow with real parameter updates and checkpoints, and six recorded Mission 4 examples A-F.", "isPartOf": {"@id": "https://cursedheist-byte.github.io/nyxo-programming-language/#website"}, "dateModified": "2026-12-29", "inLanguage": "en"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "Overview", "item": "https://cursedheist-byte.github.io/nyxo-programming-language/"}, {"@type": "ListItem", "position": 2, "name": "Examples", "item": "https://cursedheist-byte.github.io/nyxo-programming-language/examples.html"}]}]}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="index.html" aria-label="NYXO home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2dd4bf"/><path d="M8.5 23.5V8.5l15 15v-15" fill="none" stroke="#04222b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>NYXO<small>0.1.0 &middot; Project Eternity</small></span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Primary">
+      <ul>
+        <li><a href="index.html">Overview</a></li><li><a href="docs.html">Docs</a></li><li><a href="examples.html" aria-current="page">Examples</a></li><li><a href="benchmarks.html">Benchmarks</a></li><li><a href="comparisons.html">Comparisons &amp; limits</a></li><li><a class="nav-ext" href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub &#8599;</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main">
+
+<section class="hero compact">
+  <div class="wrap">
+    <p class="eyebrow">Examples</p>
+    <h1>Programs that run, with the outputs they actually produced.</h1>
+    <p class="lead">Every example on this page exists in the repository and prints a computed success flag. Nothing here is pseudo-code or a placeholder command.</p>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2>Hello, tiers and the unified compiler</h2>
+    <div class="two-col">
+      <div>
+        <div class="code-block"><span class="code-label">examples/hello.nyx</span><pre><code>print(&quot;Hello, World!&quot;)</code></pre></div>
+        <div class="code-block"><span class="code-label">CLI</span><pre><code># tier 0 interpreter / tier 3 native JIT (default)
+nyxo run --tier 0 examples/hello.nyx
+nyxo run --tier 3 examples/hello.nyx
+nyxo profile --json examples/hello.nyx
+
+# Mission 5 unified compiler visibility
+nyxo coverage examples/hello.nyx --json
+nyxo strategy examples/hello.nyx --override auto --run --hot 1
+nyxo strategy examples/hello.nyx --override aot --run   # standalone MASM executable</code></pre></div>
+      </div>
+      <div>
+        <p><code>examples/hello.nyx</code> prints <code>Hello, World!</code>. The tiered runtime keeps the original tree-walking interpreter as the reference semantics and adds the bytecode VM, integer specialization and JIT.</p>
+        <p><code>nyxo coverage</code> reports which functions lower to UIR and whether AOT covers them; <code>nyxo strategy</code> shows the selected tier/backend per function and can execute it. Standalone AOT requires a zero-argument scalar entry point (plus a whitelisted constant-string <code>print</code>); it has no interpreter fallback.</p>
+        <div class="callout warn">
+          <strong class="title">AOT/JIT scope</strong>
+          <p>Scalar integers/floats/booleans only. BigInt, tensors, containers, closures, exceptions and general I/O are rejected with explicit reasons. Float <code>Mod</code> is unsupported. <code>nyxo.ai</code> programs are interpreter/VM-only.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section alt" id="ai-workflow">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker">Four-line AI workflow</p>
+      <h2>Real training, real updates, validated checkpoints</h2>
+      <p class="lead-sm">The release-binary probe: a 12-row CSV with three classes, <code>Dense(2,16)-GELU-Dense(16,3)</code> (99 parameters), AdamW, 40 epochs. Each claim is checked in the program itself, not asserted by the website.</p>
+    </div>
+    <div class="code-block"><span class="code-label">train.nyx</span><pre><code>import nyxo.ai as ai
+
+model = ai.Sequential([ai.Dense(2, 16, seed=1), ai.GELU(), ai.Dense(16, 3, seed=2)])
+model.compile(optimizer=ai.AdamW(lr=0.05), loss=ai.CrossEntropy(), metrics=[&quot;accuracy&quot;])
+data = ai.Dataset.from_csv(&quot;toy.csv&quot;, target=&quot;label&quot;, normalize=True)
+history = model.fit(data, epochs=40, batch_size=4, verbose=False, seed=7)</code></pre></div>
+    <div class="grid cols-2">
+      <div>
+        <div class="code-block"><span class="code-label">train.nyx stdout</span><pre><code>params: 99 tensors: 4 changed_tensors: 4
+loss_first: 1.110178 loss_last: 0.000506 decreased: True
+acc_first: 0.3333 acc_last: 1.0
+param_w0: 0.347588 -&gt; 0.538174
+reload_preds_equal: True reload_loss_equal: True
+preds: [1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0]
+TRAIN_PROBE_OK</code></pre></div>
+      </div>
+      <div>
+        <div class="code-block"><span class="code-label">infer.nyx stdout (separate process)</span><pre><code>loaded: True cpu 99 4
+infer_first_probs: [0.0, 1.0, 0.0] sum: 1.0
+infer_preds: [1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0]
+body_tamper_rejected: True | checkpoint integrity check failed: optimizer sha256 ... does not match header ...
+header_tamper_rejected: True | checkpoint architecture is missing &#x27;out_features&#x27;
+missing_rejected: True | cannot read &#x27;does_not_exist.nyxk&#x27;: ... (os error 2)
+INFER_PROBE_OK</code></pre></div>
+      </div>
+    </div>
+    <p class="small">Verified with <code>nyxo.exe</code> SHA-256 <code>5b95b3d5...a343ec</code> on 2026-12-29. The four core statements are the model definition, <code>compile</code>, <code>Dataset.from_csv</code> and <code>fit</code>; the import, parameter checksum, <code>save</code> and reload lines are the verification harness around them.</p>
+  </div>
+</section>
+
+<section class="section" id="mission4">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker">Mission 4 examples A&ndash;F</p>
+      <h2>Six executable programs, refreshed with the Project Eternity release binary</h2>
+      <p class="lead-sm">From <code>examples/ai/mission4/</code>: tabular classification, regression, image classification, a character-level transformer LM, LoRA fine-tuning and inference. Every script prints a computed <code>X_OK True</code> line.</p>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">#</th><th scope="col">File</th><th scope="col">What it does</th><th scope="col" class="num">Seconds</th><th scope="col" class="num">Exit</th><th scope="col">OK flag</th></tr></thead><tbody><tr><td><strong>A</strong></td><td><code>examples/ai/mission4/a_classification.nyx</code></td><td>Tabular classification (CSV, four-line workflow, checkpoint)</td><td class="num">0.077</td><td class="num">0</td><td>yes</td></tr>
+<tr><td><strong>B</strong></td><td><code>examples/ai/mission4/b_regression.nyx</code></td><td>Regression (CSV/arrays, MSE/Huber/MAE, checkpoint)</td><td class="num">0.291</td><td class="num">0</td><td>yes</td></tr>
+<tr><td><strong>C</strong></td><td><code>examples/ai/mission4/c_image_classification.nyx</code></td><td>Image classification (PNG folders, vision, Conv2D)</td><td class="num">0.067</td><td class="num">0</td><td>yes</td></tr>
+<tr><td><strong>D</strong></td><td><code>examples/ai/mission4/d_transformer_lm.nyx</code></td><td>Tiny transformer LM (from_text, TransformerBlock, generation)</td><td class="num">0.560</td><td class="num">0</td><td>yes</td></tr>
+<tr><td><strong>E</strong></td><td><code>examples/ai/mission4/e_finetune_lora.nyx</code></td><td>LoRA fine-tuning (frozen base, adapter, merge/save/load)</td><td class="num">0.088</td><td class="num">0</td><td>yes</td></tr>
+<tr><td><strong>F</strong></td><td><code>examples/ai/mission4/f_inference.nyx</code></td><td>Inference (load_model, predict/proba/batch, CLI entry point)</td><td class="num">0.030</td><td class="num">0</td><td>yes</td></tr></tbody></table></div><p class="table-note">Refreshed release run: <code>2026-12-29T17:38:42Z</code>, <code>nyxo.exe</code> 20,386,398 B, recorded against commit <code>835f809d53fb</code>. Full stdout is in <code>examples/ai/mission4/results/EXAMPLES_M4_RESULTS.md</code>.</p>
+    <p>Run them all (rewrites the recorded results):</p>
+    <div class="code-block"><span class="code-label">PowerShell</span><pre><code>$env:PYTHONUTF8 = &#x27;1&#x27;
+python examples/ai/mission4/run_examples.py --bin E:/nyxo-target/x86_64-pc-windows-gnu/release/nyxo.exe</code></pre></div>
+    <p>Highlights from the recorded stdout:</p>
+    <ul class="clean-list">
+      <li><strong>A &mdash; classification:</strong> 48 rows, 3 classes, 371 params; train loss 0.9285 &rarr; 0.0803, accuracy 0.7222 &rarr; 1.0; reload predictions and loss equal.</li>
+      <li><strong>B &mdash; regression:</strong> MSE loss 3.9089 &rarr; 0.00069; Huber 1.1941 &rarr; 0.00083; MAE 1.6513 &rarr; 0.0419; reload predictions max diff 0.0.</li>
+      <li><strong>C &mdash; images:</strong> 16 generated PNGs (8A&ndash;8A&ndash;1), 402 params; loss 0.6133 &rarr; 0.0; validation accuracy 1.0; reload equal.</li>
+      <li><strong>D &mdash; tiny transformer LM:</strong> 2,216 params; loss 1.5173 &rarr; 0.0; accuracy 0.51 &rarr; 1.0; greedy continuation <code>ghabcdefghabcdef</code>; reload logits/generation equal.</li>
+      <li><strong>E &mdash; LoRA:</strong> frozen base adapted to flipped labels, accuracy 0.0 &rarr; 1.0 with 72 adapter params; unmerged save raises an explicit error mentioning <code>merge_lora</code>; merged reload equal.</li>
+      <li><strong>F &mdash; inference:</strong> 62 params; batch vs single max diff 0.0; missing checkpoint raises; CLI <code>nyxo ai infer</code> returns <code>1</code> for <code>0.8,0.9</code> and <code>0</code> for <code>-0.9,-0.8</code>.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="section alt">
+  <div class="wrap">
+    <h2>CLI AI workflow</h2>
+    <p>Scaffold a project, check the sources, train with a saved checkpoint and run inference through the real CLI entry points:</p>
+    <div class="code-block"><span class="code-label">PowerShell (nx = path to built nyxo.exe)</span><pre><code>nx ai init demo-ai
+cd demo-ai
+nx ai check main.nyx train.nyx infer.nyx
+nx ai train train.nyx --epochs 4 --batch-size 8 --lr 0.02 --checkpoint model.nyxk
+nx ai infer infer.nyx --input &quot;0.1,0.2&quot; --checkpoint model.nyxk</code></pre></div>
+    <h2 class="mt-2">Ten inherited AI examples</h2>
+    <p>These live under <code>examples/ai/</code> and exercise the lower-level <code>nyx_ai</code> API:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Example</th><th scope="col">Shows</th></tr></thead>
+      <tbody>
+        <tr><td><code>01_tensor_basics.nyx</code></td><td>Shapes, dtypes, broadcasting, views, reductions, softmax/LayerNorm/RMSNorm, embedding, device reporting</td></tr>
+        <tr><td><code>02_autograd_gradcheck.nyx</code></td><td><code>Var</code> graphs, finite-difference gradient checks, broadcasting gradients, <code>no_grad</code>, MLP training</td></tr>
+        <tr><td><code>03_neural_networks.nyx</code></td><td>Sequential/Linear/ReLU, AdamW + MSE loop, state-dict Safetensors round trip, classifier, Embedding, Conv2d/AvgPool2d, RNN/LSTM, TrainConfig JSON</td></tr>
+        <tr><td><code>04_transformer_lm.nyx</code></td><td>BPE tokenizer, tiny GQA CausalLM, KV-cache equivalence, sampling, greedy generation, save/load</td></tr>
+        <tr><td><code>05_agents_tools.nyx</code></td><td>MockProvider, tool registry, policies/approval, workflows, checkpoints, streaming, memory</td></tr>
+        <tr><td><code>06_rag_vector_search.nyx</code></td><td>Documents, chunking, hashing embeddings, vector search, metadata filters, retrieval context</td></tr>
+        <tr><td><code>07_compiled_graph.nyx</code></td><td>Graph optimization, kernel/memory plans, compiled execution, CUDA error boundary, explicit OpenCL subset</td></tr>
+        <tr><td><code>08_interop_formats.nyx</code></td><td>Safetensors, GGUF Q8_0, ONNX MLP subset, tokenizer JSON round trips</td></tr>
+        <tr><td><code>09_aot_tensors.nyx</code></td><td>CPU-only <code>nyx_ai</code> subset that runs under the interpreter and legacy C AOT (C compiler required; unavailable on the reference host)</td></tr>
+        <tr><td><code>10_inference_quantization.nyx</code></td><td>INT8/INT4 weight-only quantization, reference vs fused attention, HF interop, cached InferenceEngine decode</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div>
+        <h2>NYXO 0.1.0</h2>
+        <p class="small" style="color:#b6c8dc">A Python-compatible language runtime, unified typed-SSA compiler and CPU-first AI stack. Built in Rust; verified on one offline Windows x86-64 host.</p>
+      </div>
+      <div>
+        <h2>Explore</h2>
+        <ul class="footer-links">
+          <li><a href="docs.html">Documentation</a></li>
+          <li><a href="examples.html">Examples</a></li>
+          <li><a href="benchmarks.html">Protocol 6.0 benchmarks</a></li>
+          <li><a href="comparisons.html">Comparisons &amp; limits</a></li>
+          <li><a href="sitemap.xml">Sitemap</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>Source &amp; evidence</h2>
+        <ul class="footer-links">
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language" rel="noopener">GitHub repository</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md" rel="noopener">Protocol 6.0 document</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/ai/STATUS.md" rel="noopener">AI status matrix</a></li>
+          <li><a href="https://github.com/cursedheist-byte/nyxo-programming-language/blob/main/docs/NYXO_PROJECT_ETERNITY_FINAL_REPORT.md" rel="noopener">Project Eternity final report</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      Static site with no cookies, analytics, ads, sponsored links or external fonts. Numbers come from frozen, audited artifacts in the repository; read the limitations before quoting them. Licence unresolved &mdash; see the repository.
+    </div>
+  </div>
+</footer>
+</body>
+</html>
