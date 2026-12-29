@@ -12,20 +12,21 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 2. **CPU-first with honest device reporting.** `nyx_tensor` owns devices;
    CUDA is an explicit `CudaProbe`/`Device::Cuda` boundary that fails with
    `TensorError::UnsupportedDevice` when not compiled in (ADR-0011).
-3. **One semantic path for ordinary code.** The AI crates are separate
-   libraries; the interpreter only routes calls into them for objects tagged
-   with native AI class markers, and the native compiler only *analyses* float
-   regions for planning without altering emitted code.
+3. **One semantic path for ordinary code and tensors (Mission 5).** The AI
+   crates are separate libraries, but the native compiler and `nyx_aig` share
+   the `nyx_uir` typed SSA, optimiser and execution engines through explicit
+   bridges (ADR-0027). The interpreter still routes `nyx_ai`/`nyxo.ai` calls
+   into native payloads for objects tagged with native AI class markers.
 4. **Everything claimed is tested.** Each crate has its own integration tests;
    the runtime has 12 byte-for-byte `.nyx` AI cases (Mission 4 adds
-   `11_nyxo_four_line` and `12_nyxo_media`); Protocol 4.0
-   (`benchmarks/ai/compare_results_m4.py`) validates numerical equivalence
-   against independent manual NumPy 2.5.2/OpenBLAS 0.3.34 float32 references
-   plus protocol-declared self-checks, and the historical
-   `compare_results.py`/`compare_results_m3.py` checks remain for Protocol
-   2.5/3.0 against NumPy/ONNX Runtime/manual references. Independently produced
-   format fixtures (`crates/nyx_nn/tests/fixtures/p4/`) validate the format
-   readers.
+   `11_nyxo_four_line` and `12_nyxo_media`); Protocol 5.0
+   (`benchmarks/ai/compare_results_m5.py`) is the current protocol and
+   validates numerical equivalence/parity for UIR scalar, tensor, training and
+   AIG rows (24 matched manual Python/NumPy references + 1 AOT NYXO-ONLY) plus
+   protocol-declared self-checks; Protocol 4.0 and the historical
+   `compare_results.py`/`compare_results_m3.py` checks remain authoritative for
+   their own rows. Independently produced format fixtures
+   (`crates/nyx_nn/tests/fixtures/p4/`) validate the format readers.
 
 ## Crate map
 
@@ -38,9 +39,100 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers with retry/rate-limit/SSE streaming, built-in HTTP transport (WinHTTP HTTPS on Windows, plain TCP HTTP fallback), tools/policies/sandbox/audit/budgets/typed args, agent loop with bounded parallel tool batches, workflows/checkpoints, memory store, documents/chunking/embedding/vector index with persistence, HNSW ANN index, retriever/RAG |
 | `nyx_media` | `crates/nyx_media/src/` | Dependency-free image/audio/video preprocessing: PNG/BMP/PPM/PGM decode, PNG/PPM encode, resize/crop/grayscale/tensor/patchify, WAV decode/encode, FFT/STFT/log-mel/MFCC, M4 uncompressed 24-bit RGB AVI encode/decode, temporal sampling and patch embedding (`video.rs`) |
 | `nyx_data` | `crates/nyx_data/src/{value,column,csv,jsonl,table}.rs` | Dependency-free columnar data engine: typed columns with validity bits and a string arena, RFC 4180 CSV reader/writer with type inference, flat JSONL reader, filter, stable multi-key sort, hash group-by, hash join, deterministic split |
-| `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize,gpu}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation, explicit OpenCL GPU execution of the f32 kernel subset (`GpuCompiledGraph`/`run_graph_gpu`, compile-time rejection of unsupported ops) |
+| `nyx_uir` | `crates/nyx_uir/src/{lib,ir,types,verify,eval,interp,opt,asm_x64,jit,strategy}.rs` | Mission 5 unified typed SSA IR (language values + tensors + metadata), verifier, reference semantics, SSA interpreter, coordinated scalar/tensor/cross-domain optimiser and memory plan, MASM x86-64 AOT backend, tiered x86-64 JIT (guards/deopt/cache), observable execution-strategy engine |
+| `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize,gpu,uir_bridge}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation, explicit OpenCL GPU execution of the f32 kernel subset (`GpuCompiledGraph`/`run_graph_gpu`, compile-time rejection of unsupported ops), Mission 5 lowering to UIR (`run_uir`, cached module, `NYXO_AIG_BACKEND=uir|unified`, `run_legacy` explicit) |
 | `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs`, `ai/nyxo/` | `nyx_ai` package bridge (native class objects, attribute/method/operator dispatch) and Mission 4 `nyxo.ai` high-level bridge (`mod.rs`, `spec.rs`, `dataset.rs`, `train.rs`, `device.rs`, `media.rs`) with a registered module surface and native payloads |
-| `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` |
+| `nyx_runtime::unified` + bridges | `crates/nyx_runtime/src/{unified.rs,native/uir_bridge.rs}` | Mission 5 source -> legacy IR -> UIR bridge, coverage/strategy/outcome reports, `run_with_strategy`, CLI support; AOT backend choice (`NYXO_AOT_BACKEND=uir` or no C compiler) |
+| `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` (Mission 5 rows in `m5.rs`) |
+
+## Unified compiler and runtime (`nyx_uir`, Mission 5)
+
+`nyx_uir` (10,006 source lines across 10 modules) is the single typed SSA
+shared by the native pipeline, AOT, JIT and `nyx_aig` (ADR-0027). It is a
+compiler IR and execution stack, not a wrapper around the legacy tensors:
+
+- **Types and metadata (`types.rs`, `ir.rs`):** `Ty` covers `None`, `Bool`,
+  `Int` (64-bit wrapping), `BigInt` (`num-bigint`), `Float32`, `Float64`,
+  `Complex`, `Str`, `Bytes`, `List`, `Tuple`, `Dict`, `Set`, `Object`,
+  `Function`, `Closure`, `Exception`, `Module`, `Tensor(TensorTy)` and `Any`.
+  `TensorTy` carries dtype, shape, strides/layout, device (`UDevice::Cpu`,
+  `Cuda(u32)`, `OpenCl(u32)`), ownership (`Owned`, `View`, `Borrowed`) and
+  quantisation (`PerTensor`/`PerChannel`). Functions carry cached effect
+  summaries, assumptions (`IntRange`, `Device`, `Aligned`, `PureFunction`) and
+  an optional memory plan.
+- **Instructions and control:** phi/conditional branches/loops, calls and
+  indirect calls, recursion, traps/exceptions (`Throw`), `Free`, scalar
+  arithmetic/comparisons/casts/builtins, containers, closures and objects, plus
+  tensor ops: `TensorConst`, `Splat`, `MakeTensor`, `TensorToScalar`,
+  `TensorBin`/`TensorUnary`/`TensorScalar`, `Clamp`, `FusedElementwise`,
+  `MatMul`, views (`Reshape`, `Transpose`, `Permute`, `Flatten`, `Broadcast`),
+  `Concat`, `Reduce`, `Softmax`, `LogSoftmax`, `LayerNorm`, `RmsNorm`,
+  `Embedding`, `TensorCast`, `Quantize`, `Dequantize`, `DeviceTransfer`.
+- **Verifier (`verify.rs`):** SSA dominance/use-before-def, CFG and phi
+  integrity, type/shape inference checks, effect metadata freshness, tensor
+  ownership/device/free rules and stale-metadata rejection.
+- **Semantics and reference interpreter (`eval.rs`, `interp.rs`):** div/
+  floor-div/mod traps on zero, float div/mod zero traps, negative integer
+  exponent traps, shifts bounded 0..64, total numeric casts, exact BigInt, and
+  tensor operations delegated to `nyx_tensor` kernels. The SSA interpreter is
+  the reference execution engine for every supported op and records output and
+  step counts.
+- **Coordinated optimiser (`opt.rs`):** scalar constant folding/copy
+  propagation/algebraic simplification/strength reduction, branch
+  simplification and unreachable-block elimination, dominance-aware in-block
+  CSE (const/cast/unary/comparison/binary only; float NaN constants skipped),
+  dead-code elimination, tensor constant folding and view simplification,
+  redundant device-transfer elimination, F64 non-quantised single-use
+  elementwise region fusion (`FusedElementwise`), and liveness-based
+  `plan_memory` with peak accounting. `OptReport` reports measured transform
+  counts; the optimiser verifies input and output, compacts reachable blocks
+  in BFS order and remaps phis and effects. Automatic fusion is restricted to
+  F64 (F32 stays unfused to preserve rounding).
+- **Standalone AOT (`asm_x64.rs`):** Windows x86-64 MASM (`ml64`) emission
+  for a strict scalar subset (`Int`, `Bool`, `Float32`, `Float64`, `None`,
+  constant strings; arithmetic, comparisons incl. NaN-correct flags, casts,
+  phi/loops/recursion/calls, `Print`, `Abs`/`Min`/`Max`/`Sqrt`/`RangeCond`/
+  `Assert`), linked with GNU `ld` and the Rust GNU toolchain's MinGW-w64 CRT
+  into a console executable (no C compiler). Calling convention:
+  `rcx` = argument array, `rdx` = return slot, `eax` = trap status; stack-slot
+  SSA with parallel phi copies. BigInt, tensors, containers, closures,
+  exceptions, non-scalar params/returns, dynamic values, I/O beyond constant
+  `Print` and float `Mod` return explicit `Unsupported` errors - there is no
+  interpreter fallback inside AOT output. `emit_masm` reports coverage without
+  invoking `ml64`; `assemble_and_link` uses a unique scratch directory and
+  cleans it up.
+- **Tiered JIT (`jit.rs`):** compiles hot functions from the same verified,
+  optimized UIR to MASM, links an export-only DLL with GNU `ld`, loads it with
+  `LoadLibraryA`/`GetProcAddress` and calls
+  `int64_t uir_jit_entry(int64_t argc, const int64_t* argv, int64_t* out)`.
+  Calls below `hot_threshold` stay interpreted while profiled; optional
+  argument specialisation guards argument bits before each native call and on
+  mismatch deoptimises, invalidates the entry, resets the counter and
+  reprofiles. The cache is bounded (default 16) and keyed per function
+  (`{fn}#{engine}#generic|specialized`). Unsupported functions report
+  `jit_unsupported_reason`; compile failures/evictions fall back to the
+  interpreter and are counted; native traps are confirmed by the interpreter.
+- **Strategy and coverage (`strategy.rs`, `nyx_runtime::unified`):**
+  `StrategyEngine` classifies each function as `Interpreter`, `JitTiered`,
+  `TensorInterpreter` or `AotCompiled` and returns an `ExecutionPlan` plus
+  per-run decision/output/steps. Overrides `Auto/Interpreter/Jit/Tensor/Gpu/
+  Aot` are honoured when valid; otherwise a visible fallback note is recorded
+  and the valid CPU fallback runs (`Gpu` always notes UIR execution is
+  CPU-only; `Aot` only selects a zero-argument scalar entry). `CoverageReport`
+  reports source lines/bytes/functions, lowering coverage, legacy/UIR counts,
+  optimiser counters, AOT support from `emit_masm`, instruction count and
+  fallback text. CLI: `nyxo coverage <file> [--json]` and `nyxo strategy
+  <file> [--override ...] [--run] [--json] [--specialize] [--hot N]
+  [--no-native] [-o PATH]`.
+- **Legacy native bridge (`native/uir_bridge.rs`):** two-phase liveness/type
+  mapping of legacy SSA into UIR with cast insertion, explicit rejection of
+  unsupported legacy constructs and BFS block compaction. Legacy range
+  analysis marks unproven integer parameters as `Rep::Big`, which becomes
+  `Ty::BigInt`; such functions are executed by the UIR interpreter and
+  truthfully rejected by JIT/AOT, while zero-argument proven-64-bit functions
+  JIT/AOT normally. `NYXO_AOT_BACKEND=uir` (or absence of a C compiler)
+  routes the legacy `nyxo build --aot` pipeline through UIR/MASM; otherwise
+  the existing C backend is retained. `NYXO_DUMP_UIR` prints the lowered UIR.
 
 ## Tensor engine (`nyx_tensor`)
 
@@ -361,6 +453,21 @@ CPU-only, single-threaded and return `Result` with explicit `DataError`s.
   `Graph.compile_gpu()`, `Graph.run_gpu()`, `GpuCompiledGraph` (lazy context
   open, reusable) and the module helpers `run_graph_gpu`/`check_gpu_supported`;
   unsupported graphs raise `NotImplementedError`.
+- **Unified UIR bridge (Mission 5, `uir_bridge.rs`, ADR-0027):** lowers every
+  live AIG node to a UIR `main` with borrowed contiguous tensor parameters
+  (`Device::Cuda(i)` maps to `UDevice::Cuda(i)`), checks inferred UIR
+  shape/dtype against the AIG node, optimises and re-verifies. Mapped ops:
+  `TensorConst`, binary/unary/scalar, `Clamp`, `FusedElementwise`, `MatMul`,
+  `Reshape`, `Transpose`, `Permute`, `Flatten`, `Broadcast`, `Concat`,
+  `Reduce`, `Softmax`, `LogSoftmax`, `LayerNorm`, `RmsNorm`, `Embedding`.
+  `CompiledGraph::run_uir` executes the cached optimized UIR module;
+  `run_graph`/`CompiledGraph::run` select it when `NYXO_AIG_BACKEND=uir` or
+  `unified`, while the legacy executor stays the default without the switch
+  and is available explicitly as `CompiledGraph::run_legacy`. Input
+  validation, device errors, kernel cache and `last_stats` are preserved. In
+  Protocol 5.0 all 8 legacy/UIR pairs match bit-for-bit, but 7 of 8 UIR runs
+  are currently slower than legacy (the matmul pair is 6.03% faster but not
+  statistically significant); the UIR interpreter is CPU-only.
 
 ## Runtime bridge (`nyx_runtime::ai`)
 
@@ -442,6 +549,37 @@ tensor lowering, folding, validation and fusion; `examples/ai/09_aot_tensors.nyx
 runs identically under the interpreter and AOT, and all 18 canonical AOT
 benchmarks keep their pre-P3 checksums.
 
+### Mission 5 UIR pipeline in the native compiler
+
+The legacy native pipeline is retained (C backend when a C compiler is
+available), and now also feeds the shared UIR stack:
+
+1. **Lowering:** `lower_ir_to_uir` maps legacy SSA functions into `nyx_uir`
+   with two-phase liveness/type analysis and explicit cast insertion; classes,
+   methods, module globals, missing blocks, conflicting definitions, live
+   `Undef` and unsupported types are rejected with explicit errors.
+2. **Preparation:** `prepare_uir` verifies, optimizes, re-verifies and can
+   return the `OptReport`; `NYXO_DUMP_UIR` dumps the resulting module.
+3. **AOT:** when `NYXO_AOT_BACKEND=uir` is set or no C compiler is found,
+   `nyxo build --aot` compiles through `nyx_uir::asm_x64` (MASM `ml64` +
+   GNU `ld` + MinGW-w64 CRT). Unsupported programs return the combined
+   explicit error; there is no silent interpreter fallback. If a C compiler is
+   present and the variable is unset, the existing C backend is used.
+4. **JIT:** `run_ir_via_uir_jit` executes the same lowered/optimized module
+   through `nyx_uir::jit` with a configurable hot threshold and optional
+   argument specialisation.
+5. **Coverage and strategy:** `nyx_runtime::unified` and the CLI (`nyxo
+   coverage`, `nyxo strategy`) report truthful lowering coverage, AOT support
+   and errors, per-function strategy, overrides/fallback notes, captured
+   output and step counts; the four-line `nyxo.ai` workflow remains
+   interpreter/VM-only and is reported as not lowered.
+
+Legacy range inference marks unproven integer parameters as `Rep::Big`; the
+bridge consequently emits `Ty::BigInt` for parameterised source functions, so
+those functions execute correctly in the UIR interpreter but are explicitly
+ineligible for JIT/AOT. Zero-argument proven-64-bit functions compile and run
+natively. This gap is documented, not hidden.
+
 ## Memory and lifetime management
 
 - Tensors are reference counted through `Arc<Storage>`; views share storage
@@ -450,6 +588,13 @@ benchmarks keep their pre-P3 checksums.
   `zero_grad()`/`set_grad(None)` clears early.
 - Cached graphs (`CompiledGraph`) pre-plan buffer slots and can reuse
   intermediate buffers across executions according to the liveness plan.
+- UIR values carry explicit ownership (`Owned`, `View`, `Borrowed`); the
+  verifier enforces free/release rules (views and borrowed handles are never
+  freed, owned values are consumed by `Free` or returned). `plan_memory`
+  computes liveness/interference over owned tensor values, reuses disjoint
+  slots and records naive vs planned peak bytes on the function (`func.memory`).
+  `FusedElementwise` regions and intermediate tensor values are backed by
+  `nyx_tensor` buffers; UIR tensor execution is CPU-only.
 - The runtime's ordinary value model (refcount + cycle collector) owns the
   native objects; dropping a `Var`/module/agent releases its Rust payload.
 
@@ -487,3 +632,20 @@ For `nyxo.ai` (ADR-0026): no native AOT support, no mixed precision/GPU
 training/distributed execution, no custom `ai.Model` checkpoint save/load,
 no automatic graph capture, and no real ASR/TTS. See [STATUS.md](STATUS.md),
 ADR-0016, ADR-0018, ADR-0019, ADR-0020, ADR-0021 and ADR-0026.
+
+For the Mission 5 unified stack (ADR-0027): AOT/JIT cover only the scalar UIR
+subset described above (no BigInt, tensors, containers, closures, exceptions
+or general I/O; float `Mod` unsupported; no interpreter fallback inside AOT
+output; float-to-Int conversion uses `cvttsd2si`, which differs from Rust's
+saturating cast for out-of-range values). The UIR interpreter is slower than
+CPython on the measured scalar loops/BigInt workloads and executes tensors
+through `nyx_tensor` on the CPU only. UIR has no GPU backend: `gpu` overrides
+record a CPU fallback; OpenCL remains the separate f32 `nyx_tensor`/`nyx_aig`
+inference path and CUDA is not compiled. Automatic fusion is limited to F64
+non-quantised single-use elementwise chains and currently measures 35.69%
+slower on `elem_chain`. Switching AIG execution to UIR is 6.03% faster on
+`matmul` (not statistically significant) and slower on the other 7 measured
+workloads. Training (`nyx_nn`/`nyx_autograd`, and `nyxo.ai`) does not lower to
+UIR; `lowered_to_uir=false` is recorded in Protocol 5.0. Legacy range analysis
+marks unproven integer parameters as `Rep::Big`, so parameterised source
+functions are interpreter-only through the bridge.

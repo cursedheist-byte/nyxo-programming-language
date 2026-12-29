@@ -1,34 +1,147 @@
 # AI benchmark methodology
 
 The permanent suite is [`benchmarks/ai/`](../../benchmarks/ai/README.md).
-Current Protocol 4.0 measured numbers for the reference host are in
+Current Protocol 5.0 measured numbers for the reference host are in
+`benchmarks/ai/results/comparison_m5.md` / `.json` and
+`benchmarks/ai/MISSION_5_SCORECARD.md`; Protocol 4.0 numbers remain in
 `benchmarks/ai/results/comparison_m4.md` / `.json` and
-`benchmarks/ai/MISSION_4_SCORECARD.md`; historical matched numbers are in
+`benchmarks/ai/MISSION_4_SCORECARD.md`, and historical matched numbers are in
 [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md). Raw runs are
-preserved in `benchmarks/ai/results/raw_m4/` (Protocol 4.0, current),
+preserved in `benchmarks/ai/results/raw_m5/` (Protocol 5.0, current),
+`benchmarks/ai/results/raw_m4/` (Protocol 4.0, historical),
 `benchmarks/ai/results/raw_m3/` (Protocol 3.0, historical) and
 `benchmarks/ai/results/raw/` (Protocol 2.5, historical). This page documents
 the rules so results can be interpreted and reproduced honestly.
 
-**Current static protocol: version 4.0 (Mission 4 — Project Apollo)**,
-`benchmark_protocol_m4.json` (SHA-256
-`559eec70775c6b7669e768dd0a38c58d06c0329142376c5c08d3f503facf7f40`, 67,330 B)
-and `AI_BENCHMARK_PROTOCOL_4.md` (24,581 B). It defines **11 rows**: 10 matched
-against executable **manual NumPy 2.5.2 / OpenBLAS 0.3.34 float32** references
-(rows 0–9: `m4.native.batch_norm_forward`, `m4.bn1d.forward_train`,
-`m4.bn1d.train_step`, `m4.ce.label_smoothing.forward`,
-`m4.ce.label_smoothing.backward`, `m4.mha.forward`, `m4.gqa.forward`,
-`m4.block.forward`, `m4.block.train_step`, `m4.lora.linear_forward`) + 1
-native AVI-encode row NYXO-ONLY (`m4.video.avi_encode`, 4×320×240 RGB24).
-Official Protocol 4.0 scorecard: **3 NYXO WIN / 4 NYXO LOSS / 3 STATISTICAL
-TIE / 1 NYXO-ONLY / 0 INVALID**; 125/125 row checks, 7/7 global checks, 7/7
-audit checks, `audit_ok=true`. There are no GPU rows and no C++/Rust/ML-
-framework productivity baselines (not installed/not measured; see the
-limitations below). Historical Protocol 2.5 and Protocol 3.0 files, raw data,
-manifests, comparison outputs and reports are byte-for-byte untouched and are
-documented below as labelled historical sections.
+**Current static protocol: version 5.0 (Mission 5 - Project Omega)**,
+`benchmark_protocol_m5.json` (SHA-256
+`9b7fa42722656cf57326f130d8134bdc2d820a79897d96bcb68f6036427db18e`, 134,019 B)
+and `AI_BENCHMARK_PROTOCOL_5.md` (38,610 B). It defines **25 rows**: 24 matched
+against executable **manual CPython 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34**
+references + 1 standalone-AOT row NYXO-ONLY (`m5.uir.scalar.sum_loop.aot`).
+Rows cover scalar UIR interpreter/JIT/AOT, BigInt, cross-domain scalar/tensor,
+F64 elementwise unfused/fused, a real `nyx_nn`/`nyx_autograd` training step,
+and 8 `nyx_aig` graphs run both on the legacy executor and through UIR
+(matmul, softmax, LayerNorm, RMSNorm, MLP+ReLU, embedding, single-head
+attention, fused elementwise). Official Protocol 5.0 scorecard: **5 NYXO WIN /
+19 NYXO LOSS / 0 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**; 307/307 row
+checks, 9/9 global checks, 9/9 protocol audit checks, `audit_ok=true`. There
+are no GPU rows and no C++/Rust/ML-framework baselines (not
+installed/not measured; see the limitations below). Protocol 2.5, 3.0 and 4.0
+files, raw data, manifests, comparison outputs and reports are byte-for-byte
+untouched and are documented below as labelled historical sections.
 
-## Protocol 4.0 (Mission 4) — current rules
+## Protocol 5.0 (Mission 5) - current rules
+
+1. **Same real implementations, same inputs, same tolerances.** The release
+   harness (`nyx_ai_bench`, built with `opt-level=3`, `lto="thin"`,
+   `codegen-units=1`) links the workspace crates directly: `nyx_uir`
+   interpreter/optimizer/strategy, the MASM+`ld` JIT and standalone AOT
+   executable, `nyx_nn`/`nyx_autograd` for the training row, and `nyx_aig`
+   legacy and UIR paths. The Python reference (`python_baseline_m5.py`)
+   implements the same scalar, tensor, AIG and training semantics manually in
+   CPython 3.14.7 / NumPy 2.5.2 (OpenBLAS 0.3.34); it is **manual
+   Python/NumPy**, not PyTorch/TensorFlow/JAX or any DL framework.
+2. **Attribution is explicit and tiers are separate.** Tiers are reported
+   individually, never pooled into a cross-tier headline: `runtime` (5 matched:
+   UIR interpreter/cross-domain/tensor), `native` (2 matched: UIR JIT rows),
+   `end-to-end` (1 matched training + 1 NYXO-ONLY standalone AOT), `integrated`
+   (16 matched: 8 AIG workloads x legacy/UIR). NYXO rows execute workspace
+   Rust/MASM code with no external math library linked; references are direct
+   manual Python/NumPy calls. The 9 NYXO-internal pairs (`elem_chain`
+   unfused/fused, 8 AIG legacy/UIR) are supplementary timing deltas, never
+   counted as WIN/LOSS or as matched verdicts.
+3. **Frozen protocol and 4-block ABBA campaign.** The protocol JSON SHA-256
+   `9b7fa42722656cf57326f130d8134bdc2d820a79897d96bcb68f6036427db18e` and
+   all harness/baseline/runner source hashes are recorded in
+   `results/raw_m5/campaign_run.json` before/with the run; the comparator
+   re-checks them. `run_campaign_m5.py` ran 4 ABBA blocks (block 1 NYXO ->
+   Python, block 2 Python -> NYXO, block 3 NYXO -> Python, block 4 Python ->
+   NYXO) in fresh processes, 30 measured reps/run per matched row, from
+   2026-12-29T15:59:38.740008Z to 16:00:10.499230Z. Harness binary SHA-256:
+   `6d0e2c93e515e1acb9556f21f9f966e791a41409c2e7734fe4ff96246588f593`
+   (4,450,553 B); all 8 steps exit 0. The AOT row launches a fresh standalone
+   executable for every measured rep (120 subprocess launches pooled).
+4. **Repetition and samples.** 30 measured reps per block per side for every
+   matched row with protocol-declared warmups; all 4 blocks pooled in campaign
+   order = 120 samples/side for the 24 matched rows plus 120 NYXO-only AOT
+   launches. No outlier trimming; shared-host spikes are retained and widen
+   CIs. The harness and Python child get identical workload definitions and
+   tolerances declared in the protocol.
+5. **Statistics and strict classification.** Pooled median per side,
+   `S = median(T_ref) / median(T_NYXO)`; seeded 2,000-resample percentile
+   bootstrap 95% CI for S (seed = first 64 bits of SHA-256(row id) as u64,
+   linear interpolation); two-sided tie/continuity-corrected normal-approximation
+   Mann-Whitney U at alpha = 0.01 (Welch t diagnostic). **NYXO WIN** iff S > 1,
+   CI low > 1 and p < 0.01; **NYXO LOSS** iff S < 1, CI high < 1 and p < 0.01;
+   otherwise **STATISTICAL TIE** (ties are never wins). NYXO-ONLY rows are
+   never wins or losses. `0.95 <= S <= 1.05` flags close comparisons (>=101
+   pooled reps/side are available for every matched row).
+6. **Independent validation and audit.** `compare_results_m5.py` re-parses all
+   8 raw block files, recomputes medians/statistics/classifications, checks
+   result values/fingerprints, JIT/AOT metadata, optimizer/fusion counters,
+   training loss decrease and parameter count, pair parity, historical
+   Protocol 2.5/3.0/4.0 hashes and Protocol 4.0 artifacts, and exits non-zero
+   on failure. Official audit: **25/25 rows valid, 307/307 row checks, 9/9
+   global checks, 9/9 protocol audit checks, `audit_ok=true`**; outputs
+   `results/comparison_m5.json` / `.md`, `results/methodology_audit_m5.json`,
+   `mission5_manifest.json`, `MISSION_5_SCORECARD.md`.
+7. **Shadow / safe handling of historical artifacts.** Protocol 5.0 writes only
+   new `*_m5` files and `results/raw_m5/`; Protocol 2.5, 3.0 and 4.0 files, raw
+   data, manifests, comparisons and reports are not rewritten, and frozen
+   `release/nyxo.exe` was untouched. The frozen protocol sources
+   (`benchmark_protocol_m5.json`, `harness/src/m5.rs`, `harness/src/main.rs`,
+   `harness/src/common.rs`, `python_baseline_m5.py`, `run_campaign_m5.py`)
+   still match the hashes recorded at campaign time.
+8. **What is not in Protocol 5.0.** No GPU rows (UIR is CPU-only; OpenCL is the
+   separate f32 AIG/tensor inference path; CUDA is not compiled); no
+   PyTorch/TensorFlow/JAX/PEFT/transformers/FAISS/hnswlib/Polars/PyArrow/DuckDB/
+   llama.cpp/SciPy/OpenCV/PyAV/ffmpeg/CuPy/pyopencl installed; no C/C++
+   compiler and no C++/Rust baseline measurements; no hosted LLM API key; no
+   energy/hardware counters; no end-to-end `nyxo.ai` four-line training row
+   beyond the `nyx_nn` training step (the four-line workflow is not lowered to
+   UIR and is reported as such).
+9. **Reproduction (PowerShell, repo root, `$env:PYTHONUTF8='1'`).**
+   `cargo build --release --offline -p nyx_ai_bench` (one Cargo job), then
+   `python benchmarks/ai/run_campaign_m5.py --pause-between-blocks 2 --pause-between-steps 0.3`,
+   then `python benchmarks/ai/compare_results_m5.py`. The runner clears
+   `NYXO_NUM_THREADS`/`RUSTFLAGS`/`RAYON_NUM_THREADS` for NYXO children and sets
+   `OPENBLAS_NUM_THREADS=8`/`OMP_NUM_THREADS=8` for Python children.
+
+**Official Protocol 5.0 outcome (all rows disclosed):** 5 WIN / 19 LOSS / 0
+TIE / 1 NYXO-ONLY / 0 INVALID. Tier geomeans (matched verified): runtime
+0.2876 (n=5), native 14.3542 (n=2), end-to-end 0.6049 (n=1), integrated 0.4435
+(n=16). Domain geomeans: G unified compiler/runtime 0.8789 (n=7), B ML
+training 0.6049 (n=1), A numerical computing 0.4435 (n=16). Winners:
+`m5.uir.scalar.sum_loop.jit` S = 16.8636 (1.03485 vs 17.45125 ms, CI
+[16.434, 17.634], `jit_compiled=true`, `jit_native_calls=33`);
+`m5.uir.scalar.float_loop.jit` S = 12.2183 (1.65245 vs 20.19005 ms, CI
+[11.319, 12.847]); `m5.uir.cross_domain.scalar_tensor_mix` S = 1.1515 (0.0066
+vs 0.0076 ms); `m5.aig_legacy.layernorm.64x256_f32` S = 1.1507 (0.1181 vs
+0.1359 ms); `m5.aig_uir.layernorm.64x256_f32` S = 1.0668 (0.1191 vs 0.12705
+ms). Losses: sum interpreter S = 0.2056 (84.1705 vs 17.30525 ms); BigInt
+factorial50 interpreter S = 0.2173 (0.03405 vs 0.0074 ms); `elem_chain`
+unfused S = 0.2287 (2.4134 vs 0.55195 ms); `elem_chain` fused S = 0.1671
+(3.27475 vs 0.54735 ms); training `linear_mse_step.b32x64_f32` S = 0.6049
+(0.1349 vs 0.0816 ms; 4,160 params; loss 0.4343302547931671 ->
+0.3816714882850647; exact match with Python; `lowered_to_uir=false`); AIG
+legacy/UIR pairs: matmul 0.6227/0.7321, softmax 0.7990/0.7067, rmsnorm
+0.5597/0.5412, mlp_relu 0.3970/0.3612, embedding 0.1841/0.1703, attention
+0.7286/0.6618, fused_elementwise 0.1094/0.0988. NYXO-ONLY AOT `sum_loop`:
+5.8879 ms, 169.84 ops/s, 9 instructions, stdout `20000100000`.
+
+**Supplementary NYXO-internal pairs (never WIN/LOSS):** `elem_chain` fusion
+2.4134 -> 3.27475 ms, ratio 1.3569, **+35.69% slower** (p = 0.0), fingerprint
+bit-identical - a disclosed regression, no speedup claimed. AIG legacy -> UIR:
+matmul 0.69725 -> 0.6552 ms (-6.03% faster, p = 0.092041, not significant),
+softmax +10.77% (p = 0.000554), layernorm +0.85% (p = 0.007954), rmsnorm
++3.79% (p = 0.003499), mlp_relu +15.02% (p = 1e-06), embedding +3.37%
+(p = 0.155112), attention +8.16% (p = 0.0042), fused_elementwise +11.15%
+(p = 0.000134). All pair fingerprints are bit-identical. Full details:
+`benchmarks/ai/MISSION_5_SCORECARD.md`,
+`benchmarks/ai/results/comparison_m5.md`, `docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md`.
+
+## Protocol 4.0 (Mission 4) - historical rules
 
 1. **Same real implementations, same inputs, same tolerances.** The Rust
    harness (`nyx_ai_bench`) links workspace crates directly and is built in
@@ -544,17 +657,21 @@ reference.
 
 ## Reproducing
 
-Current Protocol 4.0 (repo root, `$env:PYTHONUTF8='1'`):
+Current Protocol 5.0 (repo root, `$env:PYTHONUTF8='1'`):
 
 ```powershell
 cargo build --release --offline -p nyx_ai_bench
-python benchmarks/ai/run_campaign_m4.py --pause-between-blocks 2 --pause-between-steps 0.3
-python benchmarks/ai/compare_results_m4.py
+python benchmarks/ai/run_campaign_m5.py --pause-between-blocks 2 --pause-between-steps 0.3
+python benchmarks/ai/compare_results_m5.py
 ```
 
-This writes only `benchmarks/ai/results/raw_m4/`, `comparison_m4.{json,md}`,
-`methodology_audit_m4.json`, `mission4_manifest.json` and
-`MISSION_4_SCORECARD.md`; it never overwrites Protocol 2.5/3.0 artifacts.
+This writes only `benchmarks/ai/results/raw_m5/`, `comparison_m5.{json,md}`,
+`methodology_audit_m5.json`, `mission5_manifest.json` and
+`MISSION_5_SCORECARD.md`; it never overwrites Protocol 2.5/3.0/4.0 artifacts.
+Historical Protocol 4.0 reproduction is
+`python benchmarks/ai/run_campaign_m4.py --pause-between-blocks 2 --pause-between-steps 0.3`
+then `python benchmarks/ai/compare_results_m4.py` (writes only `*_m4`
+artifacts).
 Historical Protocol 3.0 reproduction is
 `python benchmarks/ai/run_campaign_m3.py --raw-dir benchmarks/ai/results/raw_m3`
 followed by `python benchmarks/ai/compare_results_m3.py`.

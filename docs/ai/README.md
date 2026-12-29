@@ -7,23 +7,34 @@ and sampling, a plain-tensor inference engine with weight-only INT8/INT4
 quantization, fused CPU attention, Hugging Face Llama-subset / ONNX-adjacent
 model interop, an agent/tool/workflow framework, a RAG and vector-search
 toolkit, validated model-format readers/writers, a graph optimiser that is
-also wired into the native compiler pipeline, and (Mission 4) a high-level
-`nyxo.ai` stdlib with a four-line model/compile/dataset/train workflow.
-Everything is reachable from NYXO source through the inherited `nyx_ai`
-package and the new `nyxo.ai` package, and is exercised by the executable
-examples in [`examples/ai/`](../../examples/ai/README.md) and
+also wired into the native compiler pipeline, (Mission 4) a high-level
+`nyxo.ai` stdlib with a four-line model/compile/dataset/train workflow, and
+(Mission 5) the unified `nyx_uir` typed-SSA compiler/runtime that both the
+native pipeline and `nyx_aig` lower into, with a real MASM x86-64 AOT
+backend, a tiered native JIT, an observable execution-strategy layer and the
+`nyxo coverage`/`nyxo strategy` commands. Everything is reachable from NYXO
+source through the inherited `nyx_ai` package and `nyxo.ai`, and is exercised
+by the executable examples in [`examples/ai/`](../../examples/ai/README.md) and
 [`examples/ai/mission4/`](../../examples/ai/mission4/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU. **Protocol 4.0 (Mission 4 — Project Apollo)** is the current protocol for
-the new M4 AI workloads: 11 rows = 10 matched against executable **manual
-NumPy 2.5.2 / OpenBLAS 0.3.34 float32** references + 1 native AVI-encode row
-NYXO-ONLY. Official scorecard (4 ABBA blocks, 30 reps/run, 125/125 row checks,
-7/7 global checks, 7/7 audit checks, `audit_ok=true`): **3 NYXO WIN / 4 NYXO
-LOSS / 3 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**. Tier geomeans (matched
-verified): native 0.6736 (n=1), integrated 0.9450 (n=7: 3/2/2), end-to-end
-0.5414 (n=2: 0/1/1); no cross-tier pooled headline and no GPU row exists in
-Protocol 4.0.
+CPU. **Protocol 5.0 (Mission 5 — Project Omega)** is the current protocol:
+25 rows = 24 matched against executable **manual CPython 3.14.7 / NumPy 2.5.2
+/ OpenBLAS 0.3.34** references + 1 standalone-AOT row NYXO-ONLY. Official
+scorecard (4 ABBA blocks, 30 reps/run, 307/307 row checks, 9/9 global checks,
+9/9 audit checks, `audit_ok=true`): **5 NYXO WIN / 19 NYXO LOSS / 0
+STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**. Tier geomeans (matched verified):
+runtime 0.2876 (n=5), native 14.3542 (n=2), end-to-end 0.6049 (n=1),
+integrated 0.4435 (n=16); no cross-tier pooled headline and no GPU row exists
+in Protocol 5.0. The two native wins are JIT scalar loop rows; losses include
+the UIR scalar interpreter, BigInt factorial, fused/unfused elementwise, the
+training step, and 14 AIG legacy/UIR rows. The `elem_chain` fusion pair is
+35.69% slower with a bit-identical fingerprint, and 7 of 8 AIG legacy->UIR
+pairs are slower (matmul is 6.03% faster but not statistically significant);
+all losses are disclosed. **Protocol 4.0 (Mission 4)** is preserved
+historical: 11 rows = 10 matched manual NumPy float32 references + 1 AVI
+NYXO-ONLY; 3 WIN / 4 LOSS / 3 TIE / 1 NYXO-ONLY / 0 INVALID, 125/125 checks,
+`audit_ok=true`.
 
 **Historical Protocol 3.0 (Mission 3 — Operation Dominance)** remains
 preserved byte-for-byte and is not superseded for its own rows: 75 rows =
@@ -86,8 +97,11 @@ in [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md); the old
 Protocol 3.0 non-wins above remain historical.
 
 See [STATUS.md](STATUS.md) for the component-by-component matrix,
+[NYXO_PROJECT_OMEGA_FINAL_REPORT.md](NYXO_PROJECT_OMEGA_FINAL_REPORT.md) for
+the current 27-topic Mission 5 final report (Protocol 5.0 + unified
+compiler/runtime and inherited state),
 [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md) for the
-current 25-topic Mission 4 report (Protocol 4.0 + inherited Mission 3 state),
+historical 25-topic Mission 4 report (Protocol 4.0 + Mission 3 state),
 [NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md](NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md)
 for the historical final 20-topic Mission 3 report (Protocol 3.0),
 [NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md](NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md) for
@@ -125,6 +139,11 @@ cd ..
 
 # run the AI test corpus (12 .nyx cases compared byte-for-byte)
 cargo test --offline -p nyx_runtime --test ai_runtime
+
+# Mission 5 unified compiler/runtime CLI
+nx coverage examples\hello.nyx --json
+nx strategy examples\hello.nyx --override auto --run --hot 1
+nx strategy examples\hello.nyx --override aot --run
 ```
 
 Ten inherited examples live in [`examples/ai/`](../../examples/ai/README.md):
@@ -159,8 +178,9 @@ check; recorded outputs/timings are in
 | [TRAINING.md](TRAINING.md) | Datasets, training loop, optimisers, losses, schedules, checkpoints, LoRA/quantisation status |
 | [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) | Agent loop, providers, tools and security policies, workflows, memory, RAG pipeline, vector search |
 | [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX (own executor + ONNX Runtime reference), tokenizer JSON, Hugging Face Llama subset: supported subsets, independent fixtures, and remaining gaps |
-| [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers (Protocol 4.0 rules first; Protocol 3.0 and 2.5 rules labelled historical) |
-| [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md) | Current 25-topic Mission 4 report (Protocol 4.0 + inherited Mission 3 state): four-line workflow, `nyxo.ai`, tensor/CPU/GPU, autograd, NN, training, transformers, inference, multimodal, interop, agents, vector, data, compiler, productivity, benchmarks, language/framework/GPU comparisons, correctness, security, tests, limits |
+| [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers (Protocol 5.0 rules first; Protocols 4.0, 3.0 and 2.5 labelled historical) |
+| [NYXO_PROJECT_OMEGA_FINAL_REPORT.md](NYXO_PROJECT_OMEGA_FINAL_REPORT.md) | Current 27-topic Mission 5 final report (Project Omega, Protocol 5.0): unified compiler architecture/UIR/optimiser/AOT/JIT/strategy, scalar and tensor execution, CPU/GPU truthfulness, AI graph optimisation, training verification/results, LLM inference, interop, multimodal, agents, vector search, developer experience, benchmark methodology, C++/Rust and framework comparisons, numerical correctness, tests, limitations, compatibility work |
+| [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md) | Historical 25-topic Mission 4 report (Protocol 4.0 + Mission 3 state): four-line workflow, `nyxo.ai`, tensor/CPU/GPU, autograd, NN, training, transformers, inference, multimodal, interop, agents, vector, data, compiler, productivity, benchmarks, language/framework/GPU comparisons, correctness, security, tests, limits |
 | [NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md](NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md) | Historical final 20-topic Mission 3 report (Protocol 3.0, preserved byte-for-byte): starting scorecard, all 24 former losses, optimizations, before/after, 63 matched rows, 12 GPU rows, training/inference/vector/agent results, numerical correctness, statistics, limitations and next priorities |
 | [NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md](NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md) | Historical final 20-topic Omniversal report (P1-P13, Protocol 2.5; superseded for new measurements, preserved byte-for-byte): architecture, capabilities, benchmark tables at Protocol 2.5, verification, limitations and next priorities |
 | [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Earlier 22-section Mission-2 ecosystem report (Protocol 2.3, historical) |
@@ -191,11 +211,53 @@ security hardening and deterministic fuzz-style regression tests),
 native fast paths and Protocol 3.0),
 [ADR-0026](../adr/0026-high-level-ai-workflow-mission-4-protocol-4.md) (Mission
 4 high-level `nyxo.ai`, media/CLI/VS Code work, Protocol 4.0),
+[ADR-0027](../adr/0027-unified-compiler-runtime-mission-5-protocol-5.md)
+(Mission 5 unified `nyx_uir`, AOT/JIT/strategy, legacy/AIG bridges, Protocol
+5.0),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
 and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (historical
 Protocol 3.0 measured results with Protocol 2.5 preserved below; Protocol 4.0
 results are in `benchmarks/ai/results/comparison_m4.md` and
 `benchmarks/ai/MISSION_4_SCORECARD.md`).
+
+## Unified compiler and runtime (Mission 5)
+
+`crates/nyx_uir` is the single typed SSA shared by the native compiler, AOT,
+JIT and `nyx_aig` (ADR-0027). It represents general values (Int, BigInt,
+Float32/64, Complex, Bool, Str, Bytes, containers, objects, functions,
+closures, exceptions, modules) and tensors (dtype/shape/layout/device/
+ownership/quantisation) with effect/assumption metadata, a verifier, a
+reference semantics and SSA interpreter, a coordinated scalar/tensor/
+cross-domain optimiser with liveness memory planning, a standalone x86-64
+MASM AOT backend (`ml64` + GNU `ld` + MinGW CRT, no C compiler), and a tiered
+JIT (profiling, hot threshold, MASM-to-DLL native code, optional argument
+guards with deopt/invalidate/reprofile, bounded cache, interpreter fallback).
+
+- **Legacy native bridge:** `lower_ir_to_uir` maps legacy SSA to UIR; `nyxo
+  build --aot` uses UIR/MASM when `NYXO_AOT_BACKEND=uir` or no C compiler is
+  present, otherwise the existing C backend. `NYXO_DUMP_UIR` dumps the module.
+  Legacy range analysis marks unproven integer parameters as `Rep::Big`, so
+  parameterised source functions become `BigInt` and run in the UIR
+  interpreter while JIT/AOT explicitly reject them.
+- **`nyx_aig` bridge:** all live AIG nodes lower to UIR (`run_uir`,
+  `NYXO_AIG_BACKEND=uir|unified`); `run_legacy` stays explicit and is the
+  default without the switch. Protocol 5.0 confirms bit-identical
+  fingerprints for all 8 legacy/UIR pairs.
+- **Strategy and CLI:** `nyxo coverage <file> [--json]` and `nyxo strategy
+  <file> [--override auto|interpreter|jit|tensor|gpu|aot] [--run] [--json]
+  [--specialize] [--hot N] [--no-native] [-o PATH]` report/execute through the
+  shared strategy engine. `Gpu` is not faked: UIR execution is CPU-only and
+  the override records a fallback note; standalone AOT requires a zero-argument
+  scalar entry and otherwise reports explicit unsupported errors.
+- **Honest limits:** UIR has no GPU backend; BigInt, tensors, containers,
+  closures, exceptions and print/IO are ineligible for JIT/AOT (AOT only
+  supports constant-string `Print`); `nyxo.ai` and training do not lower to
+  UIR (`lowered_to_uir=false`); the UIR interpreter loses to CPython on the
+  measured scalar sum and BigInt loops; `elem_chain` fusion is 35.69% slower
+  with identical results; 7 of 8 AIG legacy->UIR pairs are slower (matmul
+  6.03% faster, not significant). See
+  [NYXO_PROJECT_OMEGA_FINAL_REPORT.md](NYXO_PROJECT_OMEGA_FINAL_REPORT.md) and
+  `benchmarks/ai/results/comparison_m5.md`.
 
 ## High-level AI workflow (`nyxo.ai`, Mission 4)
 
@@ -327,8 +389,18 @@ that do not import `nyx_ai` do not enter that code path.
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
   `False`). The Mission 4 `nyxo.ai` stdlib is also interpreter/VM-only and is
   not accepted by AOT.
-- Protocol 4.0 (Mission 4) matched results on the reference host (see
-  `benchmarks/ai/MISSION_4_SCORECARD.md`, `mission4_manifest.json`,
+- Protocol 5.0 (Mission 5) matched results on the reference host (see
+  `benchmarks/ai/MISSION_5_SCORECARD.md`, `mission5_manifest.json`,
+  `benchmarks/ai/results/comparison_m5.md`, `benchmarks/ai/AI_BENCHMARK_PROTOCOL_5.md`
+  and `NYXO_PROJECT_OMEGA_FINAL_REPORT.md`; 25 rows, 24 matched against manual
+  CPython 3.14.7/NumPy 2.5.2 references, 1 AOT row NYXO-ONLY, 307/307 row
+  checks, 9/9 global, 9/9 audit, `audit_ok=true`, 4 ABBA blocks at 30
+  reps/run): **5 WIN / 19 LOSS / 0 TIE / 1 NYXO-ONLY**. Tier geomeans
+  (matched): runtime 0.2876 (n=5), native 14.3542 (n=2), end-to-end 0.6049
+  (n=1), integrated 0.4435 (n=16). All 19 losses and the fusion/AIG->UIR pair
+  regressions are disclosed in the report and `comparison_m5.md`.
+- Historical Protocol 4.0 (Mission 4) matched results on the reference host
+  (see `benchmarks/ai/MISSION_4_SCORECARD.md`, `mission4_manifest.json`,
   `benchmarks/ai/results/comparison_m4.md`, `benchmarks/ai/AI_BENCHMARK_PROTOCOL_4.md`
   and `NYXO_MISSION_4_FINAL_REPORT.md`; 11 rows, 10 matched against manual
   NumPy 2.5.2/OpenBLAS 0.3.34 float32 references, 1 AVI-encode row NYXO-ONLY,

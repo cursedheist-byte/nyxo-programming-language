@@ -2,7 +2,7 @@
 
 **A Python-compatible language with a native compiler, an integrated runtime, and built-in application and AI tooling.**
 
-> **Status: 0.1.0 tiered runtime, native AOT compiler and native AI stack.** A Rust front end (lexer, parser, diagnostics) and runtime live under `crates/`. The original tree-walking interpreter is retained as **Tier 0** (reference/fallback); the default build adds a verified bytecode VM and integer specialization (Tiers 1-2), a native x86-64 JIT for hot pure-integer functions and loops (Tier 3), and a typed-SSA native AOT compiler (`nyxo build --aot`) that compiles all 18 canonical benchmark suites within its documented static subset. `nyxo run examples/hello.nyx` prints `Hello, World!` and the test corpus passes. Performance is measured against CPython, optimized C++ and Rust in [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md). A native, CPU-first AI stack (`nyx_tensor`, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_aig`, `nyx_media`, `nyx_data`, exposed to NYXO as `nyx_ai` and, since Mission 4, the high-level `nyxo.ai` four-line workflow) adds tensors, autograd, neural networks, a transformer language model, training, agents, RAG, validated model formats and media/data tooling; see [AI stack](#ai-stack-native-cpu-first) and [`docs/ai/`](docs/ai/README.md). CUDA is not compiled or tested, the Python/PyTorch sidecar and integrated directives (`@web`, `@database` extensions, etc.) are not implemented, and the licence remains unresolved.
+> **Status: 0.1.0 tiered runtime, native AOT compiler and native AI stack.** A Rust front end (lexer, parser, diagnostics) and runtime live under `crates/`. The original tree-walking interpreter is retained as **Tier 0** (reference/fallback); the default build adds a verified bytecode VM and integer specialization (Tiers 1-2), a native x86-64 JIT for hot pure-integer functions and loops (Tier 3), and a typed-SSA native AOT compiler (`nyxo build --aot`) that compiles all 18 canonical benchmark suites within its documented static subset. `nyxo run examples/hello.nyx` prints `Hello, World!` and the test corpus passes. Performance is measured against CPython, optimized C++ and Rust in [`benchmarks/NYXO_PERFORMANCE_REPORT.md`](benchmarks/NYXO_PERFORMANCE_REPORT.md). A native, CPU-first AI stack (`nyx_tensor`, `nyx_autograd`, `nyx_nn`, `nyx_agents`, `nyx_aig`, `nyx_media`, `nyx_data`, exposed to NYXO as `nyx_ai` and, since Mission 4, the high-level `nyxo.ai` four-line workflow) adds tensors, autograd, neural networks, a transformer language model, training, agents, RAG, validated model formats and media/data tooling; see [AI stack](#ai-stack-native-cpu-first) and [`docs/ai/`](docs/ai/README.md). Mission 5 adds `nyx_uir`, one typed-SSA compiler/runtime shared by the native pipeline and `nyx_aig`, with a working MASM x86-64 AOT backend, a tiered native JIT, observable execution-strategy selection and `nyxo coverage`/`nyxo strategy`; current benchmark results are Protocol 5.0 (5 WIN / 19 LOSS / 0 TIE / 1 NYXO-ONLY, all losses disclosed). CUDA is not compiled or tested, the Python/PyTorch sidecar and integrated directives (`@web`, `@database` extensions, etc.) are not implemented, and the licence remains unresolved.
 
 ## Getting started
 
@@ -37,7 +37,32 @@ nyxo new demo                            # scaffold nyxo.json, main.nyx, tests/b
 nyxo doctor --json                       # CPU, JIT, OpenCL/CUDA probes and AOT compiler availability
 nyxo deploy demo                         # bundle in dist\demo\ (app/, run.cmd, run.sh, SHA-256 manifest)
 nyxo verify dist\demo                    # re-check manifest, sizes, checksums and unlisted files
+nyxo coverage examples\hello.nyx --json  # Mission 5: legacy->UIR lowering + AOT coverage
+nyxo strategy examples\hello.nyx --override auto --run --hot 1   # observable strategy
+nyxo strategy examples\hello.nyx --override aot --run            # standalone MASM AOT executable
 ```
+
+- **Unified compiler/runtime (Mission 5):** `nyx_uir` (10,006 source lines)
+  defines one typed SSA covering general values (Int, BigInt, Float32/64,
+  Complex, Bool, Str, Bytes, containers, objects, functions, closures,
+  exceptions, modules) and tensors (dtype/shape/layout/device/ownership/
+  quantisation) with effect/assumption metadata, a verifier, reference
+  evaluator/interpreter, shared scalar/tensor/cross-domain optimiser with
+  memory planning, a standalone MASM x86-64 AOT backend (`ml64` + GNU `ld` +
+  MinGW CRT, no C compiler) and a tiered JIT (profiling, hot threshold,
+  argument guards, deopt/invalidate/reprofile, bounded cache, interpreter
+  fallback). Legacy native IR and `nyx_aig` lower into it; `nyxo build --aot`
+  uses UIR/MASM when `NYXO_AOT_BACKEND=uir` or no C compiler is found.
+  Honest limits: AOT/JIT cover only the scalar subset (no BigInt, tensors,
+  containers, closures, exceptions or general I/O; float `Mod` unsupported;
+  no interpreter fallback inside AOT output); UIR execution is CPU-only;
+  `nyxo.ai` and training do not lower to UIR; untouched legacy range
+  inference makes parameterised source functions interpreter-only. Protocol
+  5.0 measured 5 WIN / 19 LOSS / 0 TIE / 1 NYXO-ONLY (307/307 checks,
+  `audit_ok=true`), including 35.69%-slower `elem_chain` fusion and 7/8 AIG
+  legacy->UIR pairs slower with bit-identical results. See
+  [`docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md`](docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md)
+  and [ADR-0027](docs/adr/0027-unified-compiler-runtime-mission-5-protocol-5.md).
 
 - **Project and deployment tooling (`new`/`doctor`/`deploy`/`verify`):**
   `nyxo new <dir>` creates a project with a `nyxo.json` manifest
@@ -115,7 +140,8 @@ AOT):
 | Multimodal (`nyx_media`) | Dependency-free PNG/BMP/PPM/PGM image decode/encode/resize/crop/tensor, WAV/STFT/log-mel/MFCC audio preprocessing, M4 uncompressed 24-bit RGB AVI encode/decode, temporal sampling and patch embedding | Implemented, tested; historical Protocol 3.0 media 4/4 wins vs Pillow/NumPy/zlib; M4 AVI encode row NYXO-ONLY (727.82 MB/s, 8/8 checks); no ASR/TTS |
 | Data (`nyx_data`) | Dependency-free columnar engine: RFC 4180 CSV/JSONL, typed columns, filter, stable multi-key sort, hash group-by/join, split, bounded worker pool for large deterministic gathers | Implemented, tested; historical Protocol 3.0 data 5/5 wins vs pandas 3.0.5; M4 `nyxo.ai.Dataset` wraps loading for training only |
 | Formats (`nyx_nn::formats` / `nyx_nn::hf`) | Safetensors read/write, GGUF v3 subset (F32/F16/BF16, Q8_0), ONNX subset + executor, tokenizer JSON, Hugging Face Llama-subset config/state-dict loader, M4 `nyxo.model.v1` checkpoints | Validated subsets with independent fixtures; ONNX Runtime 1.30.0 used as reference; no real production checkpoint loaded offline |
-| Graph optimiser (`nyx_aig`) | Constant folding, simplification, CSE, elementwise fusion, dead elimination, static specialisation, kernel selection/cache, memory planning, compiled execution; analysis-only native compiler hooks; explicit OpenCL f32 graph subset (`GpuCompiledGraph`) | Implemented, tested; native AOT still cannot `import nyx_ai` (AOT accepts a CPU-only tensor subset directly) and does not accept `nyxo.ai` |
+| Graph optimiser (`nyx_aig`) | Constant folding, simplification, CSE, elementwise fusion, dead elimination, static specialisation, kernel selection/cache, memory planning, compiled execution; legacy native compiler hooks; explicit OpenCL f32 graph subset (`GpuCompiledGraph`); Mission 5 UIR bridge (`run_uir`, cached module, `NYXO_AIG_BACKEND=uir\|unified`, explicit `run_legacy`) | Implemented, tested; all 8 Protocol 5.0 AIG legacy/UIR pairs bit-identical, but 7/8 UIR runs slower than legacy; native AOT still cannot `import nyx_ai` (accepts a CPU-only tensor subset directly) and does not accept `nyxo.ai` |
+| Unified compiler/runtime (`nyx_uir`, Mission 5) | Typed SSA (language + tensor values, metadata, ownership, device, quantisation), verifier, reference interpreter, shared optimiser + memory plan, standalone MASM x86-64 AOT, tiered JIT (guards/deopt/cache/fallback), strategy/coverage engine, `nyxo coverage`/`nyxo strategy`; legacy-IR and AIG bridges | Implemented and tested; Protocol 5.0: JIT wins 16.86x/12.22x on two scalar loops, cross-domain 1.15x win, standalone AOT row correct (9 instructions), but interpreter/BigInt/training/AIG rows lose and fusion regresses; UIR is CPU-only; AOT/JIT scalar subset only |
 | Hardware | CPU backend with runtime AVX1/scalar dispatch; OpenCL 1.1 GPU backend (GT 730, dynamically loaded runtime); explicit CUDA probe that reports unavailable and fails requests | **CUDA unavailable**: not compiled, not tested, never substituted with CPU; `nyxo.ai` device selection is CPU-only here |
 | High-level API & tooling (Mission 4) | `nyxo.ai` stdlib (`Sequential`, `Dense`, `compile`/`fit`/`evaluate`/`predict`, `Dataset`, `save`/`load_model`, LoRA, vision/audio/video); `nyxo ai` subcommands init, check, devices, doctor, benchmark, train, infer; VS Code AI commands/completions/snippets | Implemented and tested (64 direct names, 17 submodules; 6 examples A–F; headless VS Code smoke only) |
 
@@ -129,46 +155,58 @@ AOT):
   in total. Run with `nyxo run examples/ai/01_tensor_basics.nyx` or
   `nyxo run examples/ai/mission4/a_classification.nyx`; the M4 runner is
   `python examples/ai/mission4/run_examples.py --bin <release nyxo.exe>`.
-- **Tests:** `cargo test --offline --workspace` runs 464 tests (0 failures,
-  0 ignored) across 63 result lines, 32 more than the Mission 3 432-test
-  baseline, including `tests/corpus.rs` (163 output + 17 error cases),
-  12 byte-exact `.nyx` AI cases in `tests/ai_runtime.rs`, GPU graph tests,
-  M4 `nyxo_api` (16), `nyxo_media` (4), `mission4_examples` (2),
-  `nyx_media/tests/video_test.rs` (4), `nyxo_cli/tests/ai_cli.rs` (2),
-  3 inline `tooling` tests, 1 new `optim_losses` test, and the AI crates'
-  unit/integration tests. `cargo check --offline --workspace` exits 0; the
-  release CLI build emits 79 `nyx_runtime` warnings. `cargo fmt --check` could
-  not run on the build host because `rustfmt` is not installed for the GNU
-  toolchain.
-- **Benchmarks:** The current **Protocol 4.0 (Mission 4)** scorecard lives in
-  [`benchmarks/ai/MISSION_4_SCORECARD.md`](benchmarks/ai/MISSION_4_SCORECARD.md)
-  and [`benchmarks/ai/results/comparison_m4.md`](benchmarks/ai/results/comparison_m4.md);
-  [`benchmarks/ai/RESULTS.md`](benchmarks/ai/RESULTS.md) preserves the
-  historical Protocol 3.0 and Protocol 2.5 results. Protocol 4.0: 11 rows = 10
-  matched against executable
-  **manual NumPy 2.5.2/OpenBLAS 0.3.34 float32** references + 1 native AVI
-  encode row NYXO-ONLY. Official scorecard (4 ABBA blocks, 30 reps/run, 125/125
-  row checks, 7/7 global, 7/7 audit, `audit_ok=true`): **3 NYXO WIN / 4 NYXO
-  LOSS / 3 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**; tier geomeans (matched)
-  native 0.6736 (n=1), integrated 0.9450 (n=7), end-to-end 0.5414 (n=2); no
-  cross-tier pooled score and no GPU row. Winners: label-smoothed CE forward
-  S = 1.0127, GQA forward 1.2038, block forward 2.4144 (wide CI from untrimmed
-  host spikes). Losses: native BN forward 0.6736, BN1d forward_train 0.5347,
-  BN1d train_step 0.2879, CE backward 0.4776. Ties: MHA forward 0.9954, block
-  train step 1.0180, LoRA Linear forward 0.8998. Historical Protocol 3.0
-  (Mission 3, preserved byte-for-byte): 75 rows = 63 matched + 12 OpenCL GPU
-  NYXO-ONLY; **59 WIN / 1 LOSS / 3 TIE / 12 NYXO-ONLY**; domain geomeans A
-  1.577, B 3.441, C 5.421, D 1.651, E 2.029, F 2.128. NYXO rows are native Rust
-  with no external math/inference library linked. References: manual NumPy
-  float32 for Protocol 4.0; NumPy 2.5.2/OpenBLAS, ONNX Runtime 1.30.0, pandas
-  3.0.5, Pillow 12.3.0/zlib and CPython stdlib for the historical rows, plus
-  manual independent NumPy/stdlib references (PyTorch/TensorFlow/JAX/PEFT/
-  FAISS/hnswlib/LangChain/LangGraph/llama.cpp/Polars/PyArrow/DuckDB/SciPy/
-  OpenCV/PyAV/ffmpeg/CuPy/pyopencl are not installed offline). See
+- **Tests:** `cargo test --offline --workspace` runs 505 tests (0 failures,
+  0 ignored) across 71 result lines, 41 more than the Mission 4 464-test
+  baseline (22 `nyx_uir`, 5 `nyx_aig`, 6 `nyx_runtime`, 8 `nyxo_cli`),
+  including `tests/corpus.rs` (163 output + 17 error cases), 12 byte-exact
+  `.nyx` AI cases in `tests/ai_runtime.rs`, GPU graph tests, Mission 4 tests
+  (`nyxo_api` 16, `nyxo_media` 4, `mission4_examples` 2, video 4, `ai_cli` 2,
+  3 `tooling`, 1 `optim_losses`), and Mission 5 UIR/strategy/bridge tests.
+  `cargo check --offline --workspace` exits 0; `cargo fmt --all -- --check`
+  exits 0 (95 formatting-only tracked `.rs` files separated into a `style:`
+  commit); the release CLI build exits 0 with 80 `nyx_runtime` warnings
+  (pre-existing, not cleaned up).
+- **Benchmarks:** The current **Protocol 5.0 (Mission 5)** scorecard lives in
+  [`benchmarks/ai/MISSION_5_SCORECARD.md`](benchmarks/ai/MISSION_5_SCORECARD.md)
+  and [`benchmarks/ai/results/comparison_m5.md`](benchmarks/ai/results/comparison_m5.md);
+  Protocol 4.0 is preserved in `benchmarks/ai/MISSION_4_SCORECARD.md` /
+  `results/comparison_m4.md`, and [`benchmarks/ai/RESULTS.md`](benchmarks/ai/RESULTS.md)
+  preserves the historical Protocol 3.0 and Protocol 2.5 results. Protocol
+  5.0: 25 rows = 24 matched against executable **manual CPython 3.14.7 /
+  NumPy 2.5.2 / OpenBLAS 0.3.34** references + 1 standalone-AOT row NYXO-ONLY.
+  Official scorecard (4 ABBA blocks, 30 reps/run, 307/307 row checks, 9/9
+  global, 9/9 audit, `audit_ok=true`): **5 NYXO WIN / 19 NYXO LOSS / 0
+  STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**; tier geomeans (matched
+  verified): runtime 0.2876 (n=5), native 14.3542 (n=2), end-to-end 0.6049
+  (n=1), integrated 0.4435 (n=16); no cross-tier pooled score and no GPU row.
+  Winners: JIT `sum_loop` S = 16.8636 (1.03485 vs 17.45125 ms), JIT
+  `float_loop` S = 12.2183, cross-domain scalar/tensor S = 1.1515, LayerNorm
+  legacy S = 1.1507 and UIR S = 1.0668. All 19 losses are disclosed:
+  interpreter `sum_loop` 0.2056, BigInt factorial 0.2173, `elem_chain`
+  unfused/fused 0.2287/0.1671, training step 0.6049 (4,160 params, loss
+  0.4343302547931671 -> 0.3816714882850647, exact match, `lowered_to_uir=false`),
+  and the 14 AIG legacy/UIR rows (matmul 0.6227/0.7321, softmax
+  0.7990/0.7067, rmsnorm 0.5597/0.5412, mlp_relu 0.3970/0.3612, embedding
+  0.1841/0.1703, attention 0.7286/0.6618, fused_elementwise 0.1094/0.0988).
+  Supplementary pairs: `elem_chain` fusion is 35.69% slower with a
+  bit-identical fingerprint; AIG legacy->UIR is -6.03% on matmul (p = 0.092,
+  not significant) and slower on the other 7, all fingerprints bit-identical.
+  Historical Protocol 4.0 (Mission 4, preserved): 11 rows = 10 matched + 1 AVI
+  NYXO-ONLY; **3 WIN / 4 LOSS / 3 TIE / 1 NYXO-ONLY / 0 INVALID**; 125/125
+  checks. Historical Protocol 3.0 (Mission 3, preserved): 75 rows = 63 matched
+  + 12 OpenCL GPU NYXO-ONLY; **59 WIN / 1 LOSS / 3 TIE / 12 NYXO-ONLY**.
+  References are manual Python/NumPy/OpenBLAS (and NumPy, ONNX Runtime, pandas,
+  Pillow/zlib, CPython stdlib for historical rows); PyTorch/TensorFlow/JAX/
+  PEFT/FAISS/hnswlib/LangChain/LangGraph/llama.cpp/Polars/PyArrow/DuckDB/SciPy/
+  OpenCV/PyAV/ffmpeg/CuPy/pyopencl and C++/Rust DL baselines are not installed
+  offline. See
+  [`benchmarks/ai/MISSION_5_SCORECARD.md`](benchmarks/ai/MISSION_5_SCORECARD.md),
   [`benchmarks/ai/MISSION_4_SCORECARD.md`](benchmarks/ai/MISSION_4_SCORECARD.md),
   [`benchmarks/ai/MISSION_3_SCORECARD.md`](benchmarks/ai/MISSION_3_SCORECARD.md),
+  [`docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md`](docs/ai/NYXO_PROJECT_OMEGA_FINAL_REPORT.md),
   [`docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`](docs/ai/NYXO_MISSION_4_FINAL_REPORT.md),
   [`docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`](docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md),
+  [`docs/adr/0027-unified-compiler-runtime-mission-5-protocol-5.md`](docs/adr/0027-unified-compiler-runtime-mission-5-protocol-5.md),
   [`docs/adr/0026-high-level-ai-workflow-mission-4-protocol-4.md`](docs/adr/0026-high-level-ai-workflow-mission-4-protocol-4.md)
   and [`docs/adr/0025-ai-performance-mission-3-protocol-3.md`](docs/adr/0025-ai-performance-mission-3-protocol-3.md).
 - **Docs and decisions:** [`docs/ai/`](docs/ai/README.md) (architecture, status
