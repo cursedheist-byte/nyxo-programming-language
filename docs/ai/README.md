@@ -6,26 +6,37 @@ network layers and optimisers, a small transformer language model with KV cache
 and sampling, a plain-tensor inference engine with weight-only INT8/INT4
 quantization, fused CPU attention, Hugging Face Llama-subset / ONNX-adjacent
 model interop, an agent/tool/workflow framework, a RAG and vector-search
-toolkit, validated model-format readers/writers, and a graph optimiser that is
-also wired into the native compiler pipeline. Everything is reachable from NYXO
-source through the `nyx_ai` package and is exercised by the executable examples
-in [`examples/ai/`](../../examples/ai/README.md).
+toolkit, validated model-format readers/writers, a graph optimiser that is
+also wired into the native compiler pipeline, and (Mission 4) a high-level
+`nyxo.ai` stdlib with a four-line model/compile/dataset/train workflow.
+Everything is reachable from NYXO source through the inherited `nyx_ai`
+package and the new `nyxo.ai` package, and is exercised by the executable
+examples in [`examples/ai/`](../../examples/ai/README.md) and
+[`examples/ai/mission4/`](../../examples/ai/mission4/README.md).
 
 **Current status in one line:** all of the above is implemented and tested on
-CPU. **Protocol 3.0 (Mission 3 — Operation Dominance)** measures 75 benchmark
-rows: 63 matched against executable external/manual references + 12 real
-OpenCL GPU rows NYXO-ONLY (no CUDA, no external GPU framework). Official
-scorecard (4 ABBA blocks, 75/75 validated, 785 checks, 0 failed): **59 NYXO WIN
-/ 1 NYXO LOSS / 3 STATISTICAL TIE / 12 NYXO-ONLY**; old 38 rows 36 WIN / 0
-LOSS / 2 TIE (all 24 former losses now win), new 25 rows 23 WIN / 1 LOSS / 1
-TIE. Domain geomeans (matched): A 1.577 (12 matched; 12 GPU NYXO-only), B
-3.441 (9), C 5.421 (16), D 1.651 (15), E 2.029 (6), F 2.128 (5). All NYXO rows
-are native Rust with no external math/inference library linked; references are
-NumPy/OpenBLAS, ONNX Runtime 1.30.0, pandas 3.0.5, Pillow 12.3.0/zlib and
-CPython stdlib for the original 38 rows, and manual independent NumPy/stdlib
-references for the 25 new rows (not PyTorch, TensorFlow, JAX, PEFT, FAISS,
-hnswlib, LangChain, LangGraph or llama.cpp, none of which are installed
-offline).
+CPU. **Protocol 4.0 (Mission 4 — Project Apollo)** is the current protocol for
+the new M4 AI workloads: 11 rows = 10 matched against executable **manual
+NumPy 2.5.2 / OpenBLAS 0.3.34 float32** references + 1 native AVI-encode row
+NYXO-ONLY. Official scorecard (4 ABBA blocks, 30 reps/run, 125/125 row checks,
+7/7 global checks, 7/7 audit checks, `audit_ok=true`): **3 NYXO WIN / 4 NYXO
+LOSS / 3 STATISTICAL TIE / 1 NYXO-ONLY / 0 INVALID**. Tier geomeans (matched
+verified): native 0.6736 (n=1), integrated 0.9450 (n=7: 3/2/2), end-to-end
+0.5414 (n=2: 0/1/1); no cross-tier pooled headline and no GPU row exists in
+Protocol 4.0.
+
+**Historical Protocol 3.0 (Mission 3 — Operation Dominance)** remains
+preserved byte-for-byte and is not superseded for its own rows: 75 rows =
+63 matched against executable external/manual references + 12 real OpenCL GPU
+rows NYXO-ONLY (no CUDA, no external GPU framework); **59 NYXO WIN / 1 NYXO
+LOSS / 3 STATISTICAL TIE / 12 NYXO-ONLY**; domain geomeans A 1.577, B 3.441,
+C 5.421, D 1.651, E 2.029, F 2.128. All NYXO rows are native Rust with no
+external math/inference library linked; references are NumPy/OpenBLAS, ONNX
+Runtime 1.30.0, pandas 3.0.5, Pillow 12.3.0/zlib and CPython stdlib for the
+original 38 rows, manual independent NumPy/stdlib references for the 25 new
+rows, and manual NumPy float32 references for Protocol 4.0. PyTorch,
+TensorFlow, JAX, PEFT, FAISS, hnswlib, LangChain, LangGraph and llama.cpp are
+not installed offline and were not measured.
 
 Training includes a public finite-difference gradcheck API, fixed partial-group
 gradient accumulation and exact dropout checkpoint resume, with F32-only
@@ -61,9 +72,24 @@ statistical ties (LayerNorm S = 1.041, filtered VectorIndex S = 0.971,
 sequential tool batch S = 0.991). The fused CPU attention kernel is not
 FlashAttention; HF/ONNX support is a validated subset.
 
+**Mission 4 adds** the high-level `nyxo.ai` stdlib (64 direct names, 17
+submodules; real forward/backward/optimizer parameter updates, Dataset, compile,
+fit, evaluate, predict, save/load `nyxo.model.v1` checkpoints), `BatchNorm1d`,
+label-smoothed cross-entropy, `MultiHeadAttention`/GQA/`TransformerBlock`
+training, `Linear` LoRA attach/merge, image/audio/video runtime bindings
+(PNG/BMP/PPM/PGM, WAV features, uncompressed 24-bit AVI), `nyxo ai
+init|check|devices|doctor|benchmark|train|infer`, and VS Code AI commands.
+CUDA is still not compiled, `nyxo.ai` runs on the interpreter/VM (not native
+AOT), and `audio.transcribe`/`audio.speak` deliberately raise
+`NotImplementedError`. Protocol 4.0's four losses and three ties are disclosed
+in [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md); the old
+Protocol 3.0 non-wins above remain historical.
+
 See [STATUS.md](STATUS.md) for the component-by-component matrix,
+[NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md) for the
+current 25-topic Mission 4 report (Protocol 4.0 + inherited Mission 3 state),
 [NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md](NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md)
-for the current final 20-topic Mission 3 report (Protocol 3.0),
+for the historical final 20-topic Mission 3 report (Protocol 3.0),
 [NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md](NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md) for
 the historical final 20-topic report (P1-P13, Protocol 2.5; superseded for new
 measurements, preserved byte-for-byte), and
@@ -76,15 +102,32 @@ protocol-2.3 Mission-2 ecosystem report.
 # build the CLI (workspace .cargo/config.toml redirects target-dir)
 cargo build --offline -p nyxo_cli
 
-# run any AI example
+# Mission 4 four-line workflow example (interpreter/VM; AOT does not support it)
+E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\mission4\a_classification.nyx
+
+# run any inherited AI example
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\01_tensor_basics.nyx
 E:\nyxo-target\x86_64-pc-windows-gnu\debug\nyxo.exe run examples\ai\04_transformer_lm.nyx
 
-# run the AI test corpus (10 .nyx cases compared byte-for-byte)
+# CLI AI workflow (nx = path to built nyxo.exe)
+nx ai doctor
+nx ai devices
+nx ai benchmark --quick
+nx ai check examples\ai\mission4\a_classification.nyx
+
+# scaffolded project: check, train entry point, checkpoint, infer entry point
+nx ai init demo-ai
+cd demo-ai
+nx ai check main.nyx train.nyx infer.nyx
+nx ai train train.nyx --epochs 4 --batch-size 8 --lr 0.02 --checkpoint model.nyxk
+nx ai infer infer.nyx --input "0.1,0.2" --checkpoint model.nyxk
+cd ..
+
+# run the AI test corpus (12 .nyx cases compared byte-for-byte)
 cargo test --offline -p nyx_runtime --test ai_runtime
 ```
 
-Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
+Ten inherited examples live in [`examples/ai/`](../../examples/ai/README.md):
 
 | Example | Shows |
 |---|---|
@@ -99,6 +142,14 @@ Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
 | `09_aot_tensors.nyx` | CPU-only `nyx_ai` subset that runs under the interpreter and `nyxo build --aot` (static validation, device folding, f32 fusion) |
 | `10_inference_quantization.nyx` | INT8/INT4 weight-only quantization, reference vs fused attention, HF config/state-dict/checkpoint interop, `InferenceEngine` cached decode and greedy generation |
 
+Mission 4 adds six executed examples in
+[`examples/ai/mission4/`](../../examples/ai/mission4/README.md):
+`a_classification.nyx`, `b_regression.nyx`, `c_image_classification.nyx`,
+`d_transformer_lm.nyx`, `e_finetune_lora.nyx` and `f_inference.nyx`. All six
+run against the rebuilt release CLI and print their own computed `X_OK True`
+check; recorded outputs/timings are in
+[`examples/ai/mission4/results/EXAMPLES_M4_RESULTS.md`](../../examples/ai/mission4/results/EXAMPLES_M4_RESULTS.md).
+
 ## Documents
 
 | Document | Contents |
@@ -108,8 +159,9 @@ Ten examples live in [`examples/ai/`](../../examples/ai/README.md):
 | [TRAINING.md](TRAINING.md) | Datasets, training loop, optimisers, losses, schedules, checkpoints, LoRA/quantisation status |
 | [AGENTS_AND_RAG.md](AGENTS_AND_RAG.md) | Agent loop, providers, tools and security policies, workflows, memory, RAG pipeline, vector search |
 | [INTEROP.md](INTEROP.md) | Safetensors, GGUF, ONNX (own executor + ONNX Runtime reference), tokenizer JSON, Hugging Face Llama subset: supported subsets, independent fixtures, and remaining gaps |
-| [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers (Protocol 3.0 rules first; Protocol 2.5 rules labelled historical) |
-| [NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md](NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md) | Current final 20-topic Mission 3 report (Protocol 3.0): starting scorecard, all 24 former losses, optimizations, before/after, 63 matched rows, 12 GPU rows, training/inference/vector/agent results, numerical correctness, statistics, limitations and next priorities |
+| [BENCHMARKS.md](BENCHMARKS.md) | Methodology, how to reproduce, where raw results live, how to read the numbers (Protocol 4.0 rules first; Protocol 3.0 and 2.5 rules labelled historical) |
+| [NYXO_MISSION_4_FINAL_REPORT.md](NYXO_MISSION_4_FINAL_REPORT.md) | Current 25-topic Mission 4 report (Protocol 4.0 + inherited Mission 3 state): four-line workflow, `nyxo.ai`, tensor/CPU/GPU, autograd, NN, training, transformers, inference, multimodal, interop, agents, vector, data, compiler, productivity, benchmarks, language/framework/GPU comparisons, correctness, security, tests, limits |
+| [NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md](NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md) | Historical final 20-topic Mission 3 report (Protocol 3.0, preserved byte-for-byte): starting scorecard, all 24 former losses, optimizations, before/after, 63 matched rows, 12 GPU rows, training/inference/vector/agent results, numerical correctness, statistics, limitations and next priorities |
 | [NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md](NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md) | Historical final 20-topic Omniversal report (P1-P13, Protocol 2.5; superseded for new measurements, preserved byte-for-byte): architecture, capabilities, benchmark tables at Protocol 2.5, verification, limitations and next priorities |
 | [NYXO_AI_ECOSYSTEM_REPORT.md](NYXO_AI_ECOSYSTEM_REPORT.md) | Earlier 22-section Mission-2 ecosystem report (Protocol 2.3, historical) |
 
@@ -137,10 +189,49 @@ extension CLI integration and headless smoke harness),
 security hardening and deterministic fuzz-style regression tests),
 [ADR-0025](../adr/0025-ai-performance-mission-3-protocol-3.md) (Mission 3
 native fast paths and Protocol 3.0),
+[ADR-0026](../adr/0026-high-level-ai-workflow-mission-4-protocol-4.md) (Mission
+4 high-level `nyxo.ai`, media/CLI/VS Code work, Protocol 4.0),
 [`benchmarks/ai/`](../../benchmarks/ai/README.md) (permanent benchmark suite),
-and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (measured
-results for the reference host, Protocol 3.0 first with historical Protocol
-2.5 preserved below).
+and [`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md) (historical
+Protocol 3.0 measured results with Protocol 2.5 preserved below; Protocol 4.0
+results are in `benchmarks/ai/results/comparison_m4.md` and
+`benchmarks/ai/MISSION_4_SCORECARD.md`).
+
+## High-level AI workflow (`nyxo.ai`, Mission 4)
+
+```python
+import nyxo.ai as ai
+
+model = ai.Sequential([ai.Dense(2, 16), ai.GELU(), ai.Dense(16, 3)])
+model.compile(optimizer=ai.AdamW(lr=0.03), loss=ai.CrossEntropy(), metrics=["accuracy"])
+data = ai.Dataset.from_csv(".tmp/mission4/a_classification.csv", target="label", normalize=True)
+history = model.fit(data, epochs=80, batch_size=8, verbose=False, seed=7)
+```
+
+`nyxo.ai` is the Mission 4 high-level stdlib (64 direct names, 17 submodules:
+`tensor`, `autograd`, `nn`, `optim`, `losses`, `data`, `models`, `inference`,
+`agents`, `vector`, `train`, `device`, `graph`, `formats`, `vision`, `audio`,
+`video`). The four lines perform real forward passes, backward passes and
+optimizer parameter updates on the interpreter/VM tier 3; `compile`, `fit`,
+`evaluate`, `predict`/`predict_classes`/`predict_proba`, `summary`,
+`save`/`ai.load_model`, `save_checkpoint`/`load_checkpoint` (format
+`nyxo.model.v1`, magic `NYXOMOD1`), `Dataset` (`from_csv`, `from_json`,
+`from_jsonl`, `from_arrays`, `from_tensor`, `from_images`, `from_text`; split,
+shuffle, normalize, take/head/tail, batch/batches, to_dict), SGD/Adam/AdamW,
+8 losses including label smoothing, schedules, early stopping, metrics,
+BatchNorm1D, LoRA `attach_lora`/`merge_lora`, and `vision`/`audio`/`video`
+helpers over `nyx_media` are available. Limits: `nyxo.ai` is not supported by
+native AOT, `audio.transcribe`/`audio.speak` raise `NotImplementedError`,
+saving a model with unmerged LoRA adapters raises `NotImplementedError`, and
+custom `ai.Model` subclass checkpoint save/load is explicitly unsupported
+(the built-in model graph checkpoints). `nyxo ai check` is a front-end parse
+check, not AI semantic analysis or graph capture.
+
+CLI: `nyxo ai init [dir]`, `check <file>...`, `devices`, `doctor [path]`,
+`benchmark [--quick]`, `train <file> [--epochs --batch-size --lr --checkpoint
+--resume --quiet]`, `infer <file> [--input --checkpoint --max-new-tokens
+--temperature --top-k --top-p --seed --quiet]`. All accept `--json` where
+documented; `train` and `infer` execute the file on tier 3.
 
 ## Runtime API at a glance
 
@@ -234,8 +325,24 @@ that do not import `nyx_ai` do not enter that code path.
   (`examples/ai/09_aot_tensors.nyx`). `Var`/autograd, `nn`, `optim`, `losses`,
   `formats`, `agents`, `data` and `graph` are rejected by AOT and run on the
   tiered interpreter/VM; AOT has no OpenCL backend (`gpu_available()` folds to
-  `False`).
-- Protocol 3.0 (Mission 3) matched results on the reference host (see
+  `False`). The Mission 4 `nyxo.ai` stdlib is also interpreter/VM-only and is
+  not accepted by AOT.
+- Protocol 4.0 (Mission 4) matched results on the reference host (see
+  `benchmarks/ai/MISSION_4_SCORECARD.md`, `mission4_manifest.json`,
+  `benchmarks/ai/results/comparison_m4.md`, `benchmarks/ai/AI_BENCHMARK_PROTOCOL_4.md`
+  and `NYXO_MISSION_4_FINAL_REPORT.md`; 11 rows, 10 matched against manual
+  NumPy 2.5.2/OpenBLAS 0.3.34 float32 references, 1 AVI-encode row NYXO-ONLY,
+  125/125 row checks, `audit_ok=true`, 4 ABBA blocks at 30 reps/run): **3 WIN
+  / 4 LOSS / 3 STATISTICAL TIE / 1 NYXO-ONLY** — native geomean S 0.6736
+  (n=1: BN forward loss 0.6736); integrated geomean 0.9450 (n=7: CE
+  label-smoothing forward win 1.0127, GQA forward win 1.2038, block forward
+  win 2.4144; BN1d forward_train loss 0.5347, CE backward loss 0.4776; MHA
+  forward tie 0.9954, LoRA linear forward tie 0.8998); end-to-end geomean
+  0.5414 (n=2: BN1d train step loss 0.2879, block train step tie 1.0180).
+  Four losses are disclosed; no PyTorch/TensorFlow/JAX/PEFT/C++/GPU baseline
+  was available. `nyx_ai` (inherited API) and `nyxo.ai` differ: the former is
+  unchanged apart from M4 layer additions in `nyx_nn`; the latter is new.
+- Historical Protocol 3.0 (Mission 3) matched results on the reference host (see
   `benchmarks/ai/MISSION_3_SCORECARD.md`, `mission3_manifest.json`,
   `benchmarks/ai/results/comparison_m3.md`, `benchmarks/ai/RESULTS.md` and
   `NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`; 75 rows, 75/75 validation PASS,
@@ -273,8 +380,10 @@ that do not import `nyx_ai` do not enter that code path.
   wins vs pandas 3.0.5, geomean S = 1.023 (CSV read 2.731, group-by 1.864
   wins; filter 0.732, sort 0.984 close, inner join 0.306 losses); 12 GPU rows
   NYXO-only.
-- `nyx_data` is a Rust API and benchmark harness (no `nyx_ai` runtime binding
-  yet): flat scalar columnar tables only (Int/Float/Bool/Str + nulls), CSV
+- `nyx_data` is a Rust API and benchmark harness (`nyx_ai` exposes no
+  columnar/table binding; Mission 4 adds `nyxo.ai.Dataset` over CSV/JSON/JSONL
+  and arrays/tensors/images/text, not the relational operators): flat scalar
+  columnar tables only (Int/Float/Bool/Str + nulls), CSV
   (RFC 4180, type inference, quoted numerics), flat JSONL, filters, stable
   sort, single-key hash group-by with Sum/Mean/Min/Max/Count/CountAll, hash
   inner/left join on identical key types, seeded split. No Parquet/ORC/Arrow,
@@ -295,13 +404,19 @@ that do not import `nyx_ai` do not enter that code path.
   quantized-model benchmark rows are matched against a manual independent
   NumPy dequantize+SGEMM reference (and self-checked against the NYXO f32
   engine); no external quantized runtime is installed offline.
-- `nyx_media` is a Rust API subset (no `nyx_ai` runtime binding yet): PNG
-  (8-bit, non-interlaced, 1/2/4/8-bit greyscale and palette), BMP 24/32
-  BI_RGB, PPM/PGM, WAV PCM/float/extensible, linear resampling, radix-2
-  FFT/STFT/log-mel/MFCC only; 16-bit/interlaced PNG, JPEG/WebP/GIF, MP3/FLAC
-  and other codecs are explicitly rejected. All four media benchmark rows win
-  in Protocol 3.0 (image geomean 2.062, log-mel 3.486); three of four lost in
-  the historical Protocol 2.5.
+- `nyx_media` is a Rust API subset; Mission 4 exposes `nyxo.ai.vision/audio/
+  video` over it (`nyx_ai` itself has no media binding): PNG (8-bit,
+  non-interlaced, 1/2/4/8-bit greyscale and palette), BMP 24/32 BI_RGB,
+  PPM/PGM, WAV PCM/float/extensible, linear resampling, radix-2
+  FFT/STFT/log-mel/MFCC only, and uncompressed 24-bit RGB AVI
+  (`video.rs`, max 200,000 frames; temporal sampling + patch embedding, not a
+  learned audio-visual model). 16-bit/interlaced PNG, JPEG/WebP/GIF,
+  MP3/FLAC/Opus and compressed video codecs are explicitly rejected; there is
+  no ASR or TTS (`audio.transcribe`/`audio.speak` raise `NotImplementedError`).
+  All four inherited media benchmark rows win in Protocol 3.0 (image geomean
+  2.062, log-mel 3.486); the M4 AVI encode row is NYXO-ONLY (1.2667 ms,
+  727.82 MB/s, 8/8 checks). Three of four media rows lost in the historical
+  Protocol 2.5.
 - Model formats are validated subsets (see [INTEROP.md](INTEROP.md)): the
   independent fixtures and ONNX Runtime model reference are real external
   checks, but no real production HF/GGUF/ONNX checkpoint was loaded offline.

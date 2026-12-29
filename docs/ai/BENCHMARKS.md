@@ -1,24 +1,117 @@
 # AI benchmark methodology
 
 The permanent suite is [`benchmarks/ai/`](../../benchmarks/ai/README.md).
-Measured numbers for the reference host are in
-[`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md); raw runs are
-preserved in `benchmarks/ai/results/raw_m3/` (Protocol 3.0) and
-`benchmarks/ai/results/raw/` (historical Protocol 2.5). This page documents the
-rules so results can be interpreted and reproduced honestly.
+Current Protocol 4.0 measured numbers for the reference host are in
+`benchmarks/ai/results/comparison_m4.md` / `.json` and
+`benchmarks/ai/MISSION_4_SCORECARD.md`; historical matched numbers are in
+[`benchmarks/ai/RESULTS.md`](../../benchmarks/ai/RESULTS.md). Raw runs are
+preserved in `benchmarks/ai/results/raw_m4/` (Protocol 4.0, current),
+`benchmarks/ai/results/raw_m3/` (Protocol 3.0, historical) and
+`benchmarks/ai/results/raw/` (Protocol 2.5, historical). This page documents
+the rules so results can be interpreted and reproduced honestly.
 
-**Current static protocol: version 3.0 (Mission 3 — Operation Dominance)**,
-`benchmark_protocol_m3.json` (SHA-256
-`572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c`) and
-`AI_BENCHMARK_PROTOCOL_3.md`. It defines 75 rows: **63 matched** against
-executable external/manual references (38 original Protocol 2.5 workloads +
-25 formerly NYXO-only CPU rows) + **12 real OpenCL GPU rows NYXO-ONLY**
-(indices 54–65). Historical Protocol 2.5 files (`benchmark_protocol.json`,
-`AI_BENCHMARK_MANIFEST.json`, `results/raw/run*`, `results/comparison.*`,
-`docs/ai/NYXO_ULTIMATE_AI_LANGUAGE_REPORT.md`) are byte-for-byte untouched;
-the Protocol 2.5 rules below are preserved as a labelled historical section.
+**Current static protocol: version 4.0 (Mission 4 — Project Apollo)**,
+`benchmark_protocol_m4.json` (SHA-256
+`559eec70775c6b7669e768dd0a38c58d06c0329142376c5c08d3f503facf7f40`, 67,330 B)
+and `AI_BENCHMARK_PROTOCOL_4.md` (24,581 B). It defines **11 rows**: 10 matched
+against executable **manual NumPy 2.5.2 / OpenBLAS 0.3.34 float32** references
+(rows 0–9: `m4.native.batch_norm_forward`, `m4.bn1d.forward_train`,
+`m4.bn1d.train_step`, `m4.ce.label_smoothing.forward`,
+`m4.ce.label_smoothing.backward`, `m4.mha.forward`, `m4.gqa.forward`,
+`m4.block.forward`, `m4.block.train_step`, `m4.lora.linear_forward`) + 1
+native AVI-encode row NYXO-ONLY (`m4.video.avi_encode`, 4×320×240 RGB24).
+Official Protocol 4.0 scorecard: **3 NYXO WIN / 4 NYXO LOSS / 3 STATISTICAL
+TIE / 1 NYXO-ONLY / 0 INVALID**; 125/125 row checks, 7/7 global checks, 7/7
+audit checks, `audit_ok=true`. There are no GPU rows and no C++/Rust/ML-
+framework productivity baselines (not installed/not measured; see the
+limitations below). Historical Protocol 2.5 and Protocol 3.0 files, raw data,
+manifests, comparison outputs and reports are byte-for-byte untouched and are
+documented below as labelled historical sections.
 
-## Protocol 3.0 (Mission 3) — current rules
+## Protocol 4.0 (Mission 4) — current rules
+
+1. **Same real implementations, same inputs, same tolerances.** The Rust
+   harness (`nyx_ai_bench`) links workspace crates directly and is built in
+   release mode (`opt-level=3`, `lto="thin"`, `codegen-units=1`; workspace
+   `Cargo.toml:24-26`). M4 workloads run the new `nyx_nn` components
+   (`BatchNorm1d`, label-smoothed cross-entropy, `MultiHeadAttention`, GQA,
+   `TransformerBlock`, LoRA `Linear`) and the new `nyx_media` AVI encoder. The
+   Python reference (`python_baseline_m4.py`) implements the same float32
+   operations manually in NumPy 2.5.2 / OpenBLAS 0.3.34; it is **manual NumPy**,
+   not PyTorch, TensorFlow, JAX, PEFT, OpenCV or ffmpeg.
+2. **Attribution is explicit and tiers are separate.** Rows are reported per
+   tier and domain, never pooled into a cross-tier headline: `native` (2 rows:
+   1 matched + 1 NYXO-ONLY), `integrated` (7 matched), `end-to-end` (2
+   matched). NYXO rows execute native Rust with no external math library
+   linked; references are direct manual NumPy calls.
+3. **4-block ABBA campaign.** `run_campaign_m4.py --pause-between-blocks 2
+   --pause-between-steps 0.3` ran blocks in ABBA order (block 1 N-P, block 2
+   P-N, block 3 N-P, block 4 P-N), each in a fresh process, for 30 measured
+   reps/run with 2–3 unmeasured warmups declared per row. The campaign ran
+   2026-12-29T10:58:21.716114–10:58:39.779091 UTC and recorded harness SHA-256
+   `2299be55…ae3c` and every raw block hash in `raw_m4/campaign_run.json`.
+4. **Repetition and samples.** 30 measured reps per block per side for every
+   matched row; all 4 blocks pooled in campaign order = 120 samples/side (10
+   rows = 1,200 raw samples per side plus 120 NYXO AVI samples). No outlier
+   trimming: large shared-host reference spikes in `m4.block.forward` (max
+   39.5996 ms, mean 7.4613 ms) and `m4.gqa.forward`/`m4.block.train_step`/
+   `m4.lora.linear_forward` (max 12.976 / 30.904 / 22.908 ms) are retained and
+   show in widened CIs.
+5. **Statistics and strict classification.** Pooled median per side;
+   `S = median(T_ref*) / median(T_NYXO*)`; seeded percentile bootstrap 95% CI
+   for S with 2,000 resamples per side per row, seed = first 64 bits of
+   SHA-256(row id) as u64 (`numpy.random.default_rng`), linear-interpolated
+   2.5%/97.5% percentiles. Two-sided tie- and continuity-corrected normal-
+   approximation Mann-Whitney U is primary at α = 0.01; Welch t is diagnostic.
+   **NYXO WIN** iff S > 1, CI low > 1 and p < 0.01; **NYXO LOSS** iff S < 1,
+   CI high < 1 and p < 0.01; otherwise **STATISTICAL TIE** (even when a CI
+   excludes 1, as in rows 8/9). `0.95 ≤ S ≤ 1.05` flags close comparisons
+   (all matched rows have ≥101 pooled reps/side). NYXO-ONLY rows are never
+   wins or losses.
+6. **Independent validation and audit.** `compare_results_m4.py` (76,509 B,
+   SHA-256 `c3ad3be2…37fac`) independently re-parses raw files, recomputes
+   arithmetic/statistics, validates fingerprints, training-step loss decrease
+   and parameter counts, AVI roundtrip/encoded_bytes/fps/fingerprint, checks
+   historical Protocol 2.5/3.0 hashes unchanged, and exits non-zero on any
+   failure. Official audit: **125/125 row checks, 7/7 global checks, 7/7
+   protocol-audit checks, `audit_ok=true`**. Outputs:
+   `results/comparison_m4.json` / `.md`, `results/methodology_audit_m4.json`,
+   `mission4_manifest.json`, `MISSION_4_SCORECARD.md`.
+7. **Shadow / safe handling of historical artifacts.** Protocol 4.0 writes only
+   new `*_m4` files and `results/raw_m4/`; Protocol 2.5 and Protocol 3.0 files,
+   raw data, manifests, comparisons and reports are not rewritten. Frozen
+   `release/nyxo.exe` was untouched (rebuilt CLI is a separate target artifact).
+8. **What is not in Protocol 4.0.** No GPU rows (CUDA not compiled; OpenCL is
+   inference-only tensor/AIG backend, not in `nyxo.ai` device selection); no
+   PyTorch/TensorFlow/JAX/PEFT/transformers/FAISS/hnswlib/Polars/PyArrow/DuckDB/
+   llama.cpp/SciPy/OpenCV/PyAV/ffmpeg/CuPy/pyopencl installed; no C/C++ compiler
+   (`native_aot` compiler=none) and no reference Rust DL framework; no hosted
+   LLM API key; no energy/hardware performance counters; no per-operator profiler.
+9. **Reproduction (PowerShell, repo root, `$env:PYTHONUTF8='1'`).** Build
+   release harness (`cargo build --release --offline -p nyx_ai_bench`; one
+   Cargo job at a time), then
+   `python benchmarks/ai/run_campaign_m4.py --pause-between-blocks 2 --pause-between-steps 0.3`,
+   then `python benchmarks/ai/compare_results_m4.py`. The runner sets
+   `OPENBLAS_NUM_THREADS=8`/`OMP_NUM_THREADS=8` for Python children and leaves
+   `RUSTFLAGS`/`NYXO_NUM_THREADS`/`RAYON_NUM_THREADS` unset for the harness.
+
+Official Protocol 4.0 outcome: **3 NYXO WIN / 4 NYXO LOSS / 3 STATISTICAL TIE
+/ 1 NYXO-ONLY / 0 INVALID**. Winners: `m4.ce.label_smoothing.forward` S =
+1.0127 (CI [1.002, 1.028], p = 0.0047), `m4.gqa.forward` S = 1.2038, and
+`m4.block.forward` S = 2.4144 (wide CI [1.225, 3.152] from untrimmed reference
+spikes). Losses: `m4.native.batch_norm_forward` S = 0.6736,
+`m4.bn1d.forward_train` S = 0.5347, `m4.bn1d.train_step` S = 0.2879,
+`m4.ce.label_smoothing.backward` S = 0.4776. Ties: `m4.mha.forward` S = 0.9954,
+`m4.block.train_step` S = 1.0180 (CI [1.001, 1.030], p = 0.0194 ≥ 0.01), and
+`m4.lora.linear_forward` S = 0.8998 (CI [0.882, 0.944], p = 0.0193 ≥ 0.01).
+NYXO-ONLY: `m4.video.avi_encode` 1.2667 ms, 727.8187 MB/s, 921,928 bytes,
+roundtrip true, 8/8 checks. Tier geomeans (matched): native 0.6736 (n=1),
+integrated 0.9450 (n=7: 3/2/2), end-to-end 0.5414 (n=2: 0/1/1); domain A
+0.9059 (n=8: 3/3/2), B 0.5414 (n=2: 0/1/1), D NYXO-ONLY (AVI). Full details:
+`benchmarks/ai/MISSION_4_SCORECARD.md`,
+`benchmarks/ai/results/comparison_m4.md`, `docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`.
+
+## Protocol 3.0 (Mission 3) — historical rules
 
 1. **Same real implementations, same inputs, same tolerances.** The Rust
    harness (`nyx_ai_bench`) links the workspace crates directly and is built in
@@ -371,8 +464,28 @@ frameworks/hardware are disclosed in `docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPO
   counts are recorded); no allocator profiling.
 - Mixed precision, sparse kernels, multi-process contention, or cold-start
   CLI latency (the harness measures library-level operations).
+- Protocol 4.0 comparisons against PyTorch, TensorFlow, JAX, PEFT,
+  transformers, OpenCV or ffmpeg: none are installed on this host, so M4 rows
+  use manual NumPy 2.5.2/OpenBLAS 0.3.34 float32 references only; the AVI
+  encode row is NYXO-ONLY. No C++ or Rust deep-learning framework reference is
+  installed, no CUDA GPU row exists, and developer-productivity comparisons
+  against other frameworks are qualitative/unmeasured (no fabricated
+  competitor numbers).
 
 ## Reading the results
+
+**Current Protocol 4.0 (Mission 4)** results are in
+`benchmarks/ai/results/comparison_m4.md` and `MISSION_4_SCORECARD.md`: per-tier
+tables (native/integrated/end-to-end) with 10 matched rows and 1 NYXO-ONLY AVI
+row, S = median(T_ref*)/median(T_NYXO*), bootstrap 95% CIs, Mann-Whitney p,
+per-row verdict and check counts. Read them per tier and per domain; no
+cross-tier pooled score exists. Disclosed losses/ties and reference spikes are
+listed above under Protocol 4.0 rules.
+
+**Historical Protocol 3.0 (Mission 3):** 59 NYXO WIN / 1 NYXO LOSS / 3
+STATISTICAL TIE / 12 NYXO-ONLY across 75 rows, preserved in
+`results/comparison_m3.md` and detailed below in the Protocol 3.0 section.
+Historical Protocol 2.5 figures follow.
 
 `T_NYXO` and `T_ref` are pooled medians of all raw per-rep timings across the
 three runs; `R_t = T_NYXO / T_ref`, `S = T_ref / T_NYXO = 1 / R_t`,
@@ -430,6 +543,21 @@ CIs/statistical tests are provided per row. All 38 matched rows are verified
 reference.
 
 ## Reproducing
+
+Current Protocol 4.0 (repo root, `$env:PYTHONUTF8='1'`):
+
+```powershell
+cargo build --release --offline -p nyx_ai_bench
+python benchmarks/ai/run_campaign_m4.py --pause-between-blocks 2 --pause-between-steps 0.3
+python benchmarks/ai/compare_results_m4.py
+```
+
+This writes only `benchmarks/ai/results/raw_m4/`, `comparison_m4.{json,md}`,
+`methodology_audit_m4.json`, `mission4_manifest.json` and
+`MISSION_4_SCORECARD.md`; it never overwrites Protocol 2.5/3.0 artifacts.
+Historical Protocol 3.0 reproduction is
+`python benchmarks/ai/run_campaign_m3.py --raw-dir benchmarks/ai/results/raw_m3`
+followed by `python benchmarks/ai/compare_results_m3.py`.
 
 See [`benchmarks/ai/README.md`](../../benchmarks/ai/README.md) for exact
 PowerShell commands (release build, 3 runs per harness, `compare_results.py`).

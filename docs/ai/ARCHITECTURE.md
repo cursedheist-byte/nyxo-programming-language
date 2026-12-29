@@ -17,11 +17,15 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
    with native AI class markers, and the native compiler only *analyses* float
    regions for planning without altering emitted code.
 4. **Everything claimed is tested.** Each crate has its own integration tests;
-   the runtime has 9 byte-for-byte `.nyx` AI cases; `benchmarks/ai/compare_results.py`
-   verifies numerical equivalence against independent NumPy/OpenBLAS and
-   ONNX Runtime references plus protocol-declared self-checks for NYXO-only
-   rows, and independently produced format fixtures
-   (`crates/nyx_nn/tests/fixtures/p4/`) validate the format readers.
+   the runtime has 12 byte-for-byte `.nyx` AI cases (Mission 4 adds
+   `11_nyxo_four_line` and `12_nyxo_media`); Protocol 4.0
+   (`benchmarks/ai/compare_results_m4.py`) validates numerical equivalence
+   against independent manual NumPy 2.5.2/OpenBLAS 0.3.34 float32 references
+   plus protocol-declared self-checks, and the historical
+   `compare_results.py`/`compare_results_m3.py` checks remain for Protocol
+   2.5/3.0 against NumPy/ONNX Runtime/manual references. Independently produced
+   format fixtures (`crates/nyx_nn/tests/fixtures/p4/`) validate the format
+   readers.
 
 ## Crate map
 
@@ -30,12 +34,12 @@ either in [STATUS.md](STATUS.md) as partial/unavailable or does not exist.
 | `nyx_tensor` | `crates/nyx_tensor/src/{lib,cpu,ops,nn_ops}.rs` | Dtype/device/storage/views, runtime CPU detection, aligned buffers and pooling, AVX1/scalar kernels, elementwise/broadcast/matmul/reduction ops, NN primitives |
 | `nyx_autograd` | `crates/nyx_autograd/src/{lib,ops,gradcheck}.rs` | `Var` (tensor + graph node), tape construction, reverse-mode backward, no-grad, public finite-difference `gradcheck` API |
 | `nyx_json` | `crates/nyx_json/src/lib.rs` | Dependency-free JSON value/parser/serializer shared by NN formats, agents and benchmarks |
-| `nyx_nn` | `crates/nyx_nn/src/` | Layers, parameters/init, optimisers, losses, schedules, tokenizer (HF BPE subset JSON), datasets/loader, trainer with checkpoint/resume, generation, transformer blocks, `CausalLM`, weight-only quantization (`quant.rs`), attention kernels (`attention.rs`), plain-tensor inference engine (`infer.rs`), Hugging Face config/state-dict/checkpoint interop (`hf.rs`), formats |
+| `nyx_nn` | `crates/nyx_nn/src/` | Layers (incl. M4 `BatchNorm1d` and LoRA attach/merge on `Linear`), parameters/init, optimisers, losses (incl. M4 `cross_entropy_loss_smoothed`), schedules, tokenizer (HF BPE subset JSON), datasets/loader, trainer with checkpoint/resume, generation, transformer blocks (M4 `MultiHeadAttention`/GQA/`TransformerBlock` train paths), `CausalLM`, weight-only quantization (`quant.rs`), attention kernels (`attention.rs`), plain-tensor inference engine (`infer.rs`), Hugging Face config/state-dict/checkpoint interop (`hf.rs`), formats |
 | `nyx_agents` | `crates/nyx_agents/src/` | Messages/roles, providers with retry/rate-limit/SSE streaming, built-in HTTP transport (WinHTTP HTTPS on Windows, plain TCP HTTP fallback), tools/policies/sandbox/audit/budgets/typed args, agent loop with bounded parallel tool batches, workflows/checkpoints, memory store, documents/chunking/embedding/vector index with persistence, HNSW ANN index, retriever/RAG |
-| `nyx_media` | `crates/nyx_media/src/` | Dependency-free image/audio preprocessing: PNG/BMP/PPM decode, PNG/PPM encode, resize/crop/grayscale/tensor/patchify, WAV decode/encode, FFT/STFT/log-mel/MFCC |
+| `nyx_media` | `crates/nyx_media/src/` | Dependency-free image/audio/video preprocessing: PNG/BMP/PPM/PGM decode, PNG/PPM encode, resize/crop/grayscale/tensor/patchify, WAV decode/encode, FFT/STFT/log-mel/MFCC, M4 uncompressed 24-bit RGB AVI encode/decode, temporal sampling and patch embedding (`video.rs`) |
 | `nyx_data` | `crates/nyx_data/src/{value,column,csv,jsonl,table}.rs` | Dependency-free columnar data engine: typed columns with validity bits and a string arena, RFC 4180 CSV reader/writer with type inference, flat JSONL reader, filter, stable multi-key sort, hash group-by, hash join, deterministic split |
 | `nyx_aig` | `crates/nyx_aig/src/{ir,opt,exec,plan,serialize,gpu}.rs` | AI graph IR, shape/dtype inference, optimisation passes, compiled execution with stats, kernel selection/cache, memory planning, static specialisation, JSON serialisation, explicit OpenCL GPU execution of the f32 kernel subset (`GpuCompiledGraph`/`run_graph_gpu`, compile-time rejection of unsupported ops) |
-| `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs` | `nyx_ai` package bridge: native class objects, attribute/method/operator dispatch for the interpreter |
+| `nyx_runtime::ai` | `crates/nyx_runtime/src/ai/{mod,tensor,nn,agents,graph}.rs`, `ai/nyxo/` | `nyx_ai` package bridge (native class objects, attribute/method/operator dispatch) and Mission 4 `nyxo.ai` high-level bridge (`mod.rs`, `spec.rs`, `dataset.rs`, `train.rs`, `device.rs`, `media.rs`) with a registered module surface and native payloads |
 | `nyx_ai_bench` | `benchmarks/ai/harness/` | Release benchmark binary used to produce `benchmarks/ai/results/` |
 
 ## Tensor engine (`nyx_tensor`)
@@ -252,20 +256,31 @@ hardening (ADR-0018) adds:
   `png::decode` (8-bit truecolour/greyscale/alpha and 1/2/4/8-bit
   greyscale/palette with tRNS; per-chunk CRC-32, Adler-32, full scanline
   unfiltering, own stored/fixed/dynamic-Huffman DEFLATE decoder), `bmp::decode`
-  (24/32-bit BI_RGB) or `ppm::decode` (maxval 255). `png::encode` emits
-  filter-0 scanlines with stored-block zlib and CRC-32 chunks; `ppm::encode`
-  writes P6/P5. Ops: `resize_nearest`, `resize_bilinear` (half-pixel centres,
-  clamp-to-edge, round half away from zero), `center_crop`, `to_rgb`,
-  `to_grayscale` (Rec.601 fixed point), `to_tensor` `[C,H,W]` in `[0,1]`,
-  `to_tensor_normalized`, `patchify`, `images_to_tensor`.
+  (24/32-bit BI_RGB) or `ppm::decode` (maxval 255, P6 RGB and P5 greyscale).
+  `png::encode` emits filter-0 scanlines with stored-block zlib and CRC-32
+  chunks; `ppm::encode` writes P6 (RGB) or P5 (greyscale). Ops: `resize_nearest`,
+  `resize_bilinear` (half-pixel centres, clamp-to-edge, round half away from
+  zero), `center_crop`, `to_rgb`, `to_grayscale` (Rec.601 fixed point),
+  `to_tensor` `[C,H,W]` in `[0,1]`, `to_tensor_normalized`, `patchify`,
+  `images_to_tensor`; `MAX_IMAGE_PIXELS = 100_000_000`.
 - **Audio:** `wav::decode` for PCM 8/16/24/32-bit, IEEE float32/64 and
   `WAVE_FORMAT_EXTENSIBLE` (PCM/float subformats); `wav::encode_pcm16`,
   `to_mono`, `resample_linear`; `fft`/`stft_magnitude` (radix-2, symmetric
   Hann window, power spectrum), `mel_filterbank` (HTK), `log_mel_spectrogram`
   (`ln(max(E,1e-10))`), `dct_ii` (orthonormal) for MFCCs.
+- **Video (Mission 4, `video.rs`):** uncompressed 24-bit RGB AVI encode/decode
+  (`Video::new`, `encode_avi`, `decode_avi`, `decode_file`), `sample_temporal`
+  (uniform temporal sampling), `to_tensor`/`from_tensor`, `patch_embedding`
+  and `av_duration_delta` (`MAX_VIDEO_FRAMES = 200_000`); compressed video
+  codecs are rejected. `nyxo.ai.video.embed` is temporal sampling plus patch
+  embedding, not a learned audio-visual model.
 - Unsupported codecs/formats (JPEG/WebP/GIF, 16-bit or interlaced PNG, ADPCM,
-  MP3/FLAC/Opus) return explicit `MediaError::Unsupported`. CPU-only,
-  single-threaded; Rust API only (no `nyx_ai` binding yet).
+  MP3/FLAC/Opus, compressed video) return explicit
+  `MediaError::Unsupported`. CPU-only, single-threaded. The Rust crate has no
+  `nyx_ai` binding; Mission 4 exposes a subset through `nyxo.ai.vision`/
+  `audio`/`video` (`crates/nyx_runtime/src/ai/nyxo/media.rs`), where
+  `audio.transcribe` and `audio.speak` deliberately raise
+  `NotImplementedError` (no ASR/TTS model).
 
 ## Columnar data engine (`nyx_data`, ADR-0020)
 
@@ -309,7 +324,9 @@ CPU-only, single-threaded and return `Result` with explicit `DataError`s.
   `round(n * fraction)` train rows.
 - **Not implemented:** Parquet/ORC/Avro/Arrow, out-of-core/streaming
   operators, multi-threaded execution, SQL, datetime/decimal/list dtypes,
-  secondary indexes. Not exposed through the `nyx_ai` runtime bridge yet.
+  secondary indexes. No `nyx_ai` columnar binding exists; Mission 4's
+  `nyxo.ai.Dataset` wraps CSV/JSON/JSONL loading (plus arrays/tensors/images/
+  text) for training, not `filter`/`sort`/`group_by`/`join`.
 
 ## AI graph optimiser (`nyx_aig`)
 
@@ -357,10 +374,43 @@ crates are mapped onto NYXO exceptions (`RuntimeError`/`TypeError`/`ValueError`
 as appropriate), so `try/except` in NYXO code behaves normally. The package is
 import-only (`import nyx_ai` or `from nyx_ai import ...`).
 
+### High-level `nyxo.ai` bridge (Mission 4)
+
+`nyxo.ai` is a second native module registered by
+`crates/nyx_runtime/src/ai/nyxo/mod.rs` with 64 direct names and 17 submodules
+(`tensor`, `autograd`, `nn`, `optim`, `losses`, `data`, `models`, `inference`,
+`agents`, `vector`, `train`, `device`, `graph`, `formats`, `vision`, `audio`,
+`video`). Its pieces:
+
+- `spec.rs` validates construction specs for optimizers (`SGD`/`Adam`/`AdamW`),
+  losses (`CrossEntropy`, `SoftmaxCrossEntropy`, `NLL`, `MSE`, `MAE`,
+  `BCEWithLogits`, `BCE`, `Huber`, label smoothing validated 0..0.5), devices
+  and model configs.
+- `dataset.rs` builds `Dataset` objects (`from_csv`, `from_json`, `from_jsonl`,
+  `from_arrays`, `from_tensor`, `from_images`, `from_text`; split, shuffle,
+  normalize, take/head/tail, batch/batches, to_dict).
+- `train.rs` implements `compile`, `fit` (validation, early stopping, schedulers,
+  gradient clipping/accumulation, checkpoint/resume), `evaluate`, `predict`,
+  `predict_classes`, `predict_proba`, `summary`, `save`/`load` of
+  `nyxo.model.v1` checkpoints (magic `NYXOMOD1`, SHA-256 checked sections) and
+  `save_checkpoint`/`load_checkpoint`; custom `ai.Model` checkpoint save/load
+  and saving unmerged LoRA adapters raise explicit errors.
+- `device.rs` exposes `device.best()` (here `cpu` only), device listing and
+  explicit CUDA/OpenCL diagnostics; `media.rs` exposes `vision` image helpers,
+  WAV/audio feature helpers and AVI video helpers, with `audio.transcribe` and
+  `audio.speak` raising `NotImplementedError`.
+
+A standard four-line workflow (`Sequential(...)`, `compile(...)`,
+`Dataset.from_csv(...)`, `fit(...)`) runs entirely on the interpreter/VM (tier
+3) and updates parameters for real; it is not supported by native AOT.
+`nyxo ai check` performs lex/parse diagnostics plus string-based detection of
+the workflow, not semantic AI analysis or graph capture.
+
 Native AOT (`nyxo build --aot`) accepts a CPU-only `nyx_ai` subset through the
 boxed C runtime (`NxV`/`NxTensor*`). `Var`/autograd, `nn`, `optim`, `losses`,
-`formats`, `agents`, `data` and `graph` are rejected by the AOT front end and
-run on the tiered interpreter/VM. See ADR-0015.
+`formats`, `agents`, `data`, `graph` and the entire `nyxo.ai` module are
+rejected by the AOT front end and run on the tiered interpreter/VM. See
+ADR-0015 and ADR-0026.
 
 ## Native compiler integration
 
@@ -424,9 +474,16 @@ plain HTTP only), no proxy authentication, client certificates, HTTP/2,
 redirect following or chunked trailers, no hosted-LLM API test, no ANN SIMD
 kernel/GPU/compaction/rebuild or external vector-database adapter, and no
 runtime-bridge exposure of `AnnIndex` or `VectorIndex` persistence yet.
-For multimodal (ADR-0019) and data engineering (ADR-0020): no JPEG/WebP/GIF,
-16-bit/interlaced PNG, MP3/FLAC/Opus, inverse STFT or windowed-sinc resampler;
-no Parquet/ORC/Arrow, streaming/out-of-core or multi-threaded data operators,
-SQL layer or runtime-bridge exposure of `nyx_media`/`nyx_data`.
-See [STATUS.md](STATUS.md), ADR-0016, ADR-0018, ADR-0019, ADR-0020 and
-ADR-0021.
+For multimodal (ADR-0019, Mission 4 video): no JPEG/WebP/GIF, 16-bit/interlaced
+PNG, MP3/FLAC/Opus, compressed video, inverse STFT, windowed-sinc resampler,
+ASR or TTS (`audio.transcribe`/`speak` raise `NotImplementedError`), and no
+learned audio-visual model (`video.embed` is temporal sampling + patch
+embedding). `nyx_media` has no `nyx_ai` binding; `nyxo.ai.vision/audio/video`
+is the only runtime exposure. For data engineering (ADR-0020): no
+Parquet/ORC/Arrow, streaming/out-of-core or multi-threaded data operators, SQL
+layer or `nyx_ai`/`nyxo.ai` binding for `nyx_data`'s relational/table API
+(`nyxo.ai.Dataset` only wraps data loading for training).
+For `nyxo.ai` (ADR-0026): no native AOT support, no mixed precision/GPU
+training/distributed execution, no custom `ai.Model` checkpoint save/load,
+no automatic graph capture, and no real ASR/TTS. See [STATUS.md](STATUS.md),
+ADR-0016, ADR-0018, ADR-0019, ADR-0020, ADR-0021 and ADR-0026.

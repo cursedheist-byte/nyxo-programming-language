@@ -2,7 +2,10 @@
 
 Ten executable `.nyx` programs that use only the real `nyx_ai` API. Run any
 of them from the repository root with a built NYXO CLI on the interpreter/VM
-tiers. Example 09 (CPU tensor subset) also runs as a native AOT binary:
+tiers. Mission 4 adds six high-level `nyxo.ai` examples in
+[`mission4/`](mission4/README.md) (classification, regression, image
+classification, transformer LM, LoRA fine-tuning and inference). Example 09
+(CPU tensor subset) also runs as a native AOT binary:
 
 ```powershell
 cargo build --offline -p nyxo_cli

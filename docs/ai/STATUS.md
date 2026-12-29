@@ -1,21 +1,82 @@
 # AI component status matrix
 
-Status is per component as of Mission 3 (protocol 3.0 / ADR-0025) on the
-reference host (Windows x86_64, 8 logical CPUs, AVX1, no CUDA toolkit,
-offline; real OpenCL 1.1 GPU execution through the NVIDIA driver on a GeForce
-GT 730; ONNX Runtime 1.30.0 CPUExecutionProvider, pandas 3.0.5 and Pillow
-12.3.0 available on the Python side). "Tested" means automated
-tests exist and pass; "benchmarked" means measured results are in
-`benchmarks/ai/RESULTS.md`; "externally validated" means checked against an
-independent implementation/tool, which is called out where it did not happen.
-Protocol 2.5 figures kept in historical notes below are labelled and are
-superseded by the Protocol 3.0 summary in this section.
+Status is per component as of **Mission 4** (Protocol 4.0 / ADR-0026) on the
+reference host (Windows 10 Pro x86_64, Intel i7-3770 4 cores / 8 logical CPUs,
+AVX1 only, no CUDA toolkit, no C/C++ compiler, offline; real OpenCL 1.1 GPU
+inference-only backend through the NVIDIA driver on a GeForce GT 730; Python
+3.14.7 with NumPy 2.5.2/OpenBLAS 0.3.34, ONNX Runtime 1.30.0, pandas 3.0.5 and
+Pillow 12.3.0; PyTorch, TensorFlow, JAX, PEFT, FAISS, hnswlib, llama.cpp and
+other external DL frameworks are not installed). "Tested" means automated
+tests exist and pass; "benchmarked" means measured results are in the current
+Protocol 4.0 artifacts (or the labelled historical Protocol 3.0/2.5 artifacts);
+"externally validated" means checked against an independent
+implementation/tool, which is called out where it did not happen. Mission 3
+and Protocol 2.5 figures kept below are labelled historical and are preserved
+for traceability; Mission 4 did not change the inherited Mission 3 subsystems
+`nyx_tensor`, `nyx_autograd`, `nyx_agents`, `nyx_aig`, `nyx_data`, `nyx_json`
+or `nyx_frontend`.
 
 Legend: **Implemented** = real working code with automated tests; **Partial**
 = working subset with documented gaps; **Unavailable** = explicit error or not
 compiled, never silently substituted.
 
-## Current benchmark status (Protocol 3.0, Mission 3)
+## Current benchmark status (Protocol 4.0, Mission 4)
+
+Official Protocol 4.0 campaign (`benchmarks/ai/results/raw_m4/`, 4 ABBA blocks
+at 30 measured reps/run, independent comparator/auditor
+`compare_results_m4.py`): **11/11 rows valid, 125/125 row checks, 7/7 global
+checks, 7/7 audit checks, `audit_ok=true`, 0 INVALID**. There are 10 matched
+rows against executable **manual NumPy 2.5.2 / OpenBLAS 0.3.34 float32**
+references and 1 native AVI-encode row NYXO-ONLY. Strict scorecard: **3 NYXO
+WIN / 4 NYXO LOSS / 3 STATISTICAL TIE**, plus 1 NYXO-ONLY (never a win/loss).
+No cross-tier pooled headline is produced and no GPU row exists in Protocol
+4.0.
+
+| Tier | Rows | Matched | NYXO-ONLY | WIN | LOSS | TIE | INVALID | Geomean S (matched verified, n) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| native | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 0.6736 (n=1) |
+| integrated | 7 | 7 | 0 | 3 | 2 | 2 | 0 | 0.9450 (n=7) |
+| end-to-end | 2 | 2 | 0 | 0 | 1 | 1 | 0 | 0.5414 (n=2) |
+
+Non-wins and wins (all disclosed; S = median T_ref / median T_NYXO):
+**LOSS** `m4.native.batch_norm_forward` b128×64 S = 0.6736; **LOSS**
+`m4.bn1d.forward_train` S = 0.5347; **LOSS** `m4.bn1d.train_step` S = 0.2879;
+**LOSS** `m4.ce.label_smoothing.backward` S = 0.4776. **WIN**
+`m4.ce.label_smoothing.forward` S = 1.0127 (CI [1.002, 1.028], p = 0.0047);
+**WIN** `m4.gqa.forward` S = 1.2038; **WIN** `m4.block.forward` S = 2.4144
+(wide CI [1.225, 3.152] due to untrimmed shared-host reference spikes).
+**STATISTICAL TIE** `m4.mha.forward` S = 0.9954; `m4.block.train_step`
+S = 1.0180 (CI low 1.001 > 1 but p = 0.0194 ≥ 0.01); `m4.lora.linear_forward`
+S = 0.8998 (CI high 0.944 < 1 but p = 0.0193 ≥ 0.01). **NYXO-ONLY**
+`m4.video.avi_encode` 4×320×240 RGB24: 1.2667 ms, 727.82 MB/s, 921,928 bytes,
+round-trip verified, 8/8 checks. Full data:
+`benchmarks/ai/MISSION_4_SCORECARD.md`,
+`benchmarks/ai/results/comparison_m4.md`,
+`benchmarks/ai/results/comparison_m4.json`,
+`benchmarks/ai/mission4_manifest.json`,
+`benchmarks/ai/results/methodology_audit_m4.json`,
+`benchmarks/ai/AI_BENCHMARK_PROTOCOL_4.md` and
+`docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`.
+
+The matched references are manual NumPy float32 implementations, never
+PyTorch/TensorFlow/JAX/PEFT/OpenCV/ffmpeg results. Protocol 2.5 and 3.0 files,
+raw data, manifests and reports remain byte-identical and authoritative for
+their own rows. GPU status: OpenCL 1.1 inference is real through
+`nyx_tensor::gpu`/`nyx_aig::gpu`, but CUDA is not compiled and no GPU backend
+is integrated into autograd/training or `nyxo.ai` device selection.
+
+Regression gate after Mission 4 (`eea2d3f` + examples refresh):
+`cargo check --offline --workspace` and `cargo test --offline --workspace`
+exit 0 with **464 passed, 0 failed, 0 ignored** across 63 result lines (+32 over
+the Mission 3 432-test baseline); `cargo fmt --check` remains blocked because
+`rustfmt`/`cargo-fmt.exe` is not installed for the GNU toolchain on this host.
+The 180-case corpus, 12 AI `.nyx` cases and all six Mission 4 examples A–F
+pass; the rebuilt release CLI reports `nyxo.ai`, doctor/devices/benchmark and
+serialized checkpoint inference as recorded in the Mission 4 report. The
+release CLI build (`cargo build --release --offline -p nyxo_cli`) exits 0 and
+emits 79 `nyx_runtime` warnings (not cleaned up).
+
+## Mission 3 baseline status (Protocol 3.0, preserved historical)
 
 Official Protocol 3.0 campaign (`benchmarks/ai/results/raw_m3/`, 4 ABBA-interleaved
 blocks, independent comparator/auditor `compare_results_m3.py`): **75/75 rows,
@@ -47,15 +108,26 @@ rows keep NumPy/OpenBLAS, ONNX Runtime 1.30.0, pandas 3.0.5, Pillow 12.3.0/zlib
 and CPython stdlib references. Full data:
 `benchmarks/ai/MISSION_3_SCORECARD.md`, `benchmarks/ai/mission3_manifest.json`,
 `benchmarks/ai/results/comparison_m3.md`,
-`docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`.
+`docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`. Mission 3 regression gate:
+`cargo test --offline --workspace` 432 passed (preserved baseline).
 
-Regression gate: `cargo check --offline --workspace` and `cargo test --offline
---workspace` exit 0 with **432 passed, 0 failed, 0 ignored** (432-test baseline
-preserved); `cargo fmt --check` is blocked because `rustfmt`/`cargo-fmt.exe` is
-not installed for the GNU toolchain on this host. The 180-case corpus (163
-output + 17 error cases) and 10 AI `.nyx` cases pass inside that suite; no
-separately named "20 differential harnesses" test target exists in the
-repository, so the actual integration suites were run in full.
+## Mission 4 additions (`nyxo.ai`, media runtime, CLI, VS Code)
+
+| Component | Status | Tests / evidence | Notes |
+|---|---|---|---|
+| `nyxo.ai` high-level stdlib (`crates/nyx_runtime/src/ai/nyxo/*`) | Implemented core | 16 `nyxo_api.rs` tests, 2 `mission4_examples.rs` tests, examples A–F | 64 direct names, 17 submodules (`tensor autograd nn optim losses data models inference agents vector train device graph formats vision audio video`); four-line workflow executes real forward/backward/optimizer steps; runs on interpreter/VM, not AOT; `nyxo ai check` is only a front-end parse check; custom `ai.Model` checkpoint save/load explicitly unsupported |
+| `nyxo.ai.Dataset` / data bridge | Implemented subset | `dataset.rs` 1,621 lines; `csv_json_and_dataset_methods`, `image_folder_dataset_and_classifier`, `token_level_transformer_training_and_from_text_dataset` | Loads CSV/JSON/JSONL via `nyx_data`, arrays/tensors, text windows (`seq_len`/`stride`), image folders via `nyx_media`; split/shuffle/normalize/take/head/tail/batch/batches/to_dict; no streaming dataset, Parquet/Arrow/SQL or relational table surface in `nyxo.ai` |
+| `nyxo.ai` training/checkpoints | Implemented core | `checkpoint_save_load_and_resume`, `early_stopping_and_schedules`, `label_smoothing_loss_spec_and_training`; examples A–F | `compile` (SGD/Adam/AdamW, 8 losses, metrics, constant/cosine/linear/step schedules), `fit` (validation, early stopping, grad clip/accum, checkpoint/resume), `evaluate`, `predict*`, `summary`; `nyxo.model.v1` (`NYXOMOD1`, hashes, safetensors) save/load; F32 CPU only; no AMP/GPU/distributed |
+| `nyx_nn` M4 components | Implemented | `nyx_nn/tests/optim_losses_test.rs` (+1 test, 7 total), `nyxo_api.rs`; Protocol 4.0 rows 0–9 | `BatchNorm1d` (train/eval buffers, checkpoint), label-smoothed CE forward/backward, `MultiHeadAttention`, `GQA`, pre-norm `TransformerBlock` (RMSNorm+GQA+SwiGLU), LoRA `attach_lora`/`merge_lora` on `Linear`; unmerged adapters cannot be saved as `nyxo.model.v1` |
+| Media runtime (`nyxo.ai.vision/audio/video`, `ai/nyxo/media.rs`) | Implemented subset | 4 `nyxo_media.rs` tests, 2 audio/image `nyxo_api.rs` tests, 4 `nyx_media/tests/video_test.rs` tests | Images PNG/BMP/PPM/PGM only; WAV audio only (features, resample, log-mel/MFCC); video uncompressed 24-bit AVI only (new `nyx_media/src/video.rs` 540 lines); `audio.transcribe`/`audio.speak` deliberately raise `NotImplementedError` (no ASR/TTS model); no JPEG/WebP/GIF/MP3/FLAC/video codecs |
+| CLI `nyxo ai` (`crates/nyxo_cli/src/main.rs:659-1150`) | Implemented | 2 `nyxo_cli/tests/ai_cli.rs` tests; released binary probes recorded in report | `init`, `check`, `devices`, `doctor`, `benchmark`, `train`, `infer`; real `--json`/quick/full options where documented; `doctor` reports honest CPU/SIMD/JIT/OpenCL/CUDA/AOT/backend/format/media/limitations; rebuilt release binary 19,524,519 B, not the frozen `release/nyxo.exe` |
+| VS Code AI support (`editors/vscode`) | Implemented; headless smoke only | `node editors/vscode/test/extension_smoke.js` → 16 commands, 5 `nyxo.ai*`; package.json 21 snippets incl. `nyxai4` | AI commands, completions, hovers, snippets and diagnostics; no live GUI session; shape/dtype diagnostics are syntax/pattern-based, not a type checker |
+| Protocol 4.0 | Implemented and audited | 11 rows, 125 checks, 0 failed; 4 ABBA blocks; `audit_ok=true` | Current benchmark evidence for M4 only; Protocol 2.5/3.0 preserved untouched; manual NumPy float32 references, 1 AVI NYXO-ONLY; no GPU rows, no PyTorch/TensorFlow/JAX/PEFT/C++ baselines (unavailable) |
+
+The rows below describe the inherited stack and remain the state after Mission
+4 unless explicitly superseded in the table above (notably `nyx_media` and
+`nyx_data` now have `nyxo.ai` training/media bindings, and `nyx_nn` has the M4
+components listed above).
 
 ## Core numerics and autograd
 
@@ -258,3 +330,15 @@ could not run because `rustfmt`/`cargo-fmt.exe` is not installed for the GNU
 toolchain on this host. The corpus (163 output + 17 error cases) and 10 AI
 `.nyx` cases pass inside the suite; no separately named "20 differential
 harnesses" target exists in the repository.
+
+Total workspace tests after Mission 4 (Protocol 4.0, ADR-0026): **464 passed,
+0 failed, 0 ignored** across 63 result lines (`cargo test --offline
+--workspace`; +32 over the Mission 3 432-test baseline). Added tests: 16
+`nyxo_api.rs`, 4 `nyxo_media.rs`, 2 `mission4_examples.rs`, 4
+`nyx_media/tests/video_test.rs`, 2 `nyxo_cli/tests/ai_cli.rs`, 3 inline
+`tooling` unit tests and 1 new `optim_losses_test` case (7 total). The 12 AI
+`.nyx` cases (including `11_nyxo_four_line` and `12_nyxo_media`), the 180-case
+corpus and the six Mission 4 examples A–F pass; `cargo check --offline
+--workspace` exits 0; the release CLI build exits 0 with 79 `nyx_runtime`
+warnings. `cargo fmt --check` remains blocked (rustfmt absent for the GNU
+toolchain on this host).

@@ -1,23 +1,38 @@
 # benchmarks/ai
 
-Permanent AI benchmark suite for NYXO's native AI stack. **Current campaign:
-Protocol 3.0 (Mission 3 — Operation Dominance)** — 75 rows = **63 matched**
-against executable external/manual references (38 carried over from Protocol
-2.5 + 25 newly matched) + **12 real OpenCL GPU rows NYXO-only**. Official
-Protocol 3.0 scorecard (4 ABBA-interleaved blocks, independent
-comparator/auditor): **59 NYXO WIN / 1 NYXO LOSS / 3 STATISTICAL TIE /
-12 NYXO-ONLY / 0 INVALID / 0 NOT YET TESTED**; 75/75 rows validated, 785
+Permanent AI benchmark suite for NYXO's native AI stack.
+
+**Current campaign: Protocol 4.0 (Mission 4 — Project Apollo).** 11 rows = 10
+matched against executable manual NumPy 2.5.2 / OpenBLAS 0.3.34 float32
+references + 1 NYXO-ONLY native AVI-encode row. Official Protocol 4.0
+scorecard (4 ABBA-interleaved blocks, 30 reps/run, independent
+comparator/auditor): **3 NYXO WIN / 4 NYXO LOSS / 3 STATISTICAL TIE /
+1 NYXO-ONLY / 0 INVALID**; 125/125 row checks, 7/7 global checks, 7/7 audit
+checks, `audit_ok=true`. Current files: `benchmark_protocol_m4.json`,
+`AI_BENCHMARK_PROTOCOL_4.md`, `MISSION_4_SCORECARD.md`,
+`mission4_manifest.json`, `results/comparison_m4.{json,md}`,
+`results/methodology_audit_m4.json`, `results/raw_m4/`, and the narrative
+`docs/ai/NYXO_MISSION_4_FINAL_REPORT.md`. Protocol 2.5 and 3.0 artifacts, raw
+data and reports remain byte-for-byte untouched.
+
+**Historical campaign: Protocol 3.0 (Mission 3 — Operation Dominance)** — 75
+rows = **63 matched** against executable external/manual references (38
+carried over from Protocol 2.5 + 25 newly matched) + **12 real OpenCL GPU rows
+NYXO-only**. Official Protocol 3.0 scorecard (4 ABBA-interleaved blocks,
+independent comparator/auditor): **59 NYXO WIN / 1 NYXO LOSS / 3 STATISTICAL
+TIE / 12 NYXO-ONLY / 0 INVALID / 0 NOT YET TESTED**; 75/75 rows validated, 785
 checks, 0 failed. Old 38 rows: 36 WIN / 0 LOSS / 2 TIE (all 24 original losses
 now wins). New 25 rows: 23 WIN / 1 LOSS / 1 TIE. GPU 12 remain NYXO-only and
 are never counted as wins.
 
-- Current protocol: `benchmark_protocol_m3.json` (SHA-256
+- Historical Protocol 3.0 files (preserved byte-for-byte; superseded for new
+  measurements by Protocol 4.0): `benchmark_protocol_m3.json` (SHA-256
   `572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c`) and
-  `AI_BENCHMARK_PROTOCOL_3.md`. Current outputs:
-  `MISSION_3_SCORECARD.md`, `mission3_manifest.json`,
-  `results/comparison_m3.json`, `results/comparison_m3.md`,
-  `results/methodology_audit_m3.json`, `results/raw_m3/`.
-  Full narrative: `docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`.
+  `AI_BENCHMARK_PROTOCOL_3.md`; outputs `MISSION_3_SCORECARD.md`,
+  `mission3_manifest.json`, `results/comparison_m3.json`,
+  `results/comparison_m3.md`, `results/methodology_audit_m3.json`,
+  `results/raw_m3/`; narrative
+  `docs/ai/NYXO_AI_PERFORMANCE_MISSION_3_REPORT.md`.
 - Historical Protocol 2.5 artifacts (`benchmark_protocol.json`,
   `AI_BENCHMARK_MANIFEST.json`, `results/raw/run*`,
   `results/nyxo_ai_bench.json`, `results/python_numpy_bench.json`,
@@ -162,11 +177,11 @@ historical artifacts: Protocol 2.5 files must not be overwritten.
   `model_export/{config.json,model.safetensors}` (exported seed-7 checkpoint,
   17 tensors, 1,183,832 bytes) and `onnx_crosscheck/` (exported ONNX MLP,
   638 bytes + inputs/expected).
-- `RESULTS.md` - Protocol 3.0 current results first (with per-domain summaries
-  A-F, never combined, wins/losses/ties, NYXO-only rows, environment,
-  methodology and limitations), followed by the preserved, clearly labelled
-  historical protocol-2.5 results.
-- `AI_BENCHMARK_PROTOCOL_3.md` and `benchmark_protocol_m3.json` - current
+- `RESULTS.md` - Protocol 3.0 results (historical, superseded for new
+  measurements by Protocol 4.0; with per-domain summaries A-F, never combined,
+  wins/losses/ties, NYXO-only rows, environment, methodology and limitations),
+  followed by the preserved, clearly labelled historical protocol-2.5 results.
+- `AI_BENCHMARK_PROTOCOL_3.md` and `benchmark_protocol_m3.json` - historical
   Protocol 3.0 specification and machine-readable 75-row protocol.
 - `compare_results_m3.py`, `run_campaign_m3.py`, `python_baseline_m3.py`,
   `python_m3_training.py`, `python_m3_agents.py` - Protocol 3.0 campaign
