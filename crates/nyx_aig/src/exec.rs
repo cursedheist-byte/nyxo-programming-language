@@ -204,7 +204,15 @@ fn input_names(graph: &Graph, ids: &[usize]) -> Vec<String> {
 }
 
 /// Validate and execute a graph with a fresh [`Executor`].
+///
+/// When `NYXO_AIG_BACKEND=uir` is set the graph is lowered to the unified
+/// typed SSA IR, verified, optimized by the shared UIR optimizer and executed
+/// by the UIR interpreter; otherwise the legacy AIG executor runs it.  Both
+/// paths share the same input validation errors and tensor kernels.
 pub fn run_graph(graph: &Graph, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+    if crate::uir_bridge::uir_backend_requested() {
+        return crate::uir_bridge::run_graph_via_uir(graph, inputs);
+    }
     graph.validate()?;
     let mut ex = Executor::new();
     ex.run(graph, inputs)

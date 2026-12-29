@@ -8,6 +8,10 @@ commands:\n\
   run <file>        parse and execute a .nyx or .py file\n\
   profile <file>    run a file and print tier/JIT profile stats on stderr\n\
   check <file>      parse a file and report diagnostics\n\
+  coverage <file>   report whole-program UIR lowering, AOT backend and source coverage\n\
+  strategy <file>   show the unified UIR execution plan (and optionally run it)\n\
+                    options: --override auto|interpreter|jit|tensor|gpu|aot,\n\
+                    --run, --json, --specialize, --hot N, --no-native, -o PATH\n\
   build <path>      check every .nyx/.py file under a directory (or one file)\n\
   build --aot <file>  compile a program to a standalone native executable\n\
   fmt <path>        print formatted source for a file, or rewrite files under a directory\n\
@@ -158,7 +162,9 @@ fn run(args: Vec<String>) -> i32 {
                     match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                         Some(n) if n >= 4096 => cache_limit = Some(n),
                         _ => {
-                            eprintln!("error[NYX0001]: `--cache-limit` expects a byte count >= 4096");
+                            eprintln!(
+                                "error[NYX0001]: `--cache-limit` expects a byte count >= 4096"
+                            );
                             return nyx_runtime::EXIT_USAGE;
                         }
                     }
@@ -166,7 +172,9 @@ fn run(args: Vec<String>) -> i32 {
                     match rest.parse::<usize>() {
                         Ok(n) if n >= 4096 => cache_limit = Some(n),
                         _ => {
-                            eprintln!("error[NYX0001]: `--cache-limit` expects a byte count >= 4096");
+                            eprintln!(
+                                "error[NYX0001]: `--cache-limit` expects a byte count >= 4096"
+                            );
                             return nyx_runtime::EXIT_USAGE;
                         }
                     }
@@ -194,6 +202,8 @@ fn run(args: Vec<String>) -> i32 {
             print_profile(tier, json);
             code
         }
+        "coverage" => cmd_coverage(&args),
+        "strategy" => cmd_strategy(&args),
         "check" => {
             let Some(target) = args.get(1) else {
                 eprintln!("error[NYX0001]: `nyxo check` needs a file");
@@ -289,6 +299,206 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+fn cmd_coverage(args: &[String]) -> i32 {
+    let mut json = false;
+    let mut target: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--json" {
+            json = true;
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("error[NYX0001]: `nyxo coverage` needs a file");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    let file = match nyx_runtime::load(&PathBuf::from(target)) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("error[NYX0001]: {}", msg);
+            return nyx_runtime::EXIT_USAGE;
+        }
+    };
+    let report = nyx_runtime::unified::coverage_report(&file);
+    if json {
+        println!("{}", nyx_runtime::unified::coverage_json(&report));
+    } else {
+        print!("{}", report.explain());
+    }
+    nyx_runtime::EXIT_OK
+}
+
+fn cmd_strategy(args: &[String]) -> i32 {
+    use nyx_runtime::unified;
+    let mut json = false;
+    let mut run = false;
+    let mut specialize = false;
+    let mut native = true;
+    let mut hot: u64 = 16;
+    let mut override_name: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--json" {
+            json = true;
+        } else if a == "--run" {
+            run = true;
+        } else if a == "--specialize" {
+            specialize = true;
+        } else if a == "--no-native" {
+            native = false;
+        } else if a == "--override" || a == "--strategy" || a == "--backend" {
+            i += 1;
+            match args.get(i) {
+                Some(v) => override_name = Some(v.clone()),
+                None => {
+                    eprintln!("error[NYX0001]: `{}` needs a strategy name", a);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if let Some(rest) = a
+            .strip_prefix("--override=")
+            .or_else(|| a.strip_prefix("--strategy="))
+            .or_else(|| a.strip_prefix("--backend="))
+        {
+            override_name = Some(rest.to_string());
+        } else if a == "--hot" {
+            i += 1;
+            match args.get(i).and_then(|s| s.parse::<u64>().ok()) {
+                Some(n) if n >= 1 => hot = n,
+                _ => {
+                    eprintln!("error[NYX0001]: `--hot` expects an integer >= 1");
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if let Some(rest) = a.strip_prefix("--hot=") {
+            match rest.parse::<u64>() {
+                Ok(n) if n >= 1 => hot = n,
+                _ => {
+                    eprintln!("error[NYX0001]: `--hot` expects an integer >= 1");
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if a == "-o" || a == "--output" {
+            i += 1;
+            match args.get(i) {
+                Some(v) => output = Some(PathBuf::from(v)),
+                None => {
+                    eprintln!("error[NYX0001]: `{}` needs a path", a);
+                    return nyx_runtime::EXIT_USAGE;
+                }
+            }
+        } else if a.starts_with("--") {
+            eprintln!("error[NYX0001]: unknown option `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error[NYX0001]: unexpected argument `{}`", a);
+            return nyx_runtime::EXIT_USAGE;
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("error[NYX0001]: `nyxo strategy` needs a file");
+        return nyx_runtime::EXIT_USAGE;
+    };
+    let name = override_name
+        .or_else(|| std::env::var("NYXO_STRATEGY").ok())
+        .unwrap_or_else(|| "auto".to_string());
+    let preferred = match unified::parse_strategy_override(&name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error[NYX0001]: {}", e);
+            return nyx_runtime::EXIT_USAGE;
+        }
+    };
+    let file = match nyx_runtime::load(&PathBuf::from(target)) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("error[NYX0001]: {}", msg);
+            return nyx_runtime::EXIT_USAGE;
+        }
+    };
+    if run {
+        let outcome = match unified::run_with_strategy(
+            &file,
+            preferred,
+            hot,
+            specialize,
+            native,
+            output.as_deref(),
+        ) {
+            Ok(o) => o,
+            Err(msg) => {
+                eprintln!("error[NYX0001]: {}", msg);
+                return nyx_runtime::EXIT_DIAGNOSTICS;
+            }
+        };
+        if json {
+            println!("{}", unified::outcome_json(&outcome));
+        } else {
+            print!("{}", outcome.plan.explain());
+            println!(
+                "run: entry={} strategy={} decision={}{} value={} steps={}",
+                outcome.entry,
+                outcome.actual_strategy,
+                outcome.decision,
+                if outcome.decision_detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", outcome.decision_detail)
+                },
+                outcome.value,
+                outcome.steps
+            );
+            for n in &outcome.notes {
+                println!("  note: {}", n);
+            }
+            if !outcome.runtime_output.is_empty() {
+                println!("--- output ---");
+                println!("{}", outcome.runtime_output);
+                println!("--- end output ---");
+            }
+            if let Some(out) = &outcome.aot_output {
+                print!("{}", out);
+            }
+        }
+        if let Some(code) = outcome.aot_exit_code {
+            if code != 0 {
+                return nyx_runtime::EXIT_DIAGNOSTICS;
+            }
+        }
+        nyx_runtime::EXIT_OK
+    } else {
+        let plan = match unified::strategy_plan(&file, preferred, hot, specialize) {
+            Ok(p) => p,
+            Err(msg) => {
+                eprintln!("error[NYX0001]: {}", msg);
+                return nyx_runtime::EXIT_DIAGNOSTICS;
+            }
+        };
+        if json {
+            println!("{}", unified::plan_json(&plan));
+        } else {
+            print!("{}", plan.explain());
+        }
+        nyx_runtime::EXIT_OK
+    }
 }
 
 fn print_profile(tier: u8, json: bool) {
@@ -545,7 +755,11 @@ fn cmd_deploy(args: &[String]) -> i32 {
     ) {
         Ok(r) => {
             let total: u64 = r.files.iter().map(|f| f.bytes).sum();
-            println!("deploy: wrote bundle `{}` to {}", r.name, r.output.display());
+            println!(
+                "deploy: wrote bundle `{}` to {}",
+                r.name,
+                r.output.display()
+            );
             println!("  entry: {} (aot={})", r.entry, r.aot);
             println!("  files: {}, bytes: {}", r.files.len(), total);
             if let Some(exe) = &r.executable {
@@ -614,7 +828,10 @@ fn run_repl() -> i32 {
             Ok(_) => {}
             Err(_) => break,
         }
-        let line = line.trim_end_matches('\n').trim_end_matches('\r').to_string();
+        let line = line
+            .trim_end_matches('\n')
+            .trim_end_matches('\r')
+            .to_string();
         if line.trim().is_empty() {
             if !buf.trim().is_empty() {
                 let text = buf.trim_end().to_string();
@@ -1012,13 +1229,8 @@ fn ai_train(rest: &[String]) -> i32 {
     };
     nyx_runtime::set_tier(3);
     let start = std::time::Instant::now();
-    let code = nyx_runtime::run_file_call(
-        &PathBuf::from(&target),
-        "train",
-        Vec::new(),
-        kwargs,
-        false,
-    );
+    let code =
+        nyx_runtime::run_file_call(&PathBuf::from(&target), "train", Vec::new(), kwargs, false);
     if !quiet {
         let secs = start.elapsed().as_secs_f64();
         if code == nyx_runtime::EXIT_OK {
@@ -1128,13 +1340,8 @@ fn ai_infer(rest: &[String]) -> i32 {
     };
     nyx_runtime::set_tier(3);
     let start = std::time::Instant::now();
-    let code = nyx_runtime::run_file_call(
-        &PathBuf::from(&target),
-        "infer",
-        Vec::new(),
-        kwargs,
-        true,
-    );
+    let code =
+        nyx_runtime::run_file_call(&PathBuf::from(&target), "infer", Vec::new(), kwargs, true);
     if !quiet {
         let secs = start.elapsed().as_secs_f64();
         if code == nyx_runtime::EXIT_OK {

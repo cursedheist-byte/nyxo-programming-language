@@ -9,3 +9,4 @@ description = "NYXO AI graph IR, optimization passes, memory planning, kernel se
 [dependencies]
 nyx_tensor = { path = "../nyx_tensor" }
 nyx_json = { path = "../nyx_json" }
+nyx_uir = { path = "../nyx_uir" }

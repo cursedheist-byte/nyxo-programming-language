@@ -447,6 +447,10 @@ pub struct CompiledGraph {
     pub cache: KernelCache,
     pub inputs: Vec<InputSpec>,
     last_stats: Option<ExecutionStats>,
+    /// Lazily lowered/optimized UIR module for this compiled graph (reused by
+    /// `run_uir` and the `NYXO_AIG_BACKEND=uir` path; cleared if compilation
+    /// fails and populated on first successful invocation).
+    uir_module: Option<nyx_uir::Module>,
 }
 
 impl CompiledGraph {
@@ -486,14 +490,51 @@ impl CompiledGraph {
             cache: KernelCache::new(),
             inputs,
             last_stats: None,
+            uir_module: None,
         })
     }
 
     /// Run the compiled graph.  Inputs are given in declaration order.
+    ///
+    /// With `NYXO_AIG_BACKEND=uir` the graph is executed through the unified
+    /// UIR pipeline (verifier, shared optimizer, UIR interpreter); otherwise
+    /// the legacy AIG executor runs.  Kernel-cache statistics, `last_stats`
+    /// and error semantics are identical on both paths.
     pub fn run(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+        let use_uir = crate::uir_bridge::uir_backend_requested();
+        self.run_backend(inputs, use_uir)
+    }
+
+    /// Run the compiled graph explicitly through the unified UIR pipeline
+    /// (AIG → UIR → verifier → shared optimizer → UIR interpreter).
+    /// Run the compiled graph explicitly through the legacy AIG executor,
+    /// ignoring `NYXO_AIG_BACKEND`.  This is the explicit counterpart of
+    /// `run_uir` used for backend-parity tests and benchmarks.
+    pub fn run_legacy(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+        self.run_backend(inputs, false)
+    }
+
+    pub fn run_uir(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+        self.run_backend(inputs, true)
+    }
+
+    fn run_backend(&mut self, inputs: &[Tensor], use_uir: bool) -> Result<Vec<Tensor>> {
         self.graph.validate_device()?;
         for sel in &self.kernel_plan.selected {
             self.cache.lookup(&sel.key);
+        }
+        if use_uir {
+            if self.uir_module.is_none() {
+                let (module, _opt) = crate::uir_bridge::compile_graph_to_uir(&self.graph)?;
+                self.uir_module = Some(module);
+            }
+            let outputs = crate::uir_bridge::run_module_via_uir(
+                self.uir_module.as_ref().unwrap(),
+                &self.graph,
+                inputs,
+            )?;
+            self.last_stats = Some(graph_exec_stats(&self.graph));
+            return Ok(outputs);
         }
         let mut ex = Executor::new();
         let outs = ex.run(&self.graph, inputs)?;
@@ -542,4 +583,62 @@ impl CompiledGraph {
             .into_iter()
             .all(|id| self.graph.node(id).unwrap().device == Device::Cpu)
     }
+}
+
+/// Compute the same execution statistics the legacy [`Executor`] reports
+/// without running kernels; used when graph execution is delegated to UIR.
+pub(crate) fn graph_exec_stats(graph: &Graph) -> ExecutionStats {
+    let mut stats = ExecutionStats::default();
+    let live = graph.live_ids();
+    let nnodes = graph.nodes.len();
+    let mut last_use = vec![0usize; nnodes];
+    for &id in &live {
+        let node = graph.node(id).unwrap();
+        for &src in &node.inputs {
+            if id > last_use[src] {
+                last_use[src] = id;
+            }
+        }
+    }
+    for &o in graph.outputs() {
+        last_use[o] = usize::MAX;
+    }
+    let mut is_output = vec![false; nnodes];
+    for &o in graph.outputs() {
+        is_output[o] = true;
+    }
+    let mut released = vec![false; nnodes];
+    let mut live_bytes: usize = 0;
+    for &id in &live {
+        let node = graph.node(id).unwrap();
+        match &node.op {
+            Op::Input { .. } | Op::Const(_) => {}
+            op => {
+                let bytes = node.shape.iter().product::<usize>() * node.dtype.itemsize();
+                stats.nodes_executed += 1;
+                stats.intermediate_bytes += bytes;
+                if matches!(op, Op::FusedElem(_)) {
+                    stats.fused_nodes += 1;
+                }
+                live_bytes += bytes;
+                if live_bytes > stats.peak_live_bytes {
+                    stats.peak_live_bytes = live_bytes;
+                }
+                for &src in &node.inputs {
+                    if last_use[src] == id && !is_output[src] && !released[src] {
+                        let sn = graph.node(src).unwrap();
+                        if !matches!(sn.op, Op::Const(_)) {
+                            released[src] = true;
+                            stats.values_released += 1;
+                            if !matches!(sn.op, Op::Input { .. }) {
+                                let sb = sn.shape.iter().product::<usize>() * sn.dtype.itemsize();
+                                live_bytes = live_bytes.saturating_sub(sb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats
 }

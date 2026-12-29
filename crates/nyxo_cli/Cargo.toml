@@ -13,3 +13,5 @@ path = "src/main.rs"
 [dependencies]
 nyx_frontend = { path = "../nyx_frontend" }
 nyx_runtime = { path = "../nyx_runtime" }
+[dev-dependencies]
+nyx_uir = { path = "../nyx_uir" }

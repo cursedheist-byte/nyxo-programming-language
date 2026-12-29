@@ -20,14 +20,15 @@ pub mod jit;
 pub mod json;
 pub mod modules;
 pub mod native;
-pub mod pysource;
 pub mod project;
+pub mod pysource;
 pub mod re;
 pub mod reduce;
 pub mod stdlib;
 pub mod tooling;
 pub mod unicode;
 pub mod unicode_ranges;
+pub mod unified;
 pub mod value;
 pub mod vm;
 

@@ -35,6 +35,7 @@ pub mod ir;
 pub mod opt;
 pub mod plan;
 pub mod serialize;
+pub mod uir_bridge;
 
 pub use exec::{run_graph, run_node, ExecutionStats, Executor};
 pub use gpu::{check_gpu_supported, run_graph_gpu, GpuCompiledGraph, GpuExecutionStats};
@@ -51,6 +52,10 @@ pub use plan::{
     KernelKey, KernelPlan, MemoryPlan, SelectedKernel,
 };
 pub use serialize::{graph_from_json, graph_to_json};
+pub use uir_bridge::{
+    compile_graph_to_uir, graph_to_uir, run_graph_via_uir, run_graph_via_uir_with_report,
+    uir_backend_requested, UirRunReport,
+};
 
 /// Error type for graph construction, optimization and execution.
 #[derive(Debug, Clone, PartialEq)]
