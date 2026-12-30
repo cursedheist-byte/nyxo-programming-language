@@ -1836,3 +1836,754 @@ fn fused_and_unfused_f64_elementwise_math_are_bit_identical() {
         }
     }
 }
+
+fn lcg_test_f32(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = (s >> 40) as u32 & 0x00ff_ffff;
+        out.push(bits as f32 / 8_388_608.0 - 1.0);
+    }
+    out
+}
+
+#[test]
+fn fused_evaluator_periodic_broadcast_matches_expanded_direct_tiles() {
+    use nyx_tensor::ops as T;
+    use nyx_tensor::Tensor;
+    use nyx_uir::eval::eval_fused;
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    // Shapes chosen to cover: aligned full tiles, a tile that wraps mid-vector
+    // (period 400), many wraps per tile (period 3), trailing-unit prefixes and
+    // missing leading dims.
+    let cases: &[(&[usize], &[usize])] = &[
+        (&[32, 512], &[512]),
+        (&[17, 300], &[300]),
+        (&[2, 400], &[400]),
+        (&[5, 3], &[3]),
+        (&[1000, 3], &[3]),
+        (&[4, 2, 3], &[3]),
+        (&[2, 3, 5], &[1, 3, 5]),
+        (&[3, 2, 3], &[2, 3]),
+    ];
+    for (out_shape, bias_shape) in cases {
+        let out_n: usize = out_shape.iter().product();
+        let bias_n: usize = bias_shape.iter().product();
+        for out_dtype in [DType::F64, DType::F32] {
+            for leaf_dtype in [DType::F64, DType::F32] {
+                let make = |shape: &[usize], seed: u64| -> Tensor {
+                    let n: usize = shape.iter().product();
+                    let vals = lcg_test_f32(n, seed);
+                    if leaf_dtype == DType::F32 {
+                        Tensor::from_slice_f32(shape, &vals).unwrap()
+                    } else {
+                        // Keep F64 values distinct from f32 widenings so the
+                        // two leaf dtypes follow different conversion paths.
+                        let wide: Vec<f64> = vals.iter().map(|&v| v as f64 * 1.00000001).collect();
+                        Tensor::from_slice_f64(shape, &wide).unwrap()
+                    }
+                };
+                let x = make(out_shape, 11);
+                let bias = make(bias_shape, 12);
+                let expanded = bias.broadcast_to(out_shape).unwrap();
+                assert_eq!(expanded.shape(), *out_shape);
+
+                // relu(x + bias) * 0.5 - 0.25 covers binary, unary and scalar
+                // ops with exact manual f64 reference values.
+                let expr = ElemExpr::Scalar(
+                    TensorScalarOp::Sub,
+                    0.25,
+                    Box::new(ElemExpr::Scalar(
+                        TensorScalarOp::Mul,
+                        0.5,
+                        Box::new(ElemExpr::Unary(
+                            TensorUnaryOp::Relu,
+                            Box::new(ElemExpr::Bin(
+                                TensorBinOp::Add,
+                                Box::new(ElemExpr::Input(0)),
+                                Box::new(ElemExpr::Input(1)),
+                            )),
+                        )),
+                    )),
+                );
+                let periodic =
+                    eval_fused(&expr, &[x.clone(), bias.clone()], out_shape, out_dtype).unwrap();
+                let direct =
+                    eval_fused(&expr, &[x.clone(), expanded.clone()], out_shape, out_dtype)
+                        .unwrap();
+                assert_eq!(periodic.shape(), *out_shape);
+                assert_eq!(periodic.dtype(), out_dtype);
+                assert_eq!(direct.shape(), *out_shape);
+                let got = periodic.to_vec_f64();
+                let want = direct.to_vec_f64();
+                for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "periodic mismatch shape {:?} bias {:?} out {:?} leaf {:?} at {i}: {g:?} vs {w:?}",
+                        out_shape,
+                        bias_shape,
+                        out_dtype,
+                        leaf_dtype
+                    );
+                }
+                // Independent scalar reference in the documented f64-eval
+                // order, rounded once to the output dtype.
+                let xv = x.to_vec_f64();
+                let bv = bias.to_vec_f64();
+                let bn = bias_n;
+                for i in 0..out_n {
+                    let sum = xv[i] + bv[i % bn];
+                    let r = if sum > 0.0 { sum } else { 0.0 };
+                    let v = r * 0.5 - 0.25;
+                    let rv = if out_dtype == DType::F32 {
+                        v as f32 as f64
+                    } else {
+                        v
+                    };
+                    assert_eq!(
+                        got[i].to_bits(),
+                        rv.to_bits(),
+                        "manual ref mismatch shape {:?} bias {:?} at {i}",
+                        out_shape,
+                        bias_shape
+                    );
+                }
+                // Also exercise the tiled vector kernels for exp/tanh with
+                // two periodic leaves.
+                let expr2 = ElemExpr::Clamp(
+                    Box::new(ElemExpr::Bin(
+                        TensorBinOp::Add,
+                        Box::new(ElemExpr::Unary(
+                            TensorUnaryOp::Tanh,
+                            Box::new(ElemExpr::Input(0)),
+                        )),
+                        Box::new(ElemExpr::Unary(
+                            TensorUnaryOp::Exp,
+                            Box::new(ElemExpr::Input(1)),
+                        )),
+                    )),
+                    -2.0,
+                    2.0,
+                );
+                let periodic2 =
+                    eval_fused(&expr2, &[bias.clone(), x.clone()], out_shape, out_dtype).unwrap();
+                let direct2 =
+                    eval_fused(&expr2, &[expanded.clone(), x.clone()], out_shape, out_dtype)
+                        .unwrap();
+                let g2 = periodic2.to_vec_f64();
+                let w2 = direct2.to_vec_f64();
+                for (i, (g, w)) in g2.iter().zip(w2.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "transcendental mismatch shape {:?} bias {:?} at {i}: {g:?} vs {w:?}",
+                        out_shape,
+                        bias_shape
+                    );
+                }
+                let _ = T::add(&x, &bias).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_evaluator_periodic_broadcast_deep_tree_fallback_and_scalars() {
+    use nyx_tensor::Tensor;
+    use nyx_uir::eval::eval_fused;
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp};
+
+    let out_shape = [5usize, 7];
+    let x = Tensor::from_slice_f64(
+        &out_shape,
+        &lcg_test_f32(35, 31)
+            .iter()
+            .map(|&v| v as f64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let bias = Tensor::from_slice_f64(&[7], &[-0.5, -0.25, 0.0, 0.125, 0.375, 0.5, 1.0]).unwrap();
+    let expanded = bias.broadcast_to(&out_shape).unwrap();
+    // Build a chain deeper than the vector-slot stack so the evaluator takes
+    // the general tape/tree fallback, still with a periodic leaf.
+    let mut expr = ElemExpr::Input(0);
+    for _ in 0..70 {
+        expr = ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(expr),
+            Box::new(ElemExpr::Input(1)),
+        );
+    }
+    let periodic = eval_fused(&expr, &[x.clone(), bias.clone()], &out_shape, DType::F64).unwrap();
+    let direct = eval_fused(
+        &expr,
+        &[x.clone(), expanded.clone()],
+        &out_shape,
+        DType::F64,
+    )
+    .unwrap();
+    let xv = x.to_vec_f64();
+    let bv = bias.to_vec_f64();
+    let pv = periodic.to_vec_f64();
+    let dv = direct.to_vec_f64();
+    for i in 0..35 {
+        let mut want = xv[i];
+        for _ in 0..70 {
+            want += bv[i % 7];
+        }
+        let gp = pv[i];
+        let gd = dv[i];
+        assert_eq!(gp.to_bits(), gd.to_bits(), "deep tree element {i}");
+        assert_eq!(gp.to_bits(), want.to_bits(), "left-to-right add {i}");
+    }
+
+    // Periodic leaf with F32 storage, F32 output and NaN/Inf/-0.0 edge values
+    // propagated through the tiled path exactly like the expanded leaf.
+    let special = Tensor::from_slice_f32(&[4], &[f32::NAN, f32::INFINITY, -0.0, 1.0e-30]).unwrap();
+    let xs = Tensor::from_slice_f32(
+        &[3, 4],
+        &[
+            1.0, 2.0, 3.0, 4.0, -1.0, 0.5, -0.0, 0.0, 1.0e-20, -1.0e-20, 7.0, -7.0,
+        ],
+    )
+    .unwrap();
+    let expr = ElemExpr::Bin(
+        TensorBinOp::Mul,
+        Box::new(ElemExpr::Input(0)),
+        Box::new(ElemExpr::Input(1)),
+    );
+    let periodic = eval_fused(&expr, &[xs.clone(), special.clone()], &[3, 4], DType::F32).unwrap();
+    let expanded = special.broadcast_to(&[3, 4]).unwrap();
+    let direct = eval_fused(&expr, &[xs.clone(), expanded], &[3, 4], DType::F32).unwrap();
+    let gp = periodic.to_vec_f32();
+    let gd = direct.to_vec_f32();
+    for (i, (a, b)) in gp.iter().zip(gd.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "special F32 element {i}: {a} vs {b}"
+        );
+    }
+    assert!(gp[0].is_nan());
+    assert_eq!(gp[1].to_bits(), (2.0f32 * f32::INFINITY).to_bits());
+    assert_eq!(gp[2].to_bits(), (-0.0f32).to_bits());
+
+    // 0-D scalar leaf mixed with a periodic row broadcast and a direct leaf.
+    let scalar = Tensor::scalar(2.5, DType::F64);
+    let direct_x = x.clone();
+    let expr = ElemExpr::Scalar(
+        TensorScalarOp::Add,
+        1.25,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Mul,
+            Box::new(ElemExpr::Bin(
+                TensorBinOp::Add,
+                Box::new(ElemExpr::Input(0)),
+                Box::new(ElemExpr::Input(1)),
+            )),
+            Box::new(ElemExpr::Input(2)),
+        )),
+    );
+    let periodic = eval_fused(
+        &expr,
+        &[direct_x.clone(), bias.clone(), scalar.clone()],
+        &out_shape,
+        DType::F64,
+    )
+    .unwrap();
+    let expanded = bias.broadcast_to(&out_shape).unwrap();
+    let direct = eval_fused(
+        &expr,
+        &[direct_x.clone(), expanded, scalar],
+        &out_shape,
+        DType::F64,
+    )
+    .unwrap();
+    let pv = periodic.to_vec_f64();
+    let dv = direct.to_vec_f64();
+    for (i, (a, b)) in pv.iter().zip(dv.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "mixed leaves element {i}");
+    }
+    let xv = direct_x.to_vec_f64();
+    let bv = bias.to_vec_f64();
+    for i in 0..35 {
+        let want = (xv[i] + bv[i % 7]) * 2.5 + 1.25;
+        assert_eq!(pv[i].to_bits(), want.to_bits(), "mixed manual element {i}");
+    }
+}
+
+#[test]
+fn compiled_fused_pass_program_covers_every_op_with_tails() {
+    use nyx_tensor::vecmath::{
+        binary_scalar_f64, clamp_scalar_f64, scalar_scalar_f64, unary_scalar_f64, MathBinary,
+        MathScalar, MathUnary,
+    };
+    use nyx_tensor::Tensor;
+    use nyx_uir::eval::{eval_fused_compiled_refs, CompiledFusedExpr};
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    // 37 elements = nine full four-lane vectors plus a one-lane scalar tail.
+    let n = 37usize;
+    let xa: Vec<f64> = (0..n).map(|i| (i as f64 - 17.5) / 6.0).collect();
+    let positive: Vec<f64> = (0..n).map(|i| 0.25 + (i % 11) as f64 * 0.375).collect();
+    let x_f32: Vec<f32> = xa.iter().map(|&v| v as f32).collect();
+    let positive_f32: Vec<f32> = positive.iter().map(|&v| v as f32).collect();
+
+    let unary_math = |op: TensorUnaryOp| match op {
+        TensorUnaryOp::Neg => MathUnary::Neg,
+        TensorUnaryOp::Abs => MathUnary::Abs,
+        TensorUnaryOp::Sqrt => MathUnary::Sqrt,
+        TensorUnaryOp::Exp => MathUnary::Exp,
+        TensorUnaryOp::Log => MathUnary::Log,
+        TensorUnaryOp::Tanh => MathUnary::Tanh,
+        TensorUnaryOp::Sigmoid => MathUnary::Sigmoid,
+        TensorUnaryOp::Relu => MathUnary::Relu,
+        TensorUnaryOp::Gelu => MathUnary::Gelu,
+        TensorUnaryOp::Silu => MathUnary::Silu,
+    };
+    let binary_math = |op: TensorBinOp| match op {
+        TensorBinOp::Add => MathBinary::Add,
+        TensorBinOp::Sub => MathBinary::Sub,
+        TensorBinOp::Mul => MathBinary::Mul,
+        TensorBinOp::Div => MathBinary::Div,
+        TensorBinOp::Pow => MathBinary::Pow,
+        TensorBinOp::Max => MathBinary::Max,
+        TensorBinOp::Min => MathBinary::Min,
+    };
+    let scalar_math = |op: TensorScalarOp| match op {
+        TensorScalarOp::Add => MathScalar::Add,
+        TensorScalarOp::Sub => MathScalar::Sub,
+        TensorScalarOp::Mul => MathScalar::Mul,
+        TensorScalarOp::Div => MathScalar::Div,
+        TensorScalarOp::Pow => MathScalar::Pow,
+    };
+
+    for input_f32 in [false, true] {
+        let x = if input_f32 {
+            Tensor::from_slice_f32(&[n], &x_f32).unwrap()
+        } else {
+            Tensor::from_slice_f64(&[n], &xa).unwrap()
+        };
+        let pos = if input_f32 {
+            Tensor::from_slice_f32(&[n], &positive_f32).unwrap()
+        } else {
+            Tensor::from_slice_f64(&[n], &positive).unwrap()
+        };
+        let xv: Vec<f64> = if input_f32 {
+            x_f32.iter().map(|&v| v as f64).collect()
+        } else {
+            xa.clone()
+        };
+        let pv: Vec<f64> = if input_f32 {
+            positive_f32.iter().map(|&v| v as f64).collect()
+        } else {
+            positive.clone()
+        };
+
+        // Reference comparison: `max_ulp == 0` demands bit equality; the
+        // transcendental AVX kernels are polynomial approximations documented
+        // and tested to within a few ulp of libm (see `vecmath` unit tests).
+        let check = |expr: &ElemExpr, args: &[&Tensor], expect: &[f64], max_ulp: u64| {
+            let compiled = CompiledFusedExpr::compile(expr);
+            assert!(
+                compiled.has_tiled_program(),
+                "expression must tile: {expr:?}"
+            );
+            for out_dtype in [DType::F64, DType::F32] {
+                // Evaluate the same compiled plan twice to exercise scratch
+                // reuse and confirm no state leaks between calls.
+                for _ in 0..2 {
+                    let out = eval_fused_compiled_refs(&compiled, args, &[n], out_dtype).unwrap();
+                    assert_eq!(out.shape(), &[n]);
+                    assert_eq!(out.dtype(), out_dtype);
+                    for (i, (g, e)) in out.to_vec_f64().iter().zip(expect.iter()).enumerate() {
+                        if max_ulp == 0 {
+                            let want = if out_dtype == DType::F32 {
+                                *e as f32 as f64
+                            } else {
+                                *e
+                            };
+                            assert_eq!(
+                                g.to_bits(),
+                                want.to_bits(),
+                                "input_f32={input_f32} out={out_dtype:?} element {i}: {g:?} vs {want:?} for {expr:?}"
+                            );
+                        } else if out_dtype == DType::F32 {
+                            let got_f32 = *g as f32;
+                            let want_f32 = *e as f32;
+                            let dist = (got_f32.to_bits() as i64 - want_f32.to_bits() as i64).abs();
+                            assert!(
+                                dist <= 1,
+                                "input_f32={input_f32} F32 element {i}: {got_f32:?} vs {want_f32:?} for {expr:?}"
+                            );
+                        } else {
+                            let gb = g.to_bits() as i64;
+                            let eb = e.to_bits() as i64;
+                            let dist = (gb - eb).abs();
+                            assert!(
+                                dist <= max_ulp as i64,
+                                "input_f32={input_f32} F64 element {i}: {g:?} vs {e:?} ({dist} ulp) for {expr:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        for op in [
+            TensorUnaryOp::Neg,
+            TensorUnaryOp::Abs,
+            TensorUnaryOp::Sqrt,
+            TensorUnaryOp::Exp,
+            TensorUnaryOp::Log,
+            TensorUnaryOp::Tanh,
+            TensorUnaryOp::Sigmoid,
+            TensorUnaryOp::Relu,
+            TensorUnaryOp::Gelu,
+            TensorUnaryOp::Silu,
+        ] {
+            // Sqrt/Log require positive inputs; the other ops use the mixed
+            // sign tensor so both branches (e.g. Relu) are exercised.
+            let (input, values) = match op {
+                TensorUnaryOp::Sqrt | TensorUnaryOp::Log => (&pos, &pv),
+                _ => (&x, &xv),
+            };
+            let expect: Vec<f64> = values
+                .iter()
+                .map(|&v| unary_scalar_f64(unary_math(op), v))
+                .collect();
+            // Same tolerances as the `vecmath` AVX-vs-libm unit test; exact
+            // IEEE operations and scalar-lane fallbacks must match bitwise.
+            let max_ulp = match op {
+                TensorUnaryOp::Exp => 4,
+                TensorUnaryOp::Tanh => 4,
+                TensorUnaryOp::Sigmoid => 6,
+                TensorUnaryOp::Silu => 16,
+                _ => 0,
+            };
+            let expr = ElemExpr::Unary(op, Box::new(ElemExpr::Input(0)));
+            check(&expr, &[input], &expect, max_ulp);
+        }
+
+        for op in [
+            TensorBinOp::Add,
+            TensorBinOp::Sub,
+            TensorBinOp::Mul,
+            TensorBinOp::Div,
+            TensorBinOp::Pow,
+            TensorBinOp::Max,
+            TensorBinOp::Min,
+        ] {
+            // Pow uses a positive base with the mixed-sign tensor as exponent;
+            // the other ops combine the mixed-sign tensor with `pos`.
+            let (lhs, rhs, lv, rv) = match op {
+                TensorBinOp::Pow => (&pos, &x, &pv, &xv),
+                _ => (&x, &pos, &xv, &pv),
+            };
+            let expect: Vec<f64> = lv
+                .iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| binary_scalar_f64(binary_math(op), a, b))
+                .collect();
+            let expr = ElemExpr::Bin(
+                op,
+                Box::new(ElemExpr::Input(0)),
+                Box::new(ElemExpr::Input(1)),
+            );
+            check(&expr, &[lhs, rhs], &expect, 0);
+        }
+
+        for op in [
+            TensorScalarOp::Add,
+            TensorScalarOp::Sub,
+            TensorScalarOp::Mul,
+            TensorScalarOp::Div,
+            TensorScalarOp::Pow,
+        ] {
+            let s = 1.5;
+            let (input, values) = match op {
+                TensorScalarOp::Pow => (&pos, &pv),
+                _ => (&x, &xv),
+            };
+            let expect: Vec<f64> = values
+                .iter()
+                .map(|&v| scalar_scalar_f64(scalar_math(op), v, s))
+                .collect();
+            let expr = ElemExpr::Scalar(op, s, Box::new(ElemExpr::Input(0)));
+            check(&expr, &[input], &expect, 0);
+        }
+
+        let (lo, hi) = (-1.25, 1.75);
+        let expect: Vec<f64> = xv.iter().map(|&v| clamp_scalar_f64(v, lo, hi)).collect();
+        let expr = ElemExpr::Clamp(Box::new(ElemExpr::Input(0)), lo, hi);
+        check(&expr, &[&x], &expect, 0);
+    }
+}
+
+#[test]
+fn compiled_fused_plan_is_reusable_across_shapes_leaf_kinds_and_rounding() {
+    use nyx_tensor::Tensor;
+    use nyx_uir::eval::{eval_fused, eval_fused_compiled_refs, CompiledFusedExpr};
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    // relu(x + bias) compiled once, evaluated against direct, scalar,
+    // wrapped-periodic, non-contiguous and offset leaves of several shapes.
+    let expr = ElemExpr::Unary(
+        TensorUnaryOp::Relu,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        )),
+    );
+    let compiled = CompiledFusedExpr::compile(&expr);
+    assert!(compiled.has_tiled_program());
+    assert_eq!(compiled.op_count(), 2);
+
+    let check_relu_add = |out_shape: &[usize], x: &Tensor, bias: &Tensor, out_dtype: DType| {
+        let n: usize = out_shape.iter().product();
+        let out = eval_fused_compiled_refs(&compiled, &[x, bias], out_shape, out_dtype).unwrap();
+        assert_eq!(out.shape(), out_shape);
+        assert_eq!(out.dtype(), out_dtype);
+        let xv = x.to_vec_f64();
+        let bv = bias.to_vec_f64();
+        let got = out.to_vec_f64();
+        assert_eq!(got.len(), n);
+        for i in 0..n {
+            let s = xv[i] + bv[i % bv.len()];
+            let r = if s > 0.0 { s } else { 0.0 };
+            let want = if out_dtype == DType::F32 {
+                r as f32 as f64
+            } else {
+                r
+            };
+            assert_eq!(
+                got[i].to_bits(),
+                want.to_bits(),
+                "shape {out_shape:?} dtype {out_dtype:?} element {i}"
+            );
+        }
+    };
+
+    // Periodic leaf whose period (37) does not divide the tile: the tile wraps
+    // and materialises the bias into scratch.  259 = 64 vectors + 3 tail.
+    let x = Tensor::from_slice_f64(
+        &[7, 37],
+        &lcg_test_f32(259, 71)
+            .iter()
+            .map(|&v| v as f64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let bias37 = Tensor::from_slice_f64(
+        &[37],
+        &lcg_test_f32(37, 72)
+            .iter()
+            .map(|&v| v as f64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for out_dtype in [DType::F64, DType::F32] {
+        check_relu_add(&[7, 37], &x, &bias37, out_dtype);
+    }
+
+    // Periodic leaf whose period (512) divides the tile length: borrowed
+    // directly for each tile.
+    let row = 2usize;
+    let cols = 512usize;
+    let wide = Tensor::from_slice_f64(
+        &[row, cols],
+        &lcg_test_f32(row * cols, 73)
+            .iter()
+            .map(|&v| v as f64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let bias512 = Tensor::from_slice_f32(&[cols], &lcg_test_f32(cols, 74)).unwrap();
+    check_relu_add(&[row, cols], &wide, &bias512, DType::F32);
+
+    // 1110 = 1024 + 86: a full tile plus a 21-vector + 2-lane tail tile, both
+    // wrapping the period-37 bias.
+    let many = Tensor::from_slice_f32(&[30, 37], &lcg_test_f32(30 * 37, 75)).unwrap();
+    let bias37_f32 = Tensor::from_slice_f32(&[37], &lcg_test_f32(37, 76)).unwrap();
+    check_relu_add(&[30, 37], &many, &bias37_f32, DType::F32);
+
+    // Scalar broadcast leaf.
+    let scalar_bias = Tensor::scalar(-0.25, DType::F64);
+    check_relu_add(&[7, 37], &x, &scalar_bias, DType::F64);
+
+    // Non-contiguous transposed leaf and offset slice leaf.
+    let base = Tensor::from_slice_f64(&[4, 3], &[0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.])
+        .unwrap();
+    let transposed = base.transpose(0, 1).unwrap();
+    let bias4 = bias37.slice(&[(0, 4)]).unwrap();
+    check_relu_add(&[3, 4], &transposed, &bias4, DType::F64);
+    let sliced = base.slice(&[(1, 3), (1, 3)]).unwrap();
+    let dot = Tensor::from_slice_f64(&[1], &[0.5]).unwrap();
+    check_relu_add(&[2, 2], &sliced, &dot, DType::F64);
+
+    // Single-element output takes the tiled fallback path (n < 4); empty
+    // output returns zeros without touching leaves.
+    let one = Tensor::from_slice_f64(&[1], &[-0.5]).unwrap();
+    let two = Tensor::from_slice_f64(&[1], &[0.75]).unwrap();
+    check_relu_add(&[1], &one, &two, DType::F64);
+    let empty = Tensor::zeros(&[0, 3], DType::F64);
+    let empty_bias = Tensor::zeros(&[3], DType::F64);
+    let out =
+        eval_fused_compiled_refs(&compiled, &[&empty, &empty_bias], &[0, 3], DType::F64).unwrap();
+    assert_eq!(out.shape(), &[0, 3]);
+    assert_eq!(out.numel(), 0);
+
+    // A 2-D periodic broadcast over the final axis follows the same path.
+    let t3 = Tensor::from_slice_f64(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let scalar2 = Tensor::from_slice_f64(&[1], &[0.25]).unwrap();
+    let a = eval_fused(&expr, &[t3.clone(), scalar2.clone()], &[4], DType::F64).unwrap();
+    let b = eval_fused_compiled_refs(&compiled, &[&t3, &scalar2], &[4], DType::F64).unwrap();
+    assert_eq!(a.to_vec_f64(), b.to_vec_f64());
+
+    // F32 output must round once at the end, not after every operation:
+    // 3.0e38 + 1.0e38 overflows f32 but not f64, and subtracting 1.0e38 in
+    // f64 recovers the original value.  Per-op f32 rounding would yield inf.
+    assert_eq!(3.0e38f32 + 1.0e38f32, f32::INFINITY);
+    let big = Tensor::from_slice_f32(&[6], &[3.0e38, -3.0e38, 2.5e38, 1.0, 1.0, 1.0]).unwrap();
+    let overflow_expr = ElemExpr::Bin(
+        TensorBinOp::Sub,
+        Box::new(ElemExpr::Scalar(
+            TensorScalarOp::Add,
+            1.0e38,
+            Box::new(ElemExpr::Input(0)),
+        )),
+        Box::new(ElemExpr::Const(1.0e38)),
+    );
+    let plan = CompiledFusedExpr::compile(&overflow_expr);
+    assert!(plan.has_tiled_program());
+    let out = eval_fused_compiled_refs(&plan, &[&big], &[6], DType::F32).unwrap();
+    let got = out.to_vec_f32();
+    for (i, &want) in [3.0e38f32, -3.0e38f32, 2.5e38f32].iter().enumerate() {
+        assert!(got[i].is_finite(), "element {i} overflowed: {}", got[i]);
+        assert_eq!(got[i].to_bits(), want.to_bits(), "element {i}");
+    }
+}
+
+#[test]
+fn compiled_fused_edge_values_match_scalar_semantics_on_tails() {
+    use nyx_tensor::vecmath::{
+        binary_scalar_f64, clamp_scalar_f64, unary_scalar_f64, MathBinary, MathUnary,
+    };
+    use nyx_tensor::Tensor;
+    use nyx_uir::eval::{eval_fused_compiled_refs, CompiledFusedExpr};
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorUnaryOp};
+
+    // 7 elements: one full vector, one partial vector and three scalar tail
+    // lanes carrying NaN, infinities and signed zeros.
+    let a_vals = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -2.5,
+        3.75,
+    ];
+    let b_vals = [1.0, 0.0, 2.5, 0.0, -0.0, f64::NAN, -1.25];
+    let a = Tensor::from_slice_f64(&[7], &a_vals).unwrap();
+    let b = Tensor::from_slice_f64(&[7], &b_vals).unwrap();
+    // Map NaNs to a comparable marker only where both scalar reference and
+    // vector path must agree on NaN-ness; finite and infinite bits compared
+    // exactly.
+    let same = |x: f64, y: f64| (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits();
+
+    for op in [
+        TensorBinOp::Add,
+        TensorBinOp::Sub,
+        TensorBinOp::Mul,
+        TensorBinOp::Div,
+        TensorBinOp::Max,
+        TensorBinOp::Min,
+    ] {
+        let math = match op {
+            TensorBinOp::Add => MathBinary::Add,
+            TensorBinOp::Sub => MathBinary::Sub,
+            TensorBinOp::Mul => MathBinary::Mul,
+            TensorBinOp::Div => MathBinary::Div,
+            TensorBinOp::Max => MathBinary::Max,
+            TensorBinOp::Min => MathBinary::Min,
+            _ => unreachable!(),
+        };
+        let expr = ElemExpr::Bin(
+            op,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        );
+        let compiled = CompiledFusedExpr::compile(&expr);
+        // F64 output keeps the unrounded f64 result.
+        let out = eval_fused_compiled_refs(&compiled, &[&a, &b], &[7], DType::F64).unwrap();
+        let got = out.to_vec_f64();
+        for i in 0..7 {
+            let want = binary_scalar_f64(math, a_vals[i], b_vals[i]);
+            assert!(
+                same(got[i], want),
+                "{op:?} lane {i}: got {got:?} ({:x}) want {want:?} ({:x})",
+                got[i].to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+
+    for op in [
+        TensorUnaryOp::Neg,
+        TensorUnaryOp::Abs,
+        TensorUnaryOp::Relu,
+        TensorUnaryOp::Exp,
+        TensorUnaryOp::Tanh,
+        TensorUnaryOp::Sigmoid,
+        TensorUnaryOp::Silu,
+        TensorUnaryOp::Gelu,
+    ] {
+        let math = match op {
+            TensorUnaryOp::Neg => MathUnary::Neg,
+            TensorUnaryOp::Abs => MathUnary::Abs,
+            TensorUnaryOp::Relu => MathUnary::Relu,
+            TensorUnaryOp::Exp => MathUnary::Exp,
+            TensorUnaryOp::Tanh => MathUnary::Tanh,
+            TensorUnaryOp::Sigmoid => MathUnary::Sigmoid,
+            TensorUnaryOp::Silu => MathUnary::Silu,
+            TensorUnaryOp::Gelu => MathUnary::Gelu,
+            _ => unreachable!(),
+        };
+        let expr = ElemExpr::Unary(op, Box::new(ElemExpr::Input(0)));
+        let compiled = CompiledFusedExpr::compile(&expr);
+        let out = eval_fused_compiled_refs(&compiled, &[&a], &[7], DType::F64).unwrap();
+        let got = out.to_vec_f64();
+        for i in 0..7 {
+            let want = unary_scalar_f64(math, a_vals[i]);
+            assert!(
+                same(got[i], want),
+                "{op:?} lane {i}: got {got:?} ({:x}) want {want:?} ({:x})",
+                got[i].to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+
+    // Clamp with NaN bounds and NaN inputs must match the scalar reference
+    // bit for bit on both the vector body and the scalar tail.
+    for (lo, hi) in [(-1.0, 1.0), (f64::NAN, 2.0), (-2.0, f64::NAN), (2.0, -2.0)] {
+        let expr = ElemExpr::Clamp(Box::new(ElemExpr::Input(0)), lo, hi);
+        let compiled = CompiledFusedExpr::compile(&expr);
+        let out = eval_fused_compiled_refs(&compiled, &[&a], &[7], DType::F64).unwrap();
+        let got = out.to_vec_f64();
+        for i in 0..7 {
+            let want = clamp_scalar_f64(a_vals[i], lo, hi);
+            assert!(
+                same(got[i], want),
+                "Clamp({lo}, {hi}) lane {i}: got {got:?} want {want:?}"
+            );
+        }
+    }
+}

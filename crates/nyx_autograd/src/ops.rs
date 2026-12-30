@@ -2,7 +2,7 @@
 
 use nyx_tensor::nn_ops as N;
 use nyx_tensor::ops as T;
-use nyx_tensor::{broadcast_shape, DType, Rng, Tensor};
+use nyx_tensor::{broadcast_shape, DType, Device, Rng, Tensor};
 
 use crate::backward_ops as B;
 use crate::{make_op, unbroadcast, AutogradError, VResult, Var};
@@ -453,9 +453,15 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
         out,
         "matmul",
         move |g| {
-            let gc = g.contiguous();
+            let gc_owned;
+            let gc: &Tensor = if g.is_contiguous() {
+                g
+            } else {
+                gc_owned = g.contiguous();
+                &gc_owned
+            };
             let dc2 = if gc.shape() == c2_shape.as_slice() {
-                gc
+                gc.clone()
             } else {
                 gc.reshape(&c2_shape)?
             };
@@ -489,6 +495,120 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
             Ok(vec![da, db])
         },
     ))
+}
+
+/// Fused affine layer `y = x @ weight^T + bias` with a single autograd node.
+///
+/// `weight` has shape `[out, in]` and `bias`, when present, has shape `[out]`.
+/// Inputs with rank <= 2 use one fused node whose backward computes only the
+/// needed gradients: `dW = dY^T @ X`, `db = sum(dY, 0)` and `dX = dY @ W`.
+/// Higher-rank (batched) inputs delegate to the generic matmul + add chain so
+/// broadcast reductions keep their exact per-batch accumulation order.
+pub fn linear(input: &Var, weight: &Var, bias: Option<&Var>) -> VResult<Var> {
+    let xd = input.data();
+    let wd = weight.data();
+    if wd.ndim() != 2 {
+        return Err(AutogradError::Shape(format!(
+            "linear weight must be 2-D, got shape {:?}",
+            wd.shape()
+        )));
+    }
+    if xd.ndim() == 0 {
+        return Err(AutogradError::Shape(
+            "matmul requires at least 1-D operands; use '*' for scalars".to_string(),
+        ));
+    }
+    let out_f = wd.shape()[0];
+    let in_f = wd.shape()[1];
+    if *xd.shape().last().unwrap() != in_f {
+        return Err(AutogradError::Shape(format!(
+            "linear input last dimension {:?} does not match weight in_features {}",
+            xd.shape().last().unwrap(),
+            in_f
+        )));
+    }
+    let bd = match bias {
+        Some(b) => {
+            let d = b.data();
+            if d.ndim() != 1 || d.shape()[0] != out_f {
+                return Err(AutogradError::Shape(format!(
+                    "linear bias shape {:?} does not match out_features {}",
+                    d.shape(),
+                    out_f
+                )));
+            }
+            Some(d)
+        }
+        None => None,
+    };
+    if xd.ndim() > 2 {
+        let wt = transpose(weight, 0, 1)?;
+        let y = matmul(input, &wt)?;
+        return match bias {
+            Some(b) => add(&y, b),
+            None => Ok(y),
+        };
+    }
+    let out = T::linear(&xd, &wd, bd.as_ref())?;
+    let x_shape = xd.shape().to_vec();
+    let x_1d = xd.ndim() == 1;
+    let has_bias = bd.is_some();
+    let need_x = input.requires_grad();
+    let need_w = weight.requires_grad();
+    let need_b = bias.map_or(false, |b| b.requires_grad());
+    let mut inputs = Vec::with_capacity(if has_bias { 3 } else { 2 });
+    inputs.push(input.clone());
+    inputs.push(weight.clone());
+    if let Some(b) = bias {
+        inputs.push(b.clone());
+    }
+    Ok(make_op(inputs, out, "linear", move |g| {
+        let gc_owned;
+        let gc: &Tensor = if g.is_contiguous() {
+            g
+        } else {
+            gc_owned = g.contiguous();
+            &gc_owned
+        };
+        let g2_tmp;
+        let g2 = if x_1d {
+            g2_tmp = gc.reshape(&[1, out_f])?;
+            &g2_tmp
+        } else {
+            gc
+        };
+        let dx = if need_x {
+            let d2 = T::matmul(g2, &wd)?;
+            Some(if x_1d { d2.reshape(&x_shape)? } else { d2 })
+        } else {
+            None
+        };
+        let dw = if need_w {
+            let x2_tmp;
+            let x2 = if x_1d {
+                x2_tmp = xd.reshape(&[1, in_f])?;
+                &x2_tmp
+            } else {
+                &xd
+            };
+            let gt = g2.transpose(0, 1)?;
+            Some(T::matmul(&gt, x2)?)
+        } else {
+            None
+        };
+        let db = if has_bias && need_b {
+            Some(T::sum_axis(g2, 0, false)?)
+        } else {
+            None
+        };
+        let mut grads = Vec::with_capacity(if has_bias { 3 } else { 2 });
+        grads.push(dx);
+        grads.push(dw);
+        if has_bias {
+            grads.push(db);
+        }
+        Ok(grads)
+    }))
 }
 
 /// 1-D dot product (scalar output).
@@ -550,6 +670,177 @@ pub fn mean_all(a: &Var) -> VResult<Var> {
         };
         Ok(vec![Some(T::div_scalar(&full, n as f64)?)])
     }))
+}
+
+/// Mean squared error between same-shape predictions and targets.
+///
+/// Contiguous CPU F32 tensors take a fused single-node path: the forward
+/// kernel rounds each `diff` and `diff * diff` in f32 and accumulates in f64
+/// exactly like the unfused `sub -> mul -> sum -> div` chain; the backward
+/// kernel recomputes the difference and writes the gradient in one pass.  All
+/// other dtypes and layouts delegate to that unfused chain.
+pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
+    if !matches!(reduction, "mean" | "sum" | "none") {
+        return Err(AutogradError::Invalid(format!(
+            "unsupported loss reduction '{}' (expected 'mean', 'sum' or 'none')",
+            reduction
+        )));
+    }
+    let pd = pred.data();
+    let td = target.data();
+    if pd.shape() != td.shape() {
+        return Err(AutogradError::Shape(format!(
+            "mse_loss shape mismatch: {:?} vs {:?}",
+            pd.shape(),
+            td.shape()
+        )));
+    }
+    let shape = pd.shape().to_vec();
+    let count = pd.numel();
+    if reduction == "mean" && count == 0 {
+        return Err(AutogradError::Invalid(
+            "cannot take the mean of an empty loss tensor".to_string(),
+        ));
+    }
+    let fast = pd.dtype() == DType::F32
+        && td.dtype() == DType::F32
+        && pd.device() == Device::Cpu
+        && td.device() == Device::Cpu
+        && pd.is_contiguous()
+        && td.is_contiguous();
+    if !fast {
+        let diff = sub(pred, target)?;
+        let sq = mul(&diff, &diff)?;
+        let s = match reduction {
+            "mean" | "sum" => sum_all(&sq)?,
+            _ => sq,
+        };
+        return match reduction {
+            "mean" => Ok(div_scalar(&s, count as f64)?),
+            _ => Ok(s),
+        };
+    }
+    let mean = reduction == "mean";
+    let scalar_loss = reduction != "none";
+    let out = {
+        let ps = pd.as_f32_slice().ok_or_else(|| {
+            AutogradError::Invalid("internal: contiguous F32 pred slice unavailable".to_string())
+        })?;
+        let ts = td.as_f32_slice().ok_or_else(|| {
+            AutogradError::Invalid("internal: contiguous F32 target slice unavailable".to_string())
+        })?;
+        if scalar_loss {
+            let mut acc = 0.0f64;
+            for i in 0..count {
+                let d = ps[i] - ts[i];
+                let sq = d * d;
+                acc += sq as f64;
+            }
+            let mut val = acc as f32;
+            if mean {
+                val /= count as f32;
+            }
+            Tensor::scalar(val as f64, DType::F32)
+        } else {
+            Tensor::from_fn_f32(&shape, |i| {
+                let d = ps[i] - ts[i];
+                d * d
+            })
+        }
+    };
+    let need_p = pred.requires_grad();
+    let need_t = target.requires_grad();
+    let count_f32 = count as f32;
+    Ok(make_op(
+        vec![pred.clone(), target.clone()],
+        out,
+        "mse_loss",
+        move |g| {
+            if !need_p && !need_t {
+                return Ok(vec![None, None]);
+            }
+            let gc_owned;
+            let gc: &Tensor = if g.is_contiguous() {
+                g
+            } else {
+                gc_owned = g.contiguous();
+                &gc_owned
+            };
+            let gs = gc.as_f32_slice().ok_or_else(|| {
+                AutogradError::Invalid(
+                    "internal: contiguous F32 loss gradient unavailable".to_string(),
+                )
+            })?;
+            let ps = pd.as_f32_slice().ok_or_else(|| {
+                AutogradError::Invalid(
+                    "internal: contiguous F32 pred slice unavailable".to_string(),
+                )
+            })?;
+            let ts = td.as_f32_slice().ok_or_else(|| {
+                AutogradError::Invalid(
+                    "internal: contiguous F32 target slice unavailable".to_string(),
+                )
+            })?;
+            if scalar_loss {
+                if gs.len() != 1 {
+                    return Err(AutogradError::Shape(format!(
+                        "mse_loss scalar gradient has {} elements",
+                        gs.len()
+                    )));
+                }
+                let g0 = gs[0];
+                let s = if mean { g0 / count_f32 } else { g0 };
+                let mut grads = Vec::with_capacity(2);
+                if need_p {
+                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                        let d = ps[i] - ts[i];
+                        let t = s * d;
+                        t + t
+                    })));
+                } else {
+                    grads.push(None);
+                }
+                if need_t {
+                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                        let d = ps[i] - ts[i];
+                        let t = s * d;
+                        -(t + t)
+                    })));
+                } else {
+                    grads.push(None);
+                }
+                Ok(grads)
+            } else {
+                if gs.len() != count {
+                    return Err(AutogradError::Shape(format!(
+                        "mse_loss elementwise gradient has {} elements, expected {}",
+                        gs.len(),
+                        count
+                    )));
+                }
+                let mut grads = Vec::with_capacity(2);
+                if need_p {
+                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                        let d = ps[i] - ts[i];
+                        let t = gs[i] * d;
+                        t + t
+                    })));
+                } else {
+                    grads.push(None);
+                }
+                if need_t {
+                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                        let d = ps[i] - ts[i];
+                        let t = gs[i] * d;
+                        -(t + t)
+                    })));
+                } else {
+                    grads.push(None);
+                }
+                Ok(grads)
+            }
+        },
+    ))
 }
 
 pub fn sum_axis(a: &Var, axis: usize, keepdim: bool) -> VResult<Var> {
@@ -1286,6 +1577,12 @@ impl Var {
     }
     pub fn dot(&self, other: &Var) -> VResult<Var> {
         dot(self, other)
+    }
+    pub fn linear(&self, weight: &Var, bias: Option<&Var>) -> VResult<Var> {
+        linear(self, weight, bias)
+    }
+    pub fn mse_loss(&self, target: &Var, reduction: &str) -> VResult<Var> {
+        mse_loss(self, target, reduction)
     }
     pub fn sum(&self) -> VResult<Var> {
         sum_all(self)

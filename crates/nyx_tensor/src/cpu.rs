@@ -518,6 +518,69 @@ pub fn binary_f32(op: F32BinOp, x: &[f32], y: &[f32], out: &mut [f32]) {
 }
 
 /// Elementwise f32 op with a broadcast scalar (`out[i] = x[i] op s`).
+/// Add a shared 1-D bias vector to every row of `out` (row-major `rows x cols`)
+/// in place.  Used as the fused epilogue of the affine/linear kernel so the
+/// bias pass reads and writes the GEMM output while it is still hot in cache.
+pub fn add_bias_rows_f32(out: &mut [f32], bias: &[f32], rows: usize, cols: usize) {
+    debug_assert!(out.len() >= rows * cols);
+    debug_assert!(bias.len() >= cols);
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cols >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX detected; `out` has rows*cols elements and `bias` has
+            // at least cols; rows cover disjoint slices.
+            unsafe {
+                let o = out.as_mut_ptr();
+                for r in 0..rows {
+                    add_bias_row_avx(o.add(r * cols), bias.as_ptr(), cols);
+                }
+            }
+            return;
+        }
+    }
+    for r in 0..rows {
+        let base = r * cols;
+        for j in 0..cols {
+            out[base + j] += bias[j];
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn add_bias_row_avx(row: *mut f32, bias: *const f32, cols: usize) {
+    use std::arch::x86_64::*;
+    let mut j = 0usize;
+    while j + 32 <= cols {
+        let b0 = _mm256_loadu_ps(bias.add(j));
+        let b1 = _mm256_loadu_ps(bias.add(j + 8));
+        let b2 = _mm256_loadu_ps(bias.add(j + 16));
+        let b3 = _mm256_loadu_ps(bias.add(j + 24));
+        let o0 = _mm256_loadu_ps(row.add(j));
+        let o1 = _mm256_loadu_ps(row.add(j + 8));
+        let o2 = _mm256_loadu_ps(row.add(j + 16));
+        let o3 = _mm256_loadu_ps(row.add(j + 24));
+        _mm256_storeu_ps(row.add(j), _mm256_add_ps(o0, b0));
+        _mm256_storeu_ps(row.add(j + 8), _mm256_add_ps(o1, b1));
+        _mm256_storeu_ps(row.add(j + 16), _mm256_add_ps(o2, b2));
+        _mm256_storeu_ps(row.add(j + 24), _mm256_add_ps(o3, b3));
+        j += 32;
+    }
+    while j + 8 <= cols {
+        let b = _mm256_loadu_ps(bias.add(j));
+        let o = _mm256_loadu_ps(row.add(j));
+        _mm256_storeu_ps(row.add(j), _mm256_add_ps(o, b));
+        j += 8;
+    }
+    while j < cols {
+        *row.add(j) = *row.add(j) + *bias.add(j);
+        j += 1;
+    }
+}
+
 pub fn scalar_f32(op: F32BinOp, x: &[f32], s: f32, out: &mut [f32]) {
     let n = out.len();
     debug_assert!(x.len() >= n);
@@ -2256,6 +2319,11 @@ pub fn pack_b_panels_f32(b: &[f32], k: usize, n: usize) -> Vec<f32> {
 
 /// Serial native f32 matrix multiply (never touches the thread pool).  Used
 /// for small products and inside batch-parallel jobs.
+/// Minimum `m * n * k` work before a GEMM dispatches to the shared thread pool.
+/// Below this, wake-up/synchronisation latency and helper spinning cost more
+/// than the parallel speed-up (tiny layers and small attention heads).
+const GEMM_PARALLEL_MIN_WORK: usize = 100_000;
+
 pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     debug_assert!(a.len() >= m * k);
     debug_assert!(b.len() >= k * n);
@@ -2342,7 +2410,7 @@ pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usiz
         return;
     }
     let work = m * n * k;
-    let threads = if work >= 100_000 {
+    let threads = if work >= GEMM_PARALLEL_MIN_WORK {
         configured_threads().min((m + 3) / 4).max(1)
     } else {
         1
@@ -2417,7 +2485,7 @@ pub fn gemm_f32_a_transposed_packed(
     } else {
         configured_threads()
     };
-    let threads = if work >= 100_000 {
+    let threads = if work >= GEMM_PARALLEL_MIN_WORK {
         cap.min((m + 3) / 4).max(1)
     } else {
         1
@@ -2507,7 +2575,7 @@ pub fn gemm_f32_packed_panels(
     } else {
         avail
     };
-    let threads = if work >= 100_000 {
+    let threads = if work >= GEMM_PARALLEL_MIN_WORK {
         cap.min((m + 3) / 4).max(1)
     } else {
         1
@@ -2608,7 +2676,7 @@ pub fn gemm_f32_batched(
     let work_per = m * k * n;
     let total_work = work_per * batch;
     if batch == 1 {
-        if total_work >= 100_000 {
+        if total_work >= GEMM_PARALLEL_MIN_WORK {
             let ao = a_offsets[0];
             let bo = b_offsets[0];
             gemm_f32(
@@ -2624,7 +2692,7 @@ pub fn gemm_f32_batched(
         }
         return;
     }
-    let threads = if total_work >= 100_000 {
+    let threads = if total_work >= GEMM_PARALLEL_MIN_WORK {
         configured_threads().min(batch).max(1)
     } else {
         1

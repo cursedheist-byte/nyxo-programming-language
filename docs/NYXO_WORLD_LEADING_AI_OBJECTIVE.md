@@ -55,6 +55,9 @@ PROFILE -> BENCHMARK -> IMPROVE -> REPEAT`.
 | Protocol 7.0 evidence | Frozen under `benchmarks/ai/` (`benchmark_protocol_m7.json`, `harness_m7/`, `results/raw_m7/`, `run_campaign_m7.py`, `compare_results_m7.py`, `results/comparison_m7.*`, `methodology_audit_m7.json`, `mission7_manifest.json`, `MISSION_7_SCORECARD.md`); do not edit or rerun in place |
 | Protocol 8.0 evidence (Iteration 1) | New versioned files under `benchmarks/ai/` (`benchmark_protocol_m8.json`, `AI_BENCHMARK_PROTOCOL_8.md`, `harness_m8/`, `run_campaign_m8.py`, `compare_results_m8.py`, `results/raw_m8/`, `results/comparison_m8.*`, `results/methodology_audit_m8.json`, `protocol8_manifest.json`, `PROTOCOL_8_SCORECARD.md`); all 110 earlier frozen hashes verified; see Iteration 1 log below |
 | Working tree during Iteration 1 | Uncommitted source + Protocol 8.0 artifacts on top of `e50dc23`; preserved untracked `benchmarks/python/`, `benchmarks/rust/`, `handoff.md`, `rustup-init.sh` never edited/staged |
+| `HEAD` after Iteration 1 commit | `bf57727da4d60cef5ffb237435bd9edc141590cc` (`feat: optimize UIR interpreter, autograd and SGD; add Protocol 8.0 evidence`) |
+| Protocol 9.0 evidence (Iteration 2) | New versioned files under `benchmarks/ai/` (`benchmark_protocol_m9.json`, `AI_BENCHMARK_PROTOCOL_9.md`, `harness_m9/`, `run_campaign_m9.py`, `compare_results_m9.py`, `results/raw_m9/`, `results/comparison_m9.*`, `results/methodology_audit_m9.json`, `protocol9_manifest.json`, `PROTOCOL_9_SCORECARD.md`); all 157 earlier frozen hashes verified; see Iteration 2 log below |
+| Working tree during Iteration 2 | Uncommitted Iteration 2 source + Protocol 9.0 artifacts on top of `bf57727`; preserved untracked `benchmarks/python/`, `benchmarks/rust/`, `handoff.md`, `rustup-init.sh` never edited/staged |
 
 Frozen history that must remain byte-identical: Protocols 2.5, 3.0, 4.0, 5.0
 and 6.0 artifacts/raw data/manifests/scorecards/reports, plus the Protocol 6.0
@@ -390,3 +393,121 @@ Artifacts: protocol `2ed7428f...` (159,047 B), comparison JSON `45661f7e...`
 4. Then architecture-level missing capabilities (native register allocation
    and broader native coverage / AI lowering; OpenCL integration/measurement;
    verifiable framework-class benchmarking only when a real framework exists).
+
+### Iteration 2 - AVX fused evaluator, fused linear/MSE autograd, cached execution plans and Protocol 9.0 (2026-12-30)
+
+**Baseline verified from current tree.** `cargo fmt --all -- --check` exit 0;
+workspace tests before Iteration 2 were 539 passed / 0 failed (Protocol 8.0
+evidence at `bf57727`); protocol 8.0 `m8` was 20 WIN / 3 LOSS / 1 TIE + 1
+NYXO-ONLY with geomean S 1.840234, with the training step (`S=0.831263`),
+AIG MLP-ReLU (`S=0.338` UIR / tie legacy) and UIR embedding (`S=0.775`) as
+the unresolved losses.
+
+**Implemented (all general library/compiler capabilities, with parity tests
+and generic fallbacks; no benchmark-shape-only shortcuts):**
+
+- `crates/nyx_uir/src/eval.rs`: pass-based AVX1 (runtime-dispatched) fused
+  elementwise evaluator. Deleted the slow per-4-lane `eval_vec4`; added
+  const-generic AVX kernels (`avx4_unary_tag::<OP>`, `avx4_binary_tag::<OP>`,
+  `avx4_scalar_tag::<OP>`), direct leaf views of borrowed F32/F64 slices
+  (splat for scalar/periodic/strided leaves with per-element fallback),
+  adaptive tile length from periodic gcd (>=64 else 1024, capped at
+  `FUSED_TILE`), typed AVX4 stores and scalar tails that call the public
+  `vecmath::*_scalar_f64` functions. Transcendental kernels differ from libm
+  by documented few-ulp tolerances (Exp 4, Tanh 4, Sigmoid 6, Silu 16);
+  Log/Gelu are scalar-exact. Fallbacks cover no-AVX, non-F32/F64, n<4, no
+  passes, >256 slots, deep trees and zero length. Matches unfused same-
+  position operations exactly.
+- `crates/nyx_tensor/src/{ops.rs,cpu.rs,vecmath.rs}`: fused `Tensor::linear`
+  F32 forward (cached transposed packed-weight panels, bias epilogue, uninit
+  output, contiguous CPU, `out % 16 == 0`, generic fallback otherwise) +
+  fused axis reductions (`reduce_axis_f32` with exact f64 accumulation
+  order), uninit F32 embedding output via `AlignedVec::uninit`.
+- `crates/nyx_autograd/src/{lib.rs,ops.rs}` and `crates/nyx_nn/src/{layers.rs,
+  losses.rs,optim.rs}`: single-node fused autograd `A::linear` (rank <= 2;
+  backward `dx=g@W`, `dw=g^T@x`, `db=sum_axis(g,0)`; rank>2 fallback) and
+  `A::mse_loss` (contiguous CPU F32 fast path, generic fallback), delegated
+  from `Linear::forward` / `losses::mse_loss`; dense no-momentum SGD path
+  through `Tensor::from_fn_f32` preserving exact generic branch handling;
+  `Var::backward` 0-d scalar 1.0 seed; borrow gradients in backward.
+- `crates/nyx_uir/src/{interp.rs,jit.rs}` and `crates/nyx_aig/src/{exec.rs,
+  plan.rs,uir_bridge.rs}`: public `CompiledModule::compile`; `Interpreter`
+  and `JitEngine` share `Arc<CompiledModule>` with cached entry index and
+  owned argument moves; `CompiledGraph` caches its lowered/compiled UIR module
+  against a graph fingerprint; `PreparedLegacyPlan` caches liveness/release
+  metadata, input contracts and compiled fused expressions, borrows
+  input/constant tensors, and invalidates through `Tensor::storage_identity`
+  / graph fingerprint; `CompiledFusedExpr` produces a tiled `VecOp` program
+  with tiled postfix tape and tree fallback, and `Inst::FusedElementwise`
+  caches it per UIR `CompiledFunction`; both legacy and UIR execute through
+  `eval_fused_compiled_refs`.
+- Tests added: `crates/nyx_aig/tests/prepared_exec_test.rs` (4),
+  `crates/nyx_autograd/tests/fused_ops_parity.rs` (8), new UIR
+  `compiled_fused_*` tests, tensor/autograd/nn tests. Full workspace after
+  Iteration 2: **561 passed / 0 failed / 0 ignored** (77 result lines, +22
+  over Iteration 1), `cargo fmt --all -- --check` clean, release build of
+  `nyx_ai_bench_m9` succeeded in 3m22s.
+
+**Protocol 9.0 (new, untouched frozen history).** Added `harness_m9`
+(identical timing code to `harness_m8`; only metadata changed to
+`nyx_ai_bench_m9` / protocol 9.0), 25-row protocol with 157 frozen-history
+hashes, 4 ABBA blocks x 3 sides (`m9` current release binary, preserved
+`m8_frozen` = `E:/nyxo-target/scratch_objective/nyx_ai_bench_m8_frozen_backup.exe`
+with SHA-256 `a9b2e873...` matching Protocol 8 raw history, pinned unchanged
+`python_baseline_m5.py`) = 12 fresh sequential processes,
+`run_campaign_m9.py`, independent `compare_results_m9.py`, and outputs
+`results/comparison_m9.json/.md`, `results/methodology_audit_m9.json`,
+`protocol9_manifest.json`, `PROTOCOL_9_SCORECARD.md`,
+`AI_BENCHMARK_PROTOCOL_9.md`. Measured `m9` binary SHA-256
+`a817288b820449aaa2d9f83ea6e64362d9470740a5326167dd97e56973b00904`
+(5,143,371 bytes). Frozen `nyx_ai_bench_m7.exe` hash `d0ad90e0...` unchanged.
+Audit: **25/25 rows valid, 325/325 row checks passed, 0 failed, 11/11 global
+checks, 9/9 protocol audit checks, 157/157 frozen hashes, `audit_ok=true`,
+0 INVALID, 0 on-disk hash mismatches**.
+
+**Protocol 9.0 results (fresh paired campaign, host shared/noisy):**
+
+- `m9` vs pinned manual CPython/NumPy: **24 WIN / 0 LOSS / 0 TIE + 1
+  NYXO-ONLY / 0 INVALID**; matched geomean **S = 3.265013** (n=24). Tier
+  geomeans: runtime **1.925628** (5W), native **13.652596** (2W),
+  end-to-end **1.872667** (1W training + AOT NYXO-ONLY), integrated
+  **3.334017** (16W). Every matched row wins with strict CI + Mann-Whitney
+  p<0.01; legacy/UIR pair fingerprints are bit-identical.
+- Control `m8_frozen` vs the same fresh Python samples: 19 WIN / 2 LOSS /
+  3 TIE + 1 NYXO-ONLY, geomean S 1.990735; its losses were the two MLP-ReLU
+  rows and its ties were training, legacy matmul and UIR embedding.
+- Code contrast `m9` vs `m8_frozen` (same methodology, internal attribution
+  only): **20 FASTER / 0 SLOWER / 5 NO SIGNIFICANT DIFFERENCE**, all-row
+  geomean S **1.607503**. Training step: 0.07870 -> 0.04555 ms (1.728x
+  faster than m8_frozen; S=1.8727 vs Python; Protocol 8.0's S=0.831263
+  loss is now a win via the fused linear/MSE/autograd/SGD path). AIG
+  MLP-ReLU: legacy 1.28755 -> 0.23490 ms (5.481x; S=2.1377 vs
+  Python), UIR 1.46890 -> 0.20630 ms (7.120x; S=2.3880 vs Python). Embedding:
+  legacy 0.01140 -> 0.00725 ms (S=2.1103), UIR 0.01315 -> 0.00710 ms
+  (S=2.0986). Fused elementwise: legacy 0.14070 -> 0.10895 ms (S=1.7659),
+  UIR 0.14250 -> 0.11165 ms (S=1.6910). `elem_chain` fused 0.21315 ->
+  0.17485 ms (S=3.2777; UIR 65.49% faster than legacy chain, p=0),
+  unfused 0.53080 -> 0.50665 ms (S=1.1749). Other contrast gains 1.29x-2.04x
+  on AIG norm/softmax/matmul/attention rows from cached plans and fused
+  paths.
+- Remaining small NYXO-internal gaps: UIR is 1.3% slower than legacy on
+  matmul, 5.2% layernorm, 8.5% rmsnorm, 11.4% softmax, 2.5% fused_elementwise
+  (p=0.247 NSD); UIR is 2.1% faster embedding, 2.5% attention, 12.2% MLP
+  (p=0.178 NSD). No framework-class comparison (PyTorch/JAX/TensorFlow/
+  Triton/PEFT absent), no GPU rows (CUDA unavailable; OpenCL subset not in
+  campaign); external reference is manual CPython/NumPy only. Objective
+  remains far from met.
+
+**Next (Iteration 3 priorities, in order):**
+1. Profile the remaining microsecond-scale UIR-vs-legacy gaps
+   (`softmax`/`layernorm`/`rmsnorm`/`matmul`) and reduce per-op UIR dispatch
+   overhead without weakening semantics; keep all parity tests strict.
+2. Optimize the actual AIG MLP path further: profile `run_legacy`/`run_uir`
+   parts (matmul, fused add+relu, bias add) and evaluate general
+   MatMul + trailing rank-1 bias epilogue fusion (with UIR parity and generic
+   fallbacks) plus GEMM thread/small-shape tuning, since NumPy/OpenBLAS remains
+   competitive on small GEMMs.
+3. Continue architecture-level work: native register allocation and broader
+   native coverage/AI lowering; OpenCL GPU integration beyond the inference
+   subset; framework-class benchmarks only when real optimized ecosystems are
+   available; never claim unavailable comparisons as wins.

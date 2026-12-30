@@ -483,3 +483,123 @@ fn label_smoothed_cross_entropy_matches_reference_and_gradient() {
         losses::cross_entropy_loss_smoothed(&logits, &all_ig, Some(-100), "mean", 0.1).is_err()
     );
 }
+
+#[test]
+fn fused_f32_linear_mse_sgd_step_matches_composite_reference() {
+    use nyx_autograd::ops as A;
+    use nyx_nn::layers::{Linear, Module};
+
+    fn data(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (s >> 40) as u32 & 0x00ff_ffff;
+            out.push(bits as f32 / 8_388_608.0 - 1.0);
+        }
+        out
+    }
+    fn bits_eq(a: &[f32], b: &[f32], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}: length");
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{what}: element {i}: {x:?} vs {y:?}"
+            );
+        }
+    }
+    // Fast fused path shapes: out_features % 16 == 0 and packed cache hit.
+    let (batch, din, dout) = (8usize, 64usize, 32usize);
+    let x_data = Tensor::from_slice_f32(&[batch, din], &data(batch * din, 501)).unwrap();
+    let w_data = Tensor::from_slice_f32(&[dout, din], &data(dout * din, 502)).unwrap();
+    let b_data = Tensor::from_slice_f32(&[dout], &data(dout, 503)).unwrap();
+    let t_data = Tensor::from_slice_f32(&[batch, dout], &data(batch * dout, 504)).unwrap();
+
+    let layer = Linear::from_tensors(w_data.clone(), Some(b_data.clone())).unwrap();
+    let x = Var::new(x_data.clone(), true);
+    let t = Var::new(t_data.clone(), true);
+    let y = layer.forward(&x).unwrap();
+    assert_eq!(y.shape(), vec![batch, dout]);
+    let loss = losses::mse_loss(&y, &t, "mean").unwrap();
+    loss.backward().unwrap();
+
+    // Same computation composed from matmul + add + sub/mul/sum/div nodes.
+    let x2 = Var::new(x_data.clone(), true);
+    let w2 = Var::new(w_data.clone(), true);
+    let b2 = Var::new(b_data.clone(), true);
+    let t2 = Var::new(t_data.clone(), true);
+    let y_ref = x2.matmul(&w2.t().unwrap()).unwrap().add(&b2).unwrap();
+    let d = A::sub(&y_ref, &t2).unwrap();
+    let sq = A::mul(&d, &d).unwrap();
+    let loss_ref = A::div_scalar(&A::sum_all(&sq).unwrap(), (batch * dout) as f64).unwrap();
+    loss_ref.backward().unwrap();
+
+    bits_eq(
+        &y.data().to_vec_f32(),
+        &y_ref.data().to_vec_f32(),
+        "linear forward",
+    );
+    bits_eq(
+        &loss.data().to_vec_f32(),
+        &loss_ref.data().to_vec_f32(),
+        "mse loss scalar",
+    );
+    bits_eq(
+        &x.grad().unwrap().to_vec_f32(),
+        &x2.grad().unwrap().to_vec_f32(),
+        "input grad",
+    );
+    bits_eq(
+        &layer.weight.grad().unwrap().to_vec_f32(),
+        &w2.grad().unwrap().to_vec_f32(),
+        "weight grad",
+    );
+    bits_eq(
+        &layer.bias.as_ref().unwrap().grad().unwrap().to_vec_f32(),
+        &b2.grad().unwrap().to_vec_f32(),
+        "bias grad",
+    );
+    bits_eq(
+        &t.grad().unwrap().to_vec_f32(),
+        &t2.grad().unwrap().to_vec_f32(),
+        "target grad",
+    );
+
+    // Plain SGD (no momentum / weight decay) takes the dense `from_fn_f32`
+    // update path; the result must be bit-identical to `p - lr * g`.
+    let params = vec![
+        Parameter::new("weight", layer.weight.clone()),
+        Parameter::new("bias", layer.bias.clone().unwrap()),
+    ];
+    let lr = 0.05f32;
+    let mut opt = Sgd::new(params, lr as f64).unwrap();
+    opt.step();
+    let gs_w = layer.weight.grad().unwrap().to_vec_f32();
+    let want_w: Vec<f32> = w_data
+        .to_vec_f32()
+        .iter()
+        .zip(gs_w.iter())
+        .map(|(&w, &g)| w - g * lr)
+        .collect();
+    bits_eq(
+        &layer.weight.data().to_vec_f32(),
+        &want_w,
+        "sgd weight update",
+    );
+    let gs_b = layer.bias.as_ref().unwrap().grad().unwrap().to_vec_f32();
+    let want_b: Vec<f32> = b_data
+        .to_vec_f32()
+        .iter()
+        .zip(gs_b.iter())
+        .map(|(&b, &g)| b - g * lr)
+        .collect();
+    bits_eq(
+        &layer.bias.as_ref().unwrap().data().to_vec_f32(),
+        &want_b,
+        "sgd bias update",
+    );
+    assert_eq!(opt.step_count(), 1);
+}

@@ -875,7 +875,7 @@ struct PackedBEntry {
 
 const PACKED_B_MAX_ENTRIES: usize = 16;
 const PACKED_B_MAX_BYTES: usize = 64 * 1024 * 1024;
-const PACKED_B_MIN_BYTES: usize = 16 * 1024;
+const PACKED_B_MIN_BYTES: usize = 8 * 1024;
 
 fn packed_b_cache() -> &'static Mutex<Vec<PackedBEntry>> {
     static CACHE: OnceLock<Mutex<Vec<PackedBEntry>>> = OnceLock::new();
@@ -988,6 +988,16 @@ fn matmul_2d_dtype(
                 if let Some(packed) = get_packed_b(Arc::clone(&b.storage), bslice, k, n, false) {
                     if a_transposed {
                         cpu::gemm_f32_a_transposed_packed(afull, a.offset, &packed, out, m, k, n);
+                    } else if a_contig {
+                        cpu::gemm_f32_packed_panels(
+                            &afull[a.offset..a.offset + m * k],
+                            &packed,
+                            out,
+                            m,
+                            k,
+                            n,
+                            n,
+                        );
                     } else {
                         let ac = a.contiguous();
                         let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
@@ -1020,20 +1030,58 @@ fn matmul_2d_dtype(
                 }
             }
             if !done {
-                let ac = a.contiguous();
-                let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
-                let a_off = ac.offset;
-                let bc = b.contiguous();
-                let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
-                let b_off = bc.offset;
-                cpu::gemm_f32(
-                    &av[a_off..a_off + m * k],
-                    &bv[b_off..b_off + k * n],
-                    out,
-                    m,
-                    k,
-                    n,
-                );
+                // Avoid cloning contiguous operands: `contiguous()` clones the
+                // Tensor struct (including its shape/strides `Vec`s) even when
+                // the data is already dense.
+                if a_contig && b_contig {
+                    cpu::gemm_f32(
+                        &afull[a.offset..a.offset + m * k],
+                        &bfull[b.offset..b.offset + k * n],
+                        out,
+                        m,
+                        k,
+                        n,
+                    );
+                } else if a_contig {
+                    let bc = b.contiguous();
+                    let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
+                    let b_off = bc.offset;
+                    cpu::gemm_f32(
+                        &afull[a.offset..a.offset + m * k],
+                        &bv[b_off..b_off + k * n],
+                        out,
+                        m,
+                        k,
+                        n,
+                    );
+                } else if b_contig {
+                    let ac = a.contiguous();
+                    let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
+                    let a_off = ac.offset;
+                    cpu::gemm_f32(
+                        &av[a_off..a_off + m * k],
+                        &bfull[b.offset..b.offset + k * n],
+                        out,
+                        m,
+                        k,
+                        n,
+                    );
+                } else {
+                    let ac = a.contiguous();
+                    let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
+                    let a_off = ac.offset;
+                    let bc = b.contiguous();
+                    let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
+                    let b_off = bc.offset;
+                    cpu::gemm_f32(
+                        &av[a_off..a_off + m * k],
+                        &bv[b_off..b_off + k * n],
+                        out,
+                        m,
+                        k,
+                        n,
+                    );
+                }
             }
         }
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
@@ -1048,6 +1096,97 @@ fn matmul_2d_dtype(
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
     matmul_generic_2d(a, b, m, k, n, out_dtype)
+}
+
+/// Fused affine/linear forward: `y = x @ weight^T + bias`, matching
+/// `matmul(x, weight.transpose(-2, -1))` followed by adding a `[out]` bias.
+///
+/// `weight` has shape `[out, in]` and `x` has shape `[..., in]`.  On the
+/// common CPU F32 path the weight is consumed directly as a transposed GEMM
+/// operand through the packed-panel cache, bias addition is fused into the
+/// GEMM epilogue, and the output buffer is allocated uninitialised.  All other
+/// layouts and dtypes fall back to the generic matmul + add implementation so
+/// numerical semantics stay identical.
+pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    if weight.ndim() != 2 {
+        return Err(TensorError::ShapeMismatch(format!(
+            "linear weight must be 2-D, got shape {:?}",
+            weight.shape
+        )));
+    }
+    let out_f = weight.shape[0];
+    let in_f = weight.shape[1];
+    if x.ndim() == 0 {
+        return Err(TensorError::ShapeMismatch(
+            "linear input must have at least one dimension".to_string(),
+        ));
+    }
+    if *x.shape.last().unwrap() != in_f {
+        return Err(TensorError::ShapeMismatch(format!(
+            "linear input last dimension {:?} does not match weight in_features {}",
+            x.shape.last().unwrap(),
+            in_f
+        )));
+    }
+    if let Some(b) = bias {
+        if b.ndim() != 1 || b.shape[0] != out_f {
+            return Err(TensorError::ShapeMismatch(format!(
+                "linear bias shape {:?} does not match out_features {}",
+                b.shape, out_f
+            )));
+        }
+    }
+    if x.dtype() == DType::F32
+        && weight.dtype() == DType::F32
+        && bias.map_or(true, |b| b.dtype() == DType::F32)
+        && x.device() == Device::Cpu
+        && weight.device() == Device::Cpu
+        && bias.map_or(true, |b| b.device() == Device::Cpu)
+        && x.is_contiguous()
+        && weight.is_contiguous()
+        && bias.map_or(true, |b| b.is_contiguous())
+        && x.numel() > 0
+        && in_f > 0
+        && out_f > 0
+        && out_f % 16 == 0
+    {
+        let m = x.numel() / in_f;
+        let k = in_f;
+        let n = out_f;
+        let xfull = x.storage.as_f32_slice().expect("F32 storage");
+        let wfull = weight.storage.as_f32_slice().expect("F32 storage");
+        let xslice = &xfull[x.offset..x.offset + m * k];
+        let wslice = &wfull[weight.offset..weight.offset + k * n];
+        if let Some(packed) = get_packed_b(Arc::clone(&weight.storage), wslice, k, n, true) {
+            // SAFETY: `gemm_f32_packed_panels` writes every one of the m*n
+            // elements before the buffer is exposed.
+            let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
+            {
+                let out = storage.as_f32_slice_mut().expect("F32 output storage");
+                cpu::gemm_f32_packed_panels(xslice, &packed, out, m, k, n, n);
+                if let Some(b) = bias {
+                    let bslice = b.as_f32_slice().expect("contiguous F32 bias");
+                    cpu::add_bias_rows_f32(out, bslice, m, n);
+                }
+            }
+            let mut out_shape = x.shape[..x.ndim() - 1].to_vec();
+            out_shape.push(n);
+            let strides = contiguous_strides(&out_shape);
+            return Ok(Tensor::from_storage(
+                storage,
+                out_shape,
+                strides,
+                0,
+                Device::Cpu,
+            ));
+        }
+    }
+    let wt = weight.transpose(0, 1)?;
+    let y = matmul(x, &wt)?;
+    match bias {
+        Some(b) => add(&y, b),
+        None => Ok(y),
+    }
 }
 
 /// General matrix multiplication following NumPy semantics:
@@ -1069,6 +1208,22 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     } else {
         out_dtype
     };
+
+    // Common dense 2-D x 2-D case: skip Tensor struct cloning, 1-D promotion
+    // bookkeeping and final shape rewriting entirely.
+    if a.ndim() == 2 && b.ndim() == 2 {
+        let m = a.shape[0];
+        let k = a.shape[1];
+        let kb = b.shape[0];
+        let n = b.shape[1];
+        if k != kb {
+            return Err(TensorError::ShapeMismatch(format!(
+                "matmul dimension mismatch: {:?} and {:?} (inner dimensions {} and {})",
+                a.shape, b.shape, k, kb
+            )));
+        }
+        return Ok(matmul_2d_dtype(a, b, m, k, n, out_dtype));
+    }
 
     // Promote 1-D operands to matrices and remember to squeeze the added axis.
     let mut a2 = a.clone();
@@ -1393,6 +1548,58 @@ fn reduction_shape(shape: &[usize], axis: usize, keepdim: bool) -> Vec<usize> {
     out
 }
 
+/// Reduce a dense logical-order F32 buffer along one axis into `outv`,
+/// accumulating each output element in f64 in axis order (matching the
+/// generic typed loop's rounding).
+fn reduce_axis_f32(vals: &[f32], outv: &mut [f32], axis_len: usize, outer: usize, inner: usize) {
+    if inner == 1 {
+        for (o, slot) in outv.iter_mut().enumerate().take(outer) {
+            let base = o * axis_len;
+            let mut acc = 0.0f64;
+            for p in 0..axis_len {
+                acc += vals[base + p] as f64;
+            }
+            *slot = acc as f32;
+        }
+    } else if outer == 1 {
+        if inner <= 128 {
+            let mut accs = [0.0f64; 128];
+            let acc = &mut accs[..inner];
+            for p in 0..axis_len {
+                let base = p * inner;
+                for i in 0..inner {
+                    acc[i] += vals[base + i] as f64;
+                }
+            }
+            for i in 0..inner {
+                outv[i] = acc[i] as f32;
+            }
+        } else {
+            let mut accs = vec![0.0f64; inner];
+            for p in 0..axis_len {
+                let base = p * inner;
+                for i in 0..inner {
+                    accs[i] += vals[base + i] as f64;
+                }
+            }
+            for i in 0..inner {
+                outv[i] = accs[i] as f32;
+            }
+        }
+    } else {
+        for o in 0..outer {
+            for i in 0..inner {
+                let mut acc = 0.0f64;
+                for p in 0..axis_len {
+                    let idx = (o * axis_len + p) * inner + i;
+                    acc += vals[idx] as f64;
+                }
+                outv[o * inner + i] = acc as f32;
+            }
+        }
+    }
+}
+
 /// Sum along one axis.
 pub fn sum_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
     let axis = normalize_axis(axis, a.ndim())?;
@@ -1403,6 +1610,38 @@ pub fn sum_axis(a: &Tensor, axis: usize, keepdim: bool) -> Result<Tensor> {
         DType::I64
     };
     let out_n: usize = out_shape.iter().product();
+    // Dense CPU F32 fast path: borrow the logical-order slice directly (no
+    // Tensor clone when the input is already contiguous) and write the result
+    // straight into its final aligned buffer.
+    if out_dtype == DType::F32 && a.device() == Device::Cpu {
+        let axis_len = a.shape()[axis];
+        let outer: usize = a.shape()[..axis].iter().product();
+        let inner: usize = a.shape()[axis + 1..].iter().product();
+        let owned;
+        let vals: &[f32] = match a.as_f32_slice() {
+            Some(s) => s,
+            None => {
+                owned = a.contiguous();
+                match owned.as_f32_slice() {
+                    Some(s) => s,
+                    None => &[],
+                }
+            }
+        };
+        if vals.len() == a.numel() {
+            // SAFETY: `reduce_axis_f32` writes all `out_n` output elements.
+            let mut buf = unsafe { AlignedVec::<f32>::uninit(out_n) };
+            reduce_axis_f32(vals, buf.as_mut_slice(), axis_len, outer, inner);
+            let storage = Storage::F32(buf);
+            return Ok(Tensor {
+                storage: Arc::new(storage),
+                shape: out_shape.clone(),
+                strides: contiguous_strides(&out_shape),
+                offset: 0,
+                device: Device::Cpu,
+            });
+        }
+    }
     let src = a.contiguous();
     let axis_len = src.shape[axis];
     let outer: usize = src.shape[..axis].iter().product();

@@ -26,8 +26,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::asm_x64;
 use crate::interp::{CompiledModule, Interpreter, Value};
@@ -213,7 +213,7 @@ pub struct JitEngine {
     stats: JitStats,
     scratch_dir: PathBuf,
     engine_id: u64,
-    compiled: Rc<CompiledModule>,
+    compiled: Arc<CompiledModule>,
 }
 
 impl JitEngine {
@@ -224,7 +224,7 @@ impl JitEngine {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("nyxo_uir_jit"));
         let scratch_dir = base.join(format!("e{}_{}", std::process::id(), id));
-        let compiled = Rc::new(CompiledModule::compile(&module));
+        let compiled = Arc::new(CompiledModule::compile(&module));
         JitEngine {
             module,
             config,
@@ -240,7 +240,7 @@ impl JitEngine {
 
     /// Build an interpreter sharing this engine's pre-decoded module plan.
     pub(crate) fn new_interpreter(&self) -> Interpreter<'_> {
-        Interpreter::with_compiled(&self.module, Rc::clone(&self.compiled))
+        Interpreter::with_compiled(&self.module, Arc::clone(&self.compiled))
     }
 
     pub fn stats(&self) -> &JitStats {

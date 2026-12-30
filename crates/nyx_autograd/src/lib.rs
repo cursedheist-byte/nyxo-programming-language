@@ -396,7 +396,11 @@ impl Var {
                 "backward() called on a tensor that does not require grad".to_string(),
             ));
         }
-        let seed = Tensor::ones(&self.shape(), self.dtype());
+        let seed = if self.ndim() == 0 {
+            Tensor::scalar(1.0, self.dtype())
+        } else {
+            Tensor::ones(&self.shape(), self.dtype())
+        };
         self.backward_from(&seed)
     }
 

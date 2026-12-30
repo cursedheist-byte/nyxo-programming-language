@@ -1,10 +1,13 @@
 //! Memory planning, CPU kernel selection and the kernel cache.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use nyx_tensor::{CpuInfo, DType, Device, Tensor};
 
-use crate::exec::{ExecutionStats, Executor};
+use crate::exec::{ExecutionStats, Executor, PreparedLegacyPlan};
 use crate::ir::{Graph, NodeId, Op, OpCategory};
 use crate::opt::{optimize, OptReport};
 use crate::{AigError, Result};
@@ -456,6 +459,52 @@ pub struct CompiledGraph {
     /// `run_uir` and the `NYXO_AIG_BACKEND=uir` path; cleared if compilation
     /// fails and populated on first successful invocation).
     uir_module: Option<nyx_uir::Module>,
+    /// Pre-decoded execution plan for `uir_module`, built once alongside the
+    /// module so repeated UIR runs do not recompile it on every invocation.
+    uir_compiled: Option<Arc<nyx_uir::interp::CompiledModule>>,
+    /// Graph fingerprint for which `uir_module`/`uir_compiled` were built.
+    uir_fingerprint: Option<u64>,
+    /// Precomputed legacy execution metadata (liveness/release lists, input
+    /// specs, lowered fused expressions).  Rebuilt if the public `graph`
+    /// field is mutated so cached metadata can never go stale.
+    legacy_plan: Option<PreparedLegacyPlan>,
+}
+
+/// Structural fingerprint of a graph's execution-relevant contents: node
+/// presence, ops (including fused expressions and constant buffer identity),
+/// operands, shapes, dtypes, devices and outputs.  Used to validate cached
+/// per-graph execution plans and lowered modules against the public mutable
+/// `CompiledGraph::graph` field.
+pub(crate) fn graph_fingerprint(graph: &Graph) -> u64 {
+    let mut h = DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut h);
+    graph.nodes.len().hash(&mut h);
+    graph.outputs.hash(&mut h);
+    for slot in &graph.nodes {
+        match slot {
+            None => 0u8.hash(&mut h),
+            Some(node) => {
+                1u8.hash(&mut h);
+                node.op.hash(&mut h);
+                node.inputs.hash(&mut h);
+                node.shape.hash(&mut h);
+                node.dtype.hash(&mut h);
+                node.device.hash(&mut h);
+                if let Op::Const(t) = &node.op {
+                    // `Op::Const` hashes only its discriminant; include the
+                    // tensor's layout and buffer identity so replacing or
+                    // copy-on-write-mutating a constant invalidates plans.
+                    t.storage_identity().hash(&mut h);
+                    t.storage_offset().hash(&mut h);
+                    t.shape().hash(&mut h);
+                    t.strides().hash(&mut h);
+                    t.dtype().hash(&mut h);
+                    t.device().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
 }
 
 impl CompiledGraph {
@@ -487,6 +536,8 @@ impl CompiledGraph {
             })
             .collect();
         let exec_stats = graph_exec_stats(&g);
+        let fingerprint = graph_fingerprint(&g);
+        let legacy_plan = PreparedLegacyPlan::build(&g, fingerprint);
         Ok(CompiledGraph {
             graph: g,
             report,
@@ -498,6 +549,9 @@ impl CompiledGraph {
             last_stats: None,
             exec_stats,
             uir_module: None,
+            uir_compiled: None,
+            uir_fingerprint: None,
+            legacy_plan: Some(legacy_plan),
         })
     }
 
@@ -525,33 +579,60 @@ impl CompiledGraph {
         self.run_backend(inputs, true)
     }
 
+    /// Validate cached execution plans against the current contents of the
+    /// public `graph` field; rebuild them (and the public `inputs` signature)
+    /// if the caller mutated the graph.  Returns the current fingerprint.
+    fn sync_cached_plan(&mut self) -> u64 {
+        let fp = graph_fingerprint(&self.graph);
+        let fresh = self
+            .legacy_plan
+            .as_ref()
+            .map_or(false, |p| p.fingerprint == fp);
+        if !fresh {
+            self.exec_stats = graph_exec_stats(&self.graph);
+            let plan = PreparedLegacyPlan::build(&self.graph, fp);
+            self.inputs = plan.input_specs.clone();
+            self.legacy_plan = Some(plan);
+        }
+        fp
+    }
+
     fn run_backend(&mut self, inputs: &[Tensor], use_uir: bool) -> Result<Vec<Tensor>> {
         self.graph.validate_device()?;
         for sel in &self.kernel_plan.selected {
             self.cache.lookup(&sel.key);
         }
+        let fp = self.sync_cached_plan();
         if use_uir {
-            if self.uir_module.is_none() {
+            if self.uir_module.is_none() || self.uir_fingerprint != Some(fp) {
                 let (module, _opt) = crate::uir_bridge::compile_graph_to_uir(&self.graph)?;
+                let compiled = Arc::new(nyx_uir::interp::CompiledModule::compile(&module));
                 self.uir_module = Some(module);
+                self.uir_compiled = Some(compiled);
+                self.uir_fingerprint = Some(fp);
             }
+            let plan = self.legacy_plan.as_ref().unwrap();
             let outputs = crate::uir_bridge::run_module_via_uir_compiled(
                 self.uir_module.as_ref().unwrap(),
+                self.uir_compiled.as_ref().unwrap(),
                 &self.graph,
-                &self.inputs,
+                &plan.input_specs,
                 inputs,
             )?;
             self.last_stats = Some(self.exec_stats.clone());
             return Ok(outputs);
         }
+        let plan = self.legacy_plan.as_ref().unwrap();
         let mut ex = Executor::new();
-        let outs = ex.run(&self.graph, inputs)?;
+        let outs = ex.run_prepared(&self.graph, plan, inputs)?;
         self.last_stats = Some(ex.stats);
         Ok(outs)
     }
 
     /// Run the compiled graph with inputs supplied by name.
     pub fn run_named(&mut self, feed: &[(&str, Tensor)]) -> Result<Vec<Tensor>> {
+        // Keep named lookup in sync if the public `graph` field was mutated.
+        self.sync_cached_plan();
         let mut ordered: Vec<Tensor> = Vec::with_capacity(self.inputs.len());
         for spec in &self.inputs {
             let found = feed.iter().find(|(n, _)| *n == spec.name);

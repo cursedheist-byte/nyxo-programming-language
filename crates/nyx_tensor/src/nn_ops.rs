@@ -830,10 +830,37 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
     }
     let vocab = weight.shape[0];
     let row: usize = weight.shape[1..].iter().product();
-    let wc = weight.contiguous();
+    // Borrow directly when the weight already spans a dense row-major range;
+    // `contiguous()` clones the Tensor struct (shape/strides Vecs) even when
+    // no copy is needed.
+    let w_total = vocab.saturating_mul(row);
+    let w_dense = weight.is_contiguous()
+        && weight
+            .offset
+            .checked_add(w_total)
+            .map_or(false, |end| end <= weight.storage.len());
+    let w_owned;
+    let wc: &Tensor = if w_dense {
+        weight
+    } else {
+        w_owned = weight.contiguous();
+        &w_owned
+    };
     let n = indices.numel();
     let mut out_shape = indices.shape.clone();
     out_shape.extend_from_slice(&weight.shape[1..]);
+    let idx_dense = indices.is_contiguous()
+        && indices
+            .offset
+            .checked_add(n)
+            .map_or(false, |end| end <= indices.storage.len());
+    let idx_owned;
+    let idx_c: &Tensor = if idx_dense {
+        indices
+    } else {
+        idx_owned = indices.contiguous();
+        &idx_owned
+    };
     // Native f32 gather: validate indices, then copy raw row slices.
     if wc.dtype() == DType::F32 && !indices.dtype().is_float() {
         // Borrow native I64/I32 index storage directly (no per-call Vec
@@ -854,7 +881,6 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
                 }
             }
         }
-        let idx_c = indices.contiguous();
         let ids = match &*idx_c.storage {
             Storage::I64(v) if idx_c.offset + n <= v.len() => {
                 Ids::I64(&v.as_slice()[idx_c.offset..idx_c.offset + n])
@@ -875,7 +901,11 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
                 )));
             }
         }
-        let mut st = Storage::F32(AlignedVec::zeros(n * row));
+        // SAFETY: when `n * row > 0`, the parallel row copy below writes every
+        // output element (all `n` rows and all `row` columns) before the
+        // storage is wrapped in a Tensor; when `n * row == 0` the buffer is
+        // empty.
+        let mut st = Storage::F32(unsafe { AlignedVec::uninit(n * row) });
         if n > 0 && row > 0 {
             let out = st.as_f32_slice_mut().expect("F32 output storage");
             struct ConstF32(*const f32);
@@ -910,19 +940,13 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
                 }
             });
         }
-        return Ok(Tensor::from_storage(
-            st,
-            out_shape.clone(),
-            contiguous_strides(&out_shape),
-            0,
-            Device::Cpu,
-        ));
+        let strides = contiguous_strides(&out_shape);
+        return Ok(Tensor::from_storage(st, out_shape, strides, 0, Device::Cpu));
     }
     let mut out = Tensor::zeros(&out_shape, weight.dtype());
-    let idx_contig = indices.contiguous();
     for k in 0..n {
         let id = if indices.dtype().is_float() {
-            let f = idx_contig.storage.get_f64(k);
+            let f = idx_c.storage.get_f64(idx_c.offset + k);
             if f.fract() != 0.0 {
                 return Err(TensorError::InvalidArgument(format!(
                     "embedding indices must be integers, got {}",
@@ -931,7 +955,7 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
             }
             f as i64
         } else {
-            idx_contig.storage.get_i64(k)
+            idx_c.storage.get_i64(idx_c.offset + k)
         };
         if id < 0 || id as usize >= vocab {
             return Err(TensorError::IndexOutOfBounds(format!(

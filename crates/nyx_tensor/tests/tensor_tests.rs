@@ -573,3 +573,384 @@ fn random_determinism_and_misc_ops() {
     );
     assert_eq!(transposed.as_f64_slice(), None);
 }
+
+/// Deterministic pseudo-random f32 values in `[-1, 1]` with full mantissa
+/// variety so rounding differences between implementations are exercised.
+fn lcg_f32(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = (s >> 40) as u32 & 0x00ff_ffff;
+        out.push(bits as f32 / 8_388_608.0 - 1.0);
+    }
+    out
+}
+
+fn lcg_f64(n: usize, seed: u64) -> Vec<f64> {
+    lcg_f32(n, seed)
+        .into_iter()
+        .map(|v| v as f64 * 1.0000001)
+        .collect()
+}
+
+fn f32t_lcg(shape: &[usize], seed: u64) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::from_slice_f32(shape, &lcg_f32(n, seed)).unwrap()
+}
+
+fn f64t_lcg(shape: &[usize], seed: u64) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::from_slice_f64(shape, &lcg_f64(n, seed)).unwrap()
+}
+
+fn linear_reference(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Tensor {
+    let wt = w.transpose(0, 1).unwrap();
+    let y = matmul(x, &wt).unwrap();
+    match bias {
+        Some(b) => add(&y, b).unwrap(),
+        None => y,
+    }
+}
+
+fn assert_tensors_bitwise_equal(got: &Tensor, want: &Tensor) {
+    assert_eq!(got.shape(), want.shape());
+    assert_eq!(got.dtype(), want.dtype());
+    match got.dtype() {
+        DType::F32 => {
+            let g = got.to_vec_f32();
+            let w = want.to_vec_f32();
+            for (i, (a, b)) in g.iter().zip(w.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "element {i}: got {a:?} ({:08x}) want {b:?} ({:08x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+        DType::F64 => {
+            let g = got.to_vec_f64();
+            let w = want.to_vec_f64();
+            for (i, (a, b)) in g.iter().zip(w.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "element {i}: got {a:?} want {b:?}"
+                );
+            }
+        }
+        other => panic!("unexpected dtype {other}"),
+    }
+}
+
+#[test]
+fn linear_matches_matmul_plus_bias_across_shapes_layouts_and_dtypes() {
+    // Fast fused path: out_features is a multiple of 16 and the transposed
+    // weight meets the packed-panel caching threshold (out*in*4 >= 8192).
+    let w32 = f32t_lcg(&[32, 64], 1);
+    let b32 = f32t_lcg(&[32], 2);
+    for x in [
+        f32t_lcg(&[64], 3),
+        f32t_lcg(&[1, 64], 4),
+        f32t_lcg(&[4, 64], 5),
+        f32t_lcg(&[17, 64], 6),
+        f32t_lcg(&[3, 5, 64], 7),
+    ] {
+        for bias in [None, Some(&b32)] {
+            let got = linear(&x, &w32, bias).unwrap();
+            let want = linear_reference(&x, &w32, bias);
+            assert_tensors_bitwise_equal(&got, &want);
+        }
+    }
+    // Different out_features (still multiple of 16), including m tails and
+    // k*n below the packed-cache byte threshold (falls back to generic GEMM).
+    let w48 = f32t_lcg(&[48, 24], 8);
+    let b48 = f32t_lcg(&[48], 9);
+    for m in [1usize, 4, 13, 32] {
+        let x = f32t_lcg(&[m, 24], 10 + m as u64);
+        let got = linear(&x, &w48, Some(&b48)).unwrap();
+        let want = linear_reference(&x, &w48, Some(&b48));
+        assert_tensors_bitwise_equal(&got, &want);
+    }
+    // Large packed layer with an odd batch and 3-D input shape metadata.
+    let w64 = f32t_lcg(&[32, 96], 20);
+    let b64 = f32t_lcg(&[32], 21);
+    let x3 = f32t_lcg(&[2, 7, 96], 22);
+    assert_tensors_bitwise_equal(
+        &linear(&x3, &w64, Some(&b64)).unwrap(),
+        &linear_reference(&x3, &w64, Some(&b64)),
+    );
+
+    // out_features not a multiple of 16: generic fallback path.
+    let w_odd = f32t_lcg(&[7, 20], 30);
+    let b_odd = f32t_lcg(&[7], 31);
+    let x_odd = f32t_lcg(&[5, 20], 32);
+    assert_tensors_bitwise_equal(
+        &linear(&x_odd, &w_odd, Some(&b_odd)).unwrap(),
+        &linear_reference(&x_odd, &w_odd, Some(&b_odd)),
+    );
+
+    // Non-contiguous input (transposed view).
+    let x_base = f32t_lcg(&[64, 5], 40);
+    let x_t = x_base.transpose(0, 1).unwrap();
+    assert!(!x_t.is_contiguous());
+    assert_tensors_bitwise_equal(
+        &linear(&x_t, &w32, Some(&b32)).unwrap(),
+        &linear_reference(&x_t, &w32, Some(&b32)),
+    );
+    // Non-contiguous weight (transposed view of [64, 32] -> [32, 64]).
+    let w_base = f32t_lcg(&[64, 32], 41);
+    let w_t = w_base.transpose(0, 1).unwrap();
+    assert!(!w_t.is_contiguous());
+    let x4 = f32t_lcg(&[4, 64], 42);
+    assert_tensors_bitwise_equal(
+        &linear(&x4, &w_t, Some(&b32)).unwrap(),
+        &linear_reference(&x4, &w_t, Some(&b32)),
+    );
+    // Offset sliced input and bias views.
+    let x_big = f32t_lcg(&[10, 64], 43);
+    let x_slice = x_big.slice(&[(3, 8), (0, 64)]).unwrap();
+    let b_big = f32t_lcg(&[64], 44);
+    let b_slice = b_big.slice(&[(16, 48)]).unwrap();
+    assert_tensors_bitwise_equal(
+        &linear(&x_slice, &w32, Some(&b_slice)).unwrap(),
+        &linear_reference(&x_slice, &w32, Some(&b_slice)),
+    );
+
+    // F64 always takes the generic fallback and must match bit-for-bit.
+    let w64f = f64t_lcg(&[32, 64], 50);
+    let b64f = f64t_lcg(&[32], 51);
+    let x64f = f64t_lcg(&[6, 64], 52);
+    assert_tensors_bitwise_equal(
+        &linear(&x64f, &w64f, Some(&b64f)).unwrap(),
+        &linear_reference(&x64f, &w64f, Some(&b64f)),
+    );
+    // Mixed dtype promotion (F32 input, F64 weight) uses the fallback.
+    let x32 = f32t_lcg(&[3, 64], 53);
+    let got_mixed = linear(&x32, &w64f, None).unwrap();
+    let want_mixed = linear_reference(&x32, &w64f, None);
+    assert_eq!(got_mixed.dtype(), DType::F64);
+    assert_tensors_bitwise_equal(&got_mixed, &want_mixed);
+
+    // Empty batch/features keep shapes and dtype without panicking.
+    let x_empty = Tensor::zeros(&[0, 64], DType::F32);
+    let y_empty = linear(&x_empty, &w32, Some(&b32)).unwrap();
+    assert_eq!(y_empty.shape(), &[0, 32]);
+    assert_eq!(y_empty.dtype(), DType::F32);
+    let w_empty_out = Tensor::zeros(&[16, 64], DType::F32);
+    let x_nonempty = f32t_lcg(&[2, 64], 54);
+    let b_empty_out = Tensor::zeros(&[16], DType::F32);
+    let y0 = linear(&x_nonempty, &w_empty_out, Some(&b_empty_out)).unwrap();
+    assert_eq!(y0.shape(), &[2, 16]);
+    let want0 = linear_reference(&x_nonempty, &w_empty_out, Some(&b_empty_out));
+    assert_tensors_bitwise_equal(&y0, &want0);
+}
+
+#[test]
+fn linear_packed_cache_is_invalidated_when_weight_changes() {
+    // Large enough to hit the packed-B cache (>= 8 KiB, Amd64 out dim).
+    let w = f32t_lcg(&[32, 64], 60);
+    let b = f32t_lcg(&[32], 61);
+    let x = f32t_lcg(&[8, 64], 62);
+    let first = linear(&x, &w, Some(&b)).unwrap();
+    // Mutating a clone must detach storage (copy-on-write), so the cache entry
+    // pinned to the old allocation cannot poison the new weight.
+    let mut w2 = w.clone();
+    {
+        let s = w2.as_f32_slice_mut().unwrap();
+        for v in s.iter_mut() {
+            *v = -*v;
+        }
+    }
+    assert!(
+        !w2.shares_storage_with(&w),
+        "mutable accessor must detach shared storage"
+    );
+    let second = linear(&x, &w2, Some(&b)).unwrap();
+    let want_second = linear_reference(&x, &w2, Some(&b));
+    assert_tensors_bitwise_equal(&second, &want_second);
+    assert_ne!(first.to_vec_f32(), second.to_vec_f32());
+    // The original weight still uses its cached panels and keeps its result.
+    let first_again = linear(&x, &w, Some(&b)).unwrap();
+    assert_tensors_bitwise_equal(&first_again, &first);
+}
+
+#[test]
+fn linear_validates_shapes_and_reports_errors() {
+    let w = f32t_lcg(&[16, 8], 70);
+    let x = f32t_lcg(&[3, 8], 71);
+    let b = f32t_lcg(&[16], 72);
+    // Weight must be 2-D.
+    assert!(linear(&x, &f32t_lcg(&[16, 8, 1], 73), Some(&b)).is_err());
+    assert!(linear(&x, &f32t_lcg(&[16], 74), None).is_err());
+    // Input must be at least 1-D and its last dimension must match.
+    assert!(linear(&Tensor::scalar(1.0, DType::F32), &w, None).is_err());
+    assert!(linear(&f32t_lcg(&[3, 7], 75), &w, None).is_err());
+    assert!(linear(&f32t_lcg(&[3, 8, 2], 76), &w, None).is_err());
+    // Bias must be [out_features].
+    assert!(linear(&x, &w, Some(&f32t_lcg(&[8], 77))).is_err());
+    assert!(linear(&x, &w, Some(&f32t_lcg(&[16, 1], 78))).is_err());
+    let ok = linear(&x, &w, Some(&b)).unwrap();
+    assert_eq!(ok.shape(), &[3, 16]);
+}
+
+#[test]
+fn embedding_fast_paths_match_reference_for_layouts_and_errors() {
+    // Reference gather computed directly from logical weight rows via the
+    // public element accessors.
+    fn reference(weight: &Tensor, indices: &Tensor) -> Tensor {
+        let wshape = weight.shape().to_vec();
+        let vocab = wshape[0];
+        let row: usize = wshape[1..].iter().product();
+        let n = indices.numel();
+        let mut out_shape = indices.shape().to_vec();
+        out_shape.extend_from_slice(&wshape[1..]);
+        let ids = indices.to_vec_i64();
+        for &id in &ids {
+            assert!(id >= 0 && (id as usize) < vocab);
+        }
+        match weight.dtype() {
+            DType::F32 => {
+                let wv = weight.to_vec_f32();
+                let mut vals = Vec::with_capacity(n * row);
+                for &id in &ids {
+                    let base = id as usize * row;
+                    vals.extend_from_slice(&wv[base..base + row]);
+                }
+                Tensor::from_slice_f32(&out_shape, &vals).unwrap()
+            }
+            DType::F64 => {
+                let wv = weight.to_vec_f64();
+                let mut vals = Vec::with_capacity(n * row);
+                for &id in &ids {
+                    let base = id as usize * row;
+                    vals.extend_from_slice(&wv[base..base + row]);
+                }
+                Tensor::from_slice_f64(&out_shape, &vals).unwrap()
+            }
+            DType::I64 => {
+                let wv = weight.to_vec_i64();
+                let mut vals = Vec::with_capacity(n * row);
+                for &id in &ids {
+                    let base = id as usize * row;
+                    vals.extend_from_slice(&wv[base..base + row]);
+                }
+                Tensor::from_slice_i64(&out_shape, &vals).unwrap()
+            }
+            other => panic!("unexpected weight dtype {other}"),
+        }
+    }
+    let w = f32t_lcg(&[64, 16], 80);
+    let cases: Vec<(Vec<usize>, Vec<i64>, DType)> = vec![
+        (
+            vec![8],
+            (0..8).map(|i| (i * 7 % 64) as i64).collect(),
+            DType::I64,
+        ),
+        (
+            vec![4, 5],
+            (0..20).map(|i| (i * 13 % 64) as i64).collect(),
+            DType::I64,
+        ),
+        (
+            vec![9],
+            (0..9).map(|i| (i * 11 % 64) as i64).collect(),
+            DType::I64,
+        ),
+        (
+            vec![6],
+            (0..6).map(|i| (i * 5 % 64) as i64).collect(),
+            DType::I32,
+        ),
+    ];
+    for (ishape, ids, dtype) in cases {
+        let idx_tensor = if dtype == DType::I32 {
+            Tensor::from_slice_with_dtype(
+                &ishape,
+                &ids.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                DType::I32,
+            )
+            .unwrap()
+        } else {
+            Tensor::from_slice_i64(&ishape, &ids).unwrap()
+        };
+        assert_eq!(idx_tensor.dtype(), dtype);
+        let got = embedding(&w, &idx_tensor).unwrap();
+        let want = reference(&w, &idx_tensor);
+        assert_eq!(got.shape(), want.shape());
+        assert_eq!(got.dtype(), DType::F32);
+        assert_eq!(got.to_vec_f32(), want.to_vec_f32());
+    }
+    // Repeated indices and rows with >1 trailing dims.
+    let w3 = f32t_lcg(&[10, 3, 4], 81);
+    let ids3 =
+        Tensor::from_slice_i64(&[2, 7], &[0, 9, 9, 3, 0, 1, 2, 2, 2, 8, 5, 4, 6, 7]).unwrap();
+    let got3 = embedding(&w3, &ids3).unwrap();
+    assert_eq!(got3.shape(), &[2, 7, 3, 4]);
+    assert_eq!(got3.to_vec_f32(), reference(&w3, &ids3).to_vec_f32());
+
+    // Non-contiguous view weight and indices.
+    let wbig = f32t_lcg(&[32, 64], 82);
+    let w_t = wbig.transpose(0, 1).unwrap(); // [64, 32], non-contiguous
+    assert!(!w_t.is_contiguous());
+    let ibig = Tensor::from_slice_i64(
+        &[5, 4],
+        &(0..20).map(|i| (i * 3 % 64) as i64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let i_t = ibig.transpose(0, 1).unwrap();
+    assert!(!i_t.is_contiguous());
+    assert_eq!(
+        embedding(&w_t, &i_t).unwrap().to_vec_f32(),
+        reference(&w_t, &i_t).to_vec_f32()
+    );
+    // Offset sliced views.
+    let w_slice = wbig.slice(&[(4, 36), (8, 40)]).unwrap();
+    let i_slice = Tensor::from_slice_i64(&[10], &[0, 1, 2, 3, 23, 22, 15, 16, 7, 9]).unwrap();
+    assert_eq!(
+        embedding(&w_slice, &i_slice).unwrap().to_vec_f32(),
+        reference(&w_slice, &i_slice).to_vec_f32()
+    );
+
+    // Empty index tensors: zero rows, correct shape.
+    let empty_ids = Tensor::zeros(&[0, 3], DType::I64);
+    let empty = embedding(&w, &empty_ids).unwrap();
+    assert_eq!(empty.shape(), &[0, 3, 16]);
+    assert_eq!(empty.numel(), 0);
+    let w_empty_vocab = Tensor::zeros(&[0, 4], DType::F32);
+    let none_ids = Tensor::zeros(&[0], DType::I64);
+    assert_eq!(
+        embedding(&w_empty_vocab, &none_ids).unwrap().shape(),
+        &[0, 4]
+    );
+
+    // Non-F32 dtypes keep the generic gather path.
+    let wf64 = f64t_lcg(&[12, 5], 83);
+    let ids64 = Tensor::from_slice_i64(&[4, 2], &[0, 11, 5, 5, 3, 9, 1, 7]).unwrap();
+    assert_eq!(
+        embedding(&wf64, &ids64).unwrap().to_vec_f64(),
+        reference(&wf64, &ids64).to_vec_f64()
+    );
+    let wi64 = Tensor::from_slice_i64(&[6, 3], &(0..18).collect::<Vec<_>>()).unwrap();
+    let ids_small = Tensor::from_slice_i64(&[4], &[5, 0, 2, 2]).unwrap();
+    assert_eq!(
+        embedding(&wi64, &ids_small).unwrap().to_vec_i64(),
+        vec![15, 16, 17, 0, 1, 2, 6, 7, 8, 6, 7, 8]
+    );
+
+    // Error cases: invalid weight rank, index types and bounds.
+    assert!(embedding(&f32t(&[4], &[1., 2., 3., 4.]), &ids_small).is_err());
+    assert!(embedding(&w, &Tensor::from_slice_i64(&[2], &[-1, 0]).unwrap()).is_err());
+    assert!(embedding(&w, &Tensor::from_slice_i64(&[2], &[0, 64]).unwrap()).is_err());
+    assert!(embedding(&w, &Tensor::from_slice_f32(&[2], &[1.5, 0.0]).unwrap()).is_err());
+    // Integer-valued float indices are accepted and match.
+    let float_ids = Tensor::from_slice_f32(&[4], &[3.0, 0.0, 63.0, 7.0]).unwrap();
+    assert_eq!(
+        embedding(&w, &float_ids).unwrap().to_vec_f32(),
+        reference(&w, &Tensor::from_slice_i64(&[4], &[3, 0, 63, 7]).unwrap()).to_vec_f32()
+    );
+}

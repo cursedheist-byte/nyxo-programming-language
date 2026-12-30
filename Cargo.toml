@@ -16,6 +16,7 @@ members = [
     "benchmarks/ai/harness",
     "benchmarks/ai/harness_m7",
     "benchmarks/ai/harness_m8",
+    "benchmarks/ai/harness_m9",
 ]
 
 [workspace.package]

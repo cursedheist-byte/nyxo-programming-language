@@ -138,16 +138,23 @@ fn fused_sgd_f32(
     let keep = (1.0 - dampening) as f32;
     let lr32 = lr as f32;
 
+    if !wd_on && !has_mom {
+        match &layout {
+            GradF32::Dense(gs) => {
+                // Dense grads (including the fused linear path) write the
+                // result directly into a fresh buffer without zero-filling it.
+                return Some(Tensor::from_fn_f32(data.shape(), |j| ds[j] - gs[j] * lr32));
+            }
+            GradF32::Transposed2D { .. } => {}
+        }
+    }
+
     let mut out = Tensor::full(&shape, 0.0, DType::F32);
     let os = out.as_f32_slice_mut()?;
 
     if !wd_on && !has_mom {
         match &layout {
-            GradF32::Dense(gs) => {
-                for j in 0..n {
-                    os[j] = ds[j] - gs[j] * lr32;
-                }
-            }
+            GradF32::Dense(_) => unreachable!("dense path returned above"),
             GradF32::Transposed2D {
                 src,
                 offset,

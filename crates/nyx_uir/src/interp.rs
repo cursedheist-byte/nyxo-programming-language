@@ -8,14 +8,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use nyx_tensor::{DType, Tensor};
 
 use crate::eval::{
-    dequantize_with_spec, eval_cast, execute_tensor_inst, floor_div_i64, floor_mod_i64,
-    parse_bigint, quantize_tensor,
+    dequantize_with_spec, eval_cast, eval_fused_compiled_refs, execute_tensor_inst, floor_div_i64,
+    floor_mod_i64, parse_bigint, quantize_tensor, CompiledFusedExpr,
 };
 use crate::ir::*;
 use crate::{terr, Result, UirError};
@@ -501,6 +502,10 @@ struct CompiledFunction {
     consts: Vec<PreConst>,
     blocks: Vec<CompiledBlock>,
     edges: Vec<PhiEdge>,
+    /// Precompiled fused-elementwise plans indexed by value id.  Reusing the
+    /// plan across calls avoids rebuilding the vector-slot program and tape on
+    /// every execution of a fused node.
+    fused: Vec<Option<CompiledFusedExpr>>,
     /// True when every operation and terminator in this function is a pure
     /// scalar plan op that the compact typed-slot executor supports.  Such
     /// functions never re-enter the interpreter or touch tensors/host calls,
@@ -549,6 +554,8 @@ fn op_supports_typed(op: &FastOp) -> bool {
 #[derive(Clone, Debug)]
 pub struct CompiledModule {
     functions: Vec<CompiledFunction>,
+    /// Index of the module entry function, resolved once at compile time.
+    entry: Option<usize>,
 }
 
 fn leading_phis(func: &Function, block: BlockId) -> Vec<ValueId> {
@@ -992,17 +999,29 @@ fn compile_function(func: &Function) -> CompiledFunction {
             }
         }
     }
+    let fused: Vec<Option<CompiledFusedExpr>> = func
+        .values
+        .iter()
+        .map(|v| match &v.inst {
+            Inst::FusedElementwise { expr, .. } => Some(CompiledFusedExpr::compile(expr)),
+            _ => None,
+        })
+        .collect();
     CompiledFunction {
         consts,
         blocks,
         edges,
+        fused,
         typed,
         nslots: func.values.len(),
     }
 }
 
 impl CompiledModule {
-    pub(crate) fn compile(module: &Module) -> CompiledModule {
+    /// Pre-decode every function in `module` into a reusable execution plan.
+    /// Compilation is pure: callers may keep the returned plan in an `Arc` and
+    /// share it across repeated interpreter runs of the same module.
+    pub fn compile(module: &Module) -> CompiledModule {
         // Typed eligibility is structural.  The typed executor dynamically
         // verifies value kinds at every statically-typed operation and restarts
         // on the reference executor before committing any observable state if
@@ -1010,7 +1029,13 @@ impl CompiledModule {
         // whole-module verification pass is needed at plan build time.
         CompiledModule {
             functions: module.funcs.iter().map(compile_function).collect(),
+            entry: module.entry_func(),
         }
+    }
+
+    /// Index of the entry function selected when this module was compiled.
+    pub fn entry_index(&self) -> Option<usize> {
+        self.entry
     }
 }
 
@@ -1320,20 +1345,17 @@ pub struct Interpreter<'a> {
     /// Optional host callback used by `Call` when the callee is not a UIR
     /// function (external/module helper imports).
     pub host_calls: HashMap<String, fn(&[Value]) -> Result<Value>>,
-    compiled: Rc<CompiledModule>,
+    compiled: Arc<CompiledModule>,
 }
 
 impl<'a> Interpreter<'a> {
     pub fn new(module: &'a Module) -> Interpreter<'a> {
-        let compiled = Rc::new(CompiledModule::compile(module));
+        let compiled = Arc::new(CompiledModule::compile(module));
         Interpreter::with_compiled(module, compiled)
     }
 
     /// Build an interpreter that reuses a previously compiled plan.
-    pub(crate) fn with_compiled(
-        module: &'a Module,
-        compiled: Rc<CompiledModule>,
-    ) -> Interpreter<'a> {
+    pub fn with_compiled(module: &'a Module, compiled: Arc<CompiledModule>) -> Interpreter<'a> {
         Interpreter {
             module,
             max_depth: 10_000,
@@ -1348,11 +1370,24 @@ impl<'a> Interpreter<'a> {
     }
 
     pub fn run_entry(&mut self, args: &[Value]) -> Result<Value> {
-        let idx = self
-            .module
-            .entry_func()
-            .ok_or_else(|| UirError::runtime("module has no entry function"))?;
+        let idx = self.entry_index()?;
         self.call_index(idx, args)
+    }
+
+    /// Entry-point execution that takes ownership of `args`, moving them into
+    /// parameter slots instead of cloning (saves a Tensor struct clone and
+    /// shape/strides `Vec` allocations per tensor argument on the AIG path).
+    pub fn run_entry_owned(&mut self, args: Vec<Value>) -> Result<Value> {
+        let idx = self.entry_index()?;
+        self.call_depth(idx, args, 0)
+    }
+
+    #[inline]
+    fn entry_index(&self) -> Result<usize> {
+        self.compiled
+            .entry
+            .or_else(|| self.module.entry_func())
+            .ok_or_else(|| UirError::runtime("module has no entry function"))
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value> {
@@ -1372,10 +1407,10 @@ impl<'a> Interpreter<'a> {
     }
 
     pub fn call_index(&mut self, idx: usize, args: &[Value]) -> Result<Value> {
-        self.call_depth(idx, args, 0)
+        self.call_depth(idx, args.to_vec(), 0)
     }
 
-    fn call_depth(&mut self, idx: usize, args: &[Value], depth: usize) -> Result<Value> {
+    fn call_depth(&mut self, idx: usize, args: Vec<Value>, depth: usize) -> Result<Value> {
         if depth > self.max_depth {
             return Err(UirError::runtime("recursion depth limit exceeded"));
         }
@@ -1389,7 +1424,7 @@ impl<'a> Interpreter<'a> {
                 args.len()
             )));
         }
-        let compiled = Rc::clone(&self.compiled);
+        let compiled = Arc::clone(&self.compiled);
         let plan = &compiled.functions[idx];
         if plan
             .blocks
@@ -1400,15 +1435,15 @@ impl<'a> Interpreter<'a> {
             return Err(UirError::runtime("missing phi incoming value"));
         }
         if plan.typed {
-            if let Some(outcome) = self.run_typed(func, plan, args) {
+            if let Some(outcome) = self.run_typed(func, plan, &args) {
                 return outcome;
             }
             // Argument types did not match the verified scalar signature; fall
             // through to the fully dynamic executor for reference semantics.
         }
         let mut slots: Vec<Option<Value>> = vec![None; func.values.len()];
-        for (p, a) in func.params.iter().zip(args.iter()) {
-            slots[*p as usize] = Some(a.clone());
+        for (p, a) in func.params.iter().zip(args.into_iter()) {
+            slots[*p as usize] = Some(a);
         }
         let mut block: usize = 0;
         let mut phi_buf: Vec<Value> = Vec::new();
@@ -1668,7 +1703,10 @@ impl<'a> Interpreter<'a> {
                     }
                     FastOp::Slow { dst, vid } => {
                         let inst = &func.values[vid as usize].inst;
-                        let out = self.exec_inst(func, &mut slots, inst, depth, vid)?;
+                        let compiled_fused =
+                            plan.fused.get(vid as usize).and_then(|plan| plan.as_ref());
+                        let out =
+                            self.exec_inst(func, &mut slots, inst, depth, vid, compiled_fused)?;
                         slots[dst as usize] = Some(out);
                     }
                 }
@@ -1962,6 +2000,7 @@ impl<'a> Interpreter<'a> {
         Value::Tensor(t)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_inst(
         &mut self,
         func: &Function,
@@ -1969,6 +2008,7 @@ impl<'a> Interpreter<'a> {
         inst: &Inst,
         depth: usize,
         cur: ValueId,
+        compiled_fused: Option<&CompiledFusedExpr>,
     ) -> Result<Value> {
         let get = |v: ValueId| -> Result<Value> { Ok(get_env(env, v)?.clone()) };
         match inst {
@@ -2003,7 +2043,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 match self.module.func_index(callee) {
-                    Some(idx) => self.call_depth(idx, &vals, depth + 1),
+                    Some(idx) => self.call_depth(idx, vals, depth + 1),
                     None => Err(UirError::runtime(format!(
                         "call to undefined function '{}'",
                         callee
@@ -2018,7 +2058,7 @@ impl<'a> Interpreter<'a> {
                 }
                 match c {
                     Value::Closure { func, .. } => match self.module.func_index(&func) {
-                        Some(idx) => self.call_depth(idx, &vals, depth + 1),
+                        Some(idx) => self.call_depth(idx, vals, depth + 1),
                         None => Err(UirError::runtime(format!(
                             "closure references undefined function '{}'",
                             func
@@ -2206,57 +2246,11 @@ impl<'a> Interpreter<'a> {
             // Remaining tensor instructions share the kernel dispatcher.
             other if is_tensor_inst(other) => {
                 // Borrow tensor operands directly from the frame environment:
-                // no Value clones and no Tensor struct (shape/strides Vec)
-                // clones per instruction.
-                let mut tensors: Vec<&Tensor> = Vec::new();
-                match other {
-                    Inst::TensorBin { lhs, rhs, .. } | Inst::MatMul { lhs, rhs } => {
-                        tensors.push(get_env(env, *lhs)?.as_tensor()?);
-                        tensors.push(get_env(env, *rhs)?.as_tensor()?);
-                    }
-                    Inst::Embedding { weight, indices } => {
-                        tensors.push(get_env(env, *weight)?.as_tensor()?);
-                        tensors.push(get_env(env, *indices)?.as_tensor()?);
-                    }
-                    Inst::LayerNorm {
-                        value,
-                        weight,
-                        bias,
-                        ..
-                    } => {
-                        tensors.push(get_env(env, *value)?.as_tensor()?);
-                        if let Some(w) = weight {
-                            tensors.push(get_env(env, *w)?.as_tensor()?);
-                        }
-                        if let Some(b) = bias {
-                            tensors.push(get_env(env, *b)?.as_tensor()?);
-                        }
-                    }
-                    Inst::RmsNorm { value, weight, .. } => {
-                        tensors.push(get_env(env, *value)?.as_tensor()?);
-                        if let Some(w) = weight {
-                            tensors.push(get_env(env, *w)?.as_tensor()?);
-                        }
-                    }
-                    Inst::FusedElementwise { inputs, .. } => {
-                        for i in inputs {
-                            tensors.push(get_env(env, *i)?.as_tensor()?);
-                        }
-                    }
-                    Inst::Concat { inputs, .. } => {
-                        for i in inputs {
-                            tensors.push(get_env(env, *i)?.as_tensor()?);
-                        }
-                    }
-                    _ => {
-                        let uses = other.uses();
-                        for u in uses {
-                            tensors.push(get_env(env, u)?.as_tensor()?);
-                        }
-                    }
-                }
+                // no Value clones, no Tensor struct (shape/strides Vec) clones
+                // and no per-instruction operand-vector allocation for the
+                // common one/two/three-operand shapes.
                 let (out_shape, out_dtype) = match &func.values[cur as usize].ty {
-                    Ty::Tensor(tt) => (tt.shape.clone(), tt.dtype),
+                    Ty::Tensor(tt) => (&tt.shape[..], tt.dtype),
                     other => {
                         return Err(UirError::runtime(format!(
                             "tensor instruction declared non-tensor type {}",
@@ -2264,7 +2258,92 @@ impl<'a> Interpreter<'a> {
                         )))
                     }
                 };
-                let t = execute_tensor_inst(other, &tensors, &out_shape, out_dtype)?;
+                let t = match other {
+                    Inst::TensorUnary { value, .. }
+                    | Inst::TensorScalar { value, .. }
+                    | Inst::Clamp { value, .. }
+                    | Inst::Reshape { value, .. }
+                    | Inst::Transpose { value, .. }
+                    | Inst::Permute { value, .. }
+                    | Inst::Flatten { value, .. }
+                    | Inst::Broadcast { value, .. }
+                    | Inst::Reduce { value, .. }
+                    | Inst::Softmax { value, .. }
+                    | Inst::LogSoftmax { value, .. } => {
+                        let a = get_env(env, *value)?.as_tensor()?;
+                        execute_tensor_inst(other, &[a], out_shape, out_dtype)?
+                    }
+                    Inst::TensorBin { lhs, rhs, .. } | Inst::MatMul { lhs, rhs } => {
+                        let a = get_env(env, *lhs)?.as_tensor()?;
+                        let b = get_env(env, *rhs)?.as_tensor()?;
+                        execute_tensor_inst(other, &[a, b], out_shape, out_dtype)?
+                    }
+                    Inst::Embedding { weight, indices } => {
+                        let a = get_env(env, *weight)?.as_tensor()?;
+                        let b = get_env(env, *indices)?.as_tensor()?;
+                        execute_tensor_inst(other, &[a, b], out_shape, out_dtype)?
+                    }
+                    Inst::LayerNorm {
+                        value,
+                        weight,
+                        bias,
+                        ..
+                    } => {
+                        let a = get_env(env, *value)?.as_tensor()?;
+                        match (weight, bias) {
+                            (Some(w), Some(b)) => {
+                                let wt = get_env(env, *w)?.as_tensor()?;
+                                let bt = get_env(env, *b)?.as_tensor()?;
+                                execute_tensor_inst(other, &[a, wt, bt], out_shape, out_dtype)?
+                            }
+                            (Some(w), None) => {
+                                let wt = get_env(env, *w)?.as_tensor()?;
+                                execute_tensor_inst(other, &[a, wt], out_shape, out_dtype)?
+                            }
+                            (None, Some(b)) => {
+                                let bt = get_env(env, *b)?.as_tensor()?;
+                                execute_tensor_inst(other, &[a, bt], out_shape, out_dtype)?
+                            }
+                            (None, None) => execute_tensor_inst(other, &[a], out_shape, out_dtype)?,
+                        }
+                    }
+                    Inst::RmsNorm { value, weight, .. } => {
+                        let a = get_env(env, *value)?.as_tensor()?;
+                        if let Some(w) = weight {
+                            let wt = get_env(env, *w)?.as_tensor()?;
+                            execute_tensor_inst(other, &[a, wt], out_shape, out_dtype)?
+                        } else {
+                            execute_tensor_inst(other, &[a], out_shape, out_dtype)?
+                        }
+                    }
+                    Inst::FusedElementwise { inputs, .. } => {
+                        let mut tensors: Vec<&Tensor> = Vec::with_capacity(inputs.len());
+                        for i in inputs {
+                            tensors.push(get_env(env, *i)?.as_tensor()?);
+                        }
+                        match compiled_fused {
+                            Some(compiled) => {
+                                eval_fused_compiled_refs(compiled, &tensors, out_shape, out_dtype)?
+                            }
+                            None => execute_tensor_inst(other, &tensors, out_shape, out_dtype)?,
+                        }
+                    }
+                    Inst::Concat { inputs, .. } => {
+                        let mut tensors: Vec<&Tensor> = Vec::with_capacity(inputs.len());
+                        for i in inputs {
+                            tensors.push(get_env(env, *i)?.as_tensor()?);
+                        }
+                        execute_tensor_inst(other, &tensors, out_shape, out_dtype)?
+                    }
+                    _ => {
+                        let uses = other.uses();
+                        let mut tensors: Vec<&Tensor> = Vec::with_capacity(uses.len());
+                        for u in uses {
+                            tensors.push(get_env(env, u)?.as_tensor()?);
+                        }
+                        execute_tensor_inst(other, &tensors, out_shape, out_dtype)?
+                    }
+                };
                 Ok(self.alloc_tensor(t))
             }
             Inst::Quantize {

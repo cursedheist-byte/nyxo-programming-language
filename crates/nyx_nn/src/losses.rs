@@ -37,20 +37,22 @@ fn sum_or_elementwise(loss: &Var, reduction: &str) -> Result<Var> {
 }
 
 /// Mean squared error between same-shape predictions and targets.
+///
+/// Delegates to the fused autograd primitive (single graph node and single-pass
+/// backward for contiguous CPU F32 tensors; generic fallback otherwise).
 pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> Result<Var> {
-    let shape = pred.shape();
-    if shape != target.shape() {
-        return Err(NnError::Shape(format!(
-            "mse_loss shape mismatch: {:?} vs {:?}",
-            shape,
-            target.shape()
+    if !matches!(reduction, "mean" | "sum" | "none") {
+        return Err(NnError::Invalid(format!(
+            "unsupported loss reduction '{}' (expected 'mean', 'sum' or 'none')",
+            reduction
         )));
     }
-    let diff = A::sub(pred, target)?;
-    let sq = A::mul(&diff, &diff)?;
-    let s = sum_or_elementwise(&sq, reduction)?;
-    let count = shape.iter().product();
-    reduce(s, count, reduction)
+    if reduction == "mean" && pred.numel() == 0 {
+        return Err(NnError::Invalid(
+            "cannot take the mean of an empty loss tensor".to_string(),
+        ));
+    }
+    Ok(A::mse_loss(pred, target, reduction)?)
 }
 
 /// Mean absolute error.

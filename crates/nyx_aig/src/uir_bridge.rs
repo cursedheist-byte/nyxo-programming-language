@@ -19,9 +19,10 @@
 //! changing their public signatures.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nyx_tensor::{Device, Tensor};
-use nyx_uir::interp::{Interpreter, Value};
+use nyx_uir::interp::{CompiledModule, Interpreter, Value};
 use nyx_uir::{
     self, BlockId, ElemExpr, Function, Inst, Module, OptReport, Ownership, ReduceOp, TensorBinOp,
     TensorLayout, TensorScalarOp, TensorTy, TensorUnaryOp, Term, Ty, UDevice, ValueId,
@@ -515,12 +516,13 @@ fn check_inputs_specs(specs: &[InputSpec], inputs: &[Tensor]) -> Result<()> {
 /// shapes/dtypes, avoiding per-call whole-graph validation and allocation.
 pub(crate) fn run_module_via_uir_compiled(
     module: &Module,
+    compiled: &Arc<CompiledModule>,
     graph: &Graph,
     input_specs: &[InputSpec],
     inputs: &[Tensor],
 ) -> Result<Vec<Tensor>> {
     check_inputs_specs(input_specs, inputs)?;
-    execute_module_via_uir(module, graph, inputs)
+    execute_module_via_uir_plan(module, Some(compiled), graph, inputs)
 }
 
 /// Execute a verified/optimized UIR module whose graph and inputs have already
@@ -531,10 +533,22 @@ fn execute_module_via_uir(
     graph: &Graph,
     inputs: &[Tensor],
 ) -> Result<Vec<Tensor>> {
+    execute_module_via_uir_plan(module, None, graph, inputs)
+}
+
+fn execute_module_via_uir_plan(
+    module: &Module,
+    compiled: Option<&Arc<CompiledModule>>,
+    graph: &Graph,
+    inputs: &[Tensor],
+) -> Result<Vec<Tensor>> {
     let args: Vec<Value> = inputs.iter().cloned().map(Value::Tensor).collect();
-    let mut interp = Interpreter::new(module);
+    let mut interp = match compiled {
+        Some(plan) => Interpreter::with_compiled(module, Arc::clone(plan)),
+        None => Interpreter::new(module),
+    };
     let value = interp
-        .run_entry(&args)
+        .run_entry_owned(args)
         .map_err(|e| uir_error("interpreter execution", e))?;
 
     let outputs = match graph.outputs().len() {

@@ -376,11 +376,7 @@ impl Module for Linear {
             )));
         }
         let w = self.effective_weight()?;
-        let mut y = x.matmul(&w.t()?)?;
-        if let Some(b) = &self.bias {
-            y = y.add(b)?;
-        }
-        Ok(y)
+        Ok(A::linear(x, &w, self.bias.as_ref())?)
     }
 
     fn parameters(&self) -> Vec<Parameter> {

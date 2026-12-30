@@ -872,6 +872,44 @@ impl Tensor {
         )
     }
 
+    /// Allocate an uninitialised contiguous CPU F32 tensor.
+    ///
+    /// Kernels that write every output element (for example the fused
+    /// elementwise evaluator) use this to avoid the redundant zero-fill and
+    /// second-copy of `zeros`/`from_slice_f32`.
+    ///
+    /// # Safety
+    /// The caller must initialise every element through
+    /// [`Tensor::as_f32_slice_mut`] before the tensor is read or exposed to
+    /// safe code.
+    pub unsafe fn uninit_f32(shape: &[usize]) -> Tensor {
+        let n: usize = shape.iter().product();
+        Tensor::from_storage(
+            Storage::F32(AlignedVec::<f32>::uninit(n)),
+            shape.to_vec(),
+            contiguous_strides(shape),
+            0,
+            Device::Cpu,
+        )
+    }
+
+    /// Allocate an uninitialised contiguous CPU F64 tensor.
+    ///
+    /// # Safety
+    /// The caller must initialise every element through
+    /// [`Tensor::as_f64_slice_mut`] before the tensor is read or exposed to
+    /// safe code.
+    pub unsafe fn uninit_f64(shape: &[usize]) -> Tensor {
+        let n: usize = shape.iter().product();
+        Tensor::from_storage(
+            Storage::F64(AlignedVec::<f64>::uninit(n)),
+            shape.to_vec(),
+            contiguous_strides(shape),
+            0,
+            Device::Cpu,
+        )
+    }
+
     pub fn ones(shape: &[usize], dtype: DType) -> Tensor {
         Tensor::full(shape, 1.0, dtype)
     }
@@ -930,6 +968,29 @@ impl Tensor {
             )));
         }
         Tensor::from_storage_checked(Storage::F32(AlignedVec::from_slice(data)), shape)
+    }
+
+    /// Allocate a contiguous CPU F32 tensor whose elements are produced by
+    /// `f(index)`.  Every element is written exactly once, so the backing buffer
+    /// never needs a redundant zero-fill or intermediate `Vec` copy.
+    pub fn from_fn_f32(shape: &[usize], mut f: impl FnMut(usize) -> f32) -> Tensor {
+        let n: usize = shape.iter().product();
+        // SAFETY: the loop below initialises every element before the buffer is
+        // exposed through `Storage::F32`.
+        let mut v = unsafe { AlignedVec::<f32>::uninit(n) };
+        {
+            let out = v.as_mut_slice();
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = f(i);
+            }
+        }
+        Tensor::from_storage(
+            Storage::F32(v),
+            shape.to_vec(),
+            contiguous_strides(shape),
+            0,
+            Device::Cpu,
+        )
     }
 
     pub fn from_slice_f64(shape: &[usize], data: &[f64]) -> Result<Tensor> {
@@ -1009,6 +1070,15 @@ impl Tensor {
     /// Element offset of this view inside its underlying storage.
     pub fn storage_offset(&self) -> usize {
         self.offset
+    }
+
+    /// Opaque identity of the underlying storage allocation (pointer
+    /// identity).  Used by caches and compiled plans to detect that a tensor
+    /// buffer has been replaced; copy-on-write mutations (`set_f64`,
+    /// `as_f32_slice_mut`, `fill_`, ...) change this identity when the buffer
+    /// is shared, and cloning a `Tensor` reuses the same allocation.
+    pub fn storage_identity(&self) -> usize {
+        Arc::as_ptr(&self.storage) as usize
     }
 
     pub fn ndim(&self) -> usize {

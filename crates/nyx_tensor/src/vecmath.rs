@@ -49,6 +49,39 @@ pub enum MathScalar {
     Pow,
 }
 
+/// Compile-time operation tags for the four-lane AVX helpers.
+///
+/// Passing a tag as the `const OP` parameter of [`avx4_unary_tag`],
+/// [`avx4_binary_tag`] or [`avx4_scalar_tag`] lets the compiler fold the
+/// operation selection out of the caller's hot loop, so no per-vector branch
+/// or non-inlined call remains.
+pub mod avx4_tags {
+    pub const U_NEG: u8 = 0;
+    pub const U_ABS: u8 = 1;
+    pub const U_SQRT: u8 = 2;
+    pub const U_EXP: u8 = 3;
+    pub const U_LOG: u8 = 4;
+    pub const U_TANH: u8 = 5;
+    pub const U_SIGMOID: u8 = 6;
+    pub const U_RELU: u8 = 7;
+    pub const U_GELU: u8 = 8;
+    pub const U_SILU: u8 = 9;
+
+    pub const B_ADD: u8 = 0;
+    pub const B_SUB: u8 = 1;
+    pub const B_MUL: u8 = 2;
+    pub const B_DIV: u8 = 3;
+    pub const B_POW: u8 = 4;
+    pub const B_MAX: u8 = 5;
+    pub const B_MIN: u8 = 6;
+
+    pub const S_ADD: u8 = 0;
+    pub const S_SUB: u8 = 1;
+    pub const S_MUL: u8 = 2;
+    pub const S_DIV: u8 = 3;
+    pub const S_POW: u8 = 4;
+}
+
 #[inline]
 pub fn stable_sigmoid_f64(x: f64) -> f64 {
     if x >= 0.0 {
@@ -269,8 +302,33 @@ pub fn clamp_f64(buf: &mut [f64], lo: f64, hi: f64) {
         }
     }
     for x in buf.iter_mut() {
-        *x = min_num_f64(max_num_f64(*x, lo), hi);
+        *x = clamp_scalar_f64(*x, lo, hi);
     }
+}
+
+/// Scalar reference for [`unary_f64`]: identical semantics to the slice
+/// kernel and the four-lane AVX helper, used for vector tails.
+#[inline]
+pub fn unary_scalar_f64(op: MathUnary, x: f64) -> f64 {
+    unary_scalar(op, x)
+}
+
+/// Scalar reference for [`binary_f64`].
+#[inline]
+pub fn binary_scalar_f64(op: MathBinary, a: f64, b: f64) -> f64 {
+    binary_scalar(op, a, b)
+}
+
+/// Scalar reference for [`scalar_f64`].
+#[inline]
+pub fn scalar_scalar_f64(op: MathScalar, x: f64, s: f64) -> f64 {
+    scalar_scalar(op, x, s)
+}
+
+/// Scalar reference for [`clamp_f64`] (`min_num(max_num(x, lo), hi)`).
+#[inline]
+pub fn clamp_scalar_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    min_num_f64(max_num_f64(x, lo), hi)
 }
 
 /// Convert f32 values to f64 (exact widening).
@@ -945,7 +1003,245 @@ mod x86 {
             i += 1;
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Four-lane (AVX1) primitives used by compiled fused-elementwise programs.
+    //
+    // These mirror the slice kernels above lane for lane so a vector-stack
+    // evaluator that keeps intermediates in registers/stack slots produces
+    // bit-identical results to the tiled slice evaluator.  Public callers must
+    // invoke them only inside an AVX-enabled caller (or after runtime feature
+    // detection) with valid four-element pointers/slices.
+    // -----------------------------------------------------------------------
+
+    /// Load four `f32` values and widen them exactly to four `f64` lanes.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_load_f32(src: *const f32) -> __m256d {
+        _mm256_cvtps_pd(_mm_loadu_ps(src))
+    }
+
+    /// Load four contiguous `f64` lanes.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_load_f64(src: *const f64) -> __m256d {
+        _mm256_loadu_pd(src)
+    }
+
+    /// Round four `f64` lanes once to `f32` and store them.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_store_f32(v: __m256d, dst: *mut f32) {
+        _mm_storeu_ps(dst, _mm256_cvtpd_ps(v));
+    }
+
+    /// Store four `f64` lanes.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_store_f64(v: __m256d, dst: *mut f64) {
+        _mm256_storeu_pd(dst, v);
+    }
+
+    /// Broadcast one scalar to four lanes.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_splat(v: f64) -> __m256d {
+        _mm256_set1_pd(v)
+    }
+
+    /// Four-lane unary operation with the same semantics and dispatch choices
+    /// as [`unary_f64`] (including scalar fallbacks for `Log`/`Gelu` and the
+    /// checked vector helpers for range/NaN inputs).
+    #[inline]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_unary(op: MathUnary, v: __m256d) -> __m256d {
+        match op {
+            MathUnary::Neg => _mm256_xor_pd(v, _mm256_set1_pd(-0.0)),
+            MathUnary::Abs => abs_f64x4(v),
+            MathUnary::Sqrt => _mm256_sqrt_pd(v),
+            MathUnary::Exp => exp_f64x4_checked(v),
+            MathUnary::Tanh => tanh_f64x4_checked(v),
+            MathUnary::Sigmoid => sigmoid_f64x4_checked(v),
+            MathUnary::Relu => relu_f64x4(v),
+            MathUnary::Silu => silu_f64x4_checked(v),
+            MathUnary::Log | MathUnary::Gelu => {
+                let mut a = [0.0f64; 4];
+                _mm256_storeu_pd(a.as_mut_ptr(), v);
+                for x in a.iter_mut() {
+                    *x = unary_scalar(op, *x);
+                }
+                _mm256_loadu_pd(a.as_ptr())
+            }
+        }
+    }
+
+    /// Four-lane binary operation matching [`binary_f64`] bit for bit.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_binary(op: MathBinary, a: __m256d, b: __m256d) -> __m256d {
+        match op {
+            MathBinary::Add => _mm256_add_pd(a, b),
+            MathBinary::Sub => _mm256_sub_pd(a, b),
+            MathBinary::Mul => _mm256_mul_pd(a, b),
+            MathBinary::Div => _mm256_div_pd(a, b),
+            MathBinary::Max => max_f64x4(a, b),
+            MathBinary::Min => min_f64x4(a, b),
+            MathBinary::Pow => {
+                let mut va = [0.0f64; 4];
+                let mut vb = [0.0f64; 4];
+                _mm256_storeu_pd(va.as_mut_ptr(), a);
+                _mm256_storeu_pd(vb.as_mut_ptr(), b);
+                for i in 0..4 {
+                    va[i] = binary_scalar(op, va[i], vb[i]);
+                }
+                _mm256_loadu_pd(va.as_ptr())
+            }
+        }
+    }
+
+    /// Four-lane scalar operation matching [`scalar_f64`] bit for bit.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_scalar(op: MathScalar, s: f64, v: __m256d) -> __m256d {
+        let sv = _mm256_set1_pd(s);
+        match op {
+            MathScalar::Add => _mm256_add_pd(v, sv),
+            MathScalar::Sub => _mm256_sub_pd(v, sv),
+            MathScalar::Mul => _mm256_mul_pd(v, sv),
+            MathScalar::Div => _mm256_div_pd(v, sv),
+            MathScalar::Pow => {
+                let mut a = [0.0f64; 4];
+                _mm256_storeu_pd(a.as_mut_ptr(), v);
+                for x in a.iter_mut() {
+                    *x = scalar_scalar(op, *x, s);
+                }
+                _mm256_loadu_pd(a.as_ptr())
+            }
+        }
+    }
+
+    /// Four-lane clamp matching [`clamp_f64`] bit for bit, including NaN
+    /// bounds, signed zero and NaN input lanes.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_clamp(v: __m256d, lo: f64, hi: f64) -> __m256d {
+        let lov = _mm256_set1_pd(lo);
+        let hiv = _mm256_set1_pd(hi);
+        min_f64x4(max_f64x4(v, lov), hiv)
+    }
+
+    /// Scalar-lane fallback used by the compile-time tagged helpers for the
+    /// operations that are not vectorised (`Log`, `Gelu`).
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    unsafe fn avx4_unary_scalar_lanes<const OP: u8>(v: __m256d) -> __m256d {
+        use crate::vecmath::avx4_tags::*;
+        let mut a = [0.0f64; 4];
+        _mm256_storeu_pd(a.as_mut_ptr(), v);
+        for slot in a.iter_mut() {
+            let x = *slot;
+            *slot = if OP == U_LOG {
+                x.ln()
+            } else {
+                debug_assert!(OP == U_GELU);
+                0.5 * x * (1.0 + crate::nn_ops::erf_approx(x / std::f64::consts::SQRT_2))
+            };
+        }
+        _mm256_loadu_pd(a.as_ptr())
+    }
+
+    /// Four-lane unary operation selected by a compile-time tag from
+    /// [`avx4_tags`].  The tag constant propagates after inlining, leaving
+    /// only the requested operation's body in the caller's loop.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_unary_tag<const OP: u8>(v: __m256d) -> __m256d {
+        use crate::vecmath::avx4_tags::*;
+        if OP == U_NEG {
+            _mm256_xor_pd(v, _mm256_set1_pd(-0.0))
+        } else if OP == U_ABS {
+            abs_f64x4(v)
+        } else if OP == U_SQRT {
+            _mm256_sqrt_pd(v)
+        } else if OP == U_EXP {
+            exp_f64x4_checked(v)
+        } else if OP == U_LOG || OP == U_GELU {
+            avx4_unary_scalar_lanes::<OP>(v)
+        } else if OP == U_TANH {
+            tanh_f64x4_checked(v)
+        } else if OP == U_SIGMOID {
+            sigmoid_f64x4_checked(v)
+        } else if OP == U_RELU {
+            relu_f64x4(v)
+        } else {
+            debug_assert!(OP == U_SILU);
+            silu_f64x4_checked(v)
+        }
+    }
+
+    /// Four-lane binary operation selected by a compile-time tag from
+    /// [`avx4_tags`], matching [`binary_f64`] bit for bit.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_binary_tag<const OP: u8>(a: __m256d, b: __m256d) -> __m256d {
+        use crate::vecmath::avx4_tags::*;
+        if OP == B_ADD {
+            _mm256_add_pd(a, b)
+        } else if OP == B_SUB {
+            _mm256_sub_pd(a, b)
+        } else if OP == B_MUL {
+            _mm256_mul_pd(a, b)
+        } else if OP == B_DIV {
+            _mm256_div_pd(a, b)
+        } else if OP == B_MAX {
+            max_f64x4(a, b)
+        } else if OP == B_MIN {
+            min_f64x4(a, b)
+        } else {
+            debug_assert!(OP == B_POW);
+            let mut va = [0.0f64; 4];
+            let mut vb = [0.0f64; 4];
+            _mm256_storeu_pd(va.as_mut_ptr(), a);
+            _mm256_storeu_pd(vb.as_mut_ptr(), b);
+            for i in 0..4 {
+                va[i] = va[i].powf(vb[i]);
+            }
+            _mm256_loadu_pd(va.as_ptr())
+        }
+    }
+
+    /// Four-lane scalar operation selected by a compile-time tag from
+    /// [`avx4_tags`], matching [`scalar_f64`] bit for bit.
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    pub unsafe fn avx4_scalar_tag<const OP: u8>(s: f64, v: __m256d) -> __m256d {
+        use crate::vecmath::avx4_tags::*;
+        let sv = _mm256_set1_pd(s);
+        if OP == S_ADD {
+            _mm256_add_pd(v, sv)
+        } else if OP == S_SUB {
+            _mm256_sub_pd(v, sv)
+        } else if OP == S_MUL {
+            _mm256_mul_pd(v, sv)
+        } else if OP == S_DIV {
+            _mm256_div_pd(v, sv)
+        } else {
+            debug_assert!(OP == S_POW);
+            let mut a = [0.0f64; 4];
+            _mm256_storeu_pd(a.as_mut_ptr(), v);
+            for slot in a.iter_mut() {
+                *slot = slot.powf(s);
+            }
+            _mm256_loadu_pd(a.as_ptr())
+        }
+    }
 }
+
+#[cfg(target_arch = "x86_64")]
+pub use x86::{
+    avx4_binary, avx4_binary_tag, avx4_clamp, avx4_load_f32, avx4_load_f64, avx4_scalar,
+    avx4_scalar_tag, avx4_splat, avx4_store_f32, avx4_store_f64, avx4_unary, avx4_unary_tag,
+};
 
 #[cfg(target_arch = "x86_64")]
 use x86::{

@@ -1,0 +1,769 @@
+{
+  "audit_version": "9.0",
+  "protocol_version": "9.0",
+  "suite": "nyxo_ai_bench_m9",
+  "generated_by": "benchmarks/ai/compare_results_m9.py",
+  "generated_utc": "2026-12-30T10:31:26+00:00",
+  "audit_ok": true,
+  "protocol": {
+    "path": "benchmarks/ai/benchmark_protocol_m9.json",
+    "sha256": "d2048901989b7d58cd4194b05de3401d778840b945567bab0ae4b2ed72c4296c",
+    "protocol_version": "9.0",
+    "rows": 25,
+    "frozen_history_hashes_verified": 157
+  },
+  "historical_protocols": {
+    "protocol_2_5": {
+      "path": "benchmarks/ai/benchmark_protocol.json",
+      "expected_sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+      "actual_sha256": "ebcefe0ab359b0ecd471f6711e53ddcd2baafbefeb18f8a7aaf7e0488df88b7e",
+      "unchanged": true
+    },
+    "protocol_3_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m3.json",
+      "expected_sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+      "actual_sha256": "572005a9f816c3d51a58b6fc037dc71bafaa146035d34a703f92fccc454bd68c",
+      "unchanged": true
+    },
+    "protocol_4_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m4.json",
+      "expected_sha256": "559eec70775c6b7669e768dd0a38c58d06c0329142376c5c08d3f503facf7f40",
+      "actual_sha256": "559eec70775c6b7669e768dd0a38c58d06c0329142376c5c08d3f503facf7f40",
+      "unchanged": true
+    },
+    "protocol_5_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m5.json",
+      "expected_sha256": "9b7fa42722656cf57326f130d8134bdc2d820a79897d96bcb68f6036427db18e",
+      "actual_sha256": "9b7fa42722656cf57326f130d8134bdc2d820a79897d96bcb68f6036427db18e",
+      "unchanged": true
+    },
+    "protocol_6_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m6.json",
+      "expected_sha256": "30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79",
+      "actual_sha256": "30e56e5fe1ac0f47d417ba0f5f6f7a3a80e8247dc27f7e1ddc2422c8e160ea79",
+      "unchanged": true
+    },
+    "protocol_7_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m7.json",
+      "expected_sha256": "9c172ea3add5b5ebdf1830e8fac5c1e93fbbb0e7e69588ea54fba11711c6e1ac",
+      "actual_sha256": "9c172ea3add5b5ebdf1830e8fac5c1e93fbbb0e7e69588ea54fba11711c6e1ac",
+      "unchanged": true
+    },
+    "protocol_8_0": {
+      "path": "benchmarks/ai/benchmark_protocol_m8.json",
+      "expected_sha256": "2ed7428f067c6a3184cf002a332eb9feeb3f7b985ab970cdaa55ac158c854ba8",
+      "actual_sha256": "2ed7428f067c6a3184cf002a332eb9feeb3f7b985ab970cdaa55ac158c854ba8",
+      "unchanged": true
+    }
+  },
+  "raw_campaign": {
+    "raw_dir": "benchmarks/ai/results/raw_m9",
+    "raw_files": [
+      {
+        "path": "benchmarks/ai/results/raw_m9/block1_m8_frozen.json",
+        "sha256": "5a35371cfee033dc5f42dc329bc0ce2bd362fa4984bddcaa7517144cf12adfd8",
+        "bytes": 38658
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block1_m9.json",
+        "sha256": "ce9b9e6edb42ccad3f0e76203ba0956088d828a908f71ee810b3bb6a8aae8c7a",
+        "bytes": 38665
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block1_python_m5.json",
+        "sha256": "39135b23fec56cd95377febf6b25a0bf50fd3a7eace8c507d28aa74a017c5add",
+        "bytes": 43649
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block2_m8_frozen.json",
+        "sha256": "9f72b55ed58500e4acdc2ccc044ef57b9029ae587b91f11e58fa096002d223af",
+        "bytes": 38634
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block2_m9.json",
+        "sha256": "146a47df0f0d92f02b12751abe54f12557f20fb24c313bdf06fbc8e0f105deb1",
+        "bytes": 38685
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block2_python_m5.json",
+        "sha256": "10ffe86ba8f06b4504060b370c8cc5604814f9539c1a568ebe4b68f0c89bf0c3",
+        "bytes": 43650
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block3_m8_frozen.json",
+        "sha256": "3c98fd385b3f4e31b200e4d4eb4902de7d20fd704ff3e72a248e0229ad7295e8",
+        "bytes": 38664
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block3_m9.json",
+        "sha256": "0c2552eefc6609d4a0bf1ef916032b0e0f2053f4ac42f3193f9fd8a26a4fae4b",
+        "bytes": 38672
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block3_python_m5.json",
+        "sha256": "ce8b2981e3a6c0b391a3f5c1ca5939006ab8d35b08aab54e0a000c5666e3c85d",
+        "bytes": 43656
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block4_m8_frozen.json",
+        "sha256": "cdd280bb7e9ac52831aef349e5f9e7416d88df163f92fe8a01d2f909cc3979e6",
+        "bytes": 38626
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block4_m9.json",
+        "sha256": "1a223bd219fca2c6d208d8465be7f2f2f275401303a9e7d5a3aa0f020b4cf474",
+        "bytes": 38647
+      },
+      {
+        "path": "benchmarks/ai/results/raw_m9/block4_python_m5.json",
+        "sha256": "dc19aa1b70e6967893eb59bb4894c69d2c2103853e1668d9ed11cf01f2a050de",
+        "bytes": 43626
+      }
+    ],
+    "campaign_run": {
+      "path": "benchmarks/ai/results/raw_m9/campaign_run.json",
+      "sha256": "c88d17027b0c6a510e741c34dc4200e4323ce7eb6b2d54f73f4c0cc051996beb",
+      "bytes": 22140
+    },
+    "parse_errors": []
+  },
+  "reference_sources": [
+    {
+      "path": "benchmarks/ai/python_baseline_m5.py",
+      "sha256": "e2165eab6666dbce92dfd5019ed3c02bf426decac571a5209d5b53e69c84c644",
+      "bytes": 15292
+    },
+    {
+      "path": "benchmarks/ai/python_baseline.py",
+      "sha256": "36f8dba4a357c19688d21b3aca27f8c2273024cd5390c6a65510b0a73326883b",
+      "bytes": 54649
+    },
+    {
+      "path": "benchmarks/ai/compare_results.py",
+      "sha256": "50299fadb8d92455e736c1a48d0f2ff456c801e4fe5139e0a102661c9834976d",
+      "bytes": 91905
+    },
+    {
+      "path": "benchmarks/ai/run_campaign_m9.py",
+      "sha256": "881a1621403c02652d27faba42f19fe6700bf8ac04d2b2bfa19edda2fad49ecd",
+      "bytes": 11881
+    },
+    {
+      "path": "benchmarks/ai/compare_results_m9.py",
+      "sha256": "0c0629da7fa7da443ce0e33117e801e591247304f4e16a1e6c76f28174eecd45",
+      "bytes": 128580
+    },
+    {
+      "path": "benchmarks/ai/benchmark_protocol_m9.json",
+      "sha256": "d2048901989b7d58cd4194b05de3401d778840b945567bab0ae4b2ed72c4296c",
+      "bytes": 168203
+    },
+    {
+      "path": "benchmarks/ai/run_campaign_m8.py",
+      "sha256": "28f8e25c71dea379cabf857f0a0feb7b4589525f9245d04e8e4d726fa7cdbab6",
+      "bytes": 11860
+    },
+    {
+      "path": "benchmarks/ai/compare_results_m8.py",
+      "sha256": "8fa96b17200fe6bc512540ffc113cd9767cd2c9abe25d7ead92cb660d245cd28",
+      "bytes": 128134
+    },
+    {
+      "path": "benchmarks/ai/benchmark_protocol_m8.json",
+      "sha256": "2ed7428f067c6a3184cf002a332eb9feeb3f7b985ab970cdaa55ac158c854ba8",
+      "bytes": 159047
+    },
+    {
+      "path": "benchmarks/ai/harness_m9/Cargo.toml",
+      "sha256": "29d3bd3387d7f38fa043e86729a78ededc349eb13dbd2ef93f90e2743e32a465",
+      "bytes": 831
+    },
+    {
+      "path": "benchmarks/ai/harness_m9/src/m5.rs",
+      "sha256": "4d8e9bae97c10eeedb55919260670f822dcc1aafa2978d8115dcf30e20895fcb",
+      "bytes": 53758
+    },
+    {
+      "path": "benchmarks/ai/harness_m9/src/main.rs",
+      "sha256": "06ab98acf1c8ae581b59b3974b0d2c25852c08a94ead1bb0d53d7c5a1a6f7eb7",
+      "bytes": 14160
+    },
+    {
+      "path": "benchmarks/ai/harness_m9/src/common.rs",
+      "sha256": "f05c5da70ea6dafe708a560e4bde1b9c3fd2fedbf7a65addfdb9a2cd08eb52ca",
+      "bytes": 19015
+    },
+    {
+      "path": "benchmarks/ai/harness_m8/Cargo.toml",
+      "sha256": "154f8f1f1a7a4aff712a4f31b5d242205423765ef2ed4602c511db51a9a0ca17",
+      "bytes": 831
+    },
+    {
+      "path": "benchmarks/ai/harness_m8/src/m5.rs",
+      "sha256": "99e33e3e8ae1a998887e28eb6e5cb03cef7c6d30391584b2786394881d3a2c7e",
+      "bytes": 53758
+    },
+    {
+      "path": "benchmarks/ai/harness_m8/src/main.rs",
+      "sha256": "1b530d2e8d0f41ea9e2afbf0507fcad874e5517e857c5f33131454e8218a0698",
+      "bytes": 14160
+    },
+    {
+      "path": "benchmarks/ai/harness_m8/src/common.rs",
+      "sha256": "f05c5da70ea6dafe708a560e4bde1b9c3fd2fedbf7a65addfdb9a2cd08eb52ca",
+      "bytes": 19015
+    }
+  ],
+  "missing_reference_sources": [],
+  "protocol_audit_checks": [
+    {
+      "requirement": "raw block files parse; sample counts/iters/warmup match protocol; arithmetic and statistics recomputed on all 3 sides",
+      "passed": true,
+      "detail": "75/75 related row checks passed; 12 raw files + campaign_run parsed; 25/25 rows arithmetic ok",
+      "index": 0
+    },
+    {
+      "requirement": "raw samples are finite positive numbers; all numeric values finite on all sides",
+      "passed": true,
+      "detail": "50/50 related row checks passed",
+      "index": 1
+    },
+    {
+      "requirement": "deterministic fields and deterministic extras constant across blocks and sides",
+      "passed": true,
+      "detail": "50/50 related row checks passed",
+      "index": 2
+    },
+    {
+      "requirement": "scalar results exact/string-equal to reference; numeric fingerprints deterministic across blocks and within 2e-4*max(1,|a|,|b|)+1e-5 vs reference on both NYXO sides; shared deterministic extras match; NYXO sides agree pairwise; no unexpected fingerprints",
+      "passed": true,
+      "detail": "66/66 related row checks passed",
+      "index": 3
+    },
+    {
+      "requirement": "declared NYXO metadata (JIT compiled/native calls, strategy, optimizer/fusion, graph/UIR, training lowered_to_uir=false, AOT) passes required equals/min/contains/true checks on both NYXO sides",
+      "passed": true,
+      "detail": "24/24 related row checks passed",
+      "index": 4
+    },
+    {
+      "requirement": "training-step rows: identical parameter count, loss strictly decreases and first/last losses match within 1e-4 on both NYXO sides and the reference",
+      "passed": true,
+      "detail": "3/3 related row checks passed",
+      "index": 5
+    },
+    {
+      "requirement": "NYXO-only AOT row: result_value=20000100000, aot_subprocess=true, aot_entry_printed_result=true, aot_instructions>=1, extras deterministic, no fingerprint on both NYXO sides",
+      "passed": true,
+      "detail": "1/1 related row checks passed",
+      "index": 6
+    },
+    {
+      "requirement": "NYXO-internal pairs: elem_chain unfused/fused and all 8 AIG legacy/UIR pairs have bit-identical output fingerprints on both NYXO sides",
+      "passed": true,
+      "detail": "18/18 related row checks passed",
+      "index": 7
+    },
+    {
+      "requirement": "work_per_iter and rate_unit constant; R_throughput consistent with 1/R_t on both NYXO sides; close comparisons have >=101 pooled reps",
+      "passed": true,
+      "detail": "38/38 related row checks passed",
+      "index": 8
+    }
+  ],
+  "global_checks": [
+    {
+      "id": "frozen_history_hashes",
+      "passed": true,
+      "detail": "all 157 frozen Protocol 8.0 / historical files match recorded SHA-256"
+    },
+    {
+      "id": "historical_protocols_immutable",
+      "passed": true,
+      "detail": "protocol_2_5 unchanged=True; protocol_3_0 unchanged=True; protocol_4_0 unchanged=True; protocol_5_0 unchanged=True; protocol_6_0 unchanged=True; protocol_7_0 unchanged=True; protocol_8_0 unchanged=True"
+    },
+    {
+      "id": "raw_files_parse",
+      "passed": true,
+      "detail": "12/12 raw block files parsed and declared expected suite/protocol"
+    },
+    {
+      "id": "schema_and_row_sets",
+      "passed": true,
+      "detail": "2 NYXO sides x 4 blocks x 25 rows and 4 blocks x 24 Python m5 rows; row order equals protocol order; no duplicate rows"
+    },
+    {
+      "id": "environment_consistency",
+      "passed": true,
+      "detail": "all 4 blocks per side report identical hardware/software/thread environment; m9 declares harness_m9 protocol 9.0; m8_frozen declares frozen harness_m8 protocol 8.0; both NYXO sides release, 8 tensor threads and identical CPU/OpenCL environment; Python 3.14.7 / NumPy 2.5.2 / OpenBLAS 0.3.34 threads 8"
+    },
+    {
+      "id": "campaign_run_manifest",
+      "passed": true,
+      "detail": "campaign_run.json ok=true, 12/12 steps exit 0, written, SHA-256 match raw block files, step order matches ABBA design, source hashes match current sources and protocol/scripts, 2 distinct side binaries present and hash-matched"
+    },
+    {
+      "id": "historical_protocol_8_0_artifacts_present",
+      "passed": true,
+      "detail": "Protocol 6.0/7.0/8.0 artifacts present and untouched (all hashes verified above): benchmarks/ai/AI_BENCHMARK_PROTOCOL_8.md, benchmarks/ai/benchmark_protocol_m8.json, benchmarks/ai/results/comparison_m8.json, benchmarks/ai/results/comparison_m8.md, benchmarks/ai/results/methodology_audit_m8.json, benchmarks/ai/protocol8_manifest.json, benchmarks/ai/PROTOCOL_8_SCORECARD.md, benchmarks/ai/results/raw_m8/campaign_run.json, benchmarks/ai/AI_BENCHMARK_PROTOCOL_7.md, benchmarks/ai/benchmark_protocol_m7.json, benchmarks/ai/results/comparison_m7.json, benchmarks/ai/results/comparison_m7.md, benchmarks/ai/results/methodology_audit_m7.json, benchmarks/ai/mission7_manifest.json, benchmarks/ai/MISSION_7_SCORECARD.md, benchmarks/ai/results/raw_m7/campaign_run.json, benchmarks/ai/AI_BENCHMARK_PROTOCOL_6.md, benchmarks/ai/benchmark_protocol_m6.json, benchmarks/ai/results/comparison_m6.json, benchmarks/ai/results/comparison_m6.md, benchmarks/ai/results/methodology_audit_m6.json, benchmarks/ai/mission6_manifest.json, benchmarks/ai/MISSION_6_SCORECARD.md, benchmarks/ai/results/raw_m6/campaign_run.json"
+    },
+    {
+      "id": "reference_sources_present",
+      "passed": true,
+      "detail": "all 17 Protocol 9.0 source/harness/reference files present"
+    },
+    {
+      "id": "nyxo_internal_pair_parity",
+      "passed": true,
+      "detail": "all 9 NYXO-internal pairs (attention_single_head.64x64_f32, elem_chain, embedding.1024x64_idx32x8_f32, fused_elementwise.64x256_f32, layernorm.64x256_f32, matmul.256x256_f32, mlp_relu.32x256x512_f32, rmsnorm.64x256_f32, softmax.64x512_f32) have bit-identical output fingerprints on both NYXO sides"
+    },
+    {
+      "id": "strict_classification_crosscheck",
+      "passed": true,
+      "detail": "all 25 rows x 2 NYXO sides recomputed from strict rules (WIN/LOSS require S, CI and p<0.01; ties never wins)"
+    },
+    {
+      "id": "side_contrast_strict_crosscheck",
+      "passed": true,
+      "detail": "all 25 m9 vs m8_frozen code-contrast rows recomputed from strict FASTER/SLOWER rule (S, CI and p<0.01; otherwise NO SIGNIFICANT DIFFERENCE)"
+    }
+  ],
+  "row_checks_summary": {
+    "total_rows": 25,
+    "rows_all_checks_passed": 25,
+    "total_checks": 325,
+    "failed_check_count": 0,
+    "failed_checks": [],
+    "per_row": [
+      {
+        "id": "m5.uir.scalar.sum_loop.interpreter",
+        "tier": "runtime",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 11,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.scalar.sum_loop.jit",
+        "tier": "native",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 11,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.scalar.sum_loop.aot",
+        "tier": "end-to-end",
+        "classification": "NYXO-ONLY",
+        "side_classifications": {
+          "m9": "NYXO-ONLY",
+          "m8_frozen": "NYXO-ONLY"
+        },
+        "verified": true,
+        "n_checks": 9,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.bigint.factorial50.interpreter",
+        "tier": "runtime",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 11,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.scalar.float_loop.jit",
+        "tier": "native",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 11,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.cross_domain.scalar_tensor_mix",
+        "tier": "runtime",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 11,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.tensor.elem_chain.unfused",
+        "tier": "runtime",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "m5.uir.tensor.elem_chain.fused",
+        "tier": "runtime",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "m5.train.linear_mse_step.b32x64_f32",
+        "tier": "end-to-end",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "STATISTICAL TIE"
+        },
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.matmul.256x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "STATISTICAL TIE"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.matmul.256x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.softmax.64x512_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.softmax.64x512_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.layernorm.64x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.layernorm.64x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.rmsnorm.64x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.rmsnorm.64x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.mlp_relu.32x256x512_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO LOSS"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.mlp_relu.32x256x512_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO LOSS"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.embedding.1024x64_idx32x8_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.embedding.1024x64_idx32x8_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "STATISTICAL TIE"
+        },
+        "verified": true,
+        "n_checks": 13,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.attention_single_head.64x64_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.attention_single_head.64x64_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_legacy.fused_elementwise.64x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      },
+      {
+        "id": "m5.aig_uir.fused_elementwise.64x256_f32",
+        "tier": "integrated",
+        "classification": "NYXO WIN",
+        "side_classifications": {
+          "m9": "NYXO WIN",
+          "m8_frozen": "NYXO WIN"
+        },
+        "verified": true,
+        "n_checks": 14,
+        "failed": []
+      }
+    ]
+  },
+  "classification_counts": {
+    "by_tier": {
+      "runtime": {
+        "NYXO WIN": 5,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 0,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "native": {
+        "NYXO WIN": 2,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 0,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "end-to-end": {
+        "NYXO WIN": 1,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 1,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "integrated": {
+        "NYXO WIN": 16,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 0,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      }
+    },
+    "by_domain": {
+      "G_unified_compiler_runtime": {
+        "NYXO WIN": 7,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 1,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "B_machine_learning_training": {
+        "NYXO WIN": 1,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 0,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "A_numerical_computing": {
+        "NYXO WIN": 16,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 0,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      }
+    },
+    "by_side": {
+      "m9": {
+        "NYXO WIN": 24,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 1,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "m8_frozen": {
+        "NYXO WIN": 19,
+        "NYXO LOSS": 2,
+        "STATISTICAL TIE": 3,
+        "NYXO-ONLY": 1,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      }
+    },
+    "side_contrasts": {
+      "m9_vs_python_m5": {
+        "NYXO WIN": 24,
+        "NYXO LOSS": 0,
+        "STATISTICAL TIE": 0,
+        "NYXO-ONLY": 1,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "m8_frozen_vs_python_m5": {
+        "NYXO WIN": 19,
+        "NYXO LOSS": 2,
+        "STATISTICAL TIE": 3,
+        "NYXO-ONLY": 1,
+        "INVALID": 0,
+        "NOT YET TESTED": 0
+      },
+      "m9_vs_m8_frozen": {
+        "FASTER": 20,
+        "SLOWER": 0,
+        "NO SIGNIFICANT DIFFERENCE": 5,
+        "INVALID": 0
+      }
+    },
+    "tier_policy": "No cross-tier pooled score or single combined headline is produced for verdicts against the pinned external reference. Verdicts are reported separately per tier and per domain for the primary m9 side and for the m8_frozen control side. The m9 vs m8_frozen code-change contrast and NYXO-internal pair deltas are engineering attribution only and are never counted as matched WIN/LOSS verdicts."
+  },
+  "outputs": [
+    {
+      "path": "benchmarks/ai/results/comparison_m9.json",
+      "bytes": 526781,
+      "sha256": "4c80e4546b30613ecd35fd174e0e54a75f69e49b0df12d83f2058b347fe41ed9"
+    },
+    {
+      "path": "benchmarks/ai/results/comparison_m9.md",
+      "bytes": 26069,
+      "sha256": "b482ee1373f6126fd7ae8edef277adfb51f01b60ddd667a31c28b9ed0ecc24ee"
+    },
+    {
+      "path": "benchmarks/ai/protocol9_manifest.json",
+      "bytes": 1168422,
+      "sha256": "41b4736f8fa77e62129e92c178e9b18c7e1f835057d08a7bd39e1d5c9f9dc45d"
+    },
+    {
+      "path": "benchmarks/ai/PROTOCOL_9_SCORECARD.md",
+      "bytes": 25788,
+      "sha256": "ea2bebec2a3c4eff8d26191ca855a8850493baa16cb8f73677a4963256b90d02"
+    }
+  ],
+  "output_note": "methodology_audit_m9.json cannot include its own SHA-256; the other four output artifacts' hashes were verified against on-disk bytes after writing.",
+  "on_disk_hash_mismatch": []
+}
