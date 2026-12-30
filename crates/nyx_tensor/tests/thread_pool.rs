@@ -1,0 +1,201 @@
+//! Scheduler and determinism tests for the shared tensor thread pool and the
+//! row-parallel softmax / LayerNorm / RMSNorm paths.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use nyx_tensor::cpu;
+use nyx_tensor::{
+    configured_threads, layer_norm, physical_cores, rms_norm, softmax, Tensor,
+    ROW_PARALLEL_MIN_ELEMS,
+};
+
+fn lcg_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+        out.push((u * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+#[test]
+fn physical_core_count_is_bounded_by_configured_threads() {
+    let logical = configured_threads();
+    let physical = physical_cores();
+    assert!(physical >= 1, "physical cores must be positive");
+    assert!(
+        physical <= logical,
+        "physical cores {} exceed configured threads {}",
+        physical,
+        logical
+    );
+}
+
+#[test]
+fn row_batch_below_threshold_runs_serially_on_caller_thread() {
+    let rows = 64usize;
+    let row_len = 256usize; // 16_384 elements < ROW_PARALLEL_MIN_ELEMS
+    assert!(rows * row_len < ROW_PARALLEL_MIN_ELEMS);
+    let mut out = vec![f32::NAN; rows * row_len];
+    let caller = std::thread::current().id();
+    let off_caller = AtomicBool::new(false);
+    let calls = AtomicUsize::new(0);
+    cpu::parallel_rows_f32(&mut out, rows, row_len, |r, dst| {
+        if std::thread::current().id() != caller {
+            off_caller.store(true, Ordering::Relaxed);
+        }
+        calls.fetch_add(1, Ordering::Relaxed);
+        for (j, slot) in dst.iter_mut().enumerate() {
+            *slot = (r * row_len + j) as f32;
+        }
+    });
+    assert!(
+        !off_caller.load(Ordering::Relaxed),
+        "small row batch must stay on the caller thread"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), rows);
+    for r in 0..rows {
+        for j in 0..row_len {
+            assert_eq!(out[r * row_len + j], (r * row_len + j) as f32);
+        }
+    }
+}
+
+#[test]
+fn row_batch_at_or_above_threshold_writes_every_row_once_and_repeats() {
+    for &(rows, row_len) in &[(64usize, 512usize), (128, 256), (33, 1000)] {
+        assert!(rows * row_len >= ROW_PARALLEL_MIN_ELEMS);
+        let mut out = vec![f32::NAN; rows * row_len];
+        for round in 0..8usize {
+            out.fill(f32::NAN);
+            let calls = AtomicUsize::new(0);
+            cpu::parallel_rows_f32(&mut out, rows, row_len, |r, dst| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                for (j, slot) in dst.iter_mut().enumerate() {
+                    *slot = ((r * 131 + j * 17 + round * 3) % 4096) as f32;
+                }
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), rows);
+            for r in 0..rows {
+                for j in 0..row_len {
+                    let want = ((r * 131 + j * 17 + round * 3) % 4096) as f32;
+                    assert_eq!(
+                        out[r * row_len + j],
+                        want,
+                        "rows={} row_len={} round={} r={} j={}",
+                        rows,
+                        row_len,
+                        round,
+                        r,
+                        j
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_dispatchers_do_not_deadlock_or_corrupt() {
+    let mut handles = Vec::new();
+    for t in 0usize..4 {
+        handles.push(std::thread::spawn(move || {
+            let tasks = 37usize;
+            let out: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(usize::MAX)).collect();
+            for round in 0usize..40 {
+                for slot in &out {
+                    slot.store(usize::MAX, Ordering::Relaxed);
+                }
+                cpu::parallel_for(tasks, 4, |i| {
+                    out[i].store((t + 1) * 10_000 + round * 100 + i, Ordering::Relaxed);
+                });
+                for (i, slot) in out.iter().enumerate() {
+                    assert_eq!(
+                        slot.load(Ordering::Relaxed),
+                        (t + 1) * 10_000 + round * 100 + i
+                    );
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("dispatcher thread panicked");
+    }
+}
+
+#[test]
+fn parallel_softmax_batch_matches_single_row_bitwise() {
+    let rows = 64usize;
+    let cols = 512usize;
+    assert!(rows * cols >= ROW_PARALLEL_MIN_ELEMS);
+    let data = lcg_f32(rows * cols, 0x5eed_5151, 2.5);
+    let batched = Tensor::from_slice_f32(&[rows, cols], &data).unwrap();
+    let got = softmax(&batched, 1).unwrap().to_vec_f32();
+    for r in 0..rows {
+        let row = Tensor::from_slice_f32(&[1, cols], &data[r * cols..(r + 1) * cols]).unwrap();
+        let want = softmax(&row, 1).unwrap().to_vec_f32();
+        for (j, expect) in want.iter().enumerate() {
+            assert_eq!(
+                got[r * cols + j].to_bits(),
+                expect.to_bits(),
+                "softmax row {} col {}",
+                r,
+                j
+            );
+        }
+    }
+    let again = softmax(&batched, 1).unwrap().to_vec_f32();
+    for (a, b) in got.iter().zip(again.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+#[test]
+fn parallel_norm_batches_match_single_row_bitwise() {
+    let rows = 128usize;
+    let cols = 256usize;
+    assert!(rows * cols >= ROW_PARALLEL_MIN_ELEMS);
+    let data = lcg_f32(rows * cols, 0x0bad_7701, 3.0);
+    let weight = lcg_f32(cols, 0x1111_2222, 1.25);
+    let bias = lcg_f32(cols, 0x3333_4444, 0.5);
+    let x_batch = Tensor::from_slice_f32(&[rows, cols], &data).unwrap();
+    let w = Tensor::from_slice_f32(&[cols], &weight).unwrap();
+    let b = Tensor::from_slice_f32(&[cols], &bias).unwrap();
+
+    let ln_batch = layer_norm(&x_batch, &[cols], Some(&w), Some(&b), 1e-5)
+        .unwrap()
+        .to_vec_f32();
+    let rms_batch = rms_norm(&x_batch, &[cols], Some(&w), 1e-6)
+        .unwrap()
+        .to_vec_f32();
+    for r in 0..rows {
+        let row = Tensor::from_slice_f32(&[1, cols], &data[r * cols..(r + 1) * cols]).unwrap();
+        let ln_one = layer_norm(&row, &[cols], Some(&w), Some(&b), 1e-5)
+            .unwrap()
+            .to_vec_f32();
+        let rms_one = rms_norm(&row, &[cols], Some(&w), 1e-6)
+            .unwrap()
+            .to_vec_f32();
+        for j in 0..cols {
+            let k = r * cols + j;
+            assert_eq!(
+                ln_batch[k].to_bits(),
+                ln_one[j].to_bits(),
+                "layer_norm row {} col {}",
+                r,
+                j
+            );
+            assert_eq!(
+                rms_batch[k].to_bits(),
+                rms_one[j].to_bits(),
+                "rms_norm row {} col {}",
+                r,
+                j
+            );
+        }
+    }
+}

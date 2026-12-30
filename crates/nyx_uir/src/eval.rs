@@ -1658,6 +1658,70 @@ impl F32PassCompiler {
     }
 }
 
+/// One elementwise step in a unary/scalar/clamp chain rooted at a single leaf.
+#[derive(Clone, Copy, Debug)]
+enum ChainStep {
+    Unary(TensorUnaryOp),
+    Scalar(TensorScalarOp, f64),
+    Clamp(f64, f64),
+}
+
+/// Compiled single-leaf chain such as `a * tanh(b * x + c) + d`.
+///
+/// Linear chains can keep the intermediate value in registers and execute in
+/// one vector loop instead of one pass per operation, while still evaluating
+/// every step in f64 in the same order as the unfused chain.  Branching
+/// expressions and binary operations keep the general pass program.
+#[derive(Clone, Debug)]
+struct ChainProgram {
+    input: LeafOperand,
+    steps: Vec<ChainStep>,
+}
+
+impl ChainProgram {
+    fn compile(expr: &ElemExpr) -> Option<ChainProgram> {
+        let mut steps = Vec::new();
+        let mut cur = expr;
+        loop {
+            match cur {
+                ElemExpr::Unary(op, a) => {
+                    steps.push(ChainStep::Unary(*op));
+                    cur = a;
+                }
+                ElemExpr::Scalar(op, s, a) => {
+                    steps.push(ChainStep::Scalar(*op, *s));
+                    cur = a;
+                }
+                ElemExpr::Clamp(a, lo, hi) => {
+                    steps.push(ChainStep::Clamp(*lo, *hi));
+                    cur = a;
+                }
+                ElemExpr::Input(i) => {
+                    if steps.is_empty() {
+                        return None;
+                    }
+                    steps.reverse();
+                    return Some(ChainProgram {
+                        input: LeafOperand::Input(*i),
+                        steps,
+                    });
+                }
+                ElemExpr::Const(v) => {
+                    if steps.is_empty() {
+                        return None;
+                    }
+                    steps.reverse();
+                    return Some(ChainProgram {
+                        input: LeafOperand::Const(*v),
+                        steps,
+                    });
+                }
+                ElemExpr::Bin(..) => return None,
+            }
+        }
+    }
+}
+
 /// Precompiled vector-slot program for the tiled fused evaluator.
 #[derive(Clone, Debug)]
 struct TiledFusedProgram {
@@ -1665,6 +1729,7 @@ struct TiledFusedProgram {
     result_slot: usize,
     nslots: usize,
     passes: Option<FusedPassProgram>,
+    chain: Option<ChainProgram>,
 }
 
 /// A reusable, compiled form of an [`ElemExpr`].
@@ -1701,11 +1766,13 @@ impl CompiledFusedExpr {
         let mut next_slot = 0usize;
         if compile_vec_ops(expr, &mut vops, &mut vstack, &mut next_slot) && vstack.len() == 1 {
             let passes = FusedPassProgram::compile(expr);
+            let chain = ChainProgram::compile(expr);
             tiled = Some(TiledFusedProgram {
                 ops: vops,
                 result_slot: vstack[0],
                 nslots: next_slot,
                 passes,
+                chain,
             });
         }
         let f32_plan = F32PassProgram::compile(expr);
@@ -2120,6 +2187,83 @@ mod fused_avx {
             TensorScalarOp::Mul => S_MUL,
             TensorScalarOp::Div => S_DIV,
             TensorScalarOp::Pow => S_POW,
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    unsafe fn apply_chain_unary4(op: TensorUnaryOp, v: __m256d) -> __m256d {
+        match unary_tag(op) {
+            U_NEG => vecmath::avx4_unary_tag::<U_NEG>(v),
+            U_ABS => vecmath::avx4_unary_tag::<U_ABS>(v),
+            U_SQRT => vecmath::avx4_unary_tag::<U_SQRT>(v),
+            U_EXP => vecmath::avx4_unary_tag::<U_EXP>(v),
+            U_LOG => vecmath::avx4_unary_tag::<U_LOG>(v),
+            U_TANH => vecmath::avx4_unary_tag::<U_TANH>(v),
+            U_SIGMOID => vecmath::avx4_unary_tag::<U_SIGMOID>(v),
+            U_RELU => vecmath::avx4_unary_tag::<U_RELU>(v),
+            U_GELU => vecmath::avx4_unary_tag::<U_GELU>(v),
+            U_SILU => vecmath::avx4_unary_tag::<U_SILU>(v),
+            _ => unreachable!("invalid unary op tag"),
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    unsafe fn apply_chain_scalar4(op: TensorScalarOp, s: f64, v: __m256d) -> __m256d {
+        match scalar_tag(op) {
+            S_ADD => vecmath::avx4_scalar_tag::<S_ADD>(s, v),
+            S_SUB => vecmath::avx4_scalar_tag::<S_SUB>(s, v),
+            S_MUL => vecmath::avx4_scalar_tag::<S_MUL>(s, v),
+            S_DIV => vecmath::avx4_scalar_tag::<S_DIV>(s, v),
+            S_POW => vecmath::avx4_scalar_tag::<S_POW>(s, v),
+            _ => unreachable!("invalid scalar op tag"),
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx")]
+    unsafe fn apply_chain_step4(step: ChainStep, v: __m256d) -> __m256d {
+        match step {
+            ChainStep::Unary(op) => apply_chain_unary4(op, v),
+            ChainStep::Scalar(op, s) => apply_chain_scalar4(op, s, v),
+            ChainStep::Clamp(lo, hi) => vecmath::avx4_clamp(v, lo, hi),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_chain_step_scalar(step: ChainStep, x: f64) -> f64 {
+        match step {
+            ChainStep::Unary(op) => vecmath::unary_scalar_f64(unary_math_for(op), x),
+            ChainStep::Scalar(op, s) => vecmath::scalar_scalar_f64(scalar_math_for(op), x, s),
+            ChainStep::Clamp(lo, hi) => vecmath::clamp_scalar_f64(x, lo, hi),
+        }
+    }
+
+    #[inline(always)]
+    fn unary_math_for(op: TensorUnaryOp) -> MathUnary {
+        match op {
+            TensorUnaryOp::Neg => MathUnary::Neg,
+            TensorUnaryOp::Abs => MathUnary::Abs,
+            TensorUnaryOp::Sqrt => MathUnary::Sqrt,
+            TensorUnaryOp::Exp => MathUnary::Exp,
+            TensorUnaryOp::Log => MathUnary::Log,
+            TensorUnaryOp::Tanh => MathUnary::Tanh,
+            TensorUnaryOp::Sigmoid => MathUnary::Sigmoid,
+            TensorUnaryOp::Relu => MathUnary::Relu,
+            TensorUnaryOp::Gelu => MathUnary::Gelu,
+            TensorUnaryOp::Silu => MathUnary::Silu,
+        }
+    }
+
+    #[inline(always)]
+    fn scalar_math_for(op: TensorScalarOp) -> MathScalar {
+        match op {
+            TensorScalarOp::Add => MathScalar::Add,
+            TensorScalarOp::Sub => MathScalar::Sub,
+            TensorScalarOp::Mul => MathScalar::Mul,
+            TensorScalarOp::Div => MathScalar::Div,
+            TensorScalarOp::Pow => MathScalar::Pow,
         }
     }
 
@@ -3778,6 +3922,67 @@ mod fused_avx {
         }
     }
 
+    /// Execute a single-leaf unary/scalar/clamp chain in one register pass.
+    /// Four independent vectors are advanced together through each step so
+    /// transcendental latency does not serialize the loop; every step uses
+    /// the same per-operation AVX helper and scalar tail as the pass program.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn kernel_chain<const LK: u8, const OUT: u8>(
+        input: LeafRaw,
+        steps: &[ChainStep],
+        dst: OutRaw,
+        len: usize,
+    ) {
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let mut v0 = load4::<LK>(input, i);
+            let mut v1 = load4::<LK>(input, i + 4);
+            let mut v2 = load4::<LK>(input, i + 8);
+            let mut v3 = load4::<LK>(input, i + 12);
+            for &step in steps {
+                v0 = apply_chain_step4(step, v0);
+                v1 = apply_chain_step4(step, v1);
+                v2 = apply_chain_step4(step, v2);
+                v3 = apply_chain_step4(step, v3);
+            }
+            store4::<OUT>(dst, i, v0);
+            store4::<OUT>(dst, i + 4, v1);
+            store4::<OUT>(dst, i + 8, v2);
+            store4::<OUT>(dst, i + 12, v3);
+            i += 16;
+        }
+        while i + 4 <= len {
+            let mut v = load4::<LK>(input, i);
+            for &step in steps {
+                v = apply_chain_step4(step, v);
+            }
+            store4::<OUT>(dst, i, v);
+            i += 4;
+        }
+        while i < len {
+            let mut x = load1::<LK>(input, i);
+            for &step in steps {
+                x = apply_chain_step_scalar(step, x);
+            }
+            store1::<OUT>(dst, i, x);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn run_chain(input: LeafRaw, steps: &[ChainStep], dst: OutRaw, len: usize) {
+        match (input.kind, dst.kind) {
+            (K_F64, OUT_F32) => kernel_chain::<K_F64, OUT_F32>(input, steps, dst, len),
+            (K_F64, OUT_F64) => kernel_chain::<K_F64, OUT_F64>(input, steps, dst, len),
+            (K_F32, OUT_F32) => kernel_chain::<K_F32, OUT_F32>(input, steps, dst, len),
+            (K_F32, OUT_F64) => kernel_chain::<K_F32, OUT_F64>(input, steps, dst, len),
+            (K_SPLAT, OUT_F32) => kernel_chain::<K_SPLAT, OUT_F32>(input, steps, dst, len),
+            (K_SPLAT, OUT_F64) => kernel_chain::<K_SPLAT, OUT_F64>(input, steps, dst, len),
+            _ => unreachable!("chain output must be F32 or F64"),
+        }
+    }
+
     // ------------------------------------------------------------------
     // Leaf resolution and tile loop.
     // ------------------------------------------------------------------
@@ -3861,7 +4066,15 @@ mod fused_avx {
         // every pointer access by the tile length and the output length.
         Some(unsafe {
             eval_tiled_avx(
-                passes, leaves, access, out_shape, out_dtype, n, slot_count, need_slots,
+                passes,
+                program.chain.as_ref(),
+                leaves,
+                access,
+                out_shape,
+                out_dtype,
+                n,
+                slot_count,
+                need_slots,
             )
         })
     }
@@ -3870,6 +4083,7 @@ mod fused_avx {
     #[target_feature(enable = "avx")]
     unsafe fn eval_tiled_avx(
         passes: &FusedPassProgram,
+        chain: Option<&ChainProgram>,
         leaves: &[FusedLeaf<'_>],
         access: &[LeafAccess],
         out_shape: &[usize],
@@ -3892,7 +4106,8 @@ mod fused_avx {
             &mut raw_heap[..]
         };
 
-        // Resolve all leaves for one tile and run every pass over it.
+        // Resolve all leaves for one tile, then either run the compiled
+        // single-leaf chain in one pass or run every general pass over it.
         macro_rules! run_tiles {
             ($out_ptr:expr, $out_ty:ty, $out_kind:expr) => {{
                 let out_base: *mut $out_ty = $out_ptr;
@@ -3917,8 +4132,16 @@ mod fused_avx {
                             std::ptr::null_mut()
                         },
                     };
-                    for pass in &passes.passes {
-                        run_pass_avx(pass, base, &raw_leaves[..], len, out_raw);
+                    if let Some(chain) = chain {
+                        let input_raw = match chain.input {
+                            LeafOperand::Input(i) => raw_leaves[i as usize],
+                            LeafOperand::Const(v) => LeafRaw::splat(v),
+                        };
+                        run_chain(input_raw, &chain.steps, out_raw, len);
+                    } else {
+                        for pass in &passes.passes {
+                            run_pass_avx(pass, base, &raw_leaves[..], len, out_raw);
+                        }
                     }
                     flat += len;
                 }
@@ -5121,6 +5344,7 @@ mod fusion_parity_tests {
             result_slot: 0,
             nslots: program.max_slots,
             passes: Some(program.clone()),
+            chain: None,
         };
         fused_avx::try_eval_tiled(&tiled, &leaves, &access, out_shape, out_dtype)
             .expect("AVX tiled evaluator must be available in this test")
@@ -5337,6 +5561,172 @@ mod fusion_parity_tests {
             let f = run_tiled(&fused, &[&x, &s], &[3, 4, 5], out_dtype).unwrap();
             let u = run_tiled(&unfused, &[&x, &s], &[3, 4, 5], out_dtype).unwrap();
             assert_eq!(raw_bits(&f), raw_bits(&u));
+        }
+    }
+
+    #[test]
+    fn fused_chain_kernel_matches_general_pass_program_bit_for_bit() {
+        if !std::is_x86_feature_detected!("avx") {
+            return;
+        }
+        let sigmoid_chain = || {
+            ElemExpr::Scalar(
+                TensorScalarOp::Add,
+                0.1,
+                Box::new(ElemExpr::Scalar(
+                    TensorScalarOp::Mul,
+                    1.25,
+                    Box::new(ElemExpr::Unary(
+                        TensorUnaryOp::Sigmoid,
+                        Box::new(ElemExpr::Scalar(
+                            TensorScalarOp::Add,
+                            0.75,
+                            Box::new(ElemExpr::Scalar(
+                                TensorScalarOp::Mul,
+                                0.5,
+                                Box::new(ElemExpr::Unary(TensorUnaryOp::Tanh, input(0))),
+                            )),
+                        )),
+                    )),
+                )),
+            )
+        };
+        let all_unary = ElemExpr::Unary(
+            TensorUnaryOp::Silu,
+            Box::new(ElemExpr::Unary(
+                TensorUnaryOp::Gelu,
+                Box::new(ElemExpr::Unary(
+                    TensorUnaryOp::Relu,
+                    Box::new(ElemExpr::Unary(
+                        TensorUnaryOp::Sigmoid,
+                        Box::new(ElemExpr::Unary(
+                            TensorUnaryOp::Tanh,
+                            Box::new(ElemExpr::Unary(
+                                TensorUnaryOp::Exp,
+                                Box::new(ElemExpr::Unary(
+                                    TensorUnaryOp::Log,
+                                    Box::new(ElemExpr::Unary(
+                                        TensorUnaryOp::Sqrt,
+                                        Box::new(ElemExpr::Unary(
+                                            TensorUnaryOp::Abs,
+                                            Box::new(ElemExpr::Unary(TensorUnaryOp::Neg, input(0))),
+                                        )),
+                                    )),
+                                )),
+                            )),
+                        )),
+                    )),
+                )),
+            )),
+        );
+        let all_scalar = ElemExpr::Clamp(
+            Box::new(ElemExpr::Scalar(
+                TensorScalarOp::Pow,
+                1.5,
+                Box::new(ElemExpr::Scalar(
+                    TensorScalarOp::Div,
+                    2.0,
+                    Box::new(ElemExpr::Scalar(
+                        TensorScalarOp::Sub,
+                        -0.25,
+                        Box::new(ElemExpr::Scalar(
+                            TensorScalarOp::Add,
+                            0.5,
+                            Box::new(ElemExpr::Scalar(TensorScalarOp::Mul, 1.75, input(0))),
+                        )),
+                    )),
+                )),
+            )),
+            f64::NAN,
+            1.0,
+        );
+        let const_root = ElemExpr::Scalar(
+            TensorScalarOp::Add,
+            1.0,
+            Box::new(ElemExpr::Clamp(Box::new(ElemExpr::Const(2.5)), -1.0, 2.0)),
+        );
+        let cases: Vec<(&str, ElemExpr)> = vec![
+            ("sigmoid chain", sigmoid_chain()),
+            ("all unary ops", all_unary),
+            ("all scalar ops + NaN clamp bound", all_scalar),
+            ("constant root", const_root),
+        ];
+
+        let check = |name: &str, expr: &ElemExpr, args: &[&Tensor], shape: &[usize], out: DType| {
+            let plan = CompiledFusedExpr::compile(expr);
+            assert!(
+                plan.tiled.as_ref().and_then(|t| t.chain.as_ref()).is_some(),
+                "{name}: expected the chain program to be selected"
+            );
+            let mut plain = plan.clone();
+            if let Some(tiled) = plain.tiled.as_mut() {
+                tiled.chain = None;
+            }
+            let got = eval_fused_compiled_refs(&plan, args, shape, out).unwrap();
+            let want = eval_fused_compiled_refs(&plain, args, shape, out).unwrap();
+            assert_eq!(
+                raw_bits(&got),
+                raw_bits(&want),
+                "{name}: chain differs from pass program at shape={shape:?} out={out:?}"
+            );
+        };
+
+        for (name, expr) in &cases {
+            for shape in [&[32usize, 512][..], &[7, 253][..], &[2, 5][..], &[3][..]] {
+                for x_dtype in [DType::F32, DType::F64] {
+                    for out_dtype in [DType::F32, DType::F64] {
+                        let x = make_tensor(shape, x_dtype, 17, true);
+                        check(name, expr, &[&x], shape, out_dtype);
+                    }
+                }
+            }
+        }
+
+        // Scalar and periodic leaf access patterns feed the same chain kernel.
+        // The large periodic shape spans many 1024-element tiles, so each tile
+        // re-materialises the periodic leaf before the chain runs.
+        let bias_shape = [5usize];
+        let small_shape = [7usize, 5];
+        let large_shape = [2003usize, 5];
+        for x_dtype in [DType::F32, DType::F64] {
+            for out_dtype in [DType::F32, DType::F64] {
+                let bias = make_tensor(&bias_shape, x_dtype, 23, true);
+                for out_shape in [&small_shape[..], &large_shape[..]] {
+                    check(
+                        "periodic input",
+                        &sigmoid_chain(),
+                        &[&bias],
+                        out_shape,
+                        out_dtype,
+                    );
+                }
+                let scalar = Tensor::scalar(0.375, x_dtype);
+                check(
+                    "scalar input",
+                    &sigmoid_chain(),
+                    &[&scalar],
+                    &small_shape,
+                    out_dtype,
+                );
+            }
+        }
+
+        // A chain rooted at a non-zero input index must read the matching
+        // leaf, and an unused earlier leaf must not be materialised as input.
+        let second_input = ElemExpr::Unary(TensorUnaryOp::Sigmoid, Box::new(ElemExpr::Input(1)));
+        let shape = [13usize, 17];
+        for x_dtype in [DType::F32, DType::F64] {
+            let unused = make_tensor(&shape, x_dtype, 31, true);
+            let used = make_tensor(&shape, x_dtype, 47, true);
+            for out_dtype in [DType::F32, DType::F64] {
+                check(
+                    "input index 1",
+                    &second_input,
+                    &[&unused, &used],
+                    &shape,
+                    out_dtype,
+                );
+            }
         }
     }
 

@@ -2152,7 +2152,6 @@ type Job = Arc<dyn Fn(usize) + Send + Sync + 'static>;
 
 struct PoolState {
     job: Option<Job>,
-    remaining: usize,
     busy: bool,
 }
 
@@ -2167,9 +2166,10 @@ struct ThreadPool {
     /// Number of participants in the current job, written before `generation`
     /// is bumped and read by workers after observing the generation change.
     participants: AtomicUsize,
-    /// Number of participating workers that have not yet finished the current
-    /// job.  The dispatching thread spins on this counter instead of sleeping
-    /// on a condvar, avoiding an OS wake-up on the critical path.
+    /// Number of participating helpers that have not yet finished the current
+    /// job.  Job completion is published through this atomic counter (the
+    /// single source of truth) so the dispatcher's hot path never has to take
+    /// the mutex to observe that helpers finished.
     remaining: AtomicUsize,
     /// Per-worker "currently parked on its condvar" flags, guarded by `state`
     /// so the dispatcher only issues a condvar notification when needed.
@@ -2212,6 +2212,112 @@ pub fn configured_threads() -> usize {
     })
 }
 
+/// Number of physical CPU cores available to the process, capped by
+/// [`configured_threads`].  Falls back to the configured logical count when
+/// the platform cannot report topology.
+///
+/// Short row-parallel batches (softmax / normalisation) cap their team at the
+/// physical core count: on SMT hosts, waking 7 helpers for ~15 us of work
+/// means two threads share every physical core and host scheduling jitter can
+/// turn the wake-up into a ~150 us stall, while three helpers plus the caller
+/// (one per physical core) stay stable and just as fast.
+pub fn physical_cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        let logical = configured_threads();
+        platform_physical_cores()
+            .filter(|&n| n > 0)
+            .unwrap_or(logical)
+            .min(logical)
+            .max(1)
+    })
+}
+
+#[cfg(windows)]
+fn platform_physical_cores() -> Option<usize> {
+    // GetLogicalProcessorInformationEx(RelationProcessorCore, ..) returns one
+    // variable-length record per physical core.  Only the first two DWORDs of
+    // each record (Relationship, Size) are read, so no struct layout beyond
+    // the documented common header is assumed.
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+    let mut len: u32 = 0;
+    // SAFETY: a null buffer with zero length is the documented size query; it
+    // returns FALSE with ERROR_INSUFFICIENT_BUFFER and writes the needed size.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len)
+    };
+    if ok != 0 || len < 8 {
+        return None;
+    }
+    let words = (len as usize).div_ceil(8);
+    let mut buf: Vec<u64> = vec![0; words];
+    let mut written = len;
+    // SAFETY: `buf` is 8-byte aligned and at least `len` bytes long.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut written,
+        )
+    };
+    if ok == 0 || written < 8 || written > len {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written as usize) };
+    let mut offset = 0usize;
+    let mut cores = 0usize;
+    while offset + 8 <= bytes.len() {
+        let relationship = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().ok()?);
+        let size = u32::from_ne_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        if size < 8 || offset + size > bytes.len() {
+            return None;
+        }
+        if relationship == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        offset += size;
+    }
+    (cores > 0).then_some(cores)
+}
+
+#[cfg(not(windows))]
+fn platform_physical_cores() -> Option<usize> {
+    // Linux/Android expose stable (physical id, core id) pairs in
+    // /proc/cpuinfo; other Unix targets fall back to the logical count.
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut pairs = std::collections::HashSet::new();
+    let mut physical: Option<u32> = None;
+    let mut core: Option<u32> = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "physical id" => physical = value.trim().parse().ok(),
+            "core id" => core = value.trim().parse().ok(),
+            _ => continue,
+        }
+        if let (Some(p), Some(c)) = (physical, core) {
+            pairs.insert((p, c));
+            physical = None;
+            core = None;
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.len())
+    }
+}
+
 fn pool() -> &'static Arc<ThreadPool> {
     static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -2219,7 +2325,6 @@ fn pool() -> &'static Arc<ThreadPool> {
         let p = Arc::new(ThreadPool {
             state: Mutex::new(PoolState {
                 job: None,
-                remaining: 0,
                 busy: false,
             }),
             worker_cvs: (0..planned).map(|_| Condvar::new()).collect(),
@@ -2251,8 +2356,13 @@ fn pool() -> &'static Arc<ThreadPool> {
 /// 4-thread dispatch never burns CPU on the remaining pool threads.
 const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
 /// The dispatching thread spins this long for its helpers, then parks on the
-/// condvar instead of burning CPU on the tail of long jobs.
-const DISPATCHER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
+/// condvar instead of burning CPU on the tail of long jobs.  This window must
+/// exceed the OS wake-up latency of a parked helper (which on a loaded host
+/// can be well over 100 us): if the dispatcher parks first, it adds a second
+/// wake-up on the critical path and the next back-to-back dispatch arrives
+/// after the helpers have already parked again, locking the pool into a slow
+/// bimodal mode.
+const DISPATCHER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(2_000);
 
 fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
     let idx = id - 1;
@@ -2296,14 +2406,12 @@ fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
             }
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(id)));
-        pool.remaining.fetch_sub(1, Ordering::AcqRel);
-        let mut st = lock_state(&pool.state);
-        if st.remaining > 0 {
-            st.remaining -= 1;
-            if st.remaining == 0 {
-                st.busy = false;
-                pool.done_cv.notify_all();
-            }
+        // Publish completion atomically so the dispatcher's hot-path spin sees
+        // it without the mutex.  Only the helper that removes the last count
+        // wakes a dispatcher parked on `done_cv`.
+        if pool.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _st = lock_state(&pool.state);
+            pool.done_cv.notify_all();
         }
     }
 }
@@ -2321,8 +2429,9 @@ fn dispatch_pool(threads: usize, job: Job) {
         st = wait_state(&p.done_cv, st);
     }
     st.busy = true;
-    st.remaining = participants - 1;
     st.job = Some(Arc::clone(&job));
+    // Publication order: the job and participant count are visible before the
+    // generation bump; workers acquire the generation and then read them.
     p.remaining.store(participants - 1, Ordering::Release);
     p.participants.store(participants, Ordering::Relaxed);
     p.generation.fetch_add(1, Ordering::Release);
@@ -2335,21 +2444,27 @@ fn dispatch_pool(threads: usize, job: Job) {
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0))).is_err();
 
-    // Spin briefly for the helpers to finish (hot path for short parallel
-    // regions such as per-row kernels), then park on the condvar so long jobs
-    // do not waste the caller's core while waiting for the tail.
+    // Spin on the atomic completion counter (no mutex on the hot path), then
+    // park on the condvar only for genuinely long jobs so the caller's core is
+    // not wasted on the tail.
     let deadline = std::time::Instant::now() + DISPATCHER_SPIN_WINDOW;
     while p.remaining.load(Ordering::Acquire) != 0 {
         if std::time::Instant::now() >= deadline {
+            let mut st = lock_state(&p.state);
+            while p.remaining.load(Ordering::Acquire) != 0 {
+                st = wait_state(&p.done_cv, st);
+            }
+            drop(st);
             break;
         }
         std::hint::spin_loop();
     }
+    // Every helper has returned from `job`: release the pool for the next
+    // dispatch and wake any dispatcher that queued behind this one.
     let mut st = lock_state(&p.state);
-    while st.busy {
-        st = wait_state(&p.done_cv, st);
-    }
     st.job = None;
+    st.busy = false;
+    p.done_cv.notify_all();
     drop(st);
     if panicked {
         panic!("nyx_tensor parallel job panicked");
@@ -3526,18 +3641,34 @@ pub fn gemm_f32_batched(
     });
 }
 
+/// Minimum elements in a row batch before the persistent row team is used.
+/// Below this size dispatch/wake-up latency exceeds the parallel speedup for
+/// softmax and normalisation rows, so the caller executes rows serially.
+pub const ROW_PARALLEL_MIN_ELEMS: usize = 32_768;
+
 /// Parallel row-wise helper: calls `f(row, &mut out[row*row_len..])` for every
 /// row.  Used by softmax / normalisation kernels so they share the persistent
 /// pool with GEMM instead of spawning threads per call.
+///
+/// Batches below [`ROW_PARALLEL_MIN_ELEMS`] execute serially on the caller's
+/// thread.  Larger batches use at most [`physical_cores`] threads (never more
+/// than the configured thread count or the row count): for small row batches
+/// an SMT-oversubscribed team had bimodal latency (about 17 us hot versus
+/// 150 us when a helper wake-up stalled), while a physical-core team stays
+/// stable at the hot-path speed.
+fn row_parallel_team(rows: usize, row_len: usize) -> usize {
+    if rows.saturating_mul(row_len) >= ROW_PARALLEL_MIN_ELEMS {
+        configured_threads().min(physical_cores()).min(rows).max(1)
+    } else {
+        1
+    }
+}
+
 pub fn parallel_rows_f32<F>(out: &mut [f32], rows: usize, row_len: usize, f: F)
 where
     F: Fn(usize, &mut [f32]) + Sync,
 {
-    let threads = if rows * row_len >= 32_768 {
-        configured_threads().min(rows).max(1)
-    } else {
-        1
-    };
+    let threads = row_parallel_team(rows, row_len);
     if threads <= 1 {
         // Serial rows run directly on the caller's thread: no Arc job
         // allocation, closure erasure or atomic row claiming.
@@ -3567,4 +3698,20 @@ where
         }
     });
     dispatch_pool(threads, job);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_team_respects_threshold_rows_and_topology() {
+        assert_eq!(row_parallel_team(0, 512), 1);
+        assert_eq!(row_parallel_team(64, 511), 1);
+        assert_eq!(row_parallel_team(1, 1_000_000), 1);
+        let expected = configured_threads().min(physical_cores()).min(64).max(1);
+        assert_eq!(row_parallel_team(64, 512), expected);
+        assert!(physical_cores() >= 1);
+        assert!(physical_cores() <= configured_threads());
+    }
 }

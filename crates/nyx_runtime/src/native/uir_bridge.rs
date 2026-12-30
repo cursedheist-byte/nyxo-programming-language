@@ -704,6 +704,63 @@ impl<'a> FuncLower<'a> {
                         return Err(self.err(format!("bool() from {}", from)));
                     }
                 }
+                // `lower_mods` rewrites `a % b` to these positive-modulus
+                // builtins only after range analysis proved `a >= 0` and
+                // `b > 0`.  For such operands unsigned/single-subtraction
+                // forms and floor modulo are identical, so the bridge lowers
+                // them to the ordinary integer modulo instruction (which the
+                // UIR interpreter, optimizer and MASM backend all implement).
+                legacy::Builtin::ModPos
+                | legacy::Builtin::ModPosSmall
+                | legacy::Builtin::ModPosU32 => {
+                    if args.len() != 2 {
+                        return Err(self.err(format!(
+                            "{:?} expects 2 arguments, got {}",
+                            kind,
+                            args.len()
+                        )));
+                    }
+                    if !matches!(ty, uir::Ty::Int | uir::Ty::BigInt) {
+                        return Err(self.err(format!(
+                            "positive modulo builtin producing non-integer type {}",
+                            ty
+                        )));
+                    }
+                    let a = args[0] as uir::ValueId;
+                    let b = args[1] as uir::ValueId;
+                    let at = self.uir_ty(a)?;
+                    let bt = self.uir_ty(b)?;
+                    let common = arith_common(&at, &bt).ok_or_else(|| {
+                        self.err(format!(
+                            "positive modulo between {} and {} producing {}",
+                            at, bt, ty
+                        ))
+                    })?;
+                    if !matches!(common, uir::Ty::Int | uir::Ty::BigInt) {
+                        return Err(self.err(format!(
+                            "positive modulo between {} and {} is not an integer operation",
+                            at, bt
+                        )));
+                    }
+                    let la = self.resolve(a, &common)?;
+                    let rb = self.resolve(b, &common)?;
+                    let modulo = uir::Inst::Bin {
+                        op: uir::BinOp::Mod,
+                        lhs: la,
+                        rhs: rb,
+                    };
+                    if common == ty {
+                        modulo
+                    } else if can_cast(&common, &ty) {
+                        let raw = self.alloc_before(v, common, modulo)?;
+                        uir::Inst::Cast { value: raw, to: ty }
+                    } else {
+                        return Err(self.err(format!(
+                            "positive modulo computes {} but is assigned {}",
+                            common, ty
+                        )));
+                    }
+                }
                 other => {
                     return Err(self.err(format!(
                         "builtin {:?} (not part of the scalar UIR bridge)",

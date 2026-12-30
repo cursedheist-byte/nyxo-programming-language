@@ -261,3 +261,105 @@ fn unsupported_bigint_program_reports_precise_reason() {
         }
     }
 }
+
+/// `lower_mods` rewrites range-proven non-negative `%` to `ModPos*` builtins in
+/// the legacy IR.  The UIR bridge must lower all three forms to floor modulo
+/// so the interpreter, JIT and MASM AOT backends stay usable without a C
+/// compiler.  Each program below exercises a different rewrite variant:
+/// single-subtraction (small), 32-bit unsigned and 64-bit modulo.
+#[test]
+fn positive_modulo_builtins_lower_to_uir_mod_and_run_natively() {
+    let programs = [
+        (
+            "small",
+            "ModPosSmall",
+            "total = 0\nfor i in range(500):\n    total = (total + i * 3) % 1000003\nprint(total)\n",
+        ),
+        (
+            "u32",
+            "ModPosU32",
+            "total = 0\nfor i in range(500):\n    total = (i * 3) % 7\nprint(total)\n",
+        ),
+        (
+            "i64",
+            "ModPos",
+            "total = 0\nfor i in range(500):\n    total = (i * 100000000) % 3000000001\nprint(total)\n",
+        ),
+    ];
+    for (tag, variant, src) in programs {
+        let file = source(&format!("modpos_{}.nyx", tag), src);
+        let parsed = nyx_frontend::parse(&file);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse diagnostics for {}: {:?}",
+            tag,
+            parsed.diagnostics
+        );
+        let reference = nyx_runtime::execute(&file);
+        assert!(
+            reference.succeeded(),
+            "reference error for {}: {:?}",
+            tag,
+            reference.error
+        );
+        let expected = reference.output();
+        let legacy = nyx_runtime::native::lower_and_optimize(&file, &parsed.module).unwrap();
+        let dump = nyx_runtime::native::dump_ir(&legacy);
+        assert!(
+            dump.contains(variant),
+            "expected legacy optimizer to emit {} for case {}:\n{}",
+            variant,
+            tag,
+            dump
+        );
+        let mut um = uir_bridge::lower_ir_to_uir(&legacy)
+            .unwrap_or_else(|e| panic!("UIR bridge rejected {}: {}", tag, e));
+        nyx_uir::verify(&um).unwrap();
+        nyx_uir::optimize(&mut um).unwrap();
+        nyx_uir::verify(&um).unwrap();
+        let mut interp = Interpreter::new(&um);
+        let val = interp.run_entry(&[]).unwrap();
+        assert!(
+            matches!(val, Value::None),
+            "unexpected entry value for {}",
+            tag
+        );
+        assert_eq!(
+            interp.output.trim_end(),
+            expected.trim_end(),
+            "UIR interpreter output mismatch for {}",
+            tag
+        );
+        if nyx_uir::asm_x64::toolchain_available() {
+            let exe = temp_exe(&format!("modpos_{}", tag));
+            let (report, uir_output, _opt) =
+                uir_bridge::compile_ir_with_uir_and_interp(&legacy, &exe)
+                    .unwrap_or_else(|e| panic!("UIR AOT compile failed for {}: {}", tag, e));
+            assert_eq!(report.backend, "uir-masm-x64");
+            let out = Command::new(&exe).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{} AOT exe failed: {:?} {}",
+                tag,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            assert_eq!(
+                got.trim(),
+                expected.trim(),
+                "AOT output mismatch for {}",
+                tag
+            );
+            assert_eq!(
+                uir_output.trim(),
+                expected.trim(),
+                "AOT UIR cross-check mismatch for {}",
+                tag
+            );
+            let _ = std::fs::remove_file(&exe);
+            let _ = std::fs::remove_file(exe.with_extension("asm"));
+            let _ = std::fs::remove_file(exe.with_extension("obj"));
+        }
+    }
+}

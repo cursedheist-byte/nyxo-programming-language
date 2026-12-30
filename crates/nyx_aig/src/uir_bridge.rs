@@ -547,13 +547,12 @@ fn execute_module_via_uir_plan(
     graph: &Graph,
     inputs: &[Tensor],
 ) -> Result<Vec<Tensor>> {
-    let args: Vec<Value> = inputs.iter().cloned().map(Value::Tensor).collect();
     let mut interp = match compiled {
         Some(plan) => Interpreter::with_compiled(module, Arc::clone(plan)),
         None => Interpreter::new(module),
     };
     let value = interp
-        .run_entry_owned(args)
+        .run_entry_tensors(inputs)
         .map_err(|e| uir_error("interpreter execution", e))?;
 
     let outputs = match graph.outputs().len() {

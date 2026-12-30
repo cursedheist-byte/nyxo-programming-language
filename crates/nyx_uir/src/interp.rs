@@ -512,7 +512,416 @@ struct CompiledFunction {
     /// so they run on a smaller register file with direct Int/Bool/Float/BigInt
     /// slots instead of the 80-byte public `Value` enum.
     typed: bool,
+    /// Pre-decoded single-block tensor pipeline used by
+    /// [`Interpreter::run_entry_tensors`].  It executes AIG-lowered graphs
+    /// directly on borrowed input tensors: no `Value` argument vector, no
+    /// input `Tensor` header clones, no 80-byte per-value slot array and no
+    /// tuple of cloned output headers.
+    tensor_entry: Option<TensorPlan>,
     nslots: usize,
+}
+
+/// Output contract of a compiled tensor-only entry function.
+#[derive(Clone, Debug)]
+enum TensorOutputPlan {
+    None,
+    Single(u32),
+    /// Elements of the final `MakeTuple`, in return order.  Incoming values
+    /// may repeat; extraction clones every occurrence except the last.
+    Tuple(Vec<u32>),
+}
+
+/// Pre-decoded operand list of one tensor kernel step.
+#[derive(Clone, Debug)]
+enum TensorPlanOperands {
+    Unary(u32),
+    Binary(u32, u32),
+    Ternary(u32, u32, u32),
+    LayerNorm {
+        value: u32,
+        weight: Option<u32>,
+        bias: Option<u32>,
+    },
+    RmsNorm {
+        value: u32,
+        weight: Option<u32>,
+    },
+    /// `FusedElementwise` / `Concat` keep their declared input order; other
+    /// tensor kernels use `Inst::uses()` order (the same order as `exec_inst`).
+    Many(Vec<u32>),
+}
+
+/// One executable step of a compiled tensor-only entry function.
+#[derive(Clone, Debug)]
+enum TensorPlanOp {
+    /// `TensorConst` clones the stored module tensor and counts one allocated
+    /// tensor, matching `exec_inst`.
+    Const { dst: u32, value: Tensor },
+    Kernel {
+        dst: u32,
+        /// Value id of this instruction; indexes `CompiledFunction::fused`
+        /// so fused-elementwise steps reuse the precompiled F32/F64 plan.
+        vid: u32,
+        inst: Inst,
+        out_shape: Vec<usize>,
+        out_dtype: DType,
+        operands: TensorPlanOperands,
+    },
+}
+
+/// A single-block, straight-line tensor plan with only tensor parameters and a
+/// tensor / tensor-tuple / none return.  Anything outside that shape falls
+/// back to the fully general interpreter path.
+#[derive(Clone, Debug)]
+struct TensorPlan {
+    ops: Vec<TensorPlanOp>,
+    output: TensorOutputPlan,
+    nslots: usize,
+}
+
+/// Slot storage for the tensor fast path.  Input tensors are represented as
+/// borrowed indices instead of cloned `Value::Tensor` headers; produced
+/// tensors are owned and moved into the output at return.
+#[derive(Debug)]
+enum TensorSlot {
+    Empty,
+    Borrowed(usize),
+    Owned(Tensor),
+}
+
+impl TensorSlot {
+    #[inline]
+    fn tensor<'a>(&'a self, inputs: &'a [Tensor], v: u32) -> Result<&'a Tensor> {
+        match self {
+            TensorSlot::Owned(t) => Ok(t),
+            TensorSlot::Borrowed(i) => inputs.get(*i).ok_or_else(|| undefined_value(v)),
+            TensorSlot::Empty => Err(undefined_value(v)),
+        }
+    }
+}
+
+#[inline]
+fn tensor_slot_ref<'a>(
+    slots: &'a [TensorSlot],
+    inputs: &'a [Tensor],
+    v: u32,
+) -> Result<&'a Tensor> {
+    match slots.get(v as usize) {
+        Some(slot) => slot.tensor(inputs, v),
+        None => Err(undefined_value(v)),
+    }
+}
+
+#[derive(Default)]
+struct TensorPlanCounters {
+    steps: u64,
+    allocated: u64,
+}
+
+thread_local! {
+    /// Reusable slot vector for tensor-entry runs.  Entries are cleared and
+    /// dropped before the vector is returned, so no tensor data or references
+    /// outlive a call.
+    static TENSOR_ENTRY_SLOTS: RefCell<Vec<TensorSlot>> = RefCell::new(Vec::new());
+}
+
+/// Compile the fast tensor-entry plan when `func` has exactly the shape emitted
+/// by the AIG -> UIR bridge after optimization: one block, tensor parameters,
+/// only tensor-const/kernel instructions, and one tensor (or tuple-of-tensors)
+/// result (or none).
+fn compile_tensor_entry(func: &Function) -> Option<TensorPlan> {
+    if func.blocks.len() != 1 {
+        return None;
+    }
+    let block = &func.blocks[0];
+    if !leading_phis(func, 0).is_empty() {
+        return None;
+    }
+    if !func.params.iter().all(|p| {
+        matches!(
+            func.values.get(*p as usize).map(|v| &v.ty),
+            Some(Ty::Tensor(_))
+        )
+    }) {
+        return None;
+    }
+    let tuple_vid = match &block.term {
+        Term::Return(None) => {
+            if !matches!(func.ret_ty, Ty::None) {
+                return None;
+            }
+            None
+        }
+        Term::Return(Some(v)) => match func.values.get(*v as usize).map(|val| &val.ty) {
+            Some(Ty::Tensor(_)) => None,
+            Some(Ty::Tuple(tys))
+                if !tys.is_empty() && tys.iter().all(|t| matches!(t, Ty::Tensor(_))) =>
+            {
+                // Multi-output AIG graphs return `MakeTuple(outputs)` as the
+                // final instruction of the block.
+                if block.insts.last().copied() != Some(*v) {
+                    return None;
+                }
+                match &func.values[*v as usize].inst {
+                    Inst::MakeTuple(elems) if elems.len() == tys.len() => Some(*v),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let output = match &block.term {
+        Term::Return(None) => TensorOutputPlan::None,
+        Term::Return(Some(v)) => {
+            if tuple_vid.is_some() {
+                match &func.values[*v as usize].inst {
+                    Inst::MakeTuple(elems) => TensorOutputPlan::Tuple(elems.clone()),
+                    _ => return None,
+                }
+            } else {
+                TensorOutputPlan::Single(*v)
+            }
+        }
+        _ => return None,
+    };
+    let mut ops = Vec::with_capacity(block.insts.len());
+    for &v in &block.insts {
+        if Some(v) == tuple_vid {
+            continue;
+        }
+        let val = func.values.get(v as usize)?;
+        let (out_shape, out_dtype) = match &val.ty {
+            Ty::Tensor(tt) => (tt.shape.clone(), tt.dtype),
+            _ => return None,
+        };
+        match &val.inst {
+            Inst::TensorConst(t) => ops.push(TensorPlanOp::Const {
+                dst: v,
+                value: t.clone(),
+            }),
+            other if is_tensor_inst(other) => {
+                let operands = match other {
+                    Inst::TensorUnary { value, .. }
+                    | Inst::TensorScalar { value, .. }
+                    | Inst::Clamp { value, .. }
+                    | Inst::Reshape { value, .. }
+                    | Inst::Transpose { value, .. }
+                    | Inst::Permute { value, .. }
+                    | Inst::Flatten { value, .. }
+                    | Inst::Broadcast { value, .. }
+                    | Inst::Reduce { value, .. }
+                    | Inst::Softmax { value, .. }
+                    | Inst::LogSoftmax { value, .. } => TensorPlanOperands::Unary(*value),
+                    Inst::TensorBin { lhs, rhs, .. } | Inst::MatMul { lhs, rhs } => {
+                        TensorPlanOperands::Binary(*lhs, *rhs)
+                    }
+                    Inst::MatMulBias { lhs, rhs, bias } => {
+                        TensorPlanOperands::Ternary(*lhs, *rhs, *bias)
+                    }
+                    Inst::Embedding { weight, indices } => {
+                        TensorPlanOperands::Binary(*weight, *indices)
+                    }
+                    Inst::LayerNorm {
+                        value,
+                        weight,
+                        bias,
+                        ..
+                    } => TensorPlanOperands::LayerNorm {
+                        value: *value,
+                        weight: *weight,
+                        bias: *bias,
+                    },
+                    Inst::RmsNorm { value, weight, .. } => TensorPlanOperands::RmsNorm {
+                        value: *value,
+                        weight: *weight,
+                    },
+                    Inst::FusedElementwise { inputs, .. } | Inst::Concat { inputs, .. } => {
+                        TensorPlanOperands::Many(inputs.clone())
+                    }
+                    _ => return None,
+                };
+                ops.push(TensorPlanOp::Kernel {
+                    dst: v,
+                    vid: v,
+                    inst: other.clone(),
+                    out_shape,
+                    out_dtype,
+                    operands,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(TensorPlan {
+        ops,
+        output,
+        nslots: func.values.len(),
+    })
+}
+
+#[inline]
+fn take_tensor_output(slots: &mut [TensorSlot], inputs: &[Tensor], v: u32) -> Result<Tensor> {
+    match slots.get_mut(v as usize) {
+        Some(slot) => match std::mem::replace(slot, TensorSlot::Empty) {
+            TensorSlot::Owned(t) => Ok(t),
+            TensorSlot::Borrowed(i) => inputs.get(i).cloned().ok_or_else(|| undefined_value(v)),
+            TensorSlot::Empty => Err(undefined_value(v)),
+        },
+        None => Err(undefined_value(v)),
+    }
+}
+
+/// Execute one compiled tensor plan into a `Value` (`Tensor`, tuple of
+/// tensors, or `None`).  `slots` is reused scratch storage; counters are
+/// updated exactly where the general interpreter updates them so an error
+/// leaves the same observable statistics.
+#[inline]
+fn eval_plan_kernel(
+    inst: &Inst,
+    vid: u32,
+    fused: &[Option<CompiledFusedExpr>],
+    tensors: &[&Tensor],
+    out_shape: &[usize],
+    out_dtype: DType,
+) -> Result<Tensor> {
+    if matches!(inst, Inst::FusedElementwise { .. }) {
+        if let Some(compiled) = fused.get(vid as usize).and_then(|f| f.as_ref()) {
+            return eval_fused_compiled_refs(compiled, tensors, out_shape, out_dtype);
+        }
+    }
+    execute_tensor_inst(inst, tensors, out_shape, out_dtype)
+}
+
+fn run_tensor_plan(
+    plan: &TensorPlan,
+    func: &Function,
+    fused: &[Option<CompiledFusedExpr>],
+    inputs: &[Tensor],
+    slots: &mut Vec<TensorSlot>,
+    counters: &mut TensorPlanCounters,
+) -> Result<Value> {
+    slots.clear();
+    slots.resize_with(plan.nslots, || TensorSlot::Empty);
+    for (i, &p) in func.params.iter().enumerate() {
+        let Some(slot) = slots.get_mut(p as usize) else {
+            return Err(UirError::runtime("tensor plan parameter slot out of range"));
+        };
+        *slot = TensorSlot::Borrowed(i);
+    }
+    // The entry block is the only block executed, exactly as in `call_depth`.
+    counters.steps += 1;
+    for op in &plan.ops {
+        match op {
+            TensorPlanOp::Const { dst, value } => {
+                let Some(slot) = slots.get_mut(*dst as usize) else {
+                    return Err(UirError::runtime("tensor plan destination out of range"));
+                };
+                *slot = TensorSlot::Owned(value.clone());
+                counters.allocated += 1;
+            }
+            TensorPlanOp::Kernel {
+                dst,
+                vid,
+                inst,
+                out_shape,
+                out_dtype,
+                operands,
+            } => {
+                let out = match operands {
+                    TensorPlanOperands::Unary(a) => {
+                        let a = tensor_slot_ref(slots, inputs, *a)?;
+                        eval_plan_kernel(inst, *vid, fused, &[a], out_shape, *out_dtype)?
+                    }
+                    TensorPlanOperands::Binary(a, b) => {
+                        let a = tensor_slot_ref(slots, inputs, *a)?;
+                        let b = tensor_slot_ref(slots, inputs, *b)?;
+                        eval_plan_kernel(inst, *vid, fused, &[a, b], out_shape, *out_dtype)?
+                    }
+                    TensorPlanOperands::Ternary(a, b, c) => {
+                        let a = tensor_slot_ref(slots, inputs, *a)?;
+                        let b = tensor_slot_ref(slots, inputs, *b)?;
+                        let c = tensor_slot_ref(slots, inputs, *c)?;
+                        eval_plan_kernel(inst, *vid, fused, &[a, b, c], out_shape, *out_dtype)?
+                    }
+                    TensorPlanOperands::LayerNorm {
+                        value,
+                        weight,
+                        bias,
+                    } => {
+                        let a = tensor_slot_ref(slots, inputs, *value)?;
+                        let mut args: [&Tensor; 3] = [a; 3];
+                        let mut n = 1usize;
+                        if let Some(w) = weight {
+                            args[n] = tensor_slot_ref(slots, inputs, *w)?;
+                            n += 1;
+                        }
+                        if let Some(b) = bias {
+                            args[n] = tensor_slot_ref(slots, inputs, *b)?;
+                            n += 1;
+                        }
+                        eval_plan_kernel(inst, *vid, fused, &args[..n], out_shape, *out_dtype)?
+                    }
+                    TensorPlanOperands::RmsNorm { value, weight } => {
+                        let a = tensor_slot_ref(slots, inputs, *value)?;
+                        if let Some(w) = weight {
+                            let wt = tensor_slot_ref(slots, inputs, *w)?;
+                            eval_plan_kernel(inst, *vid, fused, &[a, wt], out_shape, *out_dtype)?
+                        } else {
+                            eval_plan_kernel(inst, *vid, fused, &[a], out_shape, *out_dtype)?
+                        }
+                    }
+                    TensorPlanOperands::Many(ids) => {
+                        if ids.is_empty() {
+                            eval_plan_kernel(inst, *vid, fused, &[], out_shape, *out_dtype)?
+                        } else if ids.len() <= 4 {
+                            let first = tensor_slot_ref(slots, inputs, ids[0])?;
+                            let mut args: [&Tensor; 4] = [first; 4];
+                            for (k, &id) in ids.iter().enumerate().skip(1) {
+                                args[k] = tensor_slot_ref(slots, inputs, id)?;
+                            }
+                            eval_plan_kernel(
+                                inst,
+                                *vid,
+                                fused,
+                                &args[..ids.len()],
+                                out_shape,
+                                *out_dtype,
+                            )?
+                        } else {
+                            let mut args: Vec<&Tensor> = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                args.push(tensor_slot_ref(slots, inputs, id)?);
+                            }
+                            eval_plan_kernel(inst, *vid, fused, &args, out_shape, *out_dtype)?
+                        }
+                    }
+                };
+                let Some(slot) = slots.get_mut(*dst as usize) else {
+                    return Err(UirError::runtime("tensor plan destination out of range"));
+                };
+                *slot = TensorSlot::Owned(out);
+                counters.allocated += 1;
+            }
+        }
+    }
+    match &plan.output {
+        TensorOutputPlan::None => Ok(Value::None),
+        TensorOutputPlan::Single(v) => Ok(Value::Tensor(take_tensor_output(slots, inputs, *v)?)),
+        TensorOutputPlan::Tuple(elems) => {
+            let mut items = Vec::with_capacity(elems.len());
+            for (i, &v) in elems.iter().enumerate() {
+                let is_last = !elems[i + 1..].contains(&v);
+                let t = if is_last {
+                    take_tensor_output(slots, inputs, v)?
+                } else {
+                    tensor_slot_ref(slots, inputs, v)?.clone()
+                };
+                items.push(Value::Tensor(t));
+            }
+            Ok(Value::Tuple(items))
+        }
+    }
 }
 
 #[inline]
@@ -1013,6 +1422,7 @@ fn compile_function(func: &Function) -> CompiledFunction {
         edges,
         fused,
         typed,
+        tensor_entry: compile_tensor_entry(func),
         nslots: func.values.len(),
     }
 }
@@ -1380,6 +1790,55 @@ impl<'a> Interpreter<'a> {
     pub fn run_entry_owned(&mut self, args: Vec<Value>) -> Result<Value> {
         let idx = self.entry_index()?;
         self.call_depth(idx, args, 0)
+    }
+
+    /// Entry-point execution for tensor arguments.
+    ///
+    /// When the module's entry function is a single-block tensor pipeline
+    /// (the shape produced by lowering an AIG graph), inputs are borrowed
+    /// directly from `args` for the whole call, produced tensors move into
+    /// the result, and slot storage is reused from a thread-local scratch
+    /// vector.  Step and tensor-allocation counters match
+    /// [`Interpreter::run_entry_owned`] exactly.  Other entry functions fall
+    /// back to the general interpreter after cloning the inputs into values,
+    /// so this is a drop-in optimization for callers that already have
+    /// `Tensor`s.
+    pub fn run_entry_tensors(&mut self, args: &[Tensor]) -> Result<Value> {
+        let idx = self.entry_index()?;
+        let func = &self.module.funcs[idx];
+        if args.len() != func.params.len() {
+            return Err(UirError::runtime(format!(
+                "function '{}' expects {} argument(s), got {}",
+                func.name,
+                func.params.len(),
+                args.len()
+            )));
+        }
+        let Some(compiled_func) = self.compiled.functions.get(idx) else {
+            let vals: Vec<Value> = args.iter().cloned().map(Value::Tensor).collect();
+            return self.call_depth(idx, vals, 0);
+        };
+        let Some(plan) = compiled_func.tensor_entry.as_ref() else {
+            let vals: Vec<Value> = args.iter().cloned().map(Value::Tensor).collect();
+            return self.call_depth(idx, vals, 0);
+        };
+        let mut slots = TENSOR_ENTRY_SLOTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut counters = TensorPlanCounters::default();
+        let result = run_tensor_plan(
+            plan,
+            func,
+            &compiled_func.fused,
+            args,
+            &mut slots,
+            &mut counters,
+        );
+        self.steps += counters.steps;
+        self.tensors_allocated += counters.allocated;
+        // Drop all scratch entries (including intermediate owned tensors)
+        // before returning the empty-capacity vector to the thread-local slot.
+        slots.clear();
+        TENSOR_ENTRY_SLOTS.with(|cell| *cell.borrow_mut() = slots);
+        result
     }
 
     #[inline]
@@ -3364,5 +3823,211 @@ mod plan_move_tests {
             other => panic!("expected dynamic Float64 result, got {other:?}"),
         }
         assert_eq!(interp.steps, 1);
+    }
+}
+
+#[cfg(test)]
+mod tensor_entry_tests {
+    use super::*;
+    use nyx_tensor::{DType, Tensor};
+    use std::sync::Arc;
+
+    fn tty(shape: &[usize]) -> Ty {
+        Ty::Tensor(TensorTy::owned(DType::F32, shape.to_vec(), UDevice::Cpu))
+    }
+
+    fn value_bits(v: &Value) -> Vec<u32> {
+        match v {
+            Value::Tensor(t) => t.to_vec_f32().iter().map(|x| x.to_bits()).collect(),
+            Value::Tuple(items) => items
+                .iter()
+                .flat_map(|item| match item {
+                    Value::Tensor(t) => t
+                        .to_vec_f32()
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>(),
+                    other => panic!("tuple output is {other:?}"),
+                })
+                .collect(),
+            Value::None => Vec::new(),
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+
+    fn run_both(m: &Module, tensors: &[Tensor]) -> (Value, Value, u64, u64, u64, u64) {
+        let plan = Arc::new(CompiledModule::compile(m));
+        let mut fast = Interpreter::with_compiled(m, Arc::clone(&plan));
+        let got = fast.run_entry_tensors(tensors).unwrap();
+        let mut general = Interpreter::with_compiled(m, plan);
+        let args: Vec<Value> = tensors.iter().cloned().map(Value::Tensor).collect();
+        let want = general.run_entry_owned(args).unwrap();
+        (
+            got,
+            want,
+            fast.steps,
+            general.steps,
+            fast.tensors_allocated,
+            general.tensors_allocated,
+        )
+    }
+
+    #[test]
+    fn tensor_plan_borrows_inputs_and_matches_generic_execution() {
+        let mut m = Module::new("tensor_plan_add_relu");
+        let mut f = Function::new(
+            "main",
+            &[("a", tty(&[2, 2])), ("b", tty(&[2, 2]))],
+            tty(&[2, 2]),
+        );
+        let a = f.params[0];
+        let b = f.params[1];
+        let sum = f.emit(
+            0,
+            Inst::TensorBin {
+                op: TensorBinOp::Add,
+                lhs: a,
+                rhs: b,
+            },
+            tty(&[2, 2]),
+        );
+        let out = f.emit(
+            0,
+            Inst::TensorUnary {
+                op: TensorUnaryOp::Relu,
+                value: sum,
+            },
+            tty(&[2, 2]),
+        );
+        f.set_term(0, Term::Return(Some(out)));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        m.refresh_metadata();
+        let plan = CompiledModule::compile(&m);
+        let tp = plan.functions[0]
+            .tensor_entry
+            .as_ref()
+            .expect("single-block tensor graph must use the tensor plan");
+        assert_eq!(tp.ops.len(), 2);
+        assert!(matches!(tp.output, TensorOutputPlan::Single(v) if v == out));
+
+        let a = Tensor::from_slice_f32(&[2, 2], &[1.0, -2.0, 3.0, -4.0]).unwrap();
+        let b = Tensor::from_slice_f32(&[2, 2], &[0.5, 1.0, -1.5, 2.0]).unwrap();
+        let (got, want, fs, gs, fa, ga) = run_both(&m, &[a.clone(), b.clone()]);
+        assert_eq!(value_bits(&got), value_bits(&want));
+        assert_eq!(fs, gs);
+        assert_eq!(fa, ga);
+        assert_eq!(fs, 1);
+        assert_eq!(fa, 2);
+
+        // Repeated calls reuse the thread-local slot vector and accumulate
+        // counters exactly like the general interpreter.
+        let plan = Arc::new(CompiledModule::compile(&m));
+        let mut fast = Interpreter::with_compiled(&m, Arc::clone(&plan));
+        let mut general = Interpreter::with_compiled(&m, plan);
+        for _ in 0..3 {
+            let one = fast.run_entry_tensors(&[a.clone(), b.clone()]).unwrap();
+            let two = general
+                .run_entry_owned(vec![Value::Tensor(a.clone()), Value::Tensor(b.clone())])
+                .unwrap();
+            assert_eq!(value_bits(&one), value_bits(&two));
+            assert_eq!(fast.steps, general.steps);
+            assert_eq!(fast.tensors_allocated, general.tensors_allocated);
+        }
+        assert_eq!(fast.steps, 3);
+        assert_eq!(fast.tensors_allocated, 6);
+        let err = fast.run_entry_tensors(&[a.clone()]).unwrap_err();
+        assert!(
+            err.message.contains("expects 2 argument(s), got 1"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fast.steps, 3, "argument mismatch must not count a block");
+    }
+
+    #[test]
+    fn tensor_plan_tuple_outputs_handle_duplicates_and_constants() {
+        let mut m = Module::new("tensor_plan_tuple");
+        let mut f = Function::new(
+            "main",
+            &[("a", tty(&[2])), ("b", tty(&[2]))],
+            Ty::Tuple(vec![tty(&[2]), tty(&[2]), tty(&[2])]),
+        );
+        let a = f.params[0];
+        let b = f.params[1];
+        let c = f.emit(
+            0,
+            Inst::TensorConst(Tensor::from_slice_f32(&[2], &[10.0, -20.0]).unwrap()),
+            tty(&[2]),
+        );
+        let sum = f.emit(
+            0,
+            Inst::TensorBin {
+                op: TensorBinOp::Add,
+                lhs: a,
+                rhs: c,
+            },
+            tty(&[2]),
+        );
+        let _ = b;
+        let tuple = f.emit(
+            0,
+            Inst::MakeTuple(vec![a, sum, a]),
+            Ty::Tuple(vec![tty(&[2]), tty(&[2]), tty(&[2])]),
+        );
+        f.set_term(0, Term::Return(Some(tuple)));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        m.refresh_metadata();
+        let plan = CompiledModule::compile(&m);
+        let tp = plan.functions[0].tensor_entry.as_ref().unwrap();
+        assert!(matches!(&tp.output, TensorOutputPlan::Tuple(elems) if elems.len() == 3));
+
+        let a = Tensor::from_slice_f32(&[2], &[1.5, 2.5]).unwrap();
+        let b = Tensor::from_slice_f32(&[2], &[-1.0, 4.0]).unwrap();
+        let (got, want, fs, gs, fa, ga) = run_both(&m, &[a, b]);
+        assert_eq!(value_bits(&got), value_bits(&want));
+        assert_eq!(fs, gs);
+        assert_eq!(fa, ga);
+        assert_eq!(fa, 2, "TensorConst plus Add each allocate one tensor");
+        let Value::Tuple(items) = got else {
+            panic!("expected tuple output");
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!(value_bits(&items[0]), value_bits(&items[2]));
+    }
+
+    #[test]
+    fn tensor_plan_passes_through_borrowed_input_and_rejects_other_functions() {
+        let mut m = Module::new("tensor_plan_passthrough");
+        let mut f = Function::new("main", &[("x", tty(&[3]))], tty(&[3]));
+        let x = f.params[0];
+        f.set_term(0, Term::Return(Some(x)));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        m.refresh_metadata();
+        let plan = CompiledModule::compile(&m);
+        assert!(plan.functions[0].tensor_entry.is_some());
+        let x = Tensor::from_slice_f32(&[3], &[4.0, 5.0, 6.0]).unwrap();
+        let (got, want, fs, gs, fa, ga) = run_both(&m, &[x]);
+        assert_eq!(value_bits(&got), value_bits(&want));
+        assert_eq!((fs, gs, fa, ga), (1, 1, 0, 0));
+
+        // A tensor function containing a non-tensor-kernel instruction (Copy)
+        // falls back cleanly; its statistics still match the generic path.
+        let mut m = Module::new("tensor_plan_fallback_copy");
+        let mut f = Function::new("main", &[("x", tty(&[2]))], tty(&[2]));
+        let x = f.params[0];
+        let c = f.emit(0, Inst::Copy(x), tty(&[2]));
+        f.set_term(0, Term::Return(Some(c)));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        m.refresh_metadata();
+        let plan = CompiledModule::compile(&m);
+        assert!(plan.functions[0].tensor_entry.is_none());
+        let x = Tensor::from_slice_f32(&[2], &[7.0, 8.0]).unwrap();
+        let (got, want, fs, gs, fa, ga) = run_both(&m, &[x]);
+        assert_eq!(value_bits(&got), value_bits(&want));
+        assert_eq!((fs, gs, fa, ga), (1, 1, 0, 0));
     }
 }

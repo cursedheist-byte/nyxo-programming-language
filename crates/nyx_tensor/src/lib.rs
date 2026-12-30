@@ -42,8 +42,9 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use cpu::{
-    detect_cpu, dot_f32, dot_f32_scalar, pool_stats, probe_cuda, reset_pool_stats, CpuFeatures,
-    CpuInfo, CudaDeviceInfo, CudaProbe, PoolStats,
+    configured_threads, detect_cpu, dot_f32, dot_f32_scalar, physical_cores, pool_stats,
+    probe_cuda, reset_pool_stats, CpuFeatures, CpuInfo, CudaDeviceInfo, CudaProbe, PoolStats,
+    ROW_PARALLEL_MIN_ELEMS,
 };
 
 /// Alignment of every owned tensor buffer, in bytes.

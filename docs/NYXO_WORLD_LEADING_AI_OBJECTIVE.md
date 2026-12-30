@@ -706,3 +706,167 @@ protocol-audit checks, 203/203 frozen hashes, 0 on-disk hash mismatches,
    integration.
 5. Publish fresh versioned Protocol 11.0 evidence after Iteration 4 changes;
    preserve all frozen Protocol 2.5-10.0 artifacts.
+
+### Iteration 4 - physical-core row team, UIR tensor-entry fast path, F64 fused chain and native ModPos lowering; Protocol 11.0 (2026-12-31)
+
+**Baseline verified from current tree.** Protocol 10.0 `m10` was 24 WIN / 0
+LOSS / 0 TIE + 1 NYXO-ONLY with matched geomean S = 3.756679; the `m9_frozen`
+control was 24 WIN / 0 LOSS / 0 TIE, S = 2.770335; contrast `m10` vs
+`m9_frozen` was 17 FASTER / 0 SLOWER / 8 NSD, all-row geomean 1.338665.
+Workspace tests before Iteration 4: 598 passed / 0 failed / 0 ignored across
+81 result lines at `24f4c5b`. The largest open defects were the bimodal
+shared row-pool latency on 64x512 softmax (~18-19 us hot vs ~150-200 us
+slow), per-call AIG->UIR wrapper overhead on microsecond rows, the
+F64-only general fused evaluator for linear chains, and the native UIR bridge
+rejecting `ModPos*` builtins.
+
+**Implemented (all uncommitted at start of Iteration 4, now part of this
+commit):**
+- `crates/nyx_tensor/src/cpu.rs`, `lib.rs`: physical-core detection
+  (`GetLogicalProcessorInformationEx(RelationProcessorCore)` on Windows,
+  `/proc/cpuinfo` physical/core pairs on Linux), persistent row-team path
+  `parallel_rows_f32` with `ROW_PARALLEL_MIN_ELEMS = 32_768` and a team cap
+  at `min(configured_threads, physical_cores, rows)`; single-atomic
+  completion protocol in `dispatch_pool`/`worker_loop` (`remaining` is the
+  source of truth; dispatcher spins up to `DISPATCHER_SPIN_WINDOW = 2_000 us`
+  then parks on `done_cv`; last helper locks state and notifies; dispatcher
+  clears `job`/`busy` once all helpers have returned). New
+  `crates/nyx_tensor/tests/thread_pool.rs` (6 tests: physical-core cap,
+  below-threshold serial execution, deterministic row writes, concurrent
+  dispatchers, bitwise softmax and LayerNorm/RMSNorm single-vs-batch parity).
+- `crates/nyx_uir/src/interp.rs`, `crates/nyx_aig/src/uir_bridge.rs`:
+  compile-time `TensorPlan` for single-block straight-line tensor entry
+  functions (`run_entry_tensors`; borrowed input slots, owned output moves,
+  thread-local reusable slot vector, fallback to the general interpreter for
+  anything else), wired into `CompiledFunction::tensor_entry` and
+  `execute_module_via_uir_plan`; unit tests cover borrowed inputs,
+  parity/counters, repeated calls, mismatch errors, tuple/duplicate outputs
+  and pass-through/Copy fallback.
+- `crates/nyx_uir/src/eval.rs`: `ChainProgram` specialized evaluator for
+  linear unary/scalar/clamp chains rooted at one Input/Const leaf, with AVX
+  helpers `apply_chain_unary4`/`apply_chain_scalar4`/`apply_chain_step4`,
+  `kernel_chain` and `run_chain`; F32 keeps the existing F32 program/tree
+  paths, F64 non-linear trees keep the general pass program; new
+  `fused_chain_kernel_matches_general_pass_program_bit_for_bit` parity test.
+- `crates/nyx_runtime/src/native/uir_bridge.rs`,
+  `crates/nyx_runtime/tests/uir_pipeline.rs`: native UIR lowering of
+  `Builtin::ModPos | ModPosSmall | ModPosU32` to `Inst::Bin { op: Mod }`
+  with integer result/common-type cast checks; new integration test
+  `positive_modulo_builtins_lower_to_uir_mod_and_run_natively`. AOT probe:
+  without clang the UIR MASM backend fails explicitly on BigInt outside the
+  native scalar subset; with `NYXO_CC` clang 23.1.7 the probe compiles and
+  prints `374250 610`, matching the interpreter.
+
+**Verification.** `cargo fmt --all -- --check` exit 0; `git diff --check`
+clean; all modified/new tracked-text files LF-only. Workspace tests after
+Iteration 4: **610 passed / 0 failed / 0 ignored across 84 result lines**
+(`cargo test --workspace --offline`, RC=0; log
+`E:/nyxo-target/scratch_objective/workspace_tests_iter4.log`; +12 tests).
+Release build of `nyx_ai_bench_m11` succeeded in 7m33s (SHA-256
+`061709f705d971fddb71d973e28fba9ceeb537e36ccb676b2d7665e4bf56eddc`,
+11,148,878 bytes).
+
+**Protocol 11.0 (fresh, untouched frozen history).** New files under
+`benchmarks/ai/`: `benchmark_protocol_m11.json` (SHA-256
+`eabfbd0c1db3c51709e13c330e130e0ac0ef66c6ce27ba2c40b15e7bf68859aa`, 25 rows,
+250 frozen-history hashes = all Protocol 2.5-10.0 artifacts including every
+Protocol 10.0 release file), `harness_m11` (identical timing code to
+`harness_m10`; metadata only: package `nyx_ai_bench_m11`, harness path,
+protocol 11.0, comment/header text), `run_campaign_m11.py`,
+`compare_results_m11.py`, `AI_BENCHMARK_PROTOCOL_11.md`. Three sides on the
+same host: `m11` current Iteration 4 release, `m10_frozen` preserved
+Protocol 10.0 release binary at `24f4c5b`
+(SHA-256 `17cde7ba24b8b51f8fa8464ee01d5af0c7da8dac5fe13005917b3a7a42c38062`,
+10,986,281 bytes, backed up at
+`E:/nyxo-target/scratch_objective/nyx_ai_bench_m10_frozen_backup.exe`), and
+pinned `python_baseline_m5.py`. 4 ABBA blocks x 3 fresh processes = 12
+children, 120 pooled samples per side/row, run 2026-12-30T23:06:05Z to
+23:06:36Z, all exit 0, raw data in `results/raw_m11/`. Audit: **25/25 rows
+valid, 325/325 row checks passed, 0 failed, 11/11 global checks, 9/9
+protocol-audit checks, 250/250 frozen hashes, 0 on-disk hash mismatches,
+`audit_ok=true`**. (The check count is 325 vs 326 in Protocol 10.0 because
+the auxiliary `close_comparison_min_101_pooled_reps` check is only emitted
+when a side-vs-reference S lies in 0.95-1.05, and neither side did.)
+Artifacts: `results/comparison_m11.{json,md}`,
+`results/methodology_audit_m11.json`, `protocol11_manifest.json`,
+`PROTOCOL_11_SCORECARD.md`.
+
+**Protocol 11.0 results (host NOT quiet; disclosed):**
+
+- `m11` vs pinned manual CPython/NumPy: **23 WIN / 1 LOSS / 0 TIE + 1
+  NYXO-ONLY / 0 INVALID**; matched geomean **S = 4.378564** (n=24, context
+  only). Tier geomeans: runtime **1.811480** (4W / 1L), native **14.742869**
+  (2W), end-to-end **1.884615** (training W + AOT NYXO-ONLY), integrated
+  **5.225020** (16W).
+- Control `m10_frozen` vs the same fresh Python samples: 23 WIN / 0 LOSS /
+  1 TIE + 1 NYXO-ONLY; matched geomean S = 3.242705 (runtime 1.6790, native
+  14.6760, end-to-end 1.7105, integrated 3.4327).
+- Code contrast `m11` vs `m10_frozen` (attribution only): **1 FASTER / 1
+  SLOWER / 23 NO SIGNIFICANT DIFFERENCE**, all-row geomean S = **1.336476**
+  (directionally m11 faster). FASTER: `aig_uir.softmax.64x512` 0.17600 ->
+  0.02530 ms, S = 6.9565, CI [5.536, 8.436], p = 3.0e-6 (control in slow
+  bimodal mode in blocks 3-4; m11 stayed 23-72 us in all blocks). SLOWER:
+  `uir.bigint.factorial50.interpreter` 0.00400 -> 0.00465 ms, S = 0.8602,
+  CI [0.784, 0.964], p < 1e-4. Every other row NSD; point estimates mostly
+  favor m11 (e.g. elem_chain unfused 1.232, matmul 1.463/1.474, LayerNorm
+  1.333/1.417, RMSNorm 1.276/1.792, fused_elementwise 1.232/1.455) but host
+  contention widened CIs.
+- **The one strict loss is BigInt factorial (S = 0.7527 vs Python; m11
+  4.65 us vs reference 3.50 us; control 4.00 us S = 0.875 TIE).** It is
+  reported as LOSS and is not excused away. Raw block medians for m11 are
+  2.6/4.9/4.0/6.2 us and for m10_frozen 4.0/4.3/4.0/3.3 us across blocks
+  1-4. A diagnostic interleaved re-probe after the campaign (6 runs/side)
+  measured m11 2.70 us vs m10_frozen 3.40 us (ratio 1.26) with individual
+  runs 2.6-4.2 us vs 2.7-6.5 us, so the frozen loss is dominated by
+  microsecond timing noise, not a confirmed regression - but it remains an
+  unresolved benchmark result requiring clean re-measurement and/or a real
+  interpreter BigInt speedup in Iteration 5.
+- **Disclosed unresolved issue: softmax row-team trade-off.** The
+  physical-core cap (4 threads on this 4-core/8-SMT i7-3770) removed the
+  control's 150-240 us stall mode but made the fast mode ~23-30 us vs the
+  control's ~18-19 us when it landed fast. Diagnostic re-probe: m11 legacy
+  softmax median 0.02365 ms (6/6 runs 0.0227-0.0304 ms) vs m10_frozen
+  0.01870 ms fast in 3/6 runs (0.0181-0.0189 ms) with 0.0916/0.1436 ms slow
+  outliers. Recovering 18-19 us without reintroducing stalls is Iteration 5
+  priority #1 (test an 8-thread row team with the fixed atomic completion
+  protocol and tune the threshold/partitioning).
+- Legacy/UIR pair deltas on m11 (bit-identical fingerprints all 9 pairs):
+  UIR is now at parity or slightly faster on most rows (fused_elementwise
+  -2.1% p=0.001, rmsnorm -1.3%, layernorm -1.4%, embedding -1.0%, attention
+  +1.3%, elementwise chain -0.8%); matmul +4.9% and MLP +13.6% point
+  estimates were noise-driven in these blocks (diagnostic probe shows
+  parity). Compared with Protocol 10.0 (UIR slower on 7/8 AIG rows), the
+  tensor-entry fast path demonstrably closed the wrapper overhead.
+- **Host-load disclosure**: host snapshots show background Wazi Code,
+  chrome, opencode-cli, Unity, Antcloud. The OpenCode agent runtime itself
+  accumulated ~5 CPU-seconds during the 32 s campaign (this report work ran
+  interleaved with the background campaign), inflating sub-millisecond rows
+  and thread-pool rows on both sides. Block durations rose 5.8 s -> 9.6 s;
+  Python child times rose 2.1-2.2 s -> 3.9-4.7 s; raw excursions include
+  m11 sum_loop block 4 = 21.46 ms (normal ~10.3 ms), m11 matmul block 4 =
+  0.739 ms (normal ~0.205 ms), m10_frozen matmul block 3 = 0.516 ms. All
+  correctness/fingerprint checks passed; this is a timing-noise caveat.
+- No framework-class comparison (PyTorch/JAX/TensorFlow/Triton/PEFT absent);
+  no GPU rows (CUDA unavailable; OpenCL subset outside UIR/training).
+  Objective remains far from met.
+
+**Next (Iteration 5 priorities, in order):**
+1. Fix the softmax row-team regression: recover the ~18-19 us fast mode
+   while keeping the pool stall-free. Test an 8-thread row team with the
+   fixed completion protocol, tune row threshold/partitioning/dispatch
+   overhead, and add timing/parity tests that assert the fast mode.
+2. Make BigInt interpreter factorial a solid, repeatable win: profile the
+   UIR interpreter loop for BigInt ops (slot reuse, small-bigint multiply
+   fast path, dispatch overhead), land a general optimization, verify exact
+   results and repeated speed; also attack the 10.4 ms interpreter sum_loop
+   (weakest runtime row).
+3. Continue performance work on the lowest-S matched rows vs Python
+   (matmul legacy/UIR, training step, embedding, MLP-ReLU) and investigate
+   F64 fused-chain effectiveness now that chain specialization exists.
+4. Broaden real AI-language capability gaps: native backend coverage beyond
+   the scalar subset, verifiable GPU/OpenCL integration, and
+   framework-class baselines only where real ecosystems are available.
+5. Run a fresh versioned Protocol 12.0 under a quiet host (no agent tool
+   calls or heavy work during the campaign; more ABBA blocks for sub-ms
+   rows), pin all Protocol 11.0 artifacts in frozen history, keep all
+   earlier frozen artifacts byte-identical, and continue the loop.
