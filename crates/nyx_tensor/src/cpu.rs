@@ -1266,6 +1266,12 @@ pub fn gather_f32(src: &[f32], offset: usize, shape: &[usize], strides: &[usize]
         }
     }
     if valid {
+        // Broadcast of a single element (all strides zero, including rank 0):
+        // fill directly instead of walking the generic multi-index loop.
+        if strides.iter().all(|&s| s == 0) {
+            dst.fill(src[offset]);
+            return;
+        }
         if ndim == 0 {
             dst[0] = src[offset];
             return;

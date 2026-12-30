@@ -56,6 +56,209 @@ fn add_opt(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     Ok(T::add(a, b)?)
 }
 
+/// Non-owning F32 gradient layout accepted by the fused SGD kernel.
+enum GradF32<'a> {
+    Dense(&'a [f32]),
+    /// Compact transposed 2-D view with strides `[1, rows]`.
+    Transposed2D {
+        src: &'a [f32],
+        offset: usize,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+fn grad_f32_layout(g: &Tensor) -> Option<GradF32<'_>> {
+    if g.dtype() != DType::F32 {
+        return None;
+    }
+    if g.is_contiguous() {
+        return Some(GradF32::Dense(g.as_f32_slice()?));
+    }
+    if g.ndim() == 2 && g.strides() == [1, g.shape()[0]] {
+        let rows = g.shape()[0];
+        let cols = g.shape()[1];
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let src = g.as_f32_storage_slice()?;
+        let offset = g.storage_offset();
+        let last = offset
+            .checked_add((cols - 1).checked_mul(rows)?)?
+            .checked_add(rows - 1)?;
+        if last < src.len() {
+            return Some(GradF32::Transposed2D {
+                src,
+                offset,
+                rows,
+                cols,
+            });
+        }
+    }
+    None
+}
+
+/// Fused out-of-place SGD update for CPU F32 parameters and F32 gradients.
+/// Performs the same IEEE-754 f32 operation sequence as the generic tensor-op
+/// path, but writes the updated parameter in one pass without intermediate
+/// `mul_scalar` / `sub` / momentum temporaries and accepts strided
+/// transposed gradient views directly.
+fn fused_sgd_f32(
+    data: &Tensor,
+    grad: &Tensor,
+    lr: f64,
+    momentum: f64,
+    dampening: f64,
+    weight_decay: f64,
+    nesterov: bool,
+    buffer: &mut Option<Tensor>,
+) -> Option<Tensor> {
+    let ds = data.as_f32_slice()?;
+    let n = ds.len();
+    if grad.numel() != n {
+        return None;
+    }
+    let layout = grad_f32_layout(grad)?;
+    // Validate any existing momentum buffer before touching state.
+    if momentum != 0.0 {
+        if let Some(b) = buffer.as_ref() {
+            if b.dtype() != DType::F32
+                || b.shape() != data.shape()
+                || b.as_f32_slice().map_or(true, |s| s.len() != n)
+            {
+                return None;
+            }
+        }
+    }
+    let shape = data.shape().to_vec();
+    let wd_on = weight_decay != 0.0;
+    let has_mom = momentum != 0.0;
+    let wd = weight_decay as f32;
+    let mom = momentum as f32;
+    let keep = (1.0 - dampening) as f32;
+    let lr32 = lr as f32;
+
+    let mut out = Tensor::full(&shape, 0.0, DType::F32);
+    let os = out.as_f32_slice_mut()?;
+
+    if !wd_on && !has_mom {
+        match &layout {
+            GradF32::Dense(gs) => {
+                for j in 0..n {
+                    os[j] = ds[j] - gs[j] * lr32;
+                }
+            }
+            GradF32::Transposed2D {
+                src,
+                offset,
+                rows,
+                cols,
+            } => {
+                // Cache-blocked traversal: source columns are contiguous in
+                // `r`, destination rows are contiguous in `c`.
+                const TILE: usize = 16;
+                let rows = *rows;
+                let cols = *cols;
+                let offset = *offset;
+                let mut rb = 0usize;
+                while rb < rows {
+                    let r1 = (rb + TILE).min(rows);
+                    let mut cb = 0usize;
+                    while cb < cols {
+                        let c1 = (cb + TILE).min(cols);
+                        for c in cb..c1 {
+                            let col = offset + c * rows;
+                            for r in rb..r1 {
+                                let j = r * cols + c;
+                                os[j] = ds[j] - src[col + r] * lr32;
+                            }
+                        }
+                        cb += TILE;
+                    }
+                    rb += TILE;
+                }
+            }
+        }
+        return Some(out);
+    }
+
+    let mut buf_was_none = false;
+    if has_mom && buffer.is_none() {
+        // The first momentum step initialises the buffer from the (possibly
+        // weight-decayed) gradient.  Start from a zero tensor and fill it
+        // during the fused pass.
+        *buffer = Some(Tensor::full(&shape, 0.0, DType::F32));
+        buf_was_none = true;
+    }
+    let mut bs: Option<&mut [f32]> = if has_mom {
+        let b = buffer.as_mut()?;
+        b.as_f32_slice_mut()
+    } else {
+        None
+    };
+    if has_mom && bs.as_ref().map_or(true, |s| s.len() != n) {
+        return None;
+    }
+
+    macro_rules! apply_one {
+        ($j:expr, $gj:expr) => {{
+            let j = $j;
+            let p = ds[j];
+            let mut gj = $gj;
+            if wd_on {
+                gj = gj + p * wd;
+            }
+            if has_mom {
+                let b = bs.as_deref_mut().expect("validated momentum buffer");
+                let nb = if buf_was_none {
+                    gj
+                } else {
+                    b[j] * mom + gj * keep
+                };
+                b[j] = nb;
+                gj = if nesterov { gj + nb * mom } else { nb };
+            }
+            os[j] = p - gj * lr32;
+        }};
+    }
+
+    match &layout {
+        GradF32::Dense(gs) => {
+            for j in 0..n {
+                apply_one!(j, gs[j]);
+            }
+        }
+        GradF32::Transposed2D {
+            src,
+            offset,
+            rows,
+            cols,
+        } => {
+            const TILE: usize = 16;
+            let rows = *rows;
+            let cols = *cols;
+            let offset = *offset;
+            let mut rb = 0usize;
+            while rb < rows {
+                let r1 = (rb + TILE).min(rows);
+                let mut cb = 0usize;
+                while cb < cols {
+                    let c1 = (cb + TILE).min(cols);
+                    for c in cb..c1 {
+                        let col = offset + c * rows;
+                        for r in rb..r1 {
+                            apply_one!(r * cols + c, src[col + r]);
+                        }
+                    }
+                    cb += TILE;
+                }
+                rb += TILE;
+            }
+        }
+    }
+    Some(out)
+}
+
 // ---------------------------------------------------------------------------
 // SGD
 // ---------------------------------------------------------------------------
@@ -118,31 +321,52 @@ impl Sgd {
 impl Optimizer for Sgd {
     fn step(&mut self) {
         self.step_count += 1;
+        let lr = self.lr;
+        let momentum = self.momentum;
+        let dampening = self.dampening;
+        let weight_decay = self.weight_decay;
+        let nesterov = self.nesterov;
         with_no_grad(|| -> Result<()> {
-            for (i, p) in self.params.iter().enumerate() {
-                let Some((data, mut g)) = grad_as_param(p) else {
+            for i in 0..self.params.len() {
+                let Some(mut g) = self.params[i].grad() else {
                     continue;
                 };
-                if self.weight_decay != 0.0 {
-                    g = add_opt(&g, &T::mul_scalar(&data, self.weight_decay)?)?;
+                let data = self.params[i].data();
+                if data.dtype() == DType::F32 && g.dtype() == DType::F32 {
+                    if let Some(updated) = fused_sgd_f32(
+                        &data,
+                        &g,
+                        lr,
+                        momentum,
+                        dampening,
+                        weight_decay,
+                        nesterov,
+                        &mut self.buffers[i],
+                    ) {
+                        self.params[i].var.set_data(updated)?;
+                        continue;
+                    }
                 }
-                if self.momentum != 0.0 {
+                if weight_decay != 0.0 {
+                    g = add_opt(&g, &T::mul_scalar(&data, weight_decay)?)?;
+                }
+                if momentum != 0.0 {
                     let buf = match &self.buffers[i] {
                         Some(b) => T::add(
-                            &T::mul_scalar(b, self.momentum)?,
-                            &T::mul_scalar(&g, 1.0 - self.dampening)?,
+                            &T::mul_scalar(b, momentum)?,
+                            &T::mul_scalar(&g, 1.0 - dampening)?,
                         )?,
                         None => g.clone(),
                     };
                     self.buffers[i] = Some(buf.clone());
-                    g = if self.nesterov {
-                        add_opt(&g, &T::mul_scalar(&buf, self.momentum)?)?
+                    g = if nesterov {
+                        add_opt(&g, &T::mul_scalar(&buf, momentum)?)?
                     } else {
                         buf
                     };
                 }
-                let updated = T::sub(&data, &T::mul_scalar(&g, self.lr)?)?;
-                p.var.set_data(updated)?;
+                let updated = T::sub(&data, &T::mul_scalar(&g, lr)?)?;
+                self.params[i].var.set_data(updated)?;
             }
             Ok(())
         })
@@ -767,3 +991,192 @@ pub fn set_requires_grad(vars: &[Var], flag: bool) -> Result<()> {
 
 #[allow(dead_code)]
 fn _keep_dtype_used(_: DType) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pre-fusion optimizer update expressed with tensor ops, used as the
+    /// bit-exact reference for the fused F32 SGD kernel.
+    fn ref_sgd_step(
+        data: &Tensor,
+        g: &Tensor,
+        lr: f64,
+        momentum: f64,
+        dampening: f64,
+        weight_decay: f64,
+        nesterov: bool,
+        buffer: &mut Option<Tensor>,
+    ) -> Tensor {
+        let mut grad = g.clone();
+        if weight_decay != 0.0 {
+            grad = T::add(&grad, &T::mul_scalar(data, weight_decay).unwrap()).unwrap();
+        }
+        if momentum != 0.0 {
+            let buf = match buffer {
+                Some(b) => T::add(
+                    &T::mul_scalar(b, momentum).unwrap(),
+                    &T::mul_scalar(&grad, 1.0 - dampening).unwrap(),
+                )
+                .unwrap(),
+                None => grad.clone(),
+            };
+            *buffer = Some(buf.clone());
+            grad = if nesterov {
+                T::add(&grad, &T::mul_scalar(&buf, momentum).unwrap()).unwrap()
+            } else {
+                buf
+            };
+        }
+        T::sub(data, &T::mul_scalar(&grad, lr).unwrap()).unwrap()
+    }
+
+    fn f32_bits(t: &Tensor) -> Vec<u32> {
+        t.to_vec_f32().iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn grid(rows: usize, cols: usize, seed: f32, salt: f32) -> Tensor {
+        let n = rows * cols;
+        let data: Vec<f32> = (0..n)
+            .map(|i| (i as f32 * 0.37 + seed).sin() * 3.0 + salt)
+            .collect();
+        Tensor::from_slice_f32(&[rows, cols], &data).unwrap()
+    }
+
+    fn assert_step_parity(
+        data: &Tensor,
+        grad: &Tensor,
+        lr: f64,
+        momentum: f64,
+        dampening: f64,
+        weight_decay: f64,
+        nesterov: bool,
+        steps: usize,
+    ) {
+        let mut fused_data = data.clone();
+        let mut fused_buf: Option<Tensor> = None;
+        let mut ref_data = data.clone();
+        let mut ref_buf: Option<Tensor> = None;
+        for step in 0..steps {
+            let expected = ref_sgd_step(
+                &ref_data,
+                grad,
+                lr,
+                momentum,
+                dampening,
+                weight_decay,
+                nesterov,
+                &mut ref_buf,
+            );
+            let got = fused_sgd_f32(
+                &fused_data,
+                grad,
+                lr,
+                momentum,
+                dampening,
+                weight_decay,
+                nesterov,
+                &mut fused_buf,
+            )
+            .expect("fused kernel accepts dense or transposed-2D F32 gradient");
+            assert_eq!(
+                f32_bits(&got),
+                f32_bits(&expected),
+                "step {step} parameter bits differ (lr={lr}, mom={momentum}, damp={dampening}, wd={weight_decay}, nesterov={nesterov})"
+            );
+            match (&fused_buf, &ref_buf) {
+                (Some(a), Some(b)) => assert_eq!(
+                    f32_bits(a),
+                    f32_bits(b),
+                    "step {step} momentum buffer bits differ"
+                ),
+                (None, None) => {}
+                _ => panic!("step {step} momentum buffer presence differs"),
+            }
+            fused_data = got;
+            ref_data = expected;
+        }
+    }
+
+    #[test]
+    fn fused_sgd_matches_generic_bit_for_bit_dense() {
+        let data = grid(5, 7, 0.3, -0.4);
+        let grad = grid(5, 7, 1.7, 0.2);
+        assert_step_parity(&data, &grad, 0.1, 0.0, 0.0, 0.0, false, 1);
+        assert_step_parity(&data, &grad, 0.01, 0.0, 0.0, 0.02, false, 3);
+        assert_step_parity(&data, &grad, 0.05, 0.9, 0.0, 0.0, true, 4);
+        assert_step_parity(&data, &grad, 0.03, 0.8, 0.25, 0.01, false, 4);
+        assert_step_parity(&data, &grad, 0.02, 0.9, 0.0, 0.005, true, 3);
+    }
+
+    #[test]
+    fn fused_sgd_matches_generic_bit_for_bit_transposed_view() {
+        let data = grid(5, 7, 0.9, -0.1);
+        // Base [7, 5] contiguous transposed gives gradient shape [5, 7]
+        // with strides [1, 5], the live backward layout for Linear weights.
+        let base = grid(7, 5, 2.3, 0.6);
+        let grad = base.transpose(0, 1).unwrap();
+        assert_eq!(grad.shape(), data.shape());
+        assert_eq!(grad.strides(), &[1, 5]);
+        assert!(!grad.is_contiguous());
+        assert!(matches!(
+            grad_f32_layout(&grad),
+            Some(GradF32::Transposed2D { .. })
+        ));
+        assert_step_parity(&data, &grad, 0.1, 0.0, 0.0, 0.0, false, 1);
+        assert_step_parity(&data, &grad, 0.02, 0.9, 0.25, 0.03, false, 4);
+        assert_step_parity(&data, &grad, 0.04, 0.7, 0.0, 0.0, true, 3);
+        assert_step_parity(&data, &grad, 0.015, 0.6, 0.0, 0.01, true, 3);
+    }
+
+    #[test]
+    fn fused_sgd_declines_unsupported_layouts_and_sgd_falls_back() {
+        let data = grid(2, 12, 0.4, 0.2);
+        let base = grid(2, 24, 1.1, -0.3);
+        // Row-sliced view: shape [2, 12] with strides [24, 1], neither dense
+        // nor the compact transposed-2D layout accepted by the fused kernel.
+        let grad = base.slice(&[(0, 2), (0, 12)]).unwrap();
+        assert_eq!(grad.shape(), data.shape());
+        assert!(!grad.is_contiguous());
+        assert!(grad_f32_layout(&grad).is_none());
+        let mut buf = None;
+        assert!(fused_sgd_f32(&data, &grad, 0.1, 0.0, 0.0, 0.0, false, &mut buf).is_none());
+
+        // Public optimizer path must still produce the generic result when
+        // the fused kernel declines the layout.
+        let p = Parameter::new("w", Var::leaf_requires_grad(data.clone()).unwrap());
+        p.var.set_grad(Some(grad.clone())).unwrap();
+        let mut opt = Sgd::with_options(vec![p.clone()], 0.05, 0.9, 0.2, 0.03, false).unwrap();
+        let mut ref_buf = None;
+        let mut expected = ref_sgd_step(&data, &grad, 0.05, 0.9, 0.2, 0.03, false, &mut ref_buf);
+        opt.step();
+        assert_eq!(f32_bits(&p.data()), f32_bits(&expected));
+        // Second step exercises existing momentum state with the generic path.
+        expected = ref_sgd_step(&expected, &grad, 0.05, 0.9, 0.2, 0.03, false, &mut ref_buf);
+        opt.step();
+        assert_eq!(f32_bits(&p.data()), f32_bits(&expected));
+    }
+
+    #[test]
+    fn sgd_public_step_matches_generic_with_transposed_gradient() {
+        let data = grid(5, 7, 0.1, 0.5);
+        let base = grid(7, 5, 0.7, -0.2);
+        let grad = base.transpose(0, 1).unwrap();
+        let p = Parameter::new("w", Var::leaf_requires_grad(data.clone()).unwrap());
+        p.var.set_grad(Some(grad.clone())).unwrap();
+        let mut opt = Sgd::with_options(vec![p.clone()], 0.02, 0.9, 0.0, 0.01, true).unwrap();
+        let mut ref_buf = None;
+        let mut expected = data;
+        for _ in 0..3 {
+            expected = ref_sgd_step(&expected, &grad, 0.02, 0.9, 0.0, 0.01, true, &mut ref_buf);
+            opt.step();
+            assert_eq!(f32_bits(&p.data()), f32_bits(&expected));
+        }
+        // State dict exposes the fused momentum buffer and round-trips it.
+        let sd = opt.state_dict();
+        assert!(sd.iter().any(|(k, _)| k == "sgd.momentum.0"));
+        let mut restored = Sgd::with_options(vec![p.clone()], 0.02, 0.9, 0.0, 0.01, true).unwrap();
+        restored.load_state_dict(&sd).unwrap();
+        assert_eq!(restored.step_count(), 3);
+    }
+}

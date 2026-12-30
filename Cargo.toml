@@ -15,6 +15,7 @@ members = [
     "crates/nyx_data",
     "benchmarks/ai/harness",
     "benchmarks/ai/harness_m7",
+    "benchmarks/ai/harness_m8",
 ]
 
 [workspace.package]

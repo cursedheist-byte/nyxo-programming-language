@@ -24,23 +24,52 @@ fn norm_axis(axis: isize, ndim: usize) -> VResult<usize> {
 // ---------------------------------------------------------------------------
 
 pub fn add(a: &Var, b: &Var) -> VResult<Var> {
-    let out = T::add(&a.data(), &b.data())?;
-    let sa = a.shape();
-    let sb = b.shape();
+    let ad = a.data();
+    let bd = b.data();
+    let out = T::add(&ad, &bd)?;
+    let sa = ad.shape().to_vec();
+    let sb = bd.shape().to_vec();
+    let need_a = a.requires_grad();
+    let need_b = b.requires_grad();
     Ok(make_op(vec![a.clone(), b.clone()], out, "add", move |g| {
-        Ok(vec![Some(unbroadcast(g, &sa)?), Some(unbroadcast(g, &sb)?)])
+        if need_a && need_b && sa == sb {
+            let ga = unbroadcast(g, &sa)?;
+            return Ok(vec![Some(ga.clone()), Some(ga)]);
+        }
+        let ga = if need_a {
+            Some(unbroadcast(g, &sa)?)
+        } else {
+            None
+        };
+        let gb = if need_b {
+            Some(unbroadcast(g, &sb)?)
+        } else {
+            None
+        };
+        Ok(vec![ga, gb])
     }))
 }
 
 pub fn sub(a: &Var, b: &Var) -> VResult<Var> {
-    let out = T::sub(&a.data(), &b.data())?;
-    let sa = a.shape();
-    let sb = b.shape();
+    let ad = a.data();
+    let bd = b.data();
+    let out = T::sub(&ad, &bd)?;
+    let sa = ad.shape().to_vec();
+    let sb = bd.shape().to_vec();
+    let need_a = a.requires_grad();
+    let need_b = b.requires_grad();
     Ok(make_op(vec![a.clone(), b.clone()], out, "sub", move |g| {
-        Ok(vec![
-            Some(unbroadcast(g, &sa)?),
-            Some(unbroadcast(&T::neg(g)?, &sb)?),
-        ])
+        let ga = if need_a {
+            Some(unbroadcast(g, &sa)?)
+        } else {
+            None
+        };
+        let gb = if need_b {
+            Some(unbroadcast(&T::neg(g)?, &sb)?)
+        } else {
+            None
+        };
+        Ok(vec![ga, gb])
     }))
 }
 
@@ -48,12 +77,35 @@ pub fn mul(a: &Var, b: &Var) -> VResult<Var> {
     let ad = a.data();
     let bd = b.data();
     let out = T::mul(&ad, &bd)?;
-    let sa = a.shape();
-    let sb = b.shape();
+    let sa = ad.shape().to_vec();
+    let sb = bd.shape().to_vec();
+    let need_a = a.requires_grad();
+    let need_b = b.requires_grad();
+    // `c = x * x` (or two aliases of the same variable): both partial
+    // derivatives are identical, so evaluate g * x once and let the normal
+    // two-edge accumulation produce 2 * g * x.
+    let same = std::rc::Rc::ptr_eq(&a.inner, &b.inner);
     Ok(make_op(vec![a.clone(), b.clone()], out, "mul", move |g| {
-        let ga = unbroadcast(&T::mul(g, &bd)?, &sa)?;
-        let gb = unbroadcast(&T::mul(g, &ad)?, &sb)?;
-        Ok(vec![Some(ga), Some(gb)])
+        if same {
+            if !need_a && !need_b {
+                return Ok(vec![None, None]);
+            }
+            let grad = unbroadcast(&T::mul(g, &ad)?, &sa)?;
+            let ga = if need_a { Some(grad.clone()) } else { None };
+            let gb = if need_b { Some(grad) } else { None };
+            return Ok(vec![ga, gb]);
+        }
+        let ga = if need_a {
+            Some(unbroadcast(&T::mul(g, &bd)?, &sa)?)
+        } else {
+            None
+        };
+        let gb = if need_b {
+            Some(unbroadcast(&T::mul(g, &ad)?, &sb)?)
+        } else {
+            None
+        };
+        Ok(vec![ga, gb])
     }))
 }
 
@@ -61,14 +113,24 @@ pub fn div(a: &Var, b: &Var) -> VResult<Var> {
     let ad = a.data();
     let bd = b.data();
     let out = T::div(&ad, &bd)?;
-    let sa = a.shape();
-    let sb = b.shape();
+    let sa = ad.shape().to_vec();
+    let sb = bd.shape().to_vec();
+    let need_a = a.requires_grad();
+    let need_b = b.requires_grad();
     Ok(make_op(vec![a.clone(), b.clone()], out, "div", move |g| {
-        let ga = unbroadcast(&T::div(g, &bd)?, &sa)?;
-        let b_sq = T::mul(&bd, &bd)?;
-        let num = T::neg(&T::mul(g, &ad)?)?;
-        let gb = unbroadcast(&T::div(&num, &b_sq)?, &sb)?;
-        Ok(vec![Some(ga), Some(gb)])
+        let ga = if need_a {
+            Some(unbroadcast(&T::div(g, &bd)?, &sa)?)
+        } else {
+            None
+        };
+        let gb = if need_b {
+            let b_sq = T::mul(&bd, &bd)?;
+            let num = T::neg(&T::mul(g, &ad)?)?;
+            Some(unbroadcast(&T::div(&num, &b_sq)?, &sb)?)
+        } else {
+            None
+        };
+        Ok(vec![ga, gb])
     }))
 }
 
@@ -376,6 +438,16 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
     )?;
     c2_shape.push(a2_shape[a2_shape.len() - 2]);
     c2_shape.push(b2_shape[b2_shape.len() - 1]);
+    let a2_reshaped = if a_1d {
+        Some(ad.reshape(&a2_shape)?)
+    } else {
+        None
+    };
+    let b2_reshaped = if b_1d {
+        Some(bd.reshape(&b2_shape)?)
+    } else {
+        None
+    };
     Ok(make_op(
         vec![a.clone(), b.clone()],
         out,
@@ -387,37 +459,30 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
             } else {
                 gc.reshape(&c2_shape)?
             };
-            let a2_view = if a_1d {
-                ad.reshape(&a2_shape)?
-            } else {
-                ad.clone()
-            };
-            let b2_view = if b_1d {
-                bd.reshape(&b2_shape)?
-            } else {
-                bd.clone()
-            };
+            let a2_view = a2_reshaped.as_ref().unwrap_or(&ad);
+            let b2_view = b2_reshaped.as_ref().unwrap_or(&bd);
             // dA = dC @ B^T, dB = A^T @ dC (batched, then unbroadcast).  Only
             // compute the gradients whose operand actually requires grad; e.g.
             // the constant input of a first layer does not need dX, which
             // avoids a full GEMM in training backward passes.
+            let finish =
+                |g2: &Tensor, target2: &[usize], final_shape: &[usize]| -> VResult<Tensor> {
+                    let u = unbroadcast(g2, target2)?;
+                    if u.shape() == final_shape {
+                        Ok(u)
+                    } else {
+                        Ok(u.reshape(final_shape)?.contiguous())
+                    }
+                };
             let da = if need_da {
-                let da2 = T::matmul(&dc2, &swap_last_two(&b2_view)?)?;
-                Some(
-                    unbroadcast(&da2, &a2_shape)?
-                        .reshape(&a_shape)?
-                        .contiguous(),
-                )
+                let da2 = T::matmul(&dc2, &swap_last_two(b2_view)?)?;
+                Some(finish(&da2, &a2_shape, &a_shape)?)
             } else {
                 None
             };
             let db = if need_db {
-                let db2 = T::matmul(&swap_last_two(&a2_view)?, &dc2)?;
-                Some(
-                    unbroadcast(&db2, &b2_shape)?
-                        .reshape(&b_shape)?
-                        .contiguous(),
-                )
+                let db2 = T::matmul(&swap_last_two(a2_view)?, &dc2)?;
+                Some(finish(&db2, &b2_shape, &b_shape)?)
             } else {
                 None
             };
@@ -447,6 +512,7 @@ pub fn sum_all(a: &Var) -> VResult<Var> {
     let out = T::sum_all(&x)?;
     let shape = x.shape().to_vec();
     Ok(make_op(vec![a.clone()], out, "sum", move |g| {
+        // Scalar seed broadcast to the reduced shape.
         let scalar_grad = if g.ndim() == 0 {
             g.clone()
         } else {

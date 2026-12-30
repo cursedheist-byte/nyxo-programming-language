@@ -26,10 +26,11 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::asm_x64;
-use crate::interp::{Interpreter, Value};
+use crate::interp::{CompiledModule, Interpreter, Value};
 use crate::ir::*;
 use crate::types::Ty;
 use crate::{Result, UirError};
@@ -212,6 +213,7 @@ pub struct JitEngine {
     stats: JitStats,
     scratch_dir: PathBuf,
     engine_id: u64,
+    compiled: Rc<CompiledModule>,
 }
 
 impl JitEngine {
@@ -222,6 +224,7 @@ impl JitEngine {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("nyxo_uir_jit"));
         let scratch_dir = base.join(format!("e{}_{}", std::process::id(), id));
+        let compiled = Rc::new(CompiledModule::compile(&module));
         JitEngine {
             module,
             config,
@@ -231,7 +234,13 @@ impl JitEngine {
             stats: JitStats::default(),
             scratch_dir,
             engine_id: id,
+            compiled,
         }
+    }
+
+    /// Build an interpreter sharing this engine's pre-decoded module plan.
+    pub(crate) fn new_interpreter(&self) -> Interpreter<'_> {
+        Interpreter::with_compiled(&self.module, Rc::clone(&self.compiled))
     }
 
     pub fn stats(&self) -> &JitStats {
@@ -403,7 +412,7 @@ impl JitEngine {
         args: &[Value],
         decision: JitDecision,
     ) -> Result<JitRun> {
-        let mut interp = Interpreter::new(&self.module);
+        let mut interp = self.new_interpreter();
         let value = interp.call_index(idx, args)?;
         let output = std::mem::take(&mut interp.output);
         let steps = interp.steps;
@@ -446,17 +455,19 @@ impl JitEngine {
         if status != 0 {
             // Confirm the trap through the reference interpreter so error
             // messages and semantics match exactly; never silently mask it.
-            let p = self.profiles.entry(function.to_string()).or_default();
-            p.traps += 1;
+            self.profiles.entry(function.to_string()).or_default().traps += 1;
             self.stats.deopts += 1;
             let reason = format!("native trap status {}", status);
-            let mut interp = Interpreter::new(&self.module);
+            let mut interp = self.new_interpreter();
             let result = interp.call_index(idx, args);
             let output = std::mem::take(&mut interp.output);
             let steps = interp.steps;
             return match result {
                 Ok(value) => {
-                    p.interpreted += 1;
+                    self.profiles
+                        .entry(function.to_string())
+                        .or_default()
+                        .interpreted += 1;
                     Ok(JitRun {
                         value,
                         decision: JitDecision::Deopt { reason },

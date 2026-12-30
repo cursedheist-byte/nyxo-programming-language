@@ -515,6 +515,25 @@ pub fn pow_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
 pub fn unary_map(a: &Tensor, f: impl Fn(f64) -> f64) -> Result<Tensor> {
     let src = a.contiguous();
     let n = src.numel();
+    if src.dtype() == DType::F32 {
+        let xs = src.storage.as_f32_slice().expect("F32 storage");
+        // SAFETY: every element is written below (loop covers `n`).
+        let mut st = Storage::F32(unsafe { AlignedVec::uninit(n) });
+        if n > 0 {
+            let out = st.as_f32_slice_mut().expect("F32 output storage");
+            let x = &xs[src.offset..src.offset + n];
+            for i in 0..n {
+                out[i] = f(x[i] as f64) as f32;
+            }
+        }
+        return Ok(Tensor {
+            storage: Arc::new(st),
+            shape: src.shape.clone(),
+            strides: contiguous_strides(&src.shape),
+            offset: 0,
+            device: Device::Cpu,
+        });
+    }
     if src.dtype() == DType::F64 {
         let xs = src.storage.as_f64_slice().expect("F64 storage");
         let mut st = Storage::F64(AlignedVec::zeros(n));

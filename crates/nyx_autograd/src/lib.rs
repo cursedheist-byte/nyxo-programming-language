@@ -15,9 +15,41 @@ pub mod gradcheck;
 pub mod ops;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+
+/// Small non-cryptographic hasher for dense graph-node identities.  Node ids
+/// are pointer values already unique per live node, so SipHash's collision
+/// resistance buys nothing and costs noticeably on per-op backward walks.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let mut h = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 29;
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 use nyx_tensor::{DType, Device, Tensor, TensorError};
 
@@ -370,12 +402,15 @@ impl Var {
 
     /// Run backpropagation with an explicit gradient for this variable.
     pub fn backward_from(&self, grad_out: &Tensor) -> VResult<()> {
-        if !self.requires_grad() {
+        let (self_shape, self_dtype, self_requires_grad) = {
+            let i = self.inner.borrow();
+            (i.data.shape().to_vec(), i.data.dtype(), i.requires_grad)
+        };
+        if !self_requires_grad {
             return Err(AutogradError::NoGrad(
                 "backward() called on a tensor that does not require grad".to_string(),
             ));
         }
-        let self_shape = self.shape();
         if grad_out.shape() != self_shape.as_slice() {
             return Err(AutogradError::Shape(format!(
                 "backward seed shape {:?} does not match output shape {:?}",
@@ -384,51 +419,67 @@ impl Var {
             )));
         }
         // Iterative post-order DFS so deep graphs do not overflow the stack.
-        let mut order: Vec<Var> = Vec::new();
-        let mut state: HashSet<usize> = HashSet::new();
+        // Reachable graph nodes get dense indices; gradients live in a dense
+        // slot vector instead of a hash map, and the id map only translates
+        // pointer identities to slots once per node.
+        let mut index: FastMap<usize, u32> = FastMap::default();
+        let mut vars: Vec<Var> = Vec::new();
+        let mut order: Vec<u32> = Vec::new();
         let mut stack: Vec<(Var, bool)> = vec![(self.clone(), false)];
         while let Some((v, expanded)) = stack.pop() {
             let id = var_id(&v);
             if expanded {
-                order.push(v);
+                if let Some(&idx) = index.get(&id) {
+                    order.push(idx);
+                }
                 continue;
             }
-            if !state.insert(id) {
+            if index.contains_key(&id) {
                 continue;
             }
-            stack.push((v.clone(), true));
+            let idx = vars.len() as u32;
+            index.insert(id, idx);
             let node = v.inner.borrow().node.clone();
+            vars.push(v.clone());
+            stack.push((v, true));
             if let Some(n) = node {
                 // Reversed push keeps input order deterministic in `order`.
                 for inp in n.inputs.iter().rev() {
-                    if inp.requires_grad() && !state.contains(&var_id(inp)) {
+                    if inp.requires_grad() && !index.contains_key(&var_id(inp)) {
                         stack.push((inp.clone(), false));
                     }
                 }
             }
         }
-        let mut grads: HashMap<usize, Tensor> = HashMap::new();
-        grads.insert(var_id(self), grad_out.cast(self.dtype()));
+        let mut grads: Vec<Option<Tensor>> = Vec::with_capacity(vars.len());
+        grads.resize_with(vars.len(), || None);
+        let seed = if grad_out.dtype() == self_dtype {
+            grad_out.clone()
+        } else {
+            grad_out.cast(self_dtype)
+        };
+        if let Some(&root) = index.get(&var_id(self)) {
+            grads[root as usize] = Some(seed);
+        }
 
-        for v in order.iter().rev() {
-            let id = var_id(v);
-            let g = match grads.remove(&id) {
-                Some(g) => g,
-                None => continue,
+        for &slot in order.iter().rev() {
+            let slot = slot as usize;
+            let Some(g) = grads[slot].take() else {
+                continue;
             };
             let (node, retain) = {
-                let i = v.inner.borrow();
+                let i = vars[slot].inner.borrow();
                 (i.node.clone(), i.retain_grad)
             };
             match node {
                 None => {
-                    accumulate_grad(v, &g)?;
+                    accumulate_grad_owned(&vars[slot], g)?;
                 }
                 Some(n) => {
                     if retain {
-                        accumulate_grad(v, &g)?;
+                        accumulate_grad_owned(&vars[slot], g.clone())?;
                     }
-                    let mut input_grads = (n.backward)(&g)?;
+                    let input_grads = (n.backward)(&g)?;
                     if input_grads.len() != n.inputs.len() {
                         return Err(AutogradError::Invalid(format!(
                             "backward of '{}' returned {} gradients for {} inputs",
@@ -437,29 +488,43 @@ impl Var {
                             n.inputs.len()
                         )));
                     }
-                    for (inp, ig) in n.inputs.iter().zip(input_grads.drain(..)) {
+                    for (inp, ig) in n.inputs.iter().zip(input_grads.into_iter()) {
                         let Some(ig) = ig else { continue };
-                        if !inp.requires_grad() {
+                        let (need, expected_dtype) = {
+                            let i = inp.inner.borrow();
+                            (i.requires_grad, i.data.dtype())
+                        };
+                        if !need {
                             continue;
                         }
-                        let target_shape = inp.shape();
-                        let ig = if ig.shape() == target_shape.as_slice() {
-                            ig
-                        } else {
+                        let shape_ok = inp.inner.borrow().data.shape() == ig.shape();
+                        if !shape_ok {
+                            let target_shape = inp.shape();
                             return Err(AutogradError::Shape(format!(
                                 "gradient of '{}' for input has shape {:?}, expected {:?}",
                                 n.op,
                                 ig.shape(),
                                 target_shape
                             )));
-                        };
-                        let ig = ig.cast(inp.dtype());
-                        let iid = var_id(inp);
-                        if let Some(existing) = grads.get(&iid) {
-                            let summed = nyx_tensor::ops::add(existing, &ig)?;
-                            grads.insert(iid, summed.cast(inp.dtype()));
+                        }
+                        let ig = if ig.dtype() == expected_dtype {
+                            ig
                         } else {
-                            grads.insert(iid, ig);
+                            ig.cast(expected_dtype)
+                        };
+                        let Some(&target_slot) = index.get(&var_id(inp)) else {
+                            continue;
+                        };
+                        let target_slot = target_slot as usize;
+                        if let Some(existing) = grads[target_slot].take() {
+                            let summed = nyx_tensor::ops::add(&existing, &ig)?;
+                            grads[target_slot] = Some(if summed.dtype() == expected_dtype {
+                                summed
+                            } else {
+                                summed.cast(expected_dtype)
+                            });
+                        } else {
+                            grads[target_slot] = Some(ig);
                         }
                     }
                 }
@@ -469,24 +534,37 @@ impl Var {
     }
 }
 
-fn accumulate_grad(v: &Var, g: &Tensor) -> VResult<()> {
+fn accumulate_grad_owned(v: &Var, g: Tensor) -> VResult<()> {
     let mut i = v.inner.borrow_mut();
-    let target = &i.data;
-    if g.shape() != target.shape() {
+    if g.shape() != i.data.shape() {
         return Err(AutogradError::Shape(format!(
             "accumulated gradient shape {:?} does not match variable shape {:?}",
             g.shape(),
-            target.shape()
+            i.data.shape()
         )));
     }
-    let g = g.cast(target.dtype());
-    match &i.grad {
+    let target_dtype = i.data.dtype();
+    let g = if g.dtype() == target_dtype {
+        g
+    } else {
+        g.cast(target_dtype)
+    };
+    match i.grad.take() {
         Some(existing) => {
-            i.grad = Some(nyx_tensor::ops::add(existing, &g)?);
+            let summed = nyx_tensor::ops::add(&existing, &g)?;
+            i.grad = Some(if summed.dtype() == target_dtype {
+                summed
+            } else {
+                summed.cast(target_dtype)
+            });
         }
         None => i.grad = Some(g),
     }
     Ok(())
+}
+
+fn accumulate_grad(v: &Var, g: &Tensor) -> VResult<()> {
+    accumulate_grad_owned(v, g.clone())
 }
 
 /// Build an op result variable.  When no input requires grad (or grad mode is
@@ -502,7 +580,7 @@ where
     let out_shape = out.shape().to_vec();
     let node = Rc::new(Node {
         op: name,
-        inputs: inputs.clone(),
+        inputs,
         out_shape,
         backward: Box::new(bwd),
     });

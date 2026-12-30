@@ -873,19 +873,46 @@ impl Tensor {
     }
 
     pub fn ones(shape: &[usize], dtype: DType) -> Tensor {
-        let mut t = Tensor::zeros(shape, dtype);
-        for i in 0..t.numel() {
-            t.storage_mut().set_f64(i, 1.0);
-        }
-        t
+        Tensor::full(shape, 1.0, dtype)
     }
 
     pub fn full(shape: &[usize], value: f64, dtype: DType) -> Tensor {
-        let mut t = Tensor::zeros(shape, dtype);
-        for i in 0..t.numel() {
-            t.storage_mut().set_f64(i, value);
-        }
-        t
+        let n: usize = shape.iter().product();
+        let storage = match dtype {
+            DType::F32 => {
+                // SAFETY: every element is initialised by `fill` before the
+                // buffer is exposed.
+                let mut v = unsafe { AlignedVec::<f32>::uninit(n) };
+                v.as_mut_slice().fill(value as f32);
+                Storage::F32(v)
+            }
+            DType::F64 => {
+                // SAFETY: as above.
+                let mut v = unsafe { AlignedVec::<f64>::uninit(n) };
+                v.as_mut_slice().fill(value);
+                Storage::F64(v)
+            }
+            DType::I64 => {
+                // SAFETY: as above; matches `Storage::set_f64` conversion.
+                let mut v = unsafe { AlignedVec::<i64>::uninit(n) };
+                v.as_mut_slice().fill(float_to_int(value));
+                Storage::I64(v)
+            }
+            _ => {
+                let mut t = Storage::zeros(dtype, n);
+                for i in 0..n {
+                    t.set_f64(i, value);
+                }
+                t
+            }
+        };
+        Tensor::from_storage(
+            storage,
+            shape.to_vec(),
+            contiguous_strides(shape),
+            0,
+            Device::Cpu,
+        )
     }
 
     pub fn scalar(value: f64, dtype: DType) -> Tensor {
@@ -1087,7 +1114,9 @@ impl Tensor {
         // Native f32 gather: copies raw values without per-element f64
         // round-trips.  This is the hot path for transposed attention views.
         if let Some(src) = self.storage.as_f32_slice() {
-            let mut st = Storage::F32(AlignedVec::zeros(n));
+            // SAFETY: `gather_f32` writes every one of the `n` destination
+            // elements on all of its paths (and `n == 0` is skipped).
+            let mut st = Storage::F32(unsafe { AlignedVec::uninit(n) });
             if n > 0 {
                 let dst = st.as_f32_slice_mut().expect("F32 output storage");
                 crate::cpu::gather_f32(src, self.offset, &self.shape, &self.strides, dst);
@@ -1154,6 +1183,14 @@ impl Tensor {
             return None;
         }
         Some(&src[self.offset..self.offset + n])
+    }
+
+    /// Borrow the whole underlying f32 storage buffer, ignoring the tensor's
+    /// shape/strides/offset.  Intended for layout-aware kernels that index a
+    /// view directly using [`Tensor::shape`], [`Tensor::strides`] and
+    /// [`Tensor::storage_offset`].  Returns `None` for non-f32 storage.
+    pub fn as_f32_storage_slice(&self) -> Option<&[f32]> {
+        self.storage.as_f32_slice()
     }
 
     /// Borrow the contiguous f64 values of this tensor (respecting a view

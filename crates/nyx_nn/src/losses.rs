@@ -38,17 +38,19 @@ fn sum_or_elementwise(loss: &Var, reduction: &str) -> Result<Var> {
 
 /// Mean squared error between same-shape predictions and targets.
 pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> Result<Var> {
-    if pred.shape() != target.shape() {
+    let shape = pred.shape();
+    if shape != target.shape() {
         return Err(NnError::Shape(format!(
             "mse_loss shape mismatch: {:?} vs {:?}",
-            pred.shape(),
+            shape,
             target.shape()
         )));
     }
     let diff = A::sub(pred, target)?;
     let sq = A::mul(&diff, &diff)?;
     let s = sum_or_elementwise(&sq, reduction)?;
-    reduce(s, pred.numel(), reduction)
+    let count = shape.iter().product();
+    reduce(s, count, reduction)
 }
 
 /// Mean absolute error.

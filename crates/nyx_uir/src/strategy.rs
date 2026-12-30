@@ -20,7 +20,7 @@
 use std::path::Path;
 
 use crate::asm_x64;
-use crate::interp::{Interpreter, Value};
+use crate::interp::Value;
 use crate::ir::*;
 use crate::jit::{jit_unsupported_reason, JitConfig, JitDecision, JitEngine};
 use crate::{Result, UirError};
@@ -398,19 +398,20 @@ impl StrategyEngine {
 
     /// Execute a function following the selected strategy.
     pub fn run_function(&mut self, function: &str, args: &[Value]) -> Result<StrategyRun> {
-        let plan = self
-            .plan
-            .function(function)
-            .cloned()
-            .ok_or_else(|| UirError::runtime(format!("unknown function '{}'", function)))?;
-        let mut notes = plan.notes.clone();
+        let (plan_kind, plan_jit_eligible, mut notes) = {
+            let plan = self
+                .plan
+                .function(function)
+                .ok_or_else(|| UirError::runtime(format!("unknown function '{}'", function)))?;
+            (plan.kind, plan.jit_eligible, plan.notes.clone())
+        };
         match self.config.preferred {
             StrategyOverride::Interpreter => {
                 let idx =
                     self.jit.module.func_index(function).ok_or_else(|| {
                         UirError::runtime(format!("unknown function '{}'", function))
                     })?;
-                let mut interp = Interpreter::new(&self.jit.module);
+                let mut interp = self.jit.new_interpreter();
                 let value = interp.call_index(idx, args)?;
                 let output = std::mem::take(&mut interp.output);
                 let steps = interp.steps;
@@ -423,13 +424,13 @@ impl StrategyEngine {
                     steps,
                 });
             }
-            StrategyOverride::Jit if !plan.jit_eligible || !self.config.native_enabled => {
+            StrategyOverride::Jit if !plan_jit_eligible || !self.config.native_enabled => {
                 notes.push("requested jit unavailable; running interpreter".to_string());
             }
             _ => {}
         }
         let run = self.jit.run_function(function, args)?;
-        let mut strategy = plan.kind;
+        let mut strategy = plan_kind;
         // If the plan expected jit-tiered but the engine recorded a fallback,
         // surface the actual engine used in this call.
         match &run.decision {

@@ -75,6 +75,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyx_ai_bench_m8"
+version = "0.1.0"
+dependencies = [
+ "nyx_agents",
+ "nyx_aig",
+ "nyx_autograd",
+ "nyx_data",
+ "nyx_json",
+ "nyx_media",
+ "nyx_nn",
+ "nyx_tensor",
+ "nyx_uir",
+]
+
+[[package]]
 name = "nyx_aig"
 version = "0.1.0"
 dependencies = [
