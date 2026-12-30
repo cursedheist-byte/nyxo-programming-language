@@ -1,0 +1,77 @@
+# AI graph IR: fused matmul_bias op, optimizer fusion, planning, execution, serialization.
+from nyx_ai import Tensor, graph as G
+
+# --- A. Direct matmul_bias node: shape, category, stats ----------------------
+g = G.Graph()
+x = g.input("x", [2, 3], "float32")
+w = g.constant(Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]))
+b = g.constant(Tensor([0.5, -0.5]))
+y = g.matmul_bias(x, w, b)
+g.set_outputs([y])
+info = g.node_info(y)
+print("builder:", info["op"], info["category"], info["shape"], info["dtype"], len(info["inputs"]))
+st = g.stats()
+print("stats:", st["matmul_biases"], st["matmuls"], st["elementwise"])
+print("validate:", g.validate() is None)
+
+# Unfused reference graph: add(matmul(x, w), b).
+ref_g = G.Graph()
+rx = ref_g.input("x", [2, 3], "float32")
+rw = ref_g.constant(Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]))
+rb = ref_g.constant(Tensor([0.5, -0.5]))
+ry = ref_g.add(ref_g.matmul(rx, rw), rb)
+ref_g.set_outputs([ry])
+
+xin = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+out = G.run_graph(g, [xin])[0]
+ref = G.run_graph(ref_g, [xin])[0]
+print("parity:", out.allclose(ref, 0.0, 0.0), out.shape, out.tolist())
+
+# --- B. Compiled graph: kernel plan, execution, cache stats -------------------
+compiled = G.compile(g)
+plan = compiled.kernel_plan()
+knames = [c["class"] for c in plan["class_counts"]]
+print("plan:", plan["len"], any("matmul_bias" in n for n in knames), plan["selected"][0]["shape"], plan["selected"][0]["dtype"])
+print("implementation:", "bias" in plan["selected"][0]["implementation"])
+o1 = compiled.run([xin])[0]
+o2 = compiled.run([xin])[0]
+print("compiled parity:", o1.allclose(ref, 0.0, 0.0), o2.allclose(ref, 0.0, 0.0))
+print("compiled stats:", compiled.last_stats()["nodes_executed"] > 0, len(compiled.graph()["nodes"]) == compiled.stats()["nodes"], len(g))
+print("compiled report:", compiled.report()["matmul_bias_fused"], compiled.report()["nodes_after"])
+
+# --- C. Optimizer fuses terminal add(matmul, bias) into matmul_bias -----------
+go = G.Graph()
+ox = go.input("x", [2, 3], "float32")
+ow = go.constant(Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]))
+ob = go.constant(Tensor([0.5, -0.5]))
+oy = go.add(go.matmul(ox, ow), ob)
+go.set_outputs([oy])
+rep = G.optimize(go)
+print("fusion:", rep["matmul_bias_fused"], rep["fused"], rep["nodes_before"], rep["nodes_after"], go.stats()["matmul_biases"], go.stats()["fused"])
+xo = G.run_graph(go, [xin])[0]
+print("fused parity:", xo.allclose(ref, 0.0, 0.0), xo.tolist())
+
+# Swapped operands add(bias, matmul) are not fused and still compute the same values.
+gs = G.Graph()
+sx = gs.input("x", [2, 3], "float32")
+sw = gs.constant(Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]))
+sb = gs.constant(Tensor([0.5, -0.5]))
+so = gs.add(sb, gs.matmul(sx, sw))
+gs.set_outputs([so])
+rs = G.optimize(gs)
+xs = G.run_graph(gs, [xin])[0]
+print("swapped unfused:", rs["matmul_bias_fused"], rs["fused"], gs.stats()["matmul_biases"], xs.allclose(ref, 0.0, 0.0))
+
+# --- D. JSON roundtrip preserves fused matmul_bias nodes ----------------------
+rt = G.graph_from_json(G.graph_to_json(go))
+print("roundtrip:", rt.stats()["matmul_biases"], G.run_graph(rt, [xin])[0].allclose(xo, 0.0, 0.0))
+
+# --- E. Invalid bias shape is rejected at construction ------------------------
+try:
+    bad = G.Graph()
+    bx = bad.input("x", [2, 3], "float32")
+    bw = bad.input("w", [3, 2], "float32")
+    bb = bad.input("b", [3], "float32")
+    bad.matmul_bias(bx, bw, bb)
+except ValueError as e:
+    print("bad bias:", type(e).__name__)

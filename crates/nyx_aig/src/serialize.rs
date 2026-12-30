@@ -202,6 +202,7 @@ fn op_to_json(op: &Op) -> (String, Json) {
             "fused"
         }
         Op::MatMul => "matmul",
+        Op::MatMulBias => "matmul_bias",
         Op::Reshape(shape) => {
             p.set("shape", shape_json(shape));
             "reshape"
@@ -290,6 +291,7 @@ fn op_from_json(name: &str, p: &Json) -> Result<Op> {
         },
         "fused" => Op::FusedElem(expr_from_json(req(p, "expr", name)?)?),
         "matmul" => Op::MatMul,
+        "matmul_bias" => Op::MatMulBias,
         "reshape" => Op::Reshape(usize_vec(req(p, "shape", name)?, "shape")?),
         "transpose" => {
             let dims = usize_vec(req(p, "dims", name)?, "dims")?;

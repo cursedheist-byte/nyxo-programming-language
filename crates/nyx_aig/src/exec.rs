@@ -2,9 +2,11 @@
 //!
 //! Every non-fused node calls the corresponding `nyx_tensor` kernel, so the
 //! interpreter has exactly the same numerical semantics as hand-written tensor
-//! code.  Fused elementwise nodes evaluate their inline expression in `f64`
-//! over broadcast inputs in a single pass and round once to the output dtype,
-//! so they can differ from the unfused chain only by intermediate rounding.
+//! code.  Fused elementwise nodes share the UIR evaluator: all-F32 expressions
+//! (F32 operands/result, no embedded `Const`) run every operation in F32 with
+//! the unfused per-op kernels and are bit-identical to the unfused chain;
+//! other expressions evaluate in `f64` over broadcast inputs and round once to
+//! the output dtype.
 
 use nyx_tensor::{
     clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, rms_norm, scalar_op, sigmoid,
@@ -466,7 +468,13 @@ impl Executor {
         let mut outs = Vec::with_capacity(plan.outputs.len());
         for &o in &plan.outputs {
             match values[o].as_ref() {
-                Some(v) => outs.push(v.as_tensor().clone()),
+                Some(ExecSlot::Borrowed(t)) => outs.push((*t).clone()),
+                Some(ExecSlot::Owned(_)) => match values[o].take() {
+                    // Move the final intermediate out instead of cloning its
+                    // header (shape/strides Vecs + Arc bump) on every call.
+                    Some(ExecSlot::Owned(t)) => outs.push(t),
+                    _ => unreachable!("checked Owned output slot above"),
+                },
                 None => {
                     return Err(AigError::Invalid(format!(
                         "output node {} was released before returning",
@@ -610,6 +618,7 @@ fn execute_with_refs(
             None => eval_fused(expr, args, out_shape, out_dtype)?,
         },
         Op::MatMul => matmul(args[0], args[1])?,
+        Op::MatMulBias => nyx_tensor::matmul_bias(args[0], args[1], args[2])?,
         Op::Reshape(shape) => args[0].reshape(shape)?,
         Op::Transpose(d0, d1) => args[0].transpose(*d0, *d1)?,
         Op::Permute(axes) => args[0].permute(axes)?,
@@ -656,7 +665,9 @@ fn execute_with_refs(
 /// Evaluate a fused elementwise expression through the shared UIR fused
 /// evaluator (`nyx_uir::eval::eval_fused_refs`).  The legacy AIG executor and
 /// the AIG → UIR pipeline therefore share one implementation and produce
-/// identical results; both evaluate in f64 and round once to the output dtype.
+/// identical results.  All-F32 expressions (F32 operands/result, no embedded
+/// `Const`) run op-by-op in F32 and are bit-identical to the unfused chain;
+/// all other expressions evaluate in f64 and round once to the output dtype.
 fn eval_fused(
     expr: &ElemExpr,
     args: &[&Tensor],

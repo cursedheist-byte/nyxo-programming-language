@@ -770,3 +770,63 @@ fn strategy_plan_is_observable_and_overrides_fall_back_honestly() {
     );
     assert!(!cengine.aot_selected("add_one"));
 }
+
+#[test]
+fn matmul_bias_is_gpu_candidate_with_honest_cpu_fallback() {
+    let f64_2x2 = Ty::Tensor(TensorTy::owned(DType::F64, vec![2, 2], UDevice::Cpu));
+    let f64_bias = Ty::Tensor(TensorTy::owned(DType::F64, vec![2], UDevice::Cpu));
+    let mut m = Module::new("mmb_plan");
+    let mut f = Function::new("mmb", &[], f64_2x2.clone());
+    let a = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap()),
+        f64_2x2.clone(),
+    );
+    let b = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2, 2], &[5.0, 6.0, 7.0, 8.0]).unwrap()),
+        f64_2x2.clone(),
+    );
+    let bias = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2], &[0.5, -0.5]).unwrap()),
+        f64_bias,
+    );
+    let y = f.emit(
+        0,
+        Inst::MatMulBias {
+            lhs: a,
+            rhs: b,
+            bias,
+        },
+        f64_2x2,
+    );
+    f.set_term(0, Term::Return(Some(y)));
+    m.add_function(f);
+    m.entry = Some("mmb".into());
+    finish(&mut m);
+    verify(&m).unwrap();
+
+    let mut engine = StrategyEngine::new(
+        m,
+        StrategyConfig {
+            preferred: StrategyOverride::Gpu,
+            ..StrategyConfig::default()
+        },
+    );
+    let plan = engine.plan.function("mmb").unwrap();
+    assert_eq!(plan.gpu_candidates, vec!["matmul_bias".to_string()]);
+    assert!(plan.notes.iter().any(|n| n.contains("falling back to CPU")));
+    let run = engine.run_function("mmb", &[]).unwrap();
+    match run.value {
+        Value::Tensor(t) => {
+            // [1,2;3,4] @ [5,6;7,8] = [19,22;43,50], plus bias [0.5,-0.5].
+            let want = [19.5, 21.5, 43.5, 49.5];
+            let got = t.to_vec_f64();
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!((g - w).abs() < 1e-12, "got {:?} want {:?}", got, want);
+            }
+        }
+        other => panic!("expected tensor, got {:?}", other),
+    }
+}

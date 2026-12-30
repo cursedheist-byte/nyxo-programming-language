@@ -8,7 +8,9 @@
 //! * branch simplification and unreachable-block elimination,
 //! * tensor constant folding and view simplification (reshape/transpose/
 //!   permute/flatten/broadcast) and redundant device-transfer elimination,
-//! * F64 elementwise region fusion into `FusedElementwise`,
+//! * dtype-homogeneous F32/F64 elementwise region fusion into
+//!   `FusedElementwise` (F32 fusion is bit-identical to the unfused F32 chain;
+//!   F64 fusion evaluates in f64 and rounds once to the output dtype),
 //! * dominance-aware in-block common subexpression elimination,
 //! * dead-code elimination and liveness/interference-based buffer-slot reuse.
 
@@ -41,6 +43,9 @@ pub struct OptReport {
     pub device_transfers_inserted: usize,
     pub fused_regions_created: usize,
     pub elementwise_ops_fused: usize,
+    /// `matmul` results folded into a following broadcast `add` as
+    /// `Inst::MatMulBias`.
+    pub matmul_bias_fused: usize,
     pub memory_slots_reused: usize,
     pub memory_allocatable_values: usize,
     pub memory_peak_bytes: usize,
@@ -65,6 +70,7 @@ impl OptReport {
             + self.device_transfers_inserted
             + self.fused_regions_created
             + self.elementwise_ops_fused
+            + self.matmul_bias_fused
     }
 }
 
@@ -117,6 +123,8 @@ impl<'a, 'r> FnOpt<'a, 'r> {
             self.pass_tensor()?;
             self.canonicalize();
             self.pass_fuse()?;
+            self.canonicalize();
+            self.pass_fuse_matmul_bias()?;
             self.canonicalize();
             self.pass_cse();
             self.canonicalize();
@@ -911,7 +919,14 @@ impl<'a, 'r> FnOpt<'a, 'r> {
     }
 
     // -----------------------------------------------------------------
-    // Elementwise fusion (F64-only to preserve exact numerics)
+    // Elementwise fusion
+    //
+    // Only dtype-homogeneous, unquantized F32 or F64 regions are fused.  For
+    // F32 the fused evaluator runs each operation in f32 with the same per-op
+    // kernels as the unfused tensor chain, so fusion is bit-identical.  For
+    // F64 the expression is evaluated in f64 and rounded once to the output
+    // dtype, which is also exact because every operand and intermediate is
+    // f64.  Mixed-dtype expressions are left unfused.
     // -----------------------------------------------------------------
     fn pass_fuse(&mut self) -> Result<()> {
         let nvals = self.func.values.len();
@@ -967,7 +982,8 @@ impl<'a, 'r> FnOpt<'a, 'r> {
                     Some(t) => t.clone(),
                     None => continue,
                 };
-                if tt.dtype != DType::F64 || tt.quant.is_some() {
+                let root_dtype = tt.dtype;
+                if !matches!(root_dtype, DType::F32 | DType::F64) || tt.quant.is_some() {
                     continue;
                 }
                 if !is_fuse_op(&self.func.values[v as usize].inst) {
@@ -977,6 +993,7 @@ impl<'a, 'r> FnOpt<'a, 'r> {
                 let mut internal = 0usize;
                 let expr = match self.build_expr(
                     v,
+                    root_dtype,
                     &use_counts,
                     &mut inlined,
                     &mut inputs,
@@ -1030,9 +1047,130 @@ impl<'a, 'r> FnOpt<'a, 'r> {
         Ok(())
     }
 
+    // -----------------------------------------------------------------
+    // MatMul + broadcast Add -> MatMulBias fusion
+    // -----------------------------------------------------------------
+
+    /// Fuse `TensorBin Add(MatMul(a, b), bias)` into `MatMulBias` with the
+    /// exact same operand order.  The matmul must be defined earlier in the
+    /// same block, must have exactly one use (this add), and the add itself
+    /// must be live.  Candidate validity is checked with the ordinary type
+    /// inference so broadcasting, dtype promotion, device and quantization
+    /// rules are identical to the unfused pair.
+    ///
+    /// Elementwise fusion (`pass_fuse`) runs before this pass, so an `add`
+    /// that is already part of a fused elementwise expression is left there.
+    /// A broadcast bias (for example a `[cols]` row vector with
+    /// `numel > 1`) is declined by the elementwise cost model, so the
+    /// `matmul + bias` add remains available here for F32 and F64 MLP chains.
+    fn pass_fuse_matmul_bias(&mut self) -> Result<()> {
+        let nvals = self.func.values.len();
+        let mut use_counts = vec![0usize; nvals];
+        for v in 0..nvals {
+            if self.deleted[v] {
+                continue;
+            }
+            for u in self.func.values[v].inst.uses() {
+                let r = self.resolve(u) as usize;
+                if r < nvals {
+                    use_counts[r] += 1;
+                }
+            }
+        }
+        for b in &self.func.blocks {
+            let mut term = b.term.clone();
+            term.map_uses(&mut |u| {
+                let r = self.resolve(*u) as usize;
+                if r < nvals {
+                    use_counts[r] += 1;
+                }
+            });
+        }
+        for a in &self.func.assumptions {
+            match a {
+                Assumption::IntRange { value, .. }
+                | Assumption::Device { value, .. }
+                | Assumption::Aligned { value, .. } => {
+                    let r = self.resolve(*value) as usize;
+                    if r < nvals {
+                        use_counts[r] += 1;
+                    }
+                }
+                Assumption::PureFunction { .. } => {}
+            }
+        }
+
+        let blocks = self.func.blocks.len();
+        for bi in 0..blocks {
+            let ids: Vec<ValueId> = self.func.blocks[bi].insts.clone();
+            for (pos, &v) in ids.iter().enumerate() {
+                if self.deleted[v as usize] || use_counts[v as usize] == 0 {
+                    continue;
+                }
+                let (add_lhs, add_rhs) = match &self.func.values[v as usize].inst {
+                    Inst::TensorBin {
+                        op: TensorBinOp::Add,
+                        lhs,
+                        rhs,
+                    } => (*lhs, *rhs),
+                    _ => continue,
+                };
+                let mat = self.resolve(add_lhs);
+                let bias = self.resolve(add_rhs);
+                if mat == v || bias == mat || bias == v {
+                    continue;
+                }
+                if use_counts[mat as usize] != 1 || self.deleted[mat as usize] {
+                    continue;
+                }
+                if self.func.values[mat as usize].block != Some(bi as BlockId) {
+                    continue;
+                }
+                // The matmul must precede the add in this block so replacing
+                // the add keeps every operand definition earlier in the block.
+                let Some(mpos) = ids.iter().position(|&x| x == mat) else {
+                    continue;
+                };
+                if mpos >= pos {
+                    continue;
+                }
+                let (ma, mb) = match &self.func.values[mat as usize].inst {
+                    Inst::MatMul { lhs, rhs } => (self.resolve(*lhs), self.resolve(*rhs)),
+                    _ => continue,
+                };
+                let cand = Inst::MatMulBias {
+                    lhs: ma,
+                    rhs: mb,
+                    bias,
+                };
+                let cur_ty = self.func.values[v as usize].ty.clone();
+                match infer_inst_type(self.module, &self.func, &cand) {
+                    Ok(cty) if cty == cur_ty => {
+                        self.func.values[v as usize].inst = cand;
+                        // Any residual reference to the old matmul value now
+                        // resolves to the fused add value (which has the same
+                        // value for the exact same operands).
+                        self.replace(mat, v);
+                        self.report.matmul_bias_fused += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lower the single-use elementwise chain rooted at `v` into an
+    /// [`ElemExpr`].  Every inlined node and every leaf input must have the
+    /// root's `dtype` and be unquantized, so the fused expression stays
+    /// dtype-homogeneous (F32 nodes take the bit-identical all-F32 evaluator;
+    /// F64 nodes take the f64 single-rounding evaluator).  Tensor constants
+    /// stay as leaf inputs rather than embedding `ElemExpr::Const`, so an
+    /// F32 fused node never contains an F64 constant.
     fn build_expr(
         &self,
         v: ValueId,
+        dtype: DType,
         use_counts: &[usize],
         inlined: &mut [bool],
         inputs: &mut Vec<ValueId>,
@@ -1047,27 +1185,29 @@ impl<'a, 'r> FnOpt<'a, 'r> {
         }
         let can_inline = (force || (use_counts.get(ri).copied().unwrap_or(0) == 1 && !inlined[ri]))
             && is_fuse_op(&val.inst)
-            && matches!(&val.ty, Ty::Tensor(t) if t.dtype == DType::F64 && t.quant.is_none());
+            && matches!(&val.ty, Ty::Tensor(t) if t.dtype == dtype && t.quant.is_none());
         if can_inline {
             let expr = match &val.inst {
                 Inst::TensorUnary { op, value } => {
-                    let child =
-                        self.build_expr(*value, use_counts, inlined, inputs, internal, false)?;
+                    let child = self
+                        .build_expr(*value, dtype, use_counts, inlined, inputs, internal, false)?;
                     ElemExpr::Unary(*op, Box::new(child))
                 }
                 Inst::TensorScalar { op, value, scalar } => {
-                    let child =
-                        self.build_expr(*value, use_counts, inlined, inputs, internal, false)?;
+                    let child = self
+                        .build_expr(*value, dtype, use_counts, inlined, inputs, internal, false)?;
                     ElemExpr::Scalar(*op, *scalar, Box::new(child))
                 }
                 Inst::Clamp { value, min, max } => {
-                    let child =
-                        self.build_expr(*value, use_counts, inlined, inputs, internal, false)?;
+                    let child = self
+                        .build_expr(*value, dtype, use_counts, inlined, inputs, internal, false)?;
                     ElemExpr::Clamp(Box::new(child), *min, *max)
                 }
                 Inst::TensorBin { op, lhs, rhs } => {
-                    let a = self.build_expr(*lhs, use_counts, inlined, inputs, internal, false)?;
-                    let b = self.build_expr(*rhs, use_counts, inlined, inputs, internal, false)?;
+                    let a =
+                        self.build_expr(*lhs, dtype, use_counts, inlined, inputs, internal, false)?;
+                    let b =
+                        self.build_expr(*rhs, dtype, use_counts, inlined, inputs, internal, false)?;
                     ElemExpr::Bin(*op, Box::new(a), Box::new(b))
                 }
                 _ => return None,
@@ -1080,11 +1220,9 @@ impl<'a, 'r> FnOpt<'a, 'r> {
                 Ty::Tensor(t) => t,
                 _ => return None,
             };
-            if t.dtype != DType::F64 || t.quant.is_some() {
+            if t.dtype != dtype || t.quant.is_some() {
                 return None;
             }
-            // Tensor constants become expression constants when 0-d; other
-            // tensors stay as leaf inputs.
             let idx = if let Some(pos) = inputs.iter().position(|x| *x == r) {
                 pos
             } else {
@@ -1489,6 +1627,7 @@ fn is_foldable_tensor_op(inst: &Inst) -> bool {
             | Inst::Clamp { .. }
             | Inst::FusedElementwise { .. }
             | Inst::MatMul { .. }
+            | Inst::MatMulBias { .. }
             | Inst::Reshape { .. }
             | Inst::Transpose { .. }
             | Inst::Permute { .. }

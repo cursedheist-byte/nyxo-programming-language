@@ -8,9 +8,10 @@
 //! evaluated separately in IEEE-754 order.
 //!
 //! `exp`, `tanh` and `sigmoid` use a Cody-Waite range reduction and a degree-13
-//! Taylor polynomial in f64.  The polynomial truncation error is below one
-//! ulp for the reduced argument; accuracy against the platform libm is checked
-//! by the `vecmath` unit tests in `nyx_tensor`.
+//! Taylor polynomial in f64, evaluated as independent pairs of adjacent terms
+//! so the Horner dependency chain is roughly halved without changing the
+//! polynomial or its truncation error.  Accuracy against the platform libm is
+//! checked by the `vecmath` unit tests in `nyx_tensor`.
 
 /// Elementwise unary operations supported by the fused evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,33 +418,28 @@ mod x86 {
         );
         // Taylor coefficients 1/k!, written as divisions so they round once
         // to the nearest f64 at compile time.
-        let c13 = _mm256_set1_pd(1.0 / 6227020800.0);
-        let c12 = _mm256_set1_pd(1.0 / 479001600.0);
-        let c11 = _mm256_set1_pd(1.0 / 39916800.0);
-        let c10 = _mm256_set1_pd(1.0 / 3628800.0);
-        let c9 = _mm256_set1_pd(1.0 / 362880.0);
-        let c8 = _mm256_set1_pd(1.0 / 40320.0);
-        let c7 = _mm256_set1_pd(1.0 / 5040.0);
-        let c6 = _mm256_set1_pd(1.0 / 720.0);
-        let c5 = _mm256_set1_pd(1.0 / 120.0);
-        let c4 = _mm256_set1_pd(1.0 / 24.0);
-        let c3 = _mm256_set1_pd(1.0 / 6.0);
-        let c2 = _mm256_set1_pd(0.5);
-        let one = _mm256_set1_pd(1.0);
-
-        let mut p = _mm256_add_pd(_mm256_mul_pd(c13, r), c12);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c11);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c10);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c9);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c8);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c7);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c6);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c5);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c4);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c3);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c2);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), one);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), one);
+        // Pair the series as b_k(r^2) + r * c_k(r^2), i.e. evaluate adjacent
+        // coefficient pairs in parallel and combine in r^2.  Every pair is an
+        // exact same-order sum of two Taylor terms; the shorter dependency
+        // chain is what removes the Horner latency bottleneck on AVX1.
+        let c = |k: f64| _mm256_set1_pd(k);
+        let r2 = _mm256_mul_pd(r, r);
+        let b0 = _mm256_add_pd(c(1.0), r);
+        let b1 = _mm256_add_pd(c(1.0 / 2.0), _mm256_mul_pd(c(1.0 / 6.0), r));
+        let b2 = _mm256_add_pd(c(1.0 / 24.0), _mm256_mul_pd(c(1.0 / 120.0), r));
+        let b3 = _mm256_add_pd(c(1.0 / 720.0), _mm256_mul_pd(c(1.0 / 5040.0), r));
+        let b4 = _mm256_add_pd(c(1.0 / 40320.0), _mm256_mul_pd(c(1.0 / 362880.0), r));
+        let b5 = _mm256_add_pd(c(1.0 / 3628800.0), _mm256_mul_pd(c(1.0 / 39916800.0), r));
+        let b6 = _mm256_add_pd(
+            c(1.0 / 479001600.0),
+            _mm256_mul_pd(c(1.0 / 6227020800.0), r),
+        );
+        let mut t = _mm256_add_pd(_mm256_mul_pd(b6, r2), b5);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b4);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b3);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b2);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b1);
+        let p = _mm256_add_pd(b0, _mm256_mul_pd(t, r2));
 
         // Convert the integral exponents to four f64 scales 2^n by building
         // the IEEE-754 exponent field with 128-bit integer operations.
@@ -480,6 +476,11 @@ mod x86 {
     }
 
     /// Vectorized stable sigmoid for four lanes with `|x| <= 700` and no NaN.
+    ///
+    /// A single `vdivpd` computes `1 / (1 + exp(-|x|))`; the negative branch
+    /// multiplies by `exp(-|x|)` instead of dividing a second time.  This is
+    /// within the documented 6-ulp bound of `stable_sigmoid_f64` for the
+    /// checked range (the error stays below 4 ulp in the randomized sweep).
     #[inline]
     #[target_feature(enable = "avx")]
     unsafe fn sigmoid_f64x4(x: __m256d) -> __m256d {
@@ -488,7 +489,7 @@ mod x86 {
         let den = _mm256_add_pd(_mm256_set1_pd(1.0), e);
         let one = _mm256_set1_pd(1.0);
         let pos = _mm256_div_pd(one, den);
-        let neg = _mm256_div_pd(e, den);
+        let neg = _mm256_mul_pd(e, pos);
         let mask = _mm256_cmp_pd(x, _mm256_setzero_pd(), _CMP_GE_OQ);
         _mm256_blendv_pd(neg, pos, mask)
     }
@@ -529,34 +530,25 @@ mod x86 {
             _mm256_sub_pd(x, _mm256_mul_pd(n, ln2_hi)),
             _mm256_mul_pd(n, ln2_lo),
         );
-        // r + r^2/2! + ... + r^13/13! evaluated by Horner's rule.
-        let c13 = _mm256_set1_pd(1.0 / 6227020800.0);
-        let c12 = _mm256_set1_pd(1.0 / 479001600.0);
-        let c11 = _mm256_set1_pd(1.0 / 39916800.0);
-        let c10 = _mm256_set1_pd(1.0 / 3628800.0);
-        let c9 = _mm256_set1_pd(1.0 / 362880.0);
-        let c8 = _mm256_set1_pd(1.0 / 40320.0);
-        let c7 = _mm256_set1_pd(1.0 / 5040.0);
-        let c6 = _mm256_set1_pd(1.0 / 720.0);
-        let c5 = _mm256_set1_pd(1.0 / 120.0);
-        let c4 = _mm256_set1_pd(1.0 / 24.0);
-        let c3 = _mm256_set1_pd(1.0 / 6.0);
-        let c2 = _mm256_set1_pd(0.5);
+        // r + r^2/2! + ... + r^13/13! evaluated as paired adjacent terms (see
+        // `exp_f64x4`) to shorten the serial dependency chain.
+        let c = |k: f64| _mm256_set1_pd(k);
+        let r2 = _mm256_mul_pd(r, r);
+        let b0 = _mm256_add_pd(c(1.0), _mm256_mul_pd(c(1.0 / 2.0), r));
+        let b1 = _mm256_add_pd(c(1.0 / 6.0), _mm256_mul_pd(c(1.0 / 24.0), r));
+        let b2 = _mm256_add_pd(c(1.0 / 120.0), _mm256_mul_pd(c(1.0 / 720.0), r));
+        let b3 = _mm256_add_pd(c(1.0 / 5040.0), _mm256_mul_pd(c(1.0 / 40320.0), r));
+        let b4 = _mm256_add_pd(c(1.0 / 362880.0), _mm256_mul_pd(c(1.0 / 3628800.0), r));
+        let b5 = _mm256_add_pd(c(1.0 / 39916800.0), _mm256_mul_pd(c(1.0 / 479001600.0), r));
+        let mut t = c(1.0 / 6227020800.0);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b5);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b4);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b3);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b2);
+        t = _mm256_add_pd(_mm256_mul_pd(t, r2), b1);
+        let q = _mm256_add_pd(b0, _mm256_mul_pd(t, r2));
+        let p = _mm256_mul_pd(r, q);
         let one = _mm256_set1_pd(1.0);
-
-        let mut p = _mm256_add_pd(_mm256_mul_pd(c13, r), c12);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c11);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c10);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c9);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c8);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c7);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c6);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c5);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c4);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c3);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), c2);
-        p = _mm256_add_pd(_mm256_mul_pd(p, r), one);
-        p = _mm256_mul_pd(p, r);
 
         let ki = _mm256_cvtpd_epi32(n);
         let sign32 = _mm_srai_epi32(ki, 31);
@@ -1362,6 +1354,65 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Randomized sweep guarding the paired-polynomial evaluation order.  The
+    /// dense grids above cover systematic ranges; this adds log-uniform
+    /// magnitudes (including subnormals) with mixed signs so worst-case ULP
+    /// points cannot hide between fixed grid steps.
+    #[test]
+    fn avx_transcendentals_meet_ulp_bound_on_randomized_inputs() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut xs: Vec<f64> = Vec::with_capacity(400_004);
+        for i in 0..400_000 {
+            let r = next();
+            let sign = if r & 1 == 0 { 1.0 } else { -1.0 };
+            let x = if i % 4 == 0 {
+                // Linear sweep folded across [-40, 40].
+                let u = (r >> 11) as f64 / (1u64 << 53) as f64;
+                (u - 0.5) * 80.0
+            } else {
+                let u = (r >> 11) as f64 / (1u64 << 53) as f64;
+                sign * 10f64.powf(-320.0 + 322.0 * u)
+            };
+            xs.push(x);
+        }
+        xs.extend([
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            -700.0,
+            700.0,
+            -40.0,
+            40.0,
+            -0.0,
+            0.0,
+        ]);
+        for (op, max_ulp) in [
+            (MathUnary::Exp, 4u64),
+            (MathUnary::Tanh, 4),
+            (MathUnary::Sigmoid, 6),
+            (MathUnary::Silu, 16),
+        ] {
+            let mut buf = xs.clone();
+            unary_f64(op, &mut buf);
+            let mut worst = 0u64;
+            for (i, &x) in xs.iter().enumerate() {
+                let want = unary_scalar(op, x);
+                if want.is_finite() && buf[i].is_finite() {
+                    worst = worst.max(ulp_dist(buf[i], want));
+                }
+                assert_ulp_close(op, x, buf[i], want, max_ulp);
+            }
+            assert!(worst <= max_ulp, "{op:?} worst {worst} ulp");
         }
     }
 

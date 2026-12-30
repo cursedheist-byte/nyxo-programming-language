@@ -1306,37 +1306,200 @@ fn fusion_cost_model_skips_multi_dim_broadcast_but_keeps_scalar_broadcast() {
 }
 
 #[test]
-fn f32_elementwise_is_not_fused_to_preserve_rounding() {
-    let mut m = Module::new("f32_nofuse");
-    let t = TensorTy::param(DType::F32, vec![4], UDevice::Cpu);
-    let out_ty = Ty::Tensor(TensorTy::owned(DType::F32, vec![4], UDevice::Cpu));
-    let mut f = Function::new("main", &[("a", Ty::Tensor(t))], out_ty.clone());
-    let a = f.params[0];
-    let mul = f.emit(
-        0,
-        Inst::TensorScalar {
-            op: TensorScalarOp::Mul,
-            value: a,
-            scalar: 3.0,
-        },
+fn f32_elementwise_fuses_and_matches_unfused_rounding() {
+    // Chain covering unary, binary, scalar, clamp, direct and scalar-broadcast
+    // leaves.  Every scalar payload (0.1, 0.2) is deliberately not exact in
+    // f32, so the fused and unfused paths must both cast at the same points.
+    let build = || {
+        let mut m = Module::new("f32_fuse");
+        let t = TensorTy::param(DType::F32, vec![2, 3], UDevice::Cpu);
+        let s = TensorTy::param(DType::F32, vec![1], UDevice::Cpu);
+        let out_ty = Ty::Tensor(TensorTy::owned(DType::F32, vec![2, 3], UDevice::Cpu));
+        let mut f = Function::new(
+            "main",
+            &[
+                ("a", Ty::Tensor(t.clone())),
+                ("b", Ty::Tensor(t)),
+                ("s", Ty::Tensor(s)),
+            ],
+            out_ty.clone(),
+        );
+        let (a, b, s) = (f.params[0], f.params[1], f.params[2]);
+        let t1 = f.emit(
+            0,
+            Inst::TensorUnary {
+                op: TensorUnaryOp::Tanh,
+                value: a,
+            },
+            out_ty.clone(),
+        );
+        let t2 = f.emit(
+            0,
+            Inst::TensorScalar {
+                op: TensorScalarOp::Mul,
+                value: t1,
+                scalar: 0.1,
+            },
+            out_ty.clone(),
+        );
+        let t3 = f.emit(
+            0,
+            Inst::TensorBin {
+                op: TensorBinOp::Add,
+                lhs: t2,
+                rhs: b,
+            },
+            out_ty.clone(),
+        );
+        let t4 = f.emit(
+            0,
+            Inst::TensorUnary {
+                op: TensorUnaryOp::Sigmoid,
+                value: t3,
+            },
+            out_ty.clone(),
+        );
+        let t5 = f.emit(
+            0,
+            Inst::TensorScalar {
+                op: TensorScalarOp::Add,
+                value: t4,
+                scalar: 0.2,
+            },
+            out_ty.clone(),
+        );
+        let t6 = f.emit(
+            0,
+            Inst::TensorBin {
+                op: TensorBinOp::Add,
+                lhs: t5,
+                rhs: s,
+            },
+            out_ty.clone(),
+        );
+        let t7 = f.emit(
+            0,
+            Inst::Clamp {
+                value: t6,
+                min: -0.9,
+                max: 0.9,
+            },
+            out_ty.clone(),
+        );
+        f.set_term(0, Term::Return(Some(t7)));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        finish(&mut m);
+        verify(&m).unwrap();
+        m
+    };
+    let unfused = build();
+    let mut fused = build();
+    let rep = optimize(&mut fused).unwrap();
+    verify(&mut fused).unwrap();
+    assert_eq!(rep.fused_regions_created, 1, "{rep:?}");
+    assert_eq!(rep.elementwise_ops_fused, 6, "{rep:?}");
+    // The fused value replaced the final instruction in place.
+    assert!(
+        fused.funcs[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|v| matches!(
+                fused.funcs[0].values[*v as usize].inst,
+                Inst::FusedElementwise { .. }
+            )),
+        "expected an Inst::FusedElementwise value"
+    );
+
+    let a = Tensor::from_slice_f32(&[2, 3], &[-2.0, -0.25, 0.0, 0.5, 1.25, 4.0]).unwrap();
+    let b =
+        Tensor::from_slice_f32(&[2, 3], &[f32::NAN, f32::INFINITY, -1.0, 0.75, -0.0, 2.0]).unwrap();
+    let s = Tensor::from_slice_f32(&[1], &[-0.3]).unwrap();
+    let run = |m: &Module| -> Vec<f32> {
+        let Value::Tensor(out) = Interpreter::new(m)
+            .run_entry(&[
+                Value::Tensor(a.clone()),
+                Value::Tensor(b.clone()),
+                Value::Tensor(s.clone()),
+            ])
+            .unwrap()
+        else {
+            panic!("expected tensor");
+        };
+        out.to_vec_f32()
+    };
+    let want = run(&unfused);
+    let got = run(&fused);
+    assert_eq!(got.len(), want.len());
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            w.to_bits(),
+            "fused F32 element {i}: {g:?} vs {w:?}"
+        );
+    }
+}
+
+#[test]
+fn f32_fusion_requires_dtype_homogeneous_leaves() {
+    // F64 root chain whose sibling operand is an F32 tensor: the expression
+    // promotes to F64, and the F32 leaf must prevent fusion rather than being
+    // silently widened inside an F64-only fused region.
+    let mut m = Module::new("f32_f64_nofuse");
+    let x64_ty = TensorTy::param(DType::F64, vec![4], UDevice::Cpu);
+    let y32_ty = TensorTy::param(DType::F32, vec![4], UDevice::Cpu);
+    let out_ty = Ty::Tensor(TensorTy::owned(DType::F64, vec![4], UDevice::Cpu));
+    let mut f = Function::new(
+        "main",
+        &[("x", Ty::Tensor(x64_ty)), ("y", Ty::Tensor(y32_ty))],
         out_ty.clone(),
     );
+    let (x, y) = (f.params[0], f.params[1]);
     let add = f.emit(
         0,
-        Inst::TensorScalar {
-            op: TensorScalarOp::Add,
-            value: mul,
-            scalar: 1.0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: x,
+            rhs: y,
         },
         out_ty.clone(),
     );
-    f.set_term(0, Term::Return(Some(add)));
+    let relu = f.emit(
+        0,
+        Inst::TensorUnary {
+            op: TensorUnaryOp::Relu,
+            value: add,
+        },
+        out_ty.clone(),
+    );
+    f.set_term(0, Term::Return(Some(relu)));
     m.add_function(f);
     m.entry = Some("main".into());
     finish(&mut m);
-    let rep = optimize(&mut m).unwrap();
-    assert_eq!(rep.fused_regions_created, 0, "{rep:?}");
     verify(&m).unwrap();
+    let before = m.clone();
+    let rep = optimize(&mut m).unwrap();
+    verify(&m).unwrap();
+    assert_eq!(rep.fused_regions_created, 0, "{rep:?}");
+    assert_eq!(rep.elementwise_ops_fused, 0, "{rep:?}");
+    let x = Tensor::from_slice_f64(&[4], &[-1.5, 0.25, 2.0, -0.0]).unwrap();
+    let y = Tensor::from_slice_f32(&[4], &[0.5, -0.75, 1.0, 0.125]).unwrap();
+    let args = || vec![Value::Tensor(x.clone()), Value::Tensor(y.clone())];
+    let Value::Tensor(want) = Interpreter::new(&before).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    let Value::Tensor(got) = Interpreter::new(&m).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    for (i, (g, w)) in got
+        .to_vec_f64()
+        .iter()
+        .zip(want.to_vec_f64().iter())
+        .enumerate()
+    {
+        assert_eq!(g.to_bits(), w.to_bits(), "mixed-dtype element {i}");
+    }
 }
 
 #[test]
@@ -2124,7 +2287,10 @@ fn compiled_fused_pass_program_covers_every_op_with_tails() {
         MathScalar, MathUnary,
     };
     use nyx_tensor::Tensor;
-    use nyx_uir::eval::{eval_fused_compiled_refs, CompiledFusedExpr};
+    use nyx_uir::eval::{
+        eval_clamp, eval_fused_compiled_refs, eval_tensor_bin, eval_tensor_scalar,
+        eval_tensor_unary, CompiledFusedExpr,
+    };
     use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
 
     // 37 elements = nine full four-lane vectors plus a one-lane scalar tail.
@@ -2188,7 +2354,17 @@ fn compiled_fused_pass_program_covers_every_op_with_tails() {
         // Reference comparison: `max_ulp == 0` demands bit equality; the
         // transcendental AVX kernels are polynomial approximations documented
         // and tested to within a few ulp of libm (see `vecmath` unit tests).
-        let check = |expr: &ElemExpr, args: &[&Tensor], expect: &[f64], max_ulp: u64| {
+        // When all operands are F32 and the output is F32, the fused evaluator
+        // takes the all-F32 path, which must be bit-identical to the unfused
+        // F32 tensor chain (the operation-by-operation reference computed from
+        // the same public kernels).  All other cases (F64 operands or output)
+        // take the f64-internal path and are compared against the scalar f64
+        // reference.
+        let check = |expr: &ElemExpr,
+                     args: &[&Tensor],
+                     expect: &[f64],
+                     max_ulp: u64,
+                     unfused_f32: Option<&Tensor>| {
             let compiled = CompiledFusedExpr::compile(expr);
             assert!(
                 compiled.has_tiled_program(),
@@ -2201,6 +2377,19 @@ fn compiled_fused_pass_program_covers_every_op_with_tails() {
                     let out = eval_fused_compiled_refs(&compiled, args, &[n], out_dtype).unwrap();
                     assert_eq!(out.shape(), &[n]);
                     assert_eq!(out.dtype(), out_dtype);
+                    if input_f32 && out_dtype == DType::F32 {
+                        let want = unfused_f32.expect("F32 reference").to_vec_f32();
+                        let got = out.to_vec_f32();
+                        assert_eq!(got.len(), want.len());
+                        for (i, (g, e)) in got.iter().zip(want.iter()).enumerate() {
+                            assert_eq!(
+                                g.to_bits(),
+                                e.to_bits(),
+                                "F32 fused/unfused mismatch element {i}: {g:?} vs {e:?} for {expr:?}"
+                            );
+                        }
+                        continue;
+                    }
                     for (i, (g, e)) in out.to_vec_f64().iter().zip(expect.iter()).enumerate() {
                         if max_ulp == 0 {
                             let want = if out_dtype == DType::F32 {
@@ -2267,7 +2456,12 @@ fn compiled_fused_pass_program_covers_every_op_with_tails() {
                 _ => 0,
             };
             let expr = ElemExpr::Unary(op, Box::new(ElemExpr::Input(0)));
-            check(&expr, &[input], &expect, max_ulp);
+            let unfused = if input_f32 {
+                Some(eval_tensor_unary(op, input).unwrap())
+            } else {
+                None
+            };
+            check(&expr, &[input], &expect, max_ulp, unfused.as_ref());
         }
 
         for op in [
@@ -2295,7 +2489,12 @@ fn compiled_fused_pass_program_covers_every_op_with_tails() {
                 Box::new(ElemExpr::Input(0)),
                 Box::new(ElemExpr::Input(1)),
             );
-            check(&expr, &[lhs, rhs], &expect, 0);
+            let unfused = if input_f32 {
+                Some(eval_tensor_bin(op, lhs, rhs).unwrap())
+            } else {
+                None
+            };
+            check(&expr, &[lhs, rhs], &expect, 0, unfused.as_ref());
         }
 
         for op in [
@@ -2315,13 +2514,23 @@ fn compiled_fused_pass_program_covers_every_op_with_tails() {
                 .map(|&v| scalar_scalar_f64(scalar_math(op), v, s))
                 .collect();
             let expr = ElemExpr::Scalar(op, s, Box::new(ElemExpr::Input(0)));
-            check(&expr, &[input], &expect, 0);
+            let unfused = if input_f32 {
+                Some(eval_tensor_scalar(op, input, s).unwrap())
+            } else {
+                None
+            };
+            check(&expr, &[input], &expect, 0, unfused.as_ref());
         }
 
         let (lo, hi) = (-1.25, 1.75);
         let expect: Vec<f64> = xv.iter().map(|&v| clamp_scalar_f64(v, lo, hi)).collect();
         let expr = ElemExpr::Clamp(Box::new(ElemExpr::Input(0)), lo, hi);
-        check(&expr, &[&x], &expect, 0);
+        let unfused = if input_f32 {
+            Some(eval_clamp(&x, lo, hi).unwrap())
+        } else {
+            None
+        };
+        check(&expr, &[&x], &expect, 0, unfused.as_ref());
     }
 }
 
@@ -2586,4 +2795,1101 @@ fn compiled_fused_edge_values_match_scalar_semantics_on_tails() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// MatMulBias UIR plumbing: fusion, folding, strategy classification, errors
+// ---------------------------------------------------------------------------
+
+fn tensor_ty(dtype: DType, shape: &[usize]) -> Ty {
+    Ty::Tensor(TensorTy::owned(dtype, shape.to_vec(), UDevice::Cpu))
+}
+
+#[test]
+fn matmul_bias_uir_fusion_rules_and_interpreter_parity() {
+    // --- F64 add(matmul(a, b), bias) fuses into Inst::MatMulBias ----------
+    let out_ty = tensor_ty(DType::F64, &[2, 4]);
+    let mut m = Module::new("mmb_f64");
+    let ta = TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu);
+    let tb = TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu);
+    let tc = TensorTy::param(DType::F64, vec![4], UDevice::Cpu);
+    let mut f = Function::new(
+        "main",
+        &[
+            ("a", Ty::Tensor(ta)),
+            ("b", Ty::Tensor(tb)),
+            ("c", Ty::Tensor(tc)),
+        ],
+        out_ty.clone(),
+    );
+    let (a, b, c) = (f.params[0], f.params[1], f.params[2]);
+    let mm = f.emit(0, Inst::MatMul { lhs: a, rhs: b }, out_ty.clone());
+    let add = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: mm,
+            rhs: c,
+        },
+        out_ty.clone(),
+    );
+    f.set_term(0, Term::Return(Some(add)));
+    m.add_function(f);
+    m.entry = Some("main".into());
+    finish(&mut m);
+    verify(&m).unwrap();
+
+    let av = Tensor::from_slice_f64(&[2, 3], &[1.0, -2.0, 0.5, 0.25, 3.0, -1.5]).unwrap();
+    let bv = Tensor::from_slice_f64(
+        &[3, 4],
+        &[
+            0.5, -0.25, 1.0, 2.0, -1.5, 0.75, 0.5, -0.5, 0.25, 1.5, -0.75, 0.125,
+        ],
+    )
+    .unwrap();
+    let cv = Tensor::from_slice_f64(&[4], &[0.05, -0.1, 0.2, 0.3]).unwrap();
+    let args = || {
+        vec![
+            Value::Tensor(av.clone()),
+            Value::Tensor(bv.clone()),
+            Value::Tensor(cv.clone()),
+        ]
+    };
+    let Value::Tensor(before_t) = Interpreter::new(&m).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    let want = nyx_tensor::matmul_bias(&av, &bv, &cv).unwrap();
+    assert_eq!(before_t.to_raw_bytes(), want.to_raw_bytes());
+
+    let rep = optimize(&mut m).unwrap();
+    verify(&m).unwrap();
+    assert_eq!(rep.matmul_bias_fused, 1, "{:?}", rep);
+    assert_eq!(rep.fused_regions_created, 0, "{:?}", rep);
+    let vals = &m.funcs[0].values;
+    assert!(
+        vals.iter()
+            .any(|v| matches!(v.inst, Inst::MatMulBias { .. })),
+        "expected Inst::MatMulBias after optimization"
+    );
+    assert!(
+        !vals
+            .iter()
+            .any(|v| matches!(v.inst, Inst::MatMul { .. } | Inst::TensorBin { .. })),
+        "fused MatMul/TensorBin should be removed"
+    );
+    let Value::Tensor(after_t) = Interpreter::new(&m).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    assert_eq!(after_t.to_raw_bytes(), want.to_raw_bytes());
+    let rep2 = optimize(&mut m).unwrap();
+    assert_eq!(rep2.matmul_bias_fused, 0, "{:?}", rep2);
+
+    // --- F32 module also fuses (pass_fuse only touches F64) -----------------
+    let out32 = tensor_ty(DType::F32, &[2, 4]);
+    let mut m32 = Module::new("mmb_f32");
+    let ta = TensorTy::param(DType::F32, vec![2, 3], UDevice::Cpu);
+    let tb = TensorTy::param(DType::F32, vec![3, 4], UDevice::Cpu);
+    let tc = TensorTy::param(DType::F32, vec![4], UDevice::Cpu);
+    let mut f = Function::new(
+        "main",
+        &[
+            ("a", Ty::Tensor(ta)),
+            ("b", Ty::Tensor(tb)),
+            ("c", Ty::Tensor(tc)),
+        ],
+        out32.clone(),
+    );
+    let (a, b, c) = (f.params[0], f.params[1], f.params[2]);
+    let mm = f.emit(0, Inst::MatMul { lhs: a, rhs: b }, out32.clone());
+    let add = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: mm,
+            rhs: c,
+        },
+        out32.clone(),
+    );
+    f.set_term(0, Term::Return(Some(add)));
+    m32.add_function(f);
+    m32.entry = Some("main".into());
+    finish(&mut m32);
+    verify(&m32).unwrap();
+    let a32 = Tensor::from_slice_f32(&[2, 3], &[1.0, -2.0, 0.5, 0.25, 3.0, -1.5]).unwrap();
+    let b32 = Tensor::from_slice_f32(
+        &[3, 4],
+        &[
+            0.5, -0.25, 1.0, 2.0, -1.5, 0.75, 0.5, -0.5, 0.25, 1.5, -0.75, 0.125,
+        ],
+    )
+    .unwrap();
+    let c32 = Tensor::from_slice_f32(&[4], &[0.05, -0.1, 0.2, 0.3]).unwrap();
+    let args32 = || {
+        vec![
+            Value::Tensor(a32.clone()),
+            Value::Tensor(b32.clone()),
+            Value::Tensor(c32.clone()),
+        ]
+    };
+    let Value::Tensor(before32) = Interpreter::new(&m32).run_entry(&args32()).unwrap() else {
+        panic!("expected tensor");
+    };
+    let rep32 = optimize(&mut m32).unwrap();
+    verify(&m32).unwrap();
+    assert_eq!(rep32.matmul_bias_fused, 1, "{:?}", rep32);
+    assert!(m32.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::MatMulBias { .. })));
+    let Value::Tensor(after32) = Interpreter::new(&m32).run_entry(&args32()).unwrap() else {
+        panic!("expected tensor");
+    };
+    assert_eq!(before32.to_raw_bytes(), after32.to_raw_bytes());
+    let want32 = nyx_tensor::matmul_bias(&a32, &b32, &c32).unwrap();
+    assert_eq!(after32.to_raw_bytes(), want32.to_raw_bytes());
+
+    // --- Same-shape bias add+relu chain: elementwise fusion runs first ------
+    let mut mc = Module::new("mmb_chain_fused");
+    let ta = TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu);
+    let tb = TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu);
+    let tc = TensorTy::param(DType::F64, vec![2, 4], UDevice::Cpu);
+    let mut f = Function::new(
+        "main",
+        &[
+            ("a", Ty::Tensor(ta)),
+            ("b", Ty::Tensor(tb)),
+            ("c", Ty::Tensor(tc)),
+        ],
+        out_ty.clone(),
+    );
+    let (a, b, c) = (f.params[0], f.params[1], f.params[2]);
+    let mm = f.emit(0, Inst::MatMul { lhs: a, rhs: b }, out_ty.clone());
+    let add = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: mm,
+            rhs: c,
+        },
+        out_ty.clone(),
+    );
+    let relu = f.emit(
+        0,
+        Inst::TensorUnary {
+            op: TensorUnaryOp::Relu,
+            value: add,
+        },
+        out_ty.clone(),
+    );
+    f.set_term(0, Term::Return(Some(relu)));
+    mc.add_function(f);
+    mc.entry = Some("main".into());
+    finish(&mut mc);
+    verify(&mc).unwrap();
+    let c_chain =
+        Tensor::from_slice_f64(&[2, 4], &[0.05, -0.1, 0.2, 0.3, -0.2, 0.4, 0.1, -0.05]).unwrap();
+    let chain_args = || {
+        vec![
+            Value::Tensor(av.clone()),
+            Value::Tensor(bv.clone()),
+            Value::Tensor(c_chain.clone()),
+        ]
+    };
+    let Value::Tensor(before_chain) = Interpreter::new(&mc).run_entry(&chain_args()).unwrap()
+    else {
+        panic!("expected tensor");
+    };
+    let manual = nyx_tensor::relu(
+        &nyx_tensor::add(&nyx_tensor::matmul(&av, &bv).unwrap(), &c_chain).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(before_chain.to_raw_bytes(), manual.to_raw_bytes());
+    let repc = optimize(&mut mc).unwrap();
+    verify(&mc).unwrap();
+    assert_eq!(repc.matmul_bias_fused, 0, "{:?}", repc);
+    assert!(repc.fused_regions_created >= 1, "{:?}", repc);
+    assert!(mc.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::FusedElementwise { .. })));
+    assert!(!mc.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::MatMulBias { .. })));
+    let Value::Tensor(ct) = Interpreter::new(&mc).run_entry(&chain_args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    assert_eq!(ct.to_raw_bytes(), manual.to_raw_bytes());
+
+    // --- Broadcast bias add followed by relu: pass_fuse's cost model skips
+    // the multi-dimensional broadcast leaf, so the add fuses into MatMulBias
+    // and relu stays a separate TensorUnary.
+    let mut mb = Module::new("mmb_chain_broadcast");
+    let ta = TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu);
+    let tb = TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu);
+    let tc = TensorTy::param(DType::F64, vec![4], UDevice::Cpu);
+    let mut f = Function::new(
+        "main",
+        &[
+            ("a", Ty::Tensor(ta)),
+            ("b", Ty::Tensor(tb)),
+            ("c", Ty::Tensor(tc)),
+        ],
+        out_ty.clone(),
+    );
+    let (a, b, c) = (f.params[0], f.params[1], f.params[2]);
+    let mm = f.emit(0, Inst::MatMul { lhs: a, rhs: b }, out_ty.clone());
+    let add = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: mm,
+            rhs: c,
+        },
+        out_ty.clone(),
+    );
+    let relu = f.emit(
+        0,
+        Inst::TensorUnary {
+            op: TensorUnaryOp::Relu,
+            value: add,
+        },
+        out_ty.clone(),
+    );
+    f.set_term(0, Term::Return(Some(relu)));
+    mb.add_function(f);
+    mb.entry = Some("main".into());
+    finish(&mut mb);
+    verify(&mb).unwrap();
+    let Value::Tensor(before_b) = Interpreter::new(&mb).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    let manual_b =
+        nyx_tensor::relu(&nyx_tensor::add(&nyx_tensor::matmul(&av, &bv).unwrap(), &cv).unwrap())
+            .unwrap();
+    assert_eq!(before_b.to_raw_bytes(), manual_b.to_raw_bytes());
+    let repb = optimize(&mut mb).unwrap();
+    verify(&mb).unwrap();
+    assert_eq!(repb.matmul_bias_fused, 1, "{:?}", repb);
+    assert_eq!(repb.fused_regions_created, 0, "{:?}", repb);
+    assert!(mb.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::MatMulBias { .. })));
+    assert!(mb.funcs[0].values.iter().any(|v| matches!(
+        v.inst,
+        Inst::TensorUnary {
+            op: TensorUnaryOp::Relu,
+            ..
+        }
+    )));
+    assert!(!mb.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::FusedElementwise { .. })));
+    let Value::Tensor(bt) = Interpreter::new(&mb).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    assert_eq!(bt.to_raw_bytes(), manual_b.to_raw_bytes());
+
+    // --- Swapped add(bias, matmul) is not fused -----------------------------
+    let mut ms = Module::new("mmb_swapped");
+    let ta = TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu);
+    let tb = TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu);
+    let tc = TensorTy::param(DType::F64, vec![4], UDevice::Cpu);
+    let mut f = Function::new(
+        "main",
+        &[
+            ("a", Ty::Tensor(ta)),
+            ("b", Ty::Tensor(tb)),
+            ("c", Ty::Tensor(tc)),
+        ],
+        out_ty.clone(),
+    );
+    let (a, b, c) = (f.params[0], f.params[1], f.params[2]);
+    let mm = f.emit(0, Inst::MatMul { lhs: a, rhs: b }, out_ty.clone());
+    let add = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: c,
+            rhs: mm,
+        },
+        out_ty.clone(),
+    );
+    f.set_term(0, Term::Return(Some(add)));
+    ms.add_function(f);
+    ms.entry = Some("main".into());
+    finish(&mut ms);
+    verify(&ms).unwrap();
+    let reps = optimize(&mut ms).unwrap();
+    verify(&ms).unwrap();
+    assert_eq!(reps.matmul_bias_fused, 0, "{:?}", reps);
+    assert!(ms.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::MatMul { .. })));
+    assert!(ms.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::TensorBin { .. })));
+    let Value::Tensor(st) = Interpreter::new(&ms).run_entry(&args()).unwrap() else {
+        panic!("expected tensor");
+    };
+    assert_eq!(st.to_raw_bytes(), want.to_raw_bytes());
+
+    // --- Multi-use matmul is not fused --------------------------------------
+    let tuple_ty = Ty::Tuple(vec![out_ty.clone(), out_ty.clone()]);
+    let mut mu = Module::new("mmb_multiuse");
+    let ta = TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu);
+    let tb = TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu);
+    let tc = TensorTy::param(DType::F64, vec![4], UDevice::Cpu);
+    let mut f = Function::new(
+        "main",
+        &[
+            ("a", Ty::Tensor(ta)),
+            ("b", Ty::Tensor(tb)),
+            ("c", Ty::Tensor(tc)),
+        ],
+        tuple_ty.clone(),
+    );
+    let (a, b, c) = (f.params[0], f.params[1], f.params[2]);
+    let mm = f.emit(0, Inst::MatMul { lhs: a, rhs: b }, out_ty.clone());
+    let add = f.emit(
+        0,
+        Inst::TensorBin {
+            op: TensorBinOp::Add,
+            lhs: mm,
+            rhs: c,
+        },
+        out_ty.clone(),
+    );
+    let scaled = f.emit(
+        0,
+        Inst::TensorScalar {
+            op: TensorScalarOp::Mul,
+            value: mm,
+            scalar: 2.0,
+        },
+        out_ty.clone(),
+    );
+    let tup = f.emit(0, Inst::MakeTuple(vec![add, scaled]), tuple_ty);
+    f.set_term(0, Term::Return(Some(tup)));
+    mu.add_function(f);
+    mu.entry = Some("main".into());
+    finish(&mut mu);
+    verify(&mu).unwrap();
+    let repu = optimize(&mut mu).unwrap();
+    verify(&mut mu).unwrap();
+    assert_eq!(repu.matmul_bias_fused, 0, "{:?}", repu);
+    assert!(mu.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, Inst::MatMul { .. })));
+    let Value::Tuple(outs) = Interpreter::new(&mu).run_entry(&args()).unwrap() else {
+        panic!("expected tuple");
+    };
+    let Value::Tensor(first) = &outs[0] else {
+        panic!("expected tensor");
+    };
+    assert_eq!(first.to_raw_bytes(), want.to_raw_bytes());
+}
+
+#[test]
+fn matmul_bias_uir_folds_constants_and_reports_type_errors() {
+    // --- Constant folding of Inst::MatMulBias -------------------------------
+    let out_ty = tensor_ty(DType::F64, &[2, 2]);
+    let mut m = Module::new("mmb_const");
+    let mut f = Function::new("main", &[], out_ty.clone());
+    let a = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap()),
+        tensor_ty(DType::F64, &[2, 2]),
+    );
+    let b = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2, 2], &[0.5, -1.0, 2.0, 0.25]).unwrap()),
+        tensor_ty(DType::F64, &[2, 2]),
+    );
+    let bias = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2], &[0.1, -0.2]).unwrap()),
+        tensor_ty(DType::F64, &[2]),
+    );
+    let y = f.emit(
+        0,
+        Inst::MatMulBias {
+            lhs: a,
+            rhs: b,
+            bias,
+        },
+        out_ty,
+    );
+    f.set_term(0, Term::Return(Some(y)));
+    m.add_function(f);
+    m.entry = Some("main".into());
+    finish(&mut m);
+    verify(&m).unwrap();
+    let Value::Tensor(before) = Interpreter::new(&m).run_entry(&[]).unwrap() else {
+        panic!("expected tensor");
+    };
+    let rep = optimize(&mut m).unwrap();
+    verify(&m).unwrap();
+    assert!(rep.tensor_constant_folds >= 1, "{:?}", rep);
+    assert_eq!(rep.matmul_bias_fused, 0, "{:?}", rep);
+    let Value::Tensor(after) = Interpreter::new(&m).run_entry(&[]).unwrap() else {
+        panic!("expected tensor");
+    };
+    assert_eq!(before.to_raw_bytes(), after.to_raw_bytes());
+
+    // --- Inner dimension mismatch ------------------------------------------
+    let mut bad = Module::new("mmb_bad_k");
+    let mut f = Function::new(
+        "main",
+        &[
+            (
+                "a",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu)),
+            ),
+            (
+                "b",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![2, 4], UDevice::Cpu)),
+            ),
+            (
+                "c",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![4], UDevice::Cpu)),
+            ),
+        ],
+        tensor_ty(DType::F64, &[2, 4]),
+    );
+    let y = f.emit(
+        0,
+        Inst::MatMulBias {
+            lhs: f.params[0],
+            rhs: f.params[1],
+            bias: f.params[2],
+        },
+        tensor_ty(DType::F64, &[2, 4]),
+    );
+    f.set_term(0, Term::Return(Some(y)));
+    bad.add_function(f);
+    bad.entry = Some("main".into());
+    finish(&mut bad);
+    let e = verify(&bad).unwrap_err();
+    assert!(
+        e.message.contains("MatMulBias") && e.message.contains("inner dimension mismatch"),
+        "{}",
+        e.message
+    );
+
+    // --- Bias not broadcastable to the matmul result ------------------------
+    let mut bad = Module::new("mmb_bad_bias");
+    let mut f = Function::new(
+        "main",
+        &[
+            (
+                "a",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![2, 3], UDevice::Cpu)),
+            ),
+            (
+                "b",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu)),
+            ),
+            (
+                "c",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![3], UDevice::Cpu)),
+            ),
+        ],
+        tensor_ty(DType::F64, &[2, 4]),
+    );
+    let y = f.emit(
+        0,
+        Inst::MatMulBias {
+            lhs: f.params[0],
+            rhs: f.params[1],
+            bias: f.params[2],
+        },
+        tensor_ty(DType::F64, &[2, 4]),
+    );
+    f.set_term(0, Term::Return(Some(y)));
+    bad.add_function(f);
+    bad.entry = Some("main".into());
+    finish(&mut bad);
+    let e = verify(&bad).unwrap_err();
+    assert!(
+        e.message.to_lowercase().contains("broadcast"),
+        "{}",
+        e.message
+    );
+
+    // --- Non-tensor operand --------------------------------------------------
+    let mut bad = Module::new("mmb_bad_operand");
+    let mut f = Function::new(
+        "main",
+        &[
+            ("x", Ty::Int),
+            (
+                "b",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![3, 4], UDevice::Cpu)),
+            ),
+            (
+                "c",
+                Ty::Tensor(TensorTy::param(DType::F64, vec![4], UDevice::Cpu)),
+            ),
+        ],
+        tensor_ty(DType::F64, &[2, 4]),
+    );
+    let y = f.emit(
+        0,
+        Inst::MatMulBias {
+            lhs: f.params[0],
+            rhs: f.params[1],
+            bias: f.params[2],
+        },
+        tensor_ty(DType::F64, &[2, 4]),
+    );
+    f.set_term(0, Term::Return(Some(y)));
+    bad.add_function(f);
+    bad.entry = Some("main".into());
+    finish(&mut bad);
+    let e = verify(&bad).unwrap_err();
+    assert!(e.message.contains("MatMulBias"), "{}", e.message);
+}
+
+// ---------------------------------------------------------------------------
+// All-F32 fused evaluator: bit parity with the unfused F32 tensor chain
+// ---------------------------------------------------------------------------
+
+fn assert_f32_bits_eq(label: &str, got: &Tensor, want: &Tensor) {
+    assert_eq!(got.dtype(), DType::F32, "{label}: result dtype");
+    assert_eq!(want.dtype(), DType::F32, "{label}: reference dtype");
+    assert_eq!(got.shape(), want.shape(), "{label}: result shape");
+    let g = got.to_vec_f32();
+    let w = want.to_vec_f32();
+    assert_eq!(g.len(), w.len(), "{label}: length");
+    for (i, (a, b)) in g.iter().zip(w.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "{label} element {i}: {a:?} ({:08x}) vs {b:?} ({:08x})",
+            a.to_bits(),
+            b.to_bits()
+        );
+    }
+}
+
+#[test]
+fn fused_f32_operators_match_unfused_chain_across_lengths_and_tails() {
+    use nyx_uir::eval::{
+        eval_clamp, eval_fused, eval_tensor_bin, eval_tensor_scalar, eval_tensor_unary,
+    };
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    // Every prefix length covers: empty vector body + scalar-only tail (1..7),
+    // exact vector multiples (8, 16, 64, 1024), partial vectors (9, 17, 65,
+    // 1025) and a second tile with a non-multiple tail (2051).
+    let lengths = [
+        1usize, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1023, 1024, 1025, 2051,
+    ];
+    let unary_ops = [
+        TensorUnaryOp::Neg,
+        TensorUnaryOp::Abs,
+        TensorUnaryOp::Sqrt,
+        TensorUnaryOp::Exp,
+        TensorUnaryOp::Log,
+        TensorUnaryOp::Tanh,
+        TensorUnaryOp::Sigmoid,
+        TensorUnaryOp::Relu,
+        TensorUnaryOp::Gelu,
+        TensorUnaryOp::Silu,
+    ];
+    let binary_ops = [
+        TensorBinOp::Add,
+        TensorBinOp::Sub,
+        TensorBinOp::Mul,
+        TensorBinOp::Div,
+        TensorBinOp::Pow,
+        TensorBinOp::Max,
+        TensorBinOp::Min,
+    ];
+    let scalar_ops = [
+        TensorScalarOp::Add,
+        TensorScalarOp::Sub,
+        TensorScalarOp::Mul,
+        TensorScalarOp::Div,
+        TensorScalarOp::Pow,
+    ];
+
+    for n in lengths {
+        let xv = lcg_test_f32(n, 300 + n as u64);
+        let posv: Vec<f32> = xv.iter().map(|v| 0.125 + v.abs() * 1.5).collect();
+        let expv: Vec<f32> = xv.iter().map(|v| v * 2.0).collect();
+        let x = Tensor::from_slice_f32(&[n], &xv).unwrap();
+        let pos = Tensor::from_slice_f32(&[n], &posv).unwrap();
+        let ex = Tensor::from_slice_f32(&[n], &expv).unwrap();
+
+        for &op in &unary_ops {
+            let input = match op {
+                TensorUnaryOp::Sqrt | TensorUnaryOp::Log => &pos,
+                _ => &x,
+            };
+            let expr = ElemExpr::Unary(op, Box::new(ElemExpr::Input(0)));
+            let got = eval_fused(&expr, &[input.clone()], &[n], DType::F32).unwrap();
+            let want = eval_tensor_unary(op, input).unwrap();
+            assert_f32_bits_eq(&format!("unary {op:?} n={n}"), &got, &want);
+        }
+
+        for &op in &binary_ops {
+            let expr = ElemExpr::Bin(
+                op,
+                Box::new(ElemExpr::Input(0)),
+                Box::new(ElemExpr::Input(1)),
+            );
+            let (lhs, rhs) = match op {
+                TensorBinOp::Pow => (&pos, &ex),
+                _ => (&x, &pos),
+            };
+            let got = eval_fused(&expr, &[lhs.clone(), rhs.clone()], &[n], DType::F32).unwrap();
+            let want = eval_tensor_bin(op, lhs, rhs).unwrap();
+            assert_f32_bits_eq(&format!("binary {op:?} n={n}"), &got, &want);
+        }
+
+        // Use a scalar payload (0.3) that is not exactly representable in f32:
+        // both the fused and unfused paths must cast it to f32 identically.
+        let s = 0.3f64;
+        for &op in &scalar_ops {
+            let input = match op {
+                TensorScalarOp::Pow => &pos,
+                _ => &x,
+            };
+            let expr = ElemExpr::Scalar(op, s, Box::new(ElemExpr::Input(0)));
+            let got = eval_fused(&expr, &[input.clone()], &[n], DType::F32).unwrap();
+            let want = eval_tensor_scalar(op, input, s).unwrap();
+            assert_f32_bits_eq(&format!("scalar {op:?} n={n}"), &got, &want);
+        }
+
+        for (lo, hi) in [(-0.1f64, 0.3f64), (-1.25, 1.75)] {
+            let expr = ElemExpr::Clamp(Box::new(ElemExpr::Input(0)), lo, hi);
+            let got = eval_fused(&expr, &[x.clone()], &[n], DType::F32).unwrap();
+            let want = eval_clamp(&x, lo, hi).unwrap();
+            assert_f32_bits_eq(&format!("clamp [{lo}, {hi}] n={n}"), &got, &want);
+        }
+    }
+}
+
+#[test]
+fn fused_f32_chains_and_broadcasts_match_unfused_tensor_chain() {
+    use nyx_uir::eval::{eval_fused, eval_tensor_bin, eval_tensor_scalar, eval_tensor_unary};
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    // The Protocol 9 `fused_elementwise` shape: tanh(x) + 0.5 * y.
+    let blend = ElemExpr::Bin(
+        TensorBinOp::Add,
+        Box::new(ElemExpr::Unary(
+            TensorUnaryOp::Tanh,
+            Box::new(ElemExpr::Input(0)),
+        )),
+        Box::new(ElemExpr::Scalar(
+            TensorScalarOp::Mul,
+            0.5,
+            Box::new(ElemExpr::Input(1)),
+        )),
+    );
+    for (shape, seed) in [
+        (&[64usize, 256][..], 1u64),
+        (&[7, 37][..], 2),
+        (&[1031][..], 3),
+        (&[3, 1000][..], 4),
+    ] {
+        let n: usize = shape.iter().product();
+        let x = Tensor::from_slice_f32(shape, &lcg_test_f32(n, seed)).unwrap();
+        let y = Tensor::from_slice_f32(shape, &lcg_test_f32(n, seed + 100)).unwrap();
+        let got = eval_fused(&blend, &[x.clone(), y.clone()], shape, DType::F32).unwrap();
+        let want = eval_tensor_bin(
+            TensorBinOp::Add,
+            &eval_tensor_unary(TensorUnaryOp::Tanh, &x).unwrap(),
+            &eval_tensor_scalar(TensorScalarOp::Mul, &y, 0.5).unwrap(),
+        )
+        .unwrap();
+        assert_f32_bits_eq(&format!("tanh(x)+0.5*y {shape:?}"), &got, &want);
+    }
+
+    // relu(x + bias) with every broadcast classification: direct, scalar,
+    // aligned periodic, wrapping periodic, missing leading dims and strided
+    // multi-dimensional broadcasts on either operand.
+    let relu_add = ElemExpr::Unary(
+        TensorUnaryOp::Relu,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        )),
+    );
+    let cases: &[(&[usize], &[usize], &[usize])] = &[
+        (&[32, 512], &[512], &[32, 512]),
+        (&[17, 37], &[37], &[17, 37]),
+        (&[5, 3], &[3], &[5, 3]),
+        (&[3, 4], &[1], &[3, 4]),
+        (&[2, 3, 4], &[3, 4], &[2, 3, 4]),
+        (&[5, 1, 7], &[5, 3, 7], &[5, 3, 7]),
+        (&[5, 3, 7], &[5, 1, 7], &[5, 3, 7]),
+        (&[5, 3, 7], &[1, 3, 1], &[5, 3, 7]),
+        (&[5, 1, 7], &[3, 7], &[5, 3, 7]),
+    ];
+    for (idx, (x_shape, rhs_shape, out_shape)) in cases.iter().enumerate() {
+        let x_n: usize = x_shape.iter().product();
+        let rhs_n: usize = rhs_shape.iter().product();
+        let x = Tensor::from_slice_f32(x_shape, &lcg_test_f32(x_n, 50 + idx as u64)).unwrap();
+        let b = Tensor::from_slice_f32(rhs_shape, &lcg_test_f32(rhs_n, 80 + idx as u64)).unwrap();
+        let got = eval_fused(&relu_add, &[x.clone(), b.clone()], out_shape, DType::F32).unwrap();
+        let want_add = eval_tensor_bin(TensorBinOp::Add, &x, &b).unwrap();
+        assert_eq!(want_add.shape(), *out_shape);
+        let want = eval_tensor_unary(TensorUnaryOp::Relu, &want_add).unwrap();
+        assert_f32_bits_eq(&format!("relu(x+bias) case {idx}"), &got, &want);
+    }
+
+    // Non-contiguous (transposed) leaves plus an offset slice periodic leaf:
+    // (tanh(x) * sigmoid(y)) + bias.
+    let base_x = Tensor::from_slice_f32(&[6, 4], &lcg_test_f32(24, 7)).unwrap();
+    let x = base_x.transpose(0, 1).unwrap(); // [4, 6], non-contiguous
+    let base_y = Tensor::from_slice_f32(&[6, 4], &lcg_test_f32(24, 8)).unwrap();
+    let y = base_y.transpose(0, 1).unwrap(); // [4, 6], non-contiguous
+    let bias_full = Tensor::from_slice_f32(&[8], &lcg_test_f32(8, 9)).unwrap();
+    let bias = bias_full.slice(&[(2, 8)]).unwrap(); // [6], offset view
+    let view_expr = ElemExpr::Bin(
+        TensorBinOp::Add,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Mul,
+            Box::new(ElemExpr::Unary(
+                TensorUnaryOp::Tanh,
+                Box::new(ElemExpr::Input(0)),
+            )),
+            Box::new(ElemExpr::Unary(
+                TensorUnaryOp::Sigmoid,
+                Box::new(ElemExpr::Input(1)),
+            )),
+        )),
+        Box::new(ElemExpr::Input(2)),
+    );
+    let got = eval_fused(
+        &view_expr,
+        &[x.clone(), y.clone(), bias.clone()],
+        &[4, 6],
+        DType::F32,
+    )
+    .unwrap();
+    let want = eval_tensor_bin(
+        TensorBinOp::Add,
+        &eval_tensor_bin(
+            TensorBinOp::Mul,
+            &eval_tensor_unary(TensorUnaryOp::Tanh, &x).unwrap(),
+            &eval_tensor_unary(TensorUnaryOp::Sigmoid, &y).unwrap(),
+        )
+        .unwrap(),
+        &bias,
+    )
+    .unwrap();
+    assert_f32_bits_eq("view/bias chain", &got, &want);
+}
+
+#[test]
+fn fused_f32_edge_values_match_unfused_kernels_bit_for_bit() {
+    use nyx_uir::eval::{
+        eval_clamp, eval_fused, eval_tensor_bin, eval_tensor_scalar, eval_tensor_unary,
+    };
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    // Edge values repeated past one 1024-element tile so both the vector bodies
+    // and the scalar tail lanes see NaN, infinities, signed zeros, subnormals
+    // and near-overflow magnitudes.
+    let base = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -3.5,
+        2.25,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        3.0e38,
+        -3.0e38,
+        1.0e-30,
+        -1.0e-30,
+    ];
+    let n = 1037usize; // 1024 + 13
+    let vals: Vec<f32> = (0..n).map(|i| base[i % base.len()]).collect();
+    let ys: Vec<f32> = (0..n).map(|i| base[(i * 3 + 1) % base.len()]).collect();
+    let x = Tensor::from_slice_f32(&[n], &vals).unwrap();
+    let y = Tensor::from_slice_f32(&[n], &ys).unwrap();
+
+    for op in [
+        TensorUnaryOp::Neg,
+        TensorUnaryOp::Abs,
+        TensorUnaryOp::Sqrt,
+        TensorUnaryOp::Exp,
+        TensorUnaryOp::Log,
+        TensorUnaryOp::Tanh,
+        TensorUnaryOp::Sigmoid,
+        TensorUnaryOp::Relu,
+        TensorUnaryOp::Gelu,
+        TensorUnaryOp::Silu,
+    ] {
+        let expr = ElemExpr::Unary(op, Box::new(ElemExpr::Input(0)));
+        let got = eval_fused(&expr, &[x.clone()], &[n], DType::F32).unwrap();
+        let want = eval_tensor_unary(op, &x).unwrap();
+        assert_f32_bits_eq(&format!("edge unary {op:?}"), &got, &want);
+    }
+
+    for op in [
+        TensorBinOp::Add,
+        TensorBinOp::Sub,
+        TensorBinOp::Mul,
+        TensorBinOp::Div,
+        TensorBinOp::Pow,
+        TensorBinOp::Max,
+        TensorBinOp::Min,
+    ] {
+        let expr = ElemExpr::Bin(
+            op,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        );
+        let got = eval_fused(&expr, &[x.clone(), y.clone()], &[n], DType::F32).unwrap();
+        let want = eval_tensor_bin(op, &x, &y).unwrap();
+        assert_f32_bits_eq(&format!("edge binary {op:?}"), &got, &want);
+    }
+
+    for s in [0.5f64, -0.1f64, 1.0e38f64] {
+        for op in [
+            TensorScalarOp::Add,
+            TensorScalarOp::Sub,
+            TensorScalarOp::Mul,
+            TensorScalarOp::Div,
+            TensorScalarOp::Pow,
+        ] {
+            let expr = ElemExpr::Scalar(op, s, Box::new(ElemExpr::Input(0)));
+            let got = eval_fused(&expr, &[x.clone()], &[n], DType::F32).unwrap();
+            let want = eval_tensor_scalar(op, &x, s).unwrap();
+            assert_f32_bits_eq(&format!("edge scalar {op:?} s={s}"), &got, &want);
+        }
+    }
+
+    for (lo, hi) in [
+        (-1.0f64, 1.0f64),
+        (f64::NAN, 1.0),
+        (-1.0, f64::NAN),
+        (2.0, -2.0),
+    ] {
+        let expr = ElemExpr::Clamp(Box::new(ElemExpr::Input(0)), lo, hi);
+        let got = eval_fused(&expr, &[x.clone()], &[n], DType::F32).unwrap();
+        let want = eval_clamp(&x, lo, hi).unwrap();
+        assert_f32_bits_eq(&format!("edge clamp [{lo}, {hi}]"), &got, &want);
+    }
+
+    let chain = ElemExpr::Unary(
+        TensorUnaryOp::Relu,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(ElemExpr::Unary(
+                TensorUnaryOp::Tanh,
+                Box::new(ElemExpr::Input(0)),
+            )),
+            Box::new(ElemExpr::Scalar(
+                TensorScalarOp::Mul,
+                0.5,
+                Box::new(ElemExpr::Input(1)),
+            )),
+        )),
+    );
+    let got = eval_fused(&chain, &[x.clone(), y.clone()], &[n], DType::F32).unwrap();
+    let want = eval_tensor_unary(
+        TensorUnaryOp::Relu,
+        &eval_tensor_bin(
+            TensorBinOp::Add,
+            &eval_tensor_unary(TensorUnaryOp::Tanh, &x).unwrap(),
+            &eval_tensor_scalar(TensorScalarOp::Mul, &y, 0.5).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_f32_bits_eq("edge chain", &got, &want);
+
+    // Broadcast leaves carrying NaN/Inf/signed-zero edges must match the
+    // unfused broadcast tensor chain bit-for-bit: a wrapping periodic bias
+    // across the 1024-element tile boundary, a strided 3-D broadcast and a
+    // rank-9 strided broadcast (heap index path).
+    let relu_add = ElemExpr::Unary(
+        TensorUnaryOp::Relu,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        )),
+    );
+    let check_add = |label: &str, x: &Tensor, b: &Tensor, out_shape: &[usize]| {
+        let got = eval_fused(&relu_add, &[x.clone(), b.clone()], out_shape, DType::F32).unwrap();
+        let want_add = eval_tensor_bin(TensorBinOp::Add, x, b).unwrap();
+        let want = eval_tensor_unary(TensorUnaryOp::Relu, &want_add).unwrap();
+        assert_f32_bits_eq(label, &got, &want);
+    };
+
+    let periodic_vals: Vec<f32> = (0..37).map(|i| base[(i * 5 + 2) % base.len()]).collect();
+    let periodic = Tensor::from_slice_f32(&[37], &periodic_vals).unwrap();
+    // 29 rows x 37 cols = 1073 elements exceeds one 1024-element tile; the
+    // second tile starts at flat=1024 (offset 25 in the 37-element period)
+    // and wraps around the period end inside that tile.
+    let xp_vals: Vec<f32> = (0..1073).map(|i| base[(i * 3 + 1) % base.len()]).collect();
+    let xp = Tensor::from_slice_f32(&[29, 37], &xp_vals).unwrap();
+    check_add("edge periodic broadcast", &xp, &periodic, &[29, 37]);
+
+    let x3 = Tensor::from_slice_f32(&[3, 5, 7], &vals[..105]).unwrap();
+    let b3 = Tensor::from_slice_f32(&[1, 5, 1], &periodic_vals[..5]).unwrap();
+    check_add("edge strided rank-3 broadcast", &x3, &b3, &[3, 5, 7]);
+
+    let out9 = [2usize; 9];
+    let b9_shape = [2usize, 1, 2, 1, 2, 1, 2, 1, 2];
+    let x9_vals: Vec<f32> = (0..512).map(|i| base[i % base.len()]).collect();
+    let b9_vals: Vec<f32> = (0..32).map(|i| base[(i * 7 + 3) % base.len()]).collect();
+    let x9 = Tensor::from_slice_f32(&out9, &x9_vals).unwrap();
+    let b9 = Tensor::from_slice_f32(&b9_shape, &b9_vals).unwrap();
+    check_add("edge strided rank-9 broadcast", &x9, &b9, &out9);
+}
+
+#[test]
+fn fused_f32_plan_respects_dtype_and_const_paths() {
+    use nyx_uir::eval::{
+        eval_fused, eval_fused_compiled_refs, eval_tensor_bin, eval_tensor_scalar,
+        eval_tensor_unary, CompiledFusedExpr,
+    };
+    use nyx_uir::types::{ElemExpr, TensorBinOp, TensorScalarOp, TensorUnaryOp};
+
+    let n = 37usize;
+    let x32 = Tensor::from_slice_f32(&[n], &lcg_test_f32(n, 21)).unwrap();
+    let y32 = Tensor::from_slice_f32(&[n], &lcg_test_f32(n, 22)).unwrap();
+    let x64 = Tensor::from_slice_f64(
+        &[n],
+        &x32.to_vec_f32()
+            .iter()
+            .map(|&v| v as f64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let y64 = Tensor::from_slice_f64(
+        &[n],
+        &y32.to_vec_f32()
+            .iter()
+            .map(|&v| v as f64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    // tanh(x + y): all-F32 path for F32 args/out; f64-internal path for F64
+    // out, F64 args, or mixed args.
+    let expr = ElemExpr::Unary(
+        TensorUnaryOp::Tanh,
+        Box::new(ElemExpr::Bin(
+            TensorBinOp::Add,
+            Box::new(ElemExpr::Input(0)),
+            Box::new(ElemExpr::Input(1)),
+        )),
+    );
+    let plan = CompiledFusedExpr::compile(&expr);
+    assert!(plan.has_tiled_program());
+
+    let got32 = eval_fused_compiled_refs(&plan, &[&x32, &y32], &[n], DType::F32).unwrap();
+    let want32 = eval_tensor_unary(
+        TensorUnaryOp::Tanh,
+        &eval_tensor_bin(TensorBinOp::Add, &x32, &y32).unwrap(),
+    )
+    .unwrap();
+    assert_f32_bits_eq("all-F32 plan", &got32, &want32);
+
+    // An unused non-F32 extra argument must not divert the all-F32 plan to
+    // the f64 single-rounding path.
+    let got_extra = eval_fused_compiled_refs(&plan, &[&x32, &y32, &x64], &[n], DType::F32).unwrap();
+    assert_f32_bits_eq("unused non-F32 argument", &got_extra, &want32);
+
+    let got64 = eval_fused_compiled_refs(&plan, &[&x32, &y32], &[n], DType::F64).unwrap();
+    let want64 = eval_tensor_unary(
+        TensorUnaryOp::Tanh,
+        &eval_tensor_bin(TensorBinOp::Add, &x64, &y64).unwrap(),
+    )
+    .unwrap();
+    let got64v = got64.to_vec_f64();
+    let want64v = want64.to_vec_f64();
+    for (i, (g, w)) in got64v.iter().zip(want64v.iter()).enumerate() {
+        assert_eq!(g.to_bits(), w.to_bits(), "F64 output element {i}");
+    }
+
+    let got_mixed64 = eval_fused_compiled_refs(&plan, &[&x32, &y64], &[n], DType::F64).unwrap();
+    let want_mixed64 = eval_tensor_unary(
+        TensorUnaryOp::Tanh,
+        &eval_tensor_bin(TensorBinOp::Add, &x32, &y64).unwrap(),
+    )
+    .unwrap();
+    for (i, (g, w)) in got_mixed64
+        .to_vec_f64()
+        .iter()
+        .zip(want_mixed64.to_vec_f64().iter())
+        .enumerate()
+    {
+        assert_eq!(g.to_bits(), w.to_bits(), "mixed F64 output element {i}");
+    }
+    let got_mixed32 = eval_fused_compiled_refs(&plan, &[&x32, &y64], &[n], DType::F32).unwrap();
+    let want_mixed32 = want_mixed64.cast(DType::F32);
+    assert_f32_bits_eq("mixed F32 output", &got_mixed32, &want_mixed32);
+
+    // An embedded ElemExpr::Const forces the f64 single-round path: x + 1e38
+    // in f64 followed by -1e38 recovers the original near-overflow f32 values,
+    // whereas the all-F32 per-op chain overflows to +inf on the first add.
+    let big_vals = [3.0e38f32, -3.0e38f32, 2.5e38f32, 1.0f32];
+    let big = Tensor::from_slice_f32(&[4], &big_vals).unwrap();
+    let big64 = Tensor::from_slice_f64(
+        &[4],
+        &big_vals.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let with_const = ElemExpr::Bin(
+        TensorBinOp::Sub,
+        Box::new(ElemExpr::Scalar(
+            TensorScalarOp::Add,
+            1.0e38,
+            Box::new(ElemExpr::Input(0)),
+        )),
+        Box::new(ElemExpr::Const(1.0e38)),
+    );
+    let got_const_f32 = eval_fused(&with_const, &[big.clone()], &[4], DType::F32).unwrap();
+    let got_const_f64 = eval_fused(&with_const, &[big64], &[4], DType::F32).unwrap();
+    for i in 0..4 {
+        assert!(
+            got_const_f32.to_vec_f32()[i].is_finite(),
+            "Const expression must use the f64 single-round path (element {i})"
+        );
+        assert_eq!(
+            got_const_f32.to_vec_f32()[i].to_bits(),
+            got_const_f64.to_vec_f32()[i].to_bits(),
+            "Const F32/F64 leaf parity element {i}"
+        );
+    }
+    assert_eq!(got_const_f32.to_vec_f32()[0].to_bits(), 3.0e38f32.to_bits());
+
+    let all_f32 = ElemExpr::Scalar(
+        TensorScalarOp::Add,
+        -1.0e38,
+        Box::new(ElemExpr::Scalar(
+            TensorScalarOp::Add,
+            1.0e38,
+            Box::new(ElemExpr::Input(0)),
+        )),
+    );
+    let got_f32 = eval_fused(&all_f32, &[big.clone()], &[4], DType::F32).unwrap();
+    let want_f32 = eval_tensor_scalar(
+        TensorScalarOp::Add,
+        &eval_tensor_scalar(TensorScalarOp::Add, &big, 1.0e38).unwrap(),
+        -1.0e38,
+    )
+    .unwrap();
+    assert_f32_bits_eq("all-F32 overflow chain", &got_f32, &want_f32);
+    assert!(got_f32.to_vec_f32()[0].is_infinite());
 }

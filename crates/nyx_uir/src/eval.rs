@@ -9,8 +9,8 @@ use std::cell::RefCell;
 
 use nyx_tensor::vecmath::{self, MathBinary, MathScalar, MathUnary};
 use nyx_tensor::{
-    clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, rms_norm, scalar_op, sigmoid,
-    silu, softmax, tanh, DType, Tensor,
+    clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, matmul_bias, rms_norm,
+    scalar_op, sigmoid, silu, softmax, tanh, DType, Tensor,
 };
 
 use num_bigint::BigInt;
@@ -415,6 +415,10 @@ pub fn eval_matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     matmul(a, b).map_err(terr)
 }
 
+pub fn eval_matmul_bias(a: &Tensor, b: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    matmul_bias(a, b, bias).map_err(terr)
+}
+
 pub fn eval_softmax(a: &Tensor, axis: usize) -> Result<Tensor> {
     softmax(a, axis as isize).map_err(terr)
 }
@@ -800,6 +804,44 @@ enum FusedPass {
         lhs: LeafOperand,
         rhs: LeafOperand,
     },
+    /// Fused `Unary(Bin(lhs, rhs))` written directly to the output tensor in a
+    /// single register pass (e.g. `Relu(Add(x, bias))`).
+    BinLeafLeafUnaryToOut {
+        bin: TensorBinOp,
+        unary: TensorUnaryOp,
+        lhs: LeafOperand,
+        rhs: LeafOperand,
+    },
+    /// Fused `Scalar(Bin(lhs, rhs), s)` written directly to the output.
+    BinLeafLeafScalarToOut {
+        bin: TensorBinOp,
+        scalar: TensorScalarOp,
+        s: f64,
+        lhs: LeafOperand,
+        rhs: LeafOperand,
+    },
+    /// Fused `Clamp(Bin(lhs, rhs), lo, hi)` written directly to the output.
+    BinLeafLeafClampToOut {
+        bin: TensorBinOp,
+        lhs: LeafOperand,
+        rhs: LeafOperand,
+        lo: f64,
+        hi: f64,
+    },
+    /// Fused `second(first(input))` written directly to the output.
+    UnaryLeafUnaryToOut {
+        first: TensorUnaryOp,
+        second: TensorUnaryOp,
+        input: LeafOperand,
+    },
+    /// Fused `bin(slot, scalar(leaf, s))` written directly to the output.
+    BinSlotScalarLeafToOut {
+        bin: TensorBinOp,
+        scalar: TensorScalarOp,
+        s: f64,
+        slot: usize,
+        leaf: LeafOperand,
+    },
     BinSlotLeafToOut {
         op: TensorBinOp,
         lhs: usize,
@@ -845,10 +887,88 @@ impl FusedPassProgram {
         if !c.compile_root(expr) {
             return None;
         }
+        let mut passes = c.passes;
+        fuse_final_passes(&mut passes);
         Some(FusedPassProgram {
-            passes: c.passes,
+            passes,
             max_slots: c.next_slot,
         })
+    }
+}
+
+/// Merge the last slot-producing pass with the root pass when the root
+/// consumes exactly that slot.  The two fused variants evaluate the same f64
+/// operations in the same lane order, only without materialising and
+/// reloading the intermediate slot.
+fn fuse_final_passes(passes: &mut Vec<FusedPass>) {
+    let n = passes.len();
+    if n < 2 {
+        return;
+    }
+    let last = passes[n - 1];
+    let prev = passes[n - 2];
+    let fused = match (prev, last) {
+        (
+            FusedPass::BinLeafLeafToSlot { op, lhs, rhs, dst },
+            FusedPass::UnarySlotToOut { op: uop, slot },
+        ) if dst == slot => Some(FusedPass::BinLeafLeafUnaryToOut {
+            bin: op,
+            unary: uop,
+            lhs,
+            rhs,
+        }),
+        (
+            FusedPass::BinLeafLeafToSlot { op, lhs, rhs, dst },
+            FusedPass::ScalarSlotToOut { op: sop, s, slot },
+        ) if dst == slot => Some(FusedPass::BinLeafLeafScalarToOut {
+            bin: op,
+            scalar: sop,
+            s,
+            lhs,
+            rhs,
+        }),
+        (
+            FusedPass::BinLeafLeafToSlot { op, lhs, rhs, dst },
+            FusedPass::ClampSlotToOut { lo, hi, slot },
+        ) if dst == slot => Some(FusedPass::BinLeafLeafClampToOut {
+            bin: op,
+            lhs,
+            rhs,
+            lo,
+            hi,
+        }),
+        (
+            FusedPass::UnaryLeafToSlot {
+                op: first,
+                input,
+                dst,
+            },
+            FusedPass::UnarySlotToOut { op: second, slot },
+        ) if dst == slot => Some(FusedPass::UnaryLeafUnaryToOut {
+            first,
+            second,
+            input,
+        }),
+        (
+            FusedPass::ScalarLeafToSlot {
+                op: scalar,
+                s,
+                input,
+                dst,
+            },
+            FusedPass::BinSlotSlotToOut { op: bin, lhs, rhs },
+        ) if dst == rhs && dst != lhs => Some(FusedPass::BinSlotScalarLeafToOut {
+            bin,
+            scalar,
+            s,
+            slot: lhs,
+            leaf: input,
+        }),
+        _ => None,
+    };
+    if let Some(p) = fused {
+        passes.truncate(n - 2);
+        passes.push(p);
     }
 }
 
@@ -1102,6 +1222,442 @@ impl PassCompiler {
     }
 }
 
+/// One pass of the F32 fused-pass program.  The all-F32 path increments
+/// operation-by-operation in f32 with the same per-op kernels as the unfused
+/// `nyx_tensor` F32 operators, so fusion is bit-identical to the unfused F32
+/// chain.  Every pass writes a fresh destination slot (or the output tensor)
+/// and never overwrites an operand slot, so all kernels run out-of-place on
+/// non-aliasing slices.
+#[derive(Clone, Copy, Debug)]
+enum F32Pass {
+    UnaryLeafToSlot {
+        op: TensorUnaryOp,
+        input: u32,
+        dst: usize,
+    },
+    ScalarLeafToSlot {
+        op: TensorScalarOp,
+        s: f32,
+        input: u32,
+        dst: usize,
+    },
+    ClampLeafToSlot {
+        lo: f64,
+        hi: f64,
+        input: u32,
+        dst: usize,
+    },
+    BinLeafLeafToSlot {
+        op: TensorBinOp,
+        lhs: u32,
+        rhs: u32,
+        dst: usize,
+    },
+    UnarySlotToSlot {
+        op: TensorUnaryOp,
+        src: usize,
+        dst: usize,
+    },
+    ScalarSlotToSlot {
+        op: TensorScalarOp,
+        s: f32,
+        src: usize,
+        dst: usize,
+    },
+    ClampSlotToSlot {
+        lo: f64,
+        hi: f64,
+        src: usize,
+        dst: usize,
+    },
+    BinSlotLeafToSlot {
+        op: TensorBinOp,
+        lhs: usize,
+        rhs: u32,
+        dst: usize,
+    },
+    BinLeafSlotToSlot {
+        op: TensorBinOp,
+        lhs: u32,
+        rhs: usize,
+        dst: usize,
+    },
+    BinSlotSlotToSlot {
+        op: TensorBinOp,
+        lhs: usize,
+        rhs: usize,
+        dst: usize,
+    },
+    CopyLeafToOut {
+        input: u32,
+    },
+    UnaryLeafToOut {
+        op: TensorUnaryOp,
+        input: u32,
+    },
+    ScalarLeafToOut {
+        op: TensorScalarOp,
+        s: f32,
+        input: u32,
+    },
+    ClampLeafToOut {
+        lo: f64,
+        hi: f64,
+        input: u32,
+    },
+    BinLeafLeafToOut {
+        op: TensorBinOp,
+        lhs: u32,
+        rhs: u32,
+    },
+    UnarySlotToOut {
+        op: TensorUnaryOp,
+        src: usize,
+    },
+    ScalarSlotToOut {
+        op: TensorScalarOp,
+        s: f32,
+        src: usize,
+    },
+    ClampSlotToOut {
+        lo: f64,
+        hi: f64,
+        src: usize,
+    },
+    BinSlotLeafToOut {
+        op: TensorBinOp,
+        lhs: usize,
+        rhs: u32,
+    },
+    BinLeafSlotToOut {
+        op: TensorBinOp,
+        lhs: u32,
+        rhs: usize,
+    },
+    BinSlotSlotToOut {
+        op: TensorBinOp,
+        lhs: usize,
+        rhs: usize,
+    },
+}
+
+/// Maximum live slots in the compiled all-F32 pass program.  Expressions
+/// whose shape needs more live slots (for example a long comb of
+/// `(a*b) + ((a*b) + ...)` whose compiler allocates one extra slot per level)
+/// use the tiled F32 tree fallback, which applies the same per-op kernels and
+/// keeps the all-F32 bit-identical semantics.  The cap bounds tile scratch to
+/// `(F32_SLOTS_MAX + leaves) * FUSED_TILE * 4` bytes.
+const F32_SLOTS_MAX: usize = 256;
+
+#[derive(Clone, Debug)]
+struct F32PassProgram {
+    passes: Vec<F32Pass>,
+    max_slots: usize,
+}
+
+/// Result of compiling an expression for the all-F32 evaluator.
+#[derive(Clone, Debug)]
+enum F32Plan {
+    /// Tiled SSA-style pass program.
+    Program(F32PassProgram),
+    /// The expression contains `ElemExpr::Const`, so it must use the f64
+    /// single-rounding path.
+    F64Only,
+    /// The expression needs more than `F32_SLOTS_MAX` live slots; evaluate it
+    /// tile by tile with the F32 tree fallback (same per-op F32 kernels).
+    Tree(ElemExpr),
+}
+
+fn expr_contains_const(expr: &ElemExpr) -> bool {
+    match expr {
+        ElemExpr::Input(_) => false,
+        ElemExpr::Const(_) => true,
+        ElemExpr::Unary(_, a) | ElemExpr::Scalar(_, _, a) | ElemExpr::Clamp(a, _, _) => {
+            expr_contains_const(a)
+        }
+        ElemExpr::Bin(_, a, b) => expr_contains_const(a) || expr_contains_const(b),
+    }
+}
+
+impl F32PassProgram {
+    /// Compile an expression containing no embedded F64 constants into
+    /// SSA-style f32 passes.  A constant-bearing expression yields
+    /// [`F32Plan::F64Only`] (it must use the f64 single-round semantics); an
+    /// expression exceeding the slot cap yields [`F32Plan::Tree`].
+    fn compile(expr: &ElemExpr) -> F32Plan {
+        let mut c = F32PassCompiler {
+            passes: Vec::new(),
+            free: Vec::new(),
+            next_slot: 0,
+        };
+        if !c.compile_root(expr) {
+            return if expr_contains_const(expr) {
+                F32Plan::F64Only
+            } else {
+                F32Plan::Tree(expr.clone())
+            };
+        }
+        F32Plan::Program(F32PassProgram {
+            passes: c.passes,
+            max_slots: c.next_slot,
+        })
+    }
+}
+
+enum F32Operand {
+    Leaf(u32),
+    Slot(usize),
+}
+
+struct F32PassCompiler {
+    passes: Vec<F32Pass>,
+    free: Vec<usize>,
+    next_slot: usize,
+}
+
+impl F32PassCompiler {
+    fn alloc(&mut self) -> Option<usize> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next_slot >= F32_SLOTS_MAX {
+            return None;
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        Some(slot)
+    }
+
+    fn free(&mut self, slot: usize) {
+        self.free.push(slot);
+    }
+
+    fn compile_operand(&mut self, expr: &ElemExpr) -> Option<F32Operand> {
+        match expr {
+            ElemExpr::Input(i) => Some(F32Operand::Leaf(*i)),
+            ElemExpr::Const(_) => None,
+            ElemExpr::Unary(op, a) => {
+                let child = self.compile_operand(a)?;
+                let dst = self.alloc()?;
+                match child {
+                    F32Operand::Leaf(input) => {
+                        self.passes.push(F32Pass::UnaryLeafToSlot {
+                            op: *op,
+                            input,
+                            dst,
+                        });
+                    }
+                    F32Operand::Slot(src) => {
+                        debug_assert_ne!(src, dst);
+                        self.passes
+                            .push(F32Pass::UnarySlotToSlot { op: *op, src, dst });
+                        self.free(src);
+                    }
+                }
+                Some(F32Operand::Slot(dst))
+            }
+            ElemExpr::Scalar(op, s, a) => {
+                let child = self.compile_operand(a)?;
+                let dst = self.alloc()?;
+                let s = *s as f32;
+                match child {
+                    F32Operand::Leaf(input) => {
+                        self.passes.push(F32Pass::ScalarLeafToSlot {
+                            op: *op,
+                            s,
+                            input,
+                            dst,
+                        });
+                    }
+                    F32Operand::Slot(src) => {
+                        debug_assert_ne!(src, dst);
+                        self.passes.push(F32Pass::ScalarSlotToSlot {
+                            op: *op,
+                            s,
+                            src,
+                            dst,
+                        });
+                        self.free(src);
+                    }
+                }
+                Some(F32Operand::Slot(dst))
+            }
+            ElemExpr::Clamp(a, lo, hi) => {
+                let child = self.compile_operand(a)?;
+                let dst = self.alloc()?;
+                match child {
+                    F32Operand::Leaf(input) => {
+                        self.passes.push(F32Pass::ClampLeafToSlot {
+                            lo: *lo,
+                            hi: *hi,
+                            input,
+                            dst,
+                        });
+                    }
+                    F32Operand::Slot(src) => {
+                        debug_assert_ne!(src, dst);
+                        self.passes.push(F32Pass::ClampSlotToSlot {
+                            lo: *lo,
+                            hi: *hi,
+                            src,
+                            dst,
+                        });
+                        self.free(src);
+                    }
+                }
+                Some(F32Operand::Slot(dst))
+            }
+            ElemExpr::Bin(op, a, b) => {
+                let lhs = self.compile_operand(a)?;
+                let rhs = self.compile_operand(b)?;
+                let dst = self.alloc()?;
+                match (lhs, rhs) {
+                    (F32Operand::Leaf(lhs), F32Operand::Leaf(rhs)) => {
+                        self.passes.push(F32Pass::BinLeafLeafToSlot {
+                            op: *op,
+                            lhs,
+                            rhs,
+                            dst,
+                        });
+                    }
+                    (F32Operand::Slot(lhs), F32Operand::Leaf(rhs)) => {
+                        debug_assert_ne!(lhs, dst);
+                        self.passes.push(F32Pass::BinSlotLeafToSlot {
+                            op: *op,
+                            lhs,
+                            rhs,
+                            dst,
+                        });
+                        self.free(lhs);
+                    }
+                    (F32Operand::Leaf(lhs), F32Operand::Slot(rhs)) => {
+                        debug_assert_ne!(rhs, dst);
+                        self.passes.push(F32Pass::BinLeafSlotToSlot {
+                            op: *op,
+                            lhs,
+                            rhs,
+                            dst,
+                        });
+                        self.free(rhs);
+                    }
+                    (F32Operand::Slot(lhs), F32Operand::Slot(rhs)) => {
+                        debug_assert_ne!(lhs, rhs);
+                        debug_assert_ne!(lhs, dst);
+                        debug_assert_ne!(rhs, dst);
+                        self.passes.push(F32Pass::BinSlotSlotToSlot {
+                            op: *op,
+                            lhs,
+                            rhs,
+                            dst,
+                        });
+                        self.free(lhs);
+                        self.free(rhs);
+                    }
+                }
+                Some(F32Operand::Slot(dst))
+            }
+        }
+    }
+
+    fn compile_root(&mut self, expr: &ElemExpr) -> bool {
+        match expr {
+            ElemExpr::Input(i) => {
+                self.passes.push(F32Pass::CopyLeafToOut { input: *i });
+                true
+            }
+            ElemExpr::Const(_) => false,
+            ElemExpr::Unary(op, a) => {
+                let Some(child) = self.compile_operand(a) else {
+                    return false;
+                };
+                match child {
+                    F32Operand::Leaf(input) => {
+                        self.passes.push(F32Pass::UnaryLeafToOut { op: *op, input });
+                    }
+                    F32Operand::Slot(src) => {
+                        self.passes.push(F32Pass::UnarySlotToOut { op: *op, src });
+                        self.free(src);
+                    }
+                }
+                true
+            }
+            ElemExpr::Scalar(op, s, a) => {
+                let Some(child) = self.compile_operand(a) else {
+                    return false;
+                };
+                let s = *s as f32;
+                match child {
+                    F32Operand::Leaf(input) => {
+                        self.passes
+                            .push(F32Pass::ScalarLeafToOut { op: *op, s, input });
+                    }
+                    F32Operand::Slot(src) => {
+                        self.passes
+                            .push(F32Pass::ScalarSlotToOut { op: *op, s, src });
+                        self.free(src);
+                    }
+                }
+                true
+            }
+            ElemExpr::Clamp(a, lo, hi) => {
+                let Some(child) = self.compile_operand(a) else {
+                    return false;
+                };
+                match child {
+                    F32Operand::Leaf(input) => {
+                        self.passes.push(F32Pass::ClampLeafToOut {
+                            lo: *lo,
+                            hi: *hi,
+                            input,
+                        });
+                    }
+                    F32Operand::Slot(src) => {
+                        self.passes.push(F32Pass::ClampSlotToOut {
+                            lo: *lo,
+                            hi: *hi,
+                            src,
+                        });
+                        self.free(src);
+                    }
+                }
+                true
+            }
+            ElemExpr::Bin(op, a, b) => {
+                let Some(lhs) = self.compile_operand(a) else {
+                    return false;
+                };
+                let Some(rhs) = self.compile_operand(b) else {
+                    return false;
+                };
+                match (lhs, rhs) {
+                    (F32Operand::Leaf(lhs), F32Operand::Leaf(rhs)) => {
+                        self.passes
+                            .push(F32Pass::BinLeafLeafToOut { op: *op, lhs, rhs });
+                    }
+                    (F32Operand::Slot(lhs), F32Operand::Leaf(rhs)) => {
+                        self.passes
+                            .push(F32Pass::BinSlotLeafToOut { op: *op, lhs, rhs });
+                        self.free(lhs);
+                    }
+                    (F32Operand::Leaf(lhs), F32Operand::Slot(rhs)) => {
+                        self.passes
+                            .push(F32Pass::BinLeafSlotToOut { op: *op, lhs, rhs });
+                        self.free(rhs);
+                    }
+                    (F32Operand::Slot(lhs), F32Operand::Slot(rhs)) => {
+                        debug_assert_ne!(lhs, rhs);
+                        self.passes
+                            .push(F32Pass::BinSlotSlotToOut { op: *op, lhs, rhs });
+                        self.free(lhs);
+                        self.free(rhs);
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
 /// Precompiled vector-slot program for the tiled fused evaluator.
 #[derive(Clone, Debug)]
 struct TiledFusedProgram {
@@ -1123,6 +1679,11 @@ struct TiledFusedProgram {
 #[derive(Clone, Debug)]
 pub struct CompiledFusedExpr {
     tiled: Option<TiledFusedProgram>,
+    f32_plan: F32Plan,
+    /// Input indices actually referenced by the expression, in first-use
+    /// order.  The all-F32 dispatch checks the dtypes of these operands only,
+    /// so an unused extra argument cannot change the selected numeric path.
+    used_inputs: Vec<u32>,
     tape: Option<Vec<FusedTapeOp>>,
     tree: Option<ElemExpr>,
     op_count: usize,
@@ -1132,6 +1693,8 @@ impl CompiledFusedExpr {
     /// Compile `expr` into a reusable fused-evaluation plan.
     pub fn compile(expr: &ElemExpr) -> CompiledFusedExpr {
         let op_count = expr.op_count();
+        let mut used_inputs = Vec::new();
+        expr.used_inputs(&mut used_inputs);
         let mut tiled = None;
         let mut vops: Vec<VecOp> = Vec::with_capacity(op_count + 2);
         let mut vstack: Vec<usize> = Vec::with_capacity(8);
@@ -1145,6 +1708,7 @@ impl CompiledFusedExpr {
                 passes,
             });
         }
+        let f32_plan = F32PassProgram::compile(expr);
         let mut tape = Vec::with_capacity(op_count * 2 + 1);
         let mut depth = 0usize;
         let mut max_depth = 0usize;
@@ -1160,6 +1724,8 @@ impl CompiledFusedExpr {
         };
         CompiledFusedExpr {
             tiled,
+            f32_plan,
+            used_inputs,
             tape,
             tree,
             op_count,
@@ -1429,6 +1995,38 @@ fn run_fused_vec_tile(
     }
 }
 
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Tile length such that every periodic leaf with period `<= FUSED_TILE` and a
+/// common divisor `>= 64` has its tiles start at a multiple of its period and
+/// fit inside one period; those leaves are then borrowed contiguously with no
+/// copy.
+fn choose_tile_len(access: &[LeafAccess]) -> usize {
+    let mut g = 0usize;
+    for a in access {
+        if let LeafAccess::Periodic(p) = *a {
+            if p == 0 {
+                return FUSED_TILE;
+            }
+            if p <= FUSED_TILE {
+                g = gcd_usize(g, p);
+            }
+        }
+    }
+    if g >= 64 {
+        g
+    } else {
+        FUSED_TILE
+    }
+}
+
 /// Tile-pass AVX evaluator for compiled fused expressions.
 ///
 /// `FusedPassProgram` lowers the expression into passes over slot-sized
@@ -1440,7 +2038,8 @@ fn run_fused_vec_tile(
 /// pass/tile instead of once per vector.  All arithmetic is still evaluated in
 /// f64 and rounded once to the output dtype; tails of fewer than four lanes
 /// use the scalar reference helpers from `vecmath`, so results are identical
-/// to the tiled slice fallback.
+/// to the tiled slice fallback.  This is the f64 path; all-F32 expressions
+/// take the separate F32 evaluator below.
 #[cfg(target_arch = "x86_64")]
 mod fused_avx {
     use super::*;
@@ -1628,6 +2227,24 @@ mod fused_avx {
         len: usize,
     ) {
         let mut i = 0usize;
+        // Four independent vectors per iteration expose enough instruction-level
+        // parallelism to hide the latency of the long transcendental chains
+        // (exp/tanh/sigmoid) and the vdivpd in sigmoid.
+        while i + 16 <= len {
+            let v0 = load4::<LK>(leaf, i);
+            let v1 = load4::<LK>(leaf, i + 4);
+            let v2 = load4::<LK>(leaf, i + 8);
+            let v3 = load4::<LK>(leaf, i + 12);
+            let r0 = vecmath::avx4_unary_tag::<OP>(v0);
+            let r1 = vecmath::avx4_unary_tag::<OP>(v1);
+            let r2 = vecmath::avx4_unary_tag::<OP>(v2);
+            let r3 = vecmath::avx4_unary_tag::<OP>(v3);
+            store4::<OUT>(dst, i, r0);
+            store4::<OUT>(dst, i + 4, r1);
+            store4::<OUT>(dst, i + 8, r2);
+            store4::<OUT>(dst, i + 12, r3);
+            i += 16;
+        }
         while i + 4 <= len {
             let v = load4::<LK>(leaf, i);
             store4::<OUT>(dst, i, vecmath::avx4_unary_tag::<OP>(v));
@@ -1710,6 +2327,178 @@ mod fused_avx {
                 i,
                 vecmath::binary_scalar_f64(binary_math::<OP>(), a, b),
             );
+            i += 1;
+        }
+    }
+
+    /// Fused `unary(binary(lhs, rhs))` in one register pass.  Every lane sees
+    /// the same f64 binary result the two-pass program would have stored in
+    /// its slot, then the same unary kernel (vector lanes in groups of four
+    /// from the tile start, scalar tail).
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn kernel_bin_leaf_leaf_unary<
+        const BOP: u8,
+        const UOP: u8,
+        const LA: u8,
+        const LB: u8,
+        const OUT: u8,
+    >(
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let a0 = load4::<LA>(lhs, i);
+            let b0 = load4::<LB>(rhs, i);
+            let v0 = vecmath::avx4_binary_tag::<BOP>(a0, b0);
+            let r0 = vecmath::avx4_unary_tag::<UOP>(v0);
+            store4::<OUT>(dst, i, r0);
+            let a1 = load4::<LA>(lhs, i + 4);
+            let b1 = load4::<LB>(rhs, i + 4);
+            let v1 = vecmath::avx4_binary_tag::<BOP>(a1, b1);
+            let r1 = vecmath::avx4_unary_tag::<UOP>(v1);
+            store4::<OUT>(dst, i + 4, r1);
+            i += 8;
+        }
+        while i + 4 <= len {
+            let a = load4::<LA>(lhs, i);
+            let b = load4::<LB>(rhs, i);
+            let v = vecmath::avx4_binary_tag::<BOP>(a, b);
+            store4::<OUT>(dst, i, vecmath::avx4_unary_tag::<UOP>(v));
+            i += 4;
+        }
+        while i < len {
+            let a = load1::<LA>(lhs, i);
+            let b = load1::<LB>(rhs, i);
+            let v = vecmath::binary_scalar_f64(binary_math::<BOP>(), a, b);
+            let r = vecmath::unary_scalar_f64(unary_math::<UOP>(), v);
+            store1::<OUT>(dst, i, r);
+            i += 1;
+        }
+    }
+
+    /// Fused `scalar(binary(lhs, rhs), s)` in one register pass.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn kernel_bin_leaf_leaf_scalar<
+        const BOP: u8,
+        const SOP: u8,
+        const LA: u8,
+        const LB: u8,
+        const OUT: u8,
+    >(
+        s: f64,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let a = load4::<LA>(lhs, i);
+            let b = load4::<LB>(rhs, i);
+            let v = vecmath::avx4_binary_tag::<BOP>(a, b);
+            store4::<OUT>(dst, i, vecmath::avx4_scalar_tag::<SOP>(s, v));
+            i += 4;
+        }
+        while i < len {
+            let a = load1::<LA>(lhs, i);
+            let b = load1::<LB>(rhs, i);
+            let v = vecmath::binary_scalar_f64(binary_math::<BOP>(), a, b);
+            let r = vecmath::scalar_scalar_f64(scalar_math::<SOP>(), v, s);
+            store1::<OUT>(dst, i, r);
+            i += 1;
+        }
+    }
+
+    /// Fused `clamp(binary(lhs, rhs), lo, hi)` in one register pass.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn kernel_bin_leaf_leaf_clamp<
+        const BOP: u8,
+        const LA: u8,
+        const LB: u8,
+        const OUT: u8,
+    >(
+        lo: f64,
+        hi: f64,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let a = load4::<LA>(lhs, i);
+            let b = load4::<LB>(rhs, i);
+            let v = vecmath::avx4_binary_tag::<BOP>(a, b);
+            store4::<OUT>(dst, i, vecmath::avx4_clamp(v, lo, hi));
+            i += 4;
+        }
+        while i < len {
+            let a = load1::<LA>(lhs, i);
+            let b = load1::<LB>(rhs, i);
+            let v = vecmath::binary_scalar_f64(binary_math::<BOP>(), a, b);
+            store1::<OUT>(dst, i, vecmath::clamp_scalar_f64(v, lo, hi));
+            i += 1;
+        }
+    }
+
+    /// Fused `bin(slot, scalar(leaf, s))` in one register pass.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn kernel_bin_slot_scalar_leaf<
+        const BOP: u8,
+        const SOP: u8,
+        const LB: u8,
+        const OUT: u8,
+    >(
+        s: f64,
+        slot: *const f64,
+        leaf: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let a = load_slot4(slot, i);
+            let b = load4::<LB>(leaf, i);
+            let b = vecmath::avx4_scalar_tag::<SOP>(s, b);
+            store4::<OUT>(dst, i, vecmath::avx4_binary_tag::<BOP>(a, b));
+            i += 4;
+        }
+        while i < len {
+            let a = *slot.add(i);
+            let b = load1::<LB>(leaf, i);
+            let b = vecmath::scalar_scalar_f64(scalar_math::<SOP>(), b, s);
+            let r = vecmath::binary_scalar_f64(binary_math::<BOP>(), a, b);
+            store1::<OUT>(dst, i, r);
+            i += 1;
+        }
+    }
+
+    /// Fused `second(first(leaf))` in one register pass.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn kernel_unary_leaf_unary<const U1: u8, const U2: u8, const LK: u8, const OUT: u8>(
+        leaf: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let v = load4::<LK>(leaf, i);
+            let v = vecmath::avx4_unary_tag::<U1>(v);
+            store4::<OUT>(dst, i, vecmath::avx4_unary_tag::<U2>(v));
+            i += 4;
+        }
+        while i < len {
+            let v = load1::<LK>(leaf, i);
+            let v = vecmath::unary_scalar_f64(unary_math::<U1>(), v);
+            store1::<OUT>(dst, i, vecmath::unary_scalar_f64(unary_math::<U2>(), v));
             i += 1;
         }
     }
@@ -1803,6 +2592,21 @@ mod fused_avx {
         len: usize,
     ) {
         let mut i = 0usize;
+        while i + 16 <= len {
+            let v0 = load_slot4(slot, i);
+            let v1 = load_slot4(slot, i + 4);
+            let v2 = load_slot4(slot, i + 8);
+            let v3 = load_slot4(slot, i + 12);
+            let r0 = vecmath::avx4_unary_tag::<OP>(v0);
+            let r1 = vecmath::avx4_unary_tag::<OP>(v1);
+            let r2 = vecmath::avx4_unary_tag::<OP>(v2);
+            let r3 = vecmath::avx4_unary_tag::<OP>(v3);
+            store4::<OUT>(dst, i, r0);
+            store4::<OUT>(dst, i + 4, r1);
+            store4::<OUT>(dst, i + 8, r2);
+            store4::<OUT>(dst, i + 12, r3);
+            i += 16;
+        }
         while i + 4 <= len {
             let v = load_slot4(slot, i);
             store4::<OUT>(dst, i, vecmath::avx4_unary_tag::<OP>(v));
@@ -1987,6 +2791,421 @@ mod fused_avx {
         };
     }
 
+    // Fused output passes only ever write to the output tensor, so their
+    // output-kind dispatch omits the slot destination and halves the
+    // instantiation count of the fused kernels.
+    macro_rules! with_out_ff {
+        ($ok:expr, $f:ident, $($cg:ident),+ ; $($arg:expr),*) => {
+            match $ok {
+                OUT_F32 => $f::<$($cg,)* OUT_F32>($($arg),*),
+                OUT_F64 => $f::<$($cg,)* OUT_F64>($($arg),*),
+                _ => unreachable!("fused output pass must write to the output tensor"),
+            }
+        };
+    }
+
+    macro_rules! leaf_ff {
+        ($lk:expr, $ok:expr, $f:ident ; $($arg:expr),*) => {
+            match $lk {
+                K_F64 => with_out_ff!($ok, $f, K_F64 ; $($arg),*),
+                K_F32 => with_out_ff!($ok, $f, K_F32 ; $($arg),*),
+                K_SPLAT => with_out_ff!($ok, $f, K_SPLAT ; $($arg),*),
+                _ => unreachable!("invalid leaf kind"),
+            }
+        };
+    }
+
+    macro_rules! leaf_pair_ff {
+        ($la:expr, $lb:expr, $ok:expr, $f:ident ; $($arg:expr),*) => {
+            match $la {
+                K_F64 => match $lb {
+                    K_F64 => with_out_ff!($ok, $f, K_F64, K_F64 ; $($arg),*),
+                    K_F32 => with_out_ff!($ok, $f, K_F64, K_F32 ; $($arg),*),
+                    K_SPLAT => with_out_ff!($ok, $f, K_F64, K_SPLAT ; $($arg),*),
+                    _ => unreachable!("invalid leaf kind"),
+                },
+                K_F32 => match $lb {
+                    K_F64 => with_out_ff!($ok, $f, K_F32, K_F64 ; $($arg),*),
+                    K_F32 => with_out_ff!($ok, $f, K_F32, K_F32 ; $($arg),*),
+                    K_SPLAT => with_out_ff!($ok, $f, K_F32, K_SPLAT ; $($arg),*),
+                    _ => unreachable!("invalid leaf kind"),
+                },
+                K_SPLAT => match $lb {
+                    K_F64 => with_out_ff!($ok, $f, K_SPLAT, K_F64 ; $($arg),*),
+                    K_F32 => with_out_ff!($ok, $f, K_SPLAT, K_F32 ; $($arg),*),
+                    K_SPLAT => with_out_ff!($ok, $f, K_SPLAT, K_SPLAT ; $($arg),*),
+                    _ => unreachable!("invalid leaf kind"),
+                },
+                _ => unreachable!("invalid leaf kind"),
+            }
+        };
+    }
+
+    macro_rules! dispatch_bin_scalar {
+        ($bop:expr, $sop:expr, $la:ident, $lb:ident, $out:ident, $f:ident ; $($arg:expr),*) => {
+            match $bop {
+                B_ADD => match $sop {
+                    S_ADD => $f::<B_ADD, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_ADD, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_ADD, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_ADD, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_ADD, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_SUB => match $sop {
+                    S_ADD => $f::<B_SUB, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_SUB, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_SUB, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_SUB, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_SUB, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_MUL => match $sop {
+                    S_ADD => $f::<B_MUL, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_MUL, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_MUL, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_MUL, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_MUL, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_DIV => match $sop {
+                    S_ADD => $f::<B_DIV, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_DIV, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_DIV, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_DIV, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_DIV, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_POW => match $sop {
+                    S_ADD => $f::<B_POW, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_POW, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_POW, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_POW, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_POW, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_MAX => match $sop {
+                    S_ADD => $f::<B_MAX, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_MAX, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_MAX, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_MAX, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_MAX, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_MIN => match $sop {
+                    S_ADD => $f::<B_MIN, S_ADD, $la, $lb, $out>($($arg),*),
+                    S_SUB => $f::<B_MIN, S_SUB, $la, $lb, $out>($($arg),*),
+                    S_MUL => $f::<B_MIN, S_MUL, $la, $lb, $out>($($arg),*),
+                    S_DIV => $f::<B_MIN, S_DIV, $la, $lb, $out>($($arg),*),
+                    S_POW => $f::<B_MIN, S_POW, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                _ => unreachable!("invalid binary op tag"),
+            }
+        };
+    }
+
+    macro_rules! dispatch_bin_scalar_l {
+        ($bop:expr, $sop:expr, $lk:ident, $out:ident, $f:ident ; $($arg:expr),*) => {
+            match $bop {
+                B_ADD => match $sop {
+                    S_ADD => $f::<B_ADD, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_ADD, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_ADD, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_ADD, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_ADD, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_SUB => match $sop {
+                    S_ADD => $f::<B_SUB, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_SUB, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_SUB, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_SUB, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_SUB, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_MUL => match $sop {
+                    S_ADD => $f::<B_MUL, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_MUL, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_MUL, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_MUL, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_MUL, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_DIV => match $sop {
+                    S_ADD => $f::<B_DIV, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_DIV, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_DIV, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_DIV, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_DIV, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_POW => match $sop {
+                    S_ADD => $f::<B_POW, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_POW, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_POW, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_POW, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_POW, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_MAX => match $sop {
+                    S_ADD => $f::<B_MAX, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_MAX, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_MAX, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_MAX, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_MAX, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                B_MIN => match $sop {
+                    S_ADD => $f::<B_MIN, S_ADD, $lk, $out>($($arg),*),
+                    S_SUB => $f::<B_MIN, S_SUB, $lk, $out>($($arg),*),
+                    S_MUL => $f::<B_MIN, S_MUL, $lk, $out>($($arg),*),
+                    S_DIV => $f::<B_MIN, S_DIV, $lk, $out>($($arg),*),
+                    S_POW => $f::<B_MIN, S_POW, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid scalar op tag"),
+                },
+                _ => unreachable!("invalid binary op tag"),
+            }
+        };
+    }
+
+    macro_rules! dispatch_bin_unary {
+        ($bop:expr, $uop:expr, $la:ident, $lb:ident, $out:ident, $f:ident ; $($arg:expr),*) => {
+            match $bop {
+                B_ADD => match $uop {
+                    U_NEG => $f::<B_ADD, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_ADD, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_ADD, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_ADD, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_ADD, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_ADD, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_ADD, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_ADD, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_ADD, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_ADD, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                B_SUB => match $uop {
+                    U_NEG => $f::<B_SUB, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_SUB, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_SUB, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_SUB, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_SUB, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_SUB, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_SUB, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_SUB, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_SUB, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_SUB, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                B_MUL => match $uop {
+                    U_NEG => $f::<B_MUL, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_MUL, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_MUL, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_MUL, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_MUL, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_MUL, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_MUL, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_MUL, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_MUL, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_MUL, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                B_DIV => match $uop {
+                    U_NEG => $f::<B_DIV, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_DIV, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_DIV, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_DIV, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_DIV, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_DIV, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_DIV, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_DIV, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_DIV, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_DIV, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                B_POW => match $uop {
+                    U_NEG => $f::<B_POW, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_POW, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_POW, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_POW, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_POW, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_POW, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_POW, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_POW, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_POW, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_POW, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                B_MAX => match $uop {
+                    U_NEG => $f::<B_MAX, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_MAX, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_MAX, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_MAX, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_MAX, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_MAX, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_MAX, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_MAX, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_MAX, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_MAX, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                B_MIN => match $uop {
+                    U_NEG => $f::<B_MIN, U_NEG, $la, $lb, $out>($($arg),*),
+                    U_ABS => $f::<B_MIN, U_ABS, $la, $lb, $out>($($arg),*),
+                    U_SQRT => $f::<B_MIN, U_SQRT, $la, $lb, $out>($($arg),*),
+                    U_EXP => $f::<B_MIN, U_EXP, $la, $lb, $out>($($arg),*),
+                    U_LOG => $f::<B_MIN, U_LOG, $la, $lb, $out>($($arg),*),
+                    U_TANH => $f::<B_MIN, U_TANH, $la, $lb, $out>($($arg),*),
+                    U_SIGMOID => $f::<B_MIN, U_SIGMOID, $la, $lb, $out>($($arg),*),
+                    U_RELU => $f::<B_MIN, U_RELU, $la, $lb, $out>($($arg),*),
+                    U_GELU => $f::<B_MIN, U_GELU, $la, $lb, $out>($($arg),*),
+                    U_SILU => $f::<B_MIN, U_SILU, $la, $lb, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                _ => unreachable!("invalid binary op tag"),
+            }
+        };
+    }
+
+    macro_rules! dispatch_unary_pair {
+        ($u1:expr, $u2:expr, $lk:ident, $out:ident, $f:ident ; $($arg:expr),*) => {
+            match $u1 {
+                U_NEG => match $u2 {
+                    U_NEG => $f::<U_NEG, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_NEG, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_NEG, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_NEG, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_NEG, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_NEG, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_NEG, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_NEG, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_NEG, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_NEG, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_ABS => match $u2 {
+                    U_NEG => $f::<U_ABS, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_ABS, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_ABS, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_ABS, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_ABS, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_ABS, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_ABS, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_ABS, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_ABS, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_ABS, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_SQRT => match $u2 {
+                    U_NEG => $f::<U_SQRT, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_SQRT, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_SQRT, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_SQRT, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_SQRT, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_SQRT, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_SQRT, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_SQRT, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_SQRT, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_SQRT, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_EXP => match $u2 {
+                    U_NEG => $f::<U_EXP, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_EXP, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_EXP, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_EXP, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_EXP, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_EXP, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_EXP, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_EXP, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_EXP, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_EXP, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_LOG => match $u2 {
+                    U_NEG => $f::<U_LOG, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_LOG, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_LOG, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_LOG, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_LOG, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_LOG, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_LOG, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_LOG, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_LOG, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_LOG, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_TANH => match $u2 {
+                    U_NEG => $f::<U_TANH, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_TANH, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_TANH, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_TANH, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_TANH, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_TANH, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_TANH, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_TANH, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_TANH, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_TANH, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_SIGMOID => match $u2 {
+                    U_NEG => $f::<U_SIGMOID, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_SIGMOID, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_SIGMOID, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_SIGMOID, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_SIGMOID, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_SIGMOID, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_SIGMOID, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_SIGMOID, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_SIGMOID, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_SIGMOID, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_RELU => match $u2 {
+                    U_NEG => $f::<U_RELU, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_RELU, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_RELU, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_RELU, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_RELU, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_RELU, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_RELU, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_RELU, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_RELU, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_RELU, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_GELU => match $u2 {
+                    U_NEG => $f::<U_GELU, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_GELU, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_GELU, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_GELU, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_GELU, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_GELU, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_GELU, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_GELU, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_GELU, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_GELU, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                U_SILU => match $u2 {
+                    U_NEG => $f::<U_SILU, U_NEG, $lk, $out>($($arg),*),
+                    U_ABS => $f::<U_SILU, U_ABS, $lk, $out>($($arg),*),
+                    U_SQRT => $f::<U_SILU, U_SQRT, $lk, $out>($($arg),*),
+                    U_EXP => $f::<U_SILU, U_EXP, $lk, $out>($($arg),*),
+                    U_LOG => $f::<U_SILU, U_LOG, $lk, $out>($($arg),*),
+                    U_TANH => $f::<U_SILU, U_TANH, $lk, $out>($($arg),*),
+                    U_SIGMOID => $f::<U_SILU, U_SIGMOID, $lk, $out>($($arg),*),
+                    U_RELU => $f::<U_SILU, U_RELU, $lk, $out>($($arg),*),
+                    U_GELU => $f::<U_SILU, U_GELU, $lk, $out>($($arg),*),
+                    U_SILU => $f::<U_SILU, U_SILU, $lk, $out>($($arg),*),
+                    _ => unreachable!("invalid unary op tag"),
+                },
+                _ => unreachable!("invalid unary op tag"),
+            }
+        };
+    }
+
     macro_rules! with_out0 {
         ($ok:expr, $f:ident ; $($arg:expr),*) => {
             match $ok {
@@ -2050,6 +3269,189 @@ mod fused_avx {
     #[target_feature(enable = "avx")]
     unsafe fn run_bin_leaf_leaf(op: u8, lhs: LeafRaw, rhs: LeafRaw, dst: OutRaw, len: usize) {
         leaf_leaf_out!(lhs.kind, rhs.kind, dst.kind, run_bin_leaf_leaf_ab ; op, lhs, rhs, dst, len);
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_unary_lbo<const LA: u8, const LB: u8, const OUT: u8>(
+        bop: u8,
+        uop: u8,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        dispatch_bin_unary!(
+            bop,
+            uop,
+            LA,
+            LB,
+            OUT,
+            kernel_bin_leaf_leaf_unary ;
+            lhs, rhs, dst, len
+        );
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_leaf_leaf_unary(
+        bop: u8,
+        uop: u8,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        leaf_pair_ff!(
+            lhs.kind,
+            rhs.kind,
+            dst.kind,
+            run_bin_unary_lbo ;
+            bop, uop, lhs, rhs, dst, len
+        );
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_scalar_lbo<const LA: u8, const LB: u8, const OUT: u8>(
+        bop: u8,
+        sop: u8,
+        s: f64,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        dispatch_bin_scalar!(
+            bop,
+            sop,
+            LA,
+            LB,
+            OUT,
+            kernel_bin_leaf_leaf_scalar ;
+            s, lhs, rhs, dst, len
+        );
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_leaf_leaf_scalar(
+        bop: u8,
+        sop: u8,
+        s: f64,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        leaf_pair_ff!(
+            lhs.kind,
+            rhs.kind,
+            dst.kind,
+            run_bin_scalar_lbo ;
+            bop, sop, s, lhs, rhs, dst, len
+        );
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_clamp_lbo<const LA: u8, const LB: u8, const OUT: u8>(
+        bop: u8,
+        lo: f64,
+        hi: f64,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        match_b_op!(
+            bop,
+            kernel_bin_leaf_leaf_clamp,
+            LA,
+            LB,
+            OUT ;
+            lo, hi, lhs, rhs, dst, len
+        );
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_leaf_leaf_clamp(
+        bop: u8,
+        lo: f64,
+        hi: f64,
+        lhs: LeafRaw,
+        rhs: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        leaf_pair_ff!(
+            lhs.kind,
+            rhs.kind,
+            dst.kind,
+            run_bin_clamp_lbo ;
+            bop, lo, hi, lhs, rhs, dst, len
+        );
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn run_unary_pair_ko<const LK: u8, const OUT: u8>(
+        u1: u8,
+        u2: u8,
+        leaf: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        dispatch_unary_pair!(
+            u1,
+            u2,
+            LK,
+            OUT,
+            kernel_unary_leaf_unary ;
+            leaf, dst, len
+        );
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn run_unary_leaf_unary(u1: u8, u2: u8, leaf: LeafRaw, dst: OutRaw, len: usize) {
+        leaf_ff!(leaf.kind, dst.kind, run_unary_pair_ko ; u1, u2, leaf, dst, len);
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_slot_scalar_leaf_lo<const LB: u8, const OUT: u8>(
+        bop: u8,
+        sop: u8,
+        s: f64,
+        slot: *const f64,
+        leaf: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        dispatch_bin_scalar_l!(
+            bop,
+            sop,
+            LB,
+            OUT,
+            kernel_bin_slot_scalar_leaf ;
+            s, slot, leaf, dst, len
+        );
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn run_bin_slot_scalar_leaf(
+        bop: u8,
+        sop: u8,
+        s: f64,
+        slot: *const f64,
+        leaf: LeafRaw,
+        dst: OutRaw,
+        len: usize,
+    ) {
+        leaf_ff!(
+            leaf.kind,
+            dst.kind,
+            run_bin_slot_scalar_leaf_lo ;
+            bop, sop, s, slot, leaf, dst, len
+        );
     }
 
     #[inline]
@@ -2286,6 +3688,75 @@ mod fused_avx {
             FusedPass::BinLeafLeafToOut { op, lhs, rhs } => {
                 run_bin_leaf_leaf(binary_tag(op), leaf_raw(lhs), leaf_raw(rhs), out, len)
             }
+            FusedPass::BinLeafLeafUnaryToOut {
+                bin,
+                unary,
+                lhs,
+                rhs,
+            } => run_bin_leaf_leaf_unary(
+                binary_tag(bin),
+                unary_tag(unary),
+                leaf_raw(lhs),
+                leaf_raw(rhs),
+                out,
+                len,
+            ),
+            FusedPass::BinLeafLeafScalarToOut {
+                bin,
+                scalar,
+                s,
+                lhs,
+                rhs,
+            } => run_bin_leaf_leaf_scalar(
+                binary_tag(bin),
+                scalar_tag(scalar),
+                s,
+                leaf_raw(lhs),
+                leaf_raw(rhs),
+                out,
+                len,
+            ),
+            FusedPass::BinLeafLeafClampToOut {
+                bin,
+                lhs,
+                rhs,
+                lo,
+                hi,
+            } => run_bin_leaf_leaf_clamp(
+                binary_tag(bin),
+                lo,
+                hi,
+                leaf_raw(lhs),
+                leaf_raw(rhs),
+                out,
+                len,
+            ),
+            FusedPass::UnaryLeafUnaryToOut {
+                first,
+                second,
+                input,
+            } => run_unary_leaf_unary(
+                unary_tag(first),
+                unary_tag(second),
+                leaf_raw(input),
+                out,
+                len,
+            ),
+            FusedPass::BinSlotScalarLeafToOut {
+                bin,
+                scalar,
+                s,
+                slot: sl,
+                leaf,
+            } => run_bin_slot_scalar_leaf(
+                binary_tag(bin),
+                scalar_tag(scalar),
+                s,
+                slot(sl),
+                leaf_raw(leaf),
+                out,
+                len,
+            ),
             FusedPass::BinSlotLeafToOut { op, lhs, rhs } => {
                 run_bin_slot_leaf(binary_tag(op), slot(lhs), leaf_raw(rhs), out, len)
             }
@@ -2310,37 +3781,6 @@ mod fused_avx {
     // ------------------------------------------------------------------
     // Leaf resolution and tile loop.
     // ------------------------------------------------------------------
-
-    fn gcd_usize(mut a: usize, mut b: usize) -> usize {
-        while b != 0 {
-            let r = a % b;
-            a = b;
-            b = r;
-        }
-        a
-    }
-
-    /// Tile length such that every periodic leaf with period <= `FUSED_TILE`
-    /// has its tiles start at a multiple of its period and fit inside one
-    /// period; those leaves are then borrowed contiguously with no copy.
-    fn choose_tile_len(access: &[LeafAccess]) -> usize {
-        let mut g = 0usize;
-        for a in access {
-            if let LeafAccess::Periodic(p) = *a {
-                if p == 0 {
-                    return FUSED_TILE;
-                }
-                if p <= FUSED_TILE {
-                    g = gcd_usize(g, p);
-                }
-            }
-        }
-        if g >= 64 {
-            g
-        } else {
-            FUSED_TILE
-        }
-    }
 
     /// Resolve one leaf for the tile at `flat` of length `len`.  `buf` is a
     /// dedicated scratch slot (length `len`) owned by this input for the
@@ -2441,7 +3881,16 @@ mod fused_avx {
         let tile = choose_tile_len(access);
         let mut scratch = take_fused_scratch(need_slots * FUSED_TILE);
         let base = scratch.as_mut_ptr();
-        let mut raw_leaves: Vec<LeafRaw> = vec![LeafRaw::splat(0.0); leaves.len()];
+        // Common fused expressions have <= 16 operands; keep their resolved
+        // leaf descriptors on the stack and only allocate for wider inputs.
+        let mut raw_stack = [LeafRaw::splat(0.0); 16];
+        let mut raw_heap: Vec<LeafRaw> = Vec::new();
+        let raw_leaves: &mut [LeafRaw] = if leaves.len() <= raw_stack.len() {
+            &mut raw_stack[..leaves.len()]
+        } else {
+            raw_heap.resize(leaves.len(), LeafRaw::splat(0.0));
+            &mut raw_heap[..]
+        };
 
         // Resolve all leaves for one tile and run every pass over it.
         macro_rules! run_tiles {
@@ -2469,7 +3918,7 @@ mod fused_avx {
                         },
                     };
                     for pass in &passes.passes {
-                        run_pass_avx(pass, base, &raw_leaves, len, out_raw);
+                        run_pass_avx(pass, base, &raw_leaves[..], len, out_raw);
                     }
                     flat += len;
                 }
@@ -2569,6 +4018,614 @@ fn eval_fused_tiled_slots(
     };
     release_fused_scratch(scratch);
     result
+}
+
+// ---------------------------------------------------------------------------
+// All-F32 fused evaluator
+// ---------------------------------------------------------------------------
+
+/// One F32 operand of the all-F32 fused evaluator.  Contiguous F32 tensor
+/// storage is borrowed directly; non-contiguous views are materialised once
+/// in logical order; scalar broadcasts carry one f32 value.
+enum F32Leaf<'a> {
+    F32(&'a [f32]),
+    Owned(Vec<f32>),
+    Scalar(f32),
+}
+
+impl F32Leaf<'_> {
+    #[inline]
+    fn load_range(&self, offset: usize, dst: &mut [f32]) {
+        let len = dst.len();
+        match self {
+            F32Leaf::F32(s) => dst.copy_from_slice(&s[offset..offset + len]),
+            F32Leaf::Owned(v) => dst.copy_from_slice(&v[offset..offset + len]),
+            F32Leaf::Scalar(v) => dst.fill(*v),
+        }
+    }
+
+    #[inline]
+    fn load_periodic(&self, period: usize, flat: usize, dst: &mut [f32]) {
+        let len = dst.len();
+        let mut off = flat % period;
+        let mut done = 0usize;
+        while done < len {
+            let chunk = (period - off).min(len - done);
+            self.load_range(off, &mut dst[done..done + chunk]);
+            done += chunk;
+            off = 0;
+        }
+    }
+}
+
+/// Prepare one F32 leaf descriptor per argument using the same direct /
+/// scalar / periodic / strided broadcast classification as the general fused
+/// evaluator, but keeping every value in F32.  Non-contiguous views are
+/// materialised once in logical order.
+fn prepare_f32_leaves<'a>(
+    args: &[&'a Tensor],
+    out_shape: &[usize],
+) -> Result<(Vec<F32Leaf<'a>>, Vec<LeafAccess>)> {
+    let ndim = out_shape.len();
+    let mut leaves: Vec<F32Leaf<'a>> = Vec::with_capacity(args.len());
+    let mut access: Vec<LeafAccess> = Vec::with_capacity(args.len());
+    for t in args {
+        if t.shape() == out_shape {
+            access.push(LeafAccess::Direct);
+            match t.as_f32_slice() {
+                Some(s) => leaves.push(F32Leaf::F32(s)),
+                None => leaves.push(F32Leaf::Owned(t.to_vec_f32())),
+            }
+        } else if t.numel() == 1 {
+            let v = if let Some(s) = t.as_f32_slice() {
+                s[0]
+            } else {
+                t.to_vec_f32()[0]
+            };
+            access.push(LeafAccess::Scalar);
+            leaves.push(F32Leaf::Scalar(v));
+        } else if let Some(period) = periodic_broadcast_period(t.shape(), out_shape) {
+            access.push(LeafAccess::Periodic(period));
+            match t.as_f32_slice() {
+                Some(s) => leaves.push(F32Leaf::F32(s)),
+                None => leaves.push(F32Leaf::Owned(t.to_vec_f32())),
+            }
+        } else {
+            if t.ndim() > ndim {
+                return Err(UirError::runtime(format!(
+                    "cannot broadcast input shape {:?} to output shape {:?}",
+                    t.shape(),
+                    out_shape
+                )));
+            }
+            let lead = ndim - t.ndim();
+            let in_strides = nyx_tensor::contiguous_strides(t.shape());
+            let mut st = vec![0usize; ndim];
+            for d in 0..t.ndim() {
+                let od = lead + d;
+                if t.shape()[d] == out_shape[od] {
+                    st[od] = in_strides[d];
+                } else if t.shape()[d] == 1 {
+                    st[od] = 0;
+                } else {
+                    return Err(UirError::runtime(format!(
+                        "cannot broadcast input shape {:?} to output shape {:?}",
+                        t.shape(),
+                        out_shape
+                    )));
+                }
+            }
+            access.push(LeafAccess::Strided(st));
+            match t.as_f32_slice() {
+                Some(s) => leaves.push(F32Leaf::F32(s)),
+                None => leaves.push(F32Leaf::Owned(t.to_vec_f32())),
+            }
+        }
+    }
+    Ok((leaves, access))
+}
+
+thread_local! {
+    /// Reusable tile scratch for the all-F32 fused evaluator.  Buffers are
+    /// taken by value so re-entrant evaluation is safe.
+    static FUSED_F32_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_fused_f32_scratch(need: usize) -> Vec<f32> {
+    let mut buf = FUSED_F32_SCRATCH.with(|cell| cell.replace(Vec::new()));
+    if buf.len() < need {
+        buf.resize(need, 0.0);
+    }
+    buf
+}
+
+fn release_fused_f32_scratch(buf: Vec<f32>) {
+    FUSED_F32_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    });
+}
+
+/// Apply one F32 unary op with exactly the semantics of the unfused
+/// `nyx_tensor` F32 operator (same kernels for activations; the same f64
+/// round-trip for neg/abs/sqrt and the same f32 `ln`).
+fn apply_f32_unary(op: TensorUnaryOp, x: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(x.len(), out.len());
+    match op {
+        TensorUnaryOp::Neg => {
+            for i in 0..x.len() {
+                // `nyx_tensor::neg` uses `unary_map(a, |x| -x)` on the F32
+                // tensor, which widens to f64 and narrows back.
+                out[i] = (-(x[i] as f64)) as f32;
+            }
+        }
+        TensorUnaryOp::Abs => {
+            for i in 0..x.len() {
+                out[i] = ((x[i] as f64).abs()) as f32;
+            }
+        }
+        TensorUnaryOp::Sqrt => {
+            for i in 0..x.len() {
+                out[i] = ((x[i] as f64).sqrt()) as f32;
+            }
+        }
+        TensorUnaryOp::Exp => nyx_tensor::cpu::exp_f32(x, out),
+        TensorUnaryOp::Log => {
+            for i in 0..x.len() {
+                out[i] = x[i].ln();
+            }
+        }
+        TensorUnaryOp::Tanh => nyx_tensor::cpu::tanh_f32(x, out),
+        TensorUnaryOp::Sigmoid => nyx_tensor::cpu::sigmoid_f32(x, out),
+        TensorUnaryOp::Relu => nyx_tensor::cpu::relu_f32(x, out),
+        TensorUnaryOp::Gelu => nyx_tensor::cpu::gelu_f32(x, out),
+        TensorUnaryOp::Silu => nyx_tensor::cpu::silu_f32(x, out),
+    }
+}
+
+/// Apply one F32 binary op with the exact unfused F32 operator semantics.
+fn apply_f32_binary(op: TensorBinOp, a: &[f32], b: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(a.len(), out.len());
+    debug_assert_eq!(b.len(), out.len());
+    match op {
+        TensorBinOp::Add => nyx_tensor::cpu::binary_f32(nyx_tensor::cpu::F32BinOp::Add, a, b, out),
+        TensorBinOp::Sub => nyx_tensor::cpu::binary_f32(nyx_tensor::cpu::F32BinOp::Sub, a, b, out),
+        TensorBinOp::Mul => nyx_tensor::cpu::binary_f32(nyx_tensor::cpu::F32BinOp::Mul, a, b, out),
+        TensorBinOp::Div => nyx_tensor::cpu::binary_f32(nyx_tensor::cpu::F32BinOp::Div, a, b, out),
+        TensorBinOp::Pow => {
+            for i in 0..out.len() {
+                out[i] = a[i].powf(b[i]);
+            }
+        }
+        TensorBinOp::Max => {
+            for i in 0..out.len() {
+                out[i] = a[i].max(b[i]);
+            }
+        }
+        TensorBinOp::Min => {
+            for i in 0..out.len() {
+                out[i] = a[i].min(b[i]);
+            }
+        }
+    }
+}
+
+/// Apply one F32 tensor-scalar op.  `nyx_tensor::scalar_op` casts the scalar
+/// to f32 before dispatching, so the fused program stores `s as f32` at
+/// compile time.
+fn apply_f32_scalar(op: TensorScalarOp, s: f32, x: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(x.len(), out.len());
+    match op {
+        TensorScalarOp::Add => {
+            nyx_tensor::cpu::scalar_f32(nyx_tensor::cpu::F32BinOp::Add, x, s, out)
+        }
+        TensorScalarOp::Sub => {
+            nyx_tensor::cpu::scalar_f32(nyx_tensor::cpu::F32BinOp::Sub, x, s, out)
+        }
+        TensorScalarOp::Mul => {
+            nyx_tensor::cpu::scalar_f32(nyx_tensor::cpu::F32BinOp::Mul, x, s, out)
+        }
+        TensorScalarOp::Div => {
+            nyx_tensor::cpu::scalar_f32(nyx_tensor::cpu::F32BinOp::Div, x, s, out)
+        }
+        TensorScalarOp::Pow => {
+            for i in 0..out.len() {
+                out[i] = x[i].powf(s);
+            }
+        }
+    }
+}
+
+/// Apply F32 clamp with `nyx_tensor::clamp` semantics: `unary_map` widens to
+/// f64, computes `x.max(min).min(max)` there, and narrows once to f32.
+fn apply_f32_clamp(x: &[f32], lo: f64, hi: f64, out: &mut [f32]) {
+    debug_assert_eq!(x.len(), out.len());
+    for i in 0..x.len() {
+        out[i] = ((x[i] as f64).max(lo).min(hi)) as f32;
+    }
+}
+
+/// Resolve one F32 leaf for the tile at `flat` of length `len`.  `buf` is a
+/// dedicated scratch slot owned by this input for the current tile and is
+/// only written when the leaf needs materialising (scalar splat, wrapped
+/// periodic tile or strided broadcast).
+unsafe fn resolve_f32_leaf(
+    leaf: &F32Leaf<'_>,
+    access: &LeafAccess,
+    out_shape: &[usize],
+    flat: usize,
+    len: usize,
+    buf: *mut f32,
+) -> *const f32 {
+    match access {
+        LeafAccess::Direct => match leaf {
+            F32Leaf::F32(s) => s.as_ptr().add(flat),
+            F32Leaf::Owned(v) => v.as_ptr().add(flat),
+            F32Leaf::Scalar(value) => {
+                let dst = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+                dst.fill(*value);
+                buf
+            }
+        },
+        LeafAccess::Scalar => {
+            let value = match leaf {
+                F32Leaf::Scalar(v) => *v,
+                F32Leaf::F32(s) => s[0],
+                F32Leaf::Owned(v) => v[0],
+            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+            dst.fill(value);
+            buf
+        }
+        LeafAccess::Periodic(period) => {
+            let period = *period;
+            let off = flat % period;
+            if off + len <= period {
+                match leaf {
+                    F32Leaf::F32(s) => return s.as_ptr().add(off),
+                    F32Leaf::Owned(v) => return v.as_ptr().add(off),
+                    F32Leaf::Scalar(_) => {}
+                }
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+            leaf.load_periodic(period, flat, dst);
+            buf
+        }
+        LeafAccess::Strided(st) => {
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+            let src: &[f32] = match leaf {
+                F32Leaf::F32(s) => s,
+                F32Leaf::Owned(v) => v,
+                F32Leaf::Scalar(v) => {
+                    dst.fill(*v);
+                    return buf;
+                }
+            };
+            let ndim = out_shape.len();
+            let mut idx_stack = [0usize; 8];
+            let mut idx_heap: Vec<usize> = Vec::new();
+            let idx: &mut [usize] = if ndim <= idx_stack.len() {
+                &mut idx_stack[..ndim]
+            } else {
+                idx_heap.resize(ndim, 0);
+                &mut idx_heap[..]
+            };
+            let mut rem = flat;
+            for d in (0..ndim).rev() {
+                let dim = out_shape[d];
+                idx[d] = rem % dim;
+                rem /= dim;
+            }
+            for j in 0..len {
+                let mut off = 0usize;
+                for d in 0..ndim {
+                    off += idx[d] * st[d];
+                }
+                dst[j] = src[off];
+                for d in (0..ndim).rev() {
+                    idx[d] += 1;
+                    if idx[d] < out_shape[d] {
+                        break;
+                    }
+                    idx[d] = 0;
+                }
+            }
+            buf
+        }
+    }
+}
+
+#[inline]
+unsafe fn f32_imm<'a>(p: *const f32, len: usize) -> &'a [f32] {
+    std::slice::from_raw_parts(p, len)
+}
+
+#[inline]
+unsafe fn f32_mut<'a>(p: *mut f32, len: usize) -> &'a mut [f32] {
+    std::slice::from_raw_parts_mut(p, len)
+}
+
+/// Execute one tile of an F32 pass program.  `slot_base` points to
+/// `max_slots * FUSED_TILE` scratch values, `leaves[i]` to a length-`len`
+/// contiguous f32 tile, and `out` to the writable output tile.  The compiler
+/// guarantees every destination slot differs from all operand slots and leaf
+/// scratch lives after the slot region; `out` is a fresh tensor allocation.
+unsafe fn run_f32_passes(
+    passes: &[F32Pass],
+    slot_base: *mut f32,
+    leaves: &[*const f32],
+    out: *mut f32,
+    len: usize,
+) {
+    let slot = |s: usize| -> *mut f32 { slot_base.add(s * FUSED_TILE) };
+    for pass in passes {
+        match *pass {
+            F32Pass::UnaryLeafToSlot { op, input, dst } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_unary(op, x, o);
+            }
+            F32Pass::ScalarLeafToSlot { op, s, input, dst } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_scalar(op, s, x, o);
+            }
+            F32Pass::ClampLeafToSlot { lo, hi, input, dst } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_clamp(x, lo, hi, o);
+            }
+            F32Pass::BinLeafLeafToSlot { op, lhs, rhs, dst } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::UnarySlotToSlot { op, src, dst } => {
+                let x = unsafe { f32_imm(slot(src) as *const f32, len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_unary(op, x, o);
+            }
+            F32Pass::ScalarSlotToSlot { op, s, src, dst } => {
+                let x = unsafe { f32_imm(slot(src) as *const f32, len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_scalar(op, s, x, o);
+            }
+            F32Pass::ClampSlotToSlot { lo, hi, src, dst } => {
+                let x = unsafe { f32_imm(slot(src) as *const f32, len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_clamp(x, lo, hi, o);
+            }
+            F32Pass::BinSlotLeafToSlot { op, lhs, rhs, dst } => {
+                let a = unsafe { f32_imm(slot(lhs) as *const f32, len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::BinLeafSlotToSlot { op, lhs, rhs, dst } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(slot(rhs) as *const f32, len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::BinSlotSlotToSlot { op, lhs, rhs, dst } => {
+                let a = unsafe { f32_imm(slot(lhs) as *const f32, len) };
+                let b = unsafe { f32_imm(slot(rhs) as *const f32, len) };
+                let o = unsafe { f32_mut(slot(dst), len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::CopyLeafToOut { input } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                o.copy_from_slice(x);
+            }
+            F32Pass::UnaryLeafToOut { op, input } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_unary(op, x, o);
+            }
+            F32Pass::ScalarLeafToOut { op, s, input } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_scalar(op, s, x, o);
+            }
+            F32Pass::ClampLeafToOut { lo, hi, input } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_clamp(x, lo, hi, o);
+            }
+            F32Pass::BinLeafLeafToOut { op, lhs, rhs } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::UnarySlotToOut { op, src } => {
+                let x = unsafe { f32_imm(slot(src) as *const f32, len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_unary(op, x, o);
+            }
+            F32Pass::ScalarSlotToOut { op, s, src } => {
+                let x = unsafe { f32_imm(slot(src) as *const f32, len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_scalar(op, s, x, o);
+            }
+            F32Pass::ClampSlotToOut { lo, hi, src } => {
+                let x = unsafe { f32_imm(slot(src) as *const f32, len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_clamp(x, lo, hi, o);
+            }
+            F32Pass::BinSlotLeafToOut { op, lhs, rhs } => {
+                let a = unsafe { f32_imm(slot(lhs) as *const f32, len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::BinLeafSlotToOut { op, lhs, rhs } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(slot(rhs) as *const f32, len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_binary(op, a, b, o);
+            }
+            F32Pass::BinSlotSlotToOut { op, lhs, rhs } => {
+                let a = unsafe { f32_imm(slot(lhs) as *const f32, len) };
+                let b = unsafe { f32_imm(slot(rhs) as *const f32, len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_binary(op, a, b, o);
+            }
+        }
+    }
+}
+
+/// Evaluate a compiled all-F32 expression tile by tile.  Semantics match the
+/// unfused `nyx_tensor` F32 operator chain exactly (per-op f32 wrapping of
+/// intermediates, identical kernels and scalar tail twins), independent of
+/// output length or hardware vector width.
+fn eval_fused_f32_tiled(
+    program: &F32PassProgram,
+    leaves: &[F32Leaf<'_>],
+    access: &[LeafAccess],
+    out_shape: &[usize],
+    n: usize,
+) -> Result<Tensor> {
+    let tile = choose_tile_len(access);
+    let slot_count = program.max_slots;
+    let need_slots = slot_count + leaves.len();
+    let mut scratch = take_fused_f32_scratch(need_slots * FUSED_TILE);
+    // SAFETY: the tile loop below writes every element of the contiguous
+    // output before the tensor is returned.
+    let mut out = unsafe { Tensor::uninit_f32(out_shape) };
+    {
+        let dst = out.as_f32_slice_mut().expect("contiguous F32 output");
+        let out_ptr = dst.as_mut_ptr();
+        let base = scratch.as_mut_ptr();
+        let mut leaf_stack = [std::ptr::null::<f32>(); 16];
+        let mut leaf_heap: Vec<*const f32> = Vec::new();
+        let leaf_ptrs: &mut [*const f32] = if leaves.len() <= leaf_stack.len() {
+            &mut leaf_stack[..leaves.len()]
+        } else {
+            leaf_heap.resize(leaves.len(), std::ptr::null());
+            &mut leaf_heap[..]
+        };
+        let mut flat = 0usize;
+        while flat < n {
+            let len = (n - flat).min(tile);
+            debug_assert!(len <= FUSED_TILE);
+            for (i, leaf) in leaves.iter().enumerate() {
+                let buf = unsafe { base.add((slot_count + i) * FUSED_TILE) };
+                leaf_ptrs[i] =
+                    unsafe { resolve_f32_leaf(leaf, &access[i], out_shape, flat, len, buf) };
+            }
+            // SAFETY: each slot destination is fresh/distinct from operand
+            // slots, leaf scratch starts at `slot_count`, and `out` is a fresh
+            // allocation disjoint from all inputs and scratch.
+            unsafe {
+                run_f32_passes(
+                    &program.passes,
+                    base,
+                    &leaf_ptrs[..],
+                    out_ptr.add(flat),
+                    len,
+                );
+            }
+            flat += len;
+        }
+    }
+    release_fused_f32_scratch(scratch);
+    Ok(out)
+}
+
+/// Evaluate one tile of an all-F32 expression tree using the same per-op F32
+/// kernels as the pass program.  Used only when the compiled plan exceeds
+/// `F32_SLOTS_MAX` live slots.
+fn eval_f32_tree_tile(expr: &ElemExpr, leaves: &[*const f32], len: usize) -> Vec<f32> {
+    match expr {
+        ElemExpr::Input(i) => {
+            // SAFETY: the caller resolved every referenced leaf to a readable
+            // tile of at least `len` f32 values; the expression was validated
+            // against the argument list before evaluation.
+            unsafe { std::slice::from_raw_parts(leaves[*i as usize], len) }.to_vec()
+        }
+        ElemExpr::Const(_) => unreachable!("constant-bearing expressions use the f64 path"),
+        ElemExpr::Unary(op, a) => {
+            let x = eval_f32_tree_tile(a, leaves, len);
+            let mut o = vec![0.0f32; len];
+            apply_f32_unary(*op, &x, &mut o);
+            o
+        }
+        ElemExpr::Scalar(op, s, a) => {
+            let x = eval_f32_tree_tile(a, leaves, len);
+            let mut o = vec![0.0f32; len];
+            apply_f32_scalar(*op, *s as f32, &x, &mut o);
+            o
+        }
+        ElemExpr::Clamp(a, lo, hi) => {
+            let x = eval_f32_tree_tile(a, leaves, len);
+            let mut o = vec![0.0f32; len];
+            apply_f32_clamp(&x, *lo, *hi, &mut o);
+            o
+        }
+        ElemExpr::Bin(op, a, b) => {
+            let x = eval_f32_tree_tile(a, leaves, len);
+            let y = eval_f32_tree_tile(b, leaves, len);
+            let mut o = vec![0.0f32; len];
+            apply_f32_binary(*op, &x, &y, &mut o);
+            o
+        }
+    }
+}
+
+/// Tile-by-tile all-F32 tree evaluator used when an expression exceeds
+/// `F32_SLOTS_MAX` live slots.  Every node applies the same per-op F32 kernel
+/// as the pass program and the unfused tensor operator, so results stay
+/// bit-identical to the unfused F32 chain.
+fn eval_fused_f32_tree(
+    expr: &ElemExpr,
+    leaves: &[F32Leaf<'_>],
+    access: &[LeafAccess],
+    out_shape: &[usize],
+    n: usize,
+) -> Result<Tensor> {
+    let tile = choose_tile_len(access);
+    let leaf_count = leaves.len();
+    let mut scratch = take_fused_f32_scratch(leaf_count * FUSED_TILE);
+    // SAFETY: the tile loop below writes every element of the contiguous
+    // output before the tensor is returned.
+    let mut out = unsafe { Tensor::uninit_f32(out_shape) };
+    {
+        let dst = out.as_f32_slice_mut().expect("contiguous F32 output");
+        let out_ptr = dst.as_mut_ptr();
+        let base = scratch.as_mut_ptr();
+        let mut leaf_stack = [std::ptr::null::<f32>(); 16];
+        let mut leaf_heap: Vec<*const f32> = Vec::new();
+        let leaf_ptrs: &mut [*const f32] = if leaf_count <= leaf_stack.len() {
+            &mut leaf_stack[..leaf_count]
+        } else {
+            leaf_heap.resize(leaf_count, std::ptr::null());
+            &mut leaf_heap[..]
+        };
+        let mut flat = 0usize;
+        while flat < n {
+            let len = (n - flat).min(tile);
+            debug_assert!(len <= FUSED_TILE);
+            for (i, leaf) in leaves.iter().enumerate() {
+                let buf = unsafe { base.add(i * FUSED_TILE) };
+                leaf_ptrs[i] =
+                    unsafe { resolve_f32_leaf(leaf, &access[i], out_shape, flat, len, buf) };
+            }
+            let tile_out = eval_f32_tree_tile(expr, &leaf_ptrs[..], len);
+            // SAFETY: `tile_out` has length `len`, the output has length `n`,
+            // and `flat + len <= n`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(tile_out.as_ptr(), out_ptr.add(flat), len);
+            }
+            flat += len;
+        }
+    }
+    release_fused_f32_scratch(scratch);
+    Ok(out)
 }
 
 /// Prepare one leaf descriptor per argument: contiguous F64/F32 storage is
@@ -2701,15 +4758,20 @@ fn eval_fused_tape_prepared(
 /// Evaluate a fused elementwise expression in one pass over the broadcast
 /// output shape without materialising intermediates.
 ///
-/// Every operation is evaluated in f64 and the result is rounded once to the
-/// output dtype.  Contiguous F64 and F32 leaves are borrowed directly from
-/// tensor storage (F32 is widened exactly while loading a tile, avoiding a
-/// whole-tensor copy); scalar broadcasts carry a single value; other dtypes
-/// or non-contiguous layouts are materialised once in logical order.  For
-/// direct and scalar-broadcast inputs (the shapes admitted by the cost-aware
-/// fusion pass) the expression runs through a tiled vector-slot evaluator
-/// whose kernels are runtime-dispatched AVX1/SSE2 with scalar fallbacks and
-/// share thread-local scratch between calls.  General strided broadcasts use
+/// When every operand tensor is F32, the output dtype is F32, and the
+/// expression contains no `ElemExpr::Const`, each operation runs in F32 with
+/// the same per-op kernels and scalar tail twins as the corresponding
+/// unfused `nyx_tensor` F32 operator, so the fused result is bit-identical
+/// to the unfused F32 chain.  All other expressions (F64 operands/results,
+/// mixed dtypes, or expressions containing F64 constants) evaluate every
+/// operation in f64 and round once to the output dtype.
+///
+/// Contiguous leaves are borrowed directly from tensor storage (F32 is
+/// widened exactly while loading a tile on the f64 path); scalar broadcasts
+/// carry a single value; periodic trailing broadcasts are borrowed or
+/// materialised per tile; other broadcasting layouts and non-contiguous views
+/// are materialised once in logical order.  The tiled vector evaluators share
+/// thread-local scratch between calls; strided broadcasts on the f64 path use
 /// the postfix tape fallback.
 pub fn eval_fused(
     expr: &ElemExpr,
@@ -2745,6 +4807,24 @@ pub fn eval_fused_compiled_refs(
     let n: usize = out_shape.iter().product();
     if n == 0 {
         return Ok(Tensor::zeros(out_shape, out_dtype));
+    }
+    if out_dtype == DType::F32
+        && compiled.used_inputs.iter().all(|&i| {
+            args.get(i as usize)
+                .is_some_and(|t| t.dtype() == DType::F32)
+        })
+    {
+        match &compiled.f32_plan {
+            F32Plan::Program(program) => {
+                let (leaves, access) = prepare_f32_leaves(args, out_shape)?;
+                return eval_fused_f32_tiled(program, &leaves, &access, out_shape, n);
+            }
+            F32Plan::Tree(expr) => {
+                let (leaves, access) = prepare_f32_leaves(args, out_shape)?;
+                return eval_fused_f32_tree(expr, &leaves, &access, out_shape, n);
+            }
+            F32Plan::F64Only => {}
+        }
     }
     let (leaves, access) = prepare_fused_leaves(args, out_shape)?;
     let tiled_access = access.iter().all(|k| {
@@ -2897,6 +4977,7 @@ pub fn execute_tensor_inst(
         Inst::Clamp { min, max, .. } => eval_clamp(args[0], *min, *max)?,
         Inst::FusedElementwise { expr, .. } => eval_fused_refs(expr, args, out_shape, out_dtype)?,
         Inst::MatMul { .. } => eval_matmul(args[0], args[1])?,
+        Inst::MatMulBias { .. } => eval_matmul_bias(args[0], args[1], args[2])?,
         Inst::Reshape { shape, .. } => args[0].reshape(shape).map_err(terr)?,
         Inst::Transpose { dim0, dim1, .. } => args[0].transpose(*dim0, *dim1).map_err(terr)?,
         Inst::Permute { axes, .. } => args[0].permute(axes).map_err(terr)?,
@@ -3006,4 +5087,292 @@ pub fn dequantize_with_spec(source: &Tensor, spec: &QuantSpec, dtype: DType) -> 
         .map(|q| (q - spec.zero_point as f64) * spec.scale)
         .collect();
     Tensor::from_slice_with_dtype(source.shape(), &floats, dtype).map_err(terr)
+}
+
+/// Parity tests for the peephole fusion in `fuse_final_passes`: every fused
+/// pass must produce bit-identical output to the same pass program with the
+/// fusion disabled, across output/leaf dtypes, direct and periodic leaves,
+/// partial vectors and scalar tails.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod fusion_parity_tests {
+    use super::*;
+
+    fn unfused_program(expr: &ElemExpr) -> FusedPassProgram {
+        let mut c = PassCompiler::new();
+        assert!(
+            c.compile_root(expr),
+            "expression must fit the pass compiler"
+        );
+        FusedPassProgram {
+            passes: c.passes,
+            max_slots: c.next_slot,
+        }
+    }
+
+    fn run_tiled(
+        program: &FusedPassProgram,
+        args: &[&Tensor],
+        out_shape: &[usize],
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        let (leaves, access) = prepare_fused_leaves(args, out_shape)?;
+        let tiled = TiledFusedProgram {
+            ops: Vec::new(),
+            result_slot: 0,
+            nslots: program.max_slots,
+            passes: Some(program.clone()),
+        };
+        fused_avx::try_eval_tiled(&tiled, &leaves, &access, out_shape, out_dtype)
+            .expect("AVX tiled evaluator must be available in this test")
+    }
+
+    fn raw_bits(t: &Tensor) -> Vec<u64> {
+        match t.dtype() {
+            DType::F32 => t.to_vec_f32().iter().map(|v| v.to_bits() as u64).collect(),
+            DType::F64 => t.to_vec_f64().iter().map(|v| v.to_bits()).collect(),
+            other => panic!("unexpected output dtype {other:?}"),
+        }
+    }
+
+    fn make_tensor(shape: &[usize], dtype: DType, seed: u64, specials: bool) -> Tensor {
+        let n: usize = shape.iter().product();
+        let special = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.0e-30,
+            -1.0e-30,
+            -25.0,
+            -5.5,
+            -1.0,
+            0.5,
+            5.5,
+            25.0,
+        ];
+        let mut state = seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1);
+        let vals: Vec<f64> = (0..n)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if specials && i < special.len() {
+                    special[i]
+                } else {
+                    let u = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+                    (u * 2.0 - 1.0) * 4.0
+                }
+            })
+            .collect();
+        if dtype == DType::F32 {
+            let v: Vec<f32> = vals.iter().map(|&x| x as f32).collect();
+            Tensor::from_slice_f32(shape, &v).unwrap()
+        } else {
+            Tensor::from_slice_f64(shape, &vals).unwrap()
+        }
+    }
+
+    fn input(i: u32) -> Box<ElemExpr> {
+        Box::new(ElemExpr::Input(i))
+    }
+
+    fn bin(op: TensorBinOp, a: Box<ElemExpr>, b: Box<ElemExpr>) -> ElemExpr {
+        ElemExpr::Bin(op, a, b)
+    }
+
+    #[test]
+    fn fused_passes_match_unfused_passes_bit_for_bit() {
+        if !std::is_x86_feature_detected!("avx") {
+            return;
+        }
+        let tanh_x = || Box::new(ElemExpr::Unary(TensorUnaryOp::Tanh, input(0)));
+        let cases: Vec<(&str, ElemExpr)> = vec![
+            (
+                "relu(x + y)",
+                ElemExpr::Unary(
+                    TensorUnaryOp::Relu,
+                    Box::new(bin(TensorBinOp::Add, input(0), input(1))),
+                ),
+            ),
+            (
+                "0.25 * (x * y)",
+                ElemExpr::Scalar(
+                    TensorScalarOp::Mul,
+                    0.25,
+                    Box::new(bin(TensorBinOp::Mul, input(0), input(1))),
+                ),
+            ),
+            (
+                "clamp(x - y, -1.25, 1.75)",
+                ElemExpr::Clamp(
+                    Box::new(bin(TensorBinOp::Sub, input(0), input(1))),
+                    -1.25,
+                    1.75,
+                ),
+            ),
+            (
+                "sigmoid(tanh(x))",
+                ElemExpr::Unary(
+                    TensorUnaryOp::Sigmoid,
+                    Box::new(ElemExpr::Unary(TensorUnaryOp::Tanh, input(0))),
+                ),
+            ),
+            (
+                "max(tanh(x), 0.5 * y)",
+                bin(
+                    TensorBinOp::Max,
+                    tanh_x(),
+                    Box::new(ElemExpr::Scalar(TensorScalarOp::Mul, 0.5, input(1))),
+                ),
+            ),
+            (
+                "elem_chain (bin root)",
+                bin(
+                    TensorBinOp::Add,
+                    Box::new(ElemExpr::Scalar(
+                        TensorScalarOp::Mul,
+                        1.25,
+                        Box::new(ElemExpr::Unary(
+                            TensorUnaryOp::Sigmoid,
+                            Box::new(ElemExpr::Scalar(
+                                TensorScalarOp::Add,
+                                0.75,
+                                Box::new(ElemExpr::Scalar(
+                                    TensorScalarOp::Mul,
+                                    0.5,
+                                    Box::new(ElemExpr::Unary(TensorUnaryOp::Tanh, input(0))),
+                                )),
+                            )),
+                        )),
+                    )),
+                    Box::new(ElemExpr::Const(0.1)),
+                ),
+            ),
+            (
+                "elem_chain (scalar root)",
+                ElemExpr::Scalar(
+                    TensorScalarOp::Add,
+                    0.1,
+                    Box::new(ElemExpr::Scalar(
+                        TensorScalarOp::Mul,
+                        1.25,
+                        Box::new(ElemExpr::Unary(
+                            TensorUnaryOp::Sigmoid,
+                            Box::new(ElemExpr::Scalar(
+                                TensorScalarOp::Add,
+                                0.75,
+                                Box::new(ElemExpr::Scalar(
+                                    TensorScalarOp::Mul,
+                                    0.5,
+                                    Box::new(ElemExpr::Unary(TensorUnaryOp::Tanh, input(0))),
+                                )),
+                            )),
+                        )),
+                    )),
+                ),
+            ),
+        ];
+
+        // (fused passes, unfused passes): confirms the expected peephole
+        // fired rather than silently comparing two identical programs.
+        let expected_pass_counts = [(1, 2), (1, 2), (1, 2), (1, 2), (2, 3), (6, 6), (6, 6)];
+        assert_eq!(cases.len(), expected_pass_counts.len());
+
+        for (shape, bias_shape) in [
+            (&[32usize, 512][..], &[512usize][..]),
+            (&[7, 253][..], &[253][..]),
+            (&[2, 5][..], &[5][..]),
+            (&[3, 4, 5][..], &[5][..]),
+        ] {
+            for (ci, (name, expr)) in cases.iter().enumerate() {
+                let fused = FusedPassProgram::compile(expr).expect("fused program");
+                let unfused = unfused_program(expr);
+                assert_eq!(
+                    (fused.passes.len(), unfused.passes.len()),
+                    expected_pass_counts[ci],
+                    "{name}: unexpected pass counts fused={:?} unfused={:?}",
+                    fused.passes,
+                    unfused.passes
+                );
+                for out_dtype in [DType::F32, DType::F64] {
+                    for x_dtype in [DType::F32, DType::F64] {
+                        for y_dtype in [DType::F32, DType::F64] {
+                            let x = make_tensor(shape, x_dtype, ci as u64 + 1, true);
+                            let y_shape: &[usize] = if (ci + x_dtype as usize) % 2 == 0 {
+                                shape
+                            } else {
+                                bias_shape
+                            };
+                            let y = make_tensor(y_shape, y_dtype, ci as u64 + 101, false);
+                            let args = [&x, &y];
+                            let f = run_tiled(&fused, &args, shape, out_dtype).unwrap();
+                            let u = run_tiled(&unfused, &args, shape, out_dtype).unwrap();
+                            let fb = raw_bits(&f);
+                            let ub = raw_bits(&u);
+                            assert_eq!(fb.len(), ub.len());
+                            for (i, (a, b)) in fb.iter().zip(ub.iter()).enumerate() {
+                                assert_eq!(
+                                    a, b,
+                                    "{name} shape={shape:?} bias={y_shape:?} out={out_dtype:?} x={x_dtype:?} y={y_dtype:?} element {i}: fused={:#x} unfused={:#x}",
+                                    a, b
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scalar (0-D) leaf through the fused binary+unary kernel.
+        let expr = ElemExpr::Unary(
+            TensorUnaryOp::Relu,
+            Box::new(bin(TensorBinOp::Add, input(0), input(1))),
+        );
+        let fused = FusedPassProgram::compile(&expr).unwrap();
+        let unfused = unfused_program(&expr);
+        let x = make_tensor(&[3, 4, 5], DType::F64, 7, true);
+        let s = Tensor::scalar(-0.75, DType::F64);
+        for out_dtype in [DType::F32, DType::F64] {
+            let f = run_tiled(&fused, &[&x, &s], &[3, 4, 5], out_dtype).unwrap();
+            let u = run_tiled(&unfused, &[&x, &s], &[3, 4, 5], out_dtype).unwrap();
+            assert_eq!(raw_bits(&f), raw_bits(&u));
+        }
+    }
+
+    #[test]
+    fn f32_slot_cap_falls_back_to_tiled_tree_with_identical_bits() {
+        // t = Bin(Add, Bin(Mul, x, y), t) keeps one left-product slot live per
+        // level, so 300 levels need ~301 live slots and exceed F32_SLOTS_MAX.
+        let mut expr = bin(TensorBinOp::Mul, input(0), input(1));
+        for _ in 0..300 {
+            expr = bin(
+                TensorBinOp::Add,
+                Box::new(bin(TensorBinOp::Mul, input(0), input(1))),
+                Box::new(expr),
+            );
+        }
+        let expr = ElemExpr::Unary(TensorUnaryOp::Tanh, Box::new(expr));
+        let plan = CompiledFusedExpr::compile(&expr);
+        assert!(
+            matches!(&plan.f32_plan, F32Plan::Tree(_)),
+            "expected the slot cap to select the tiled F32 tree fallback"
+        );
+        let x = make_tensor(&[5, 7], DType::F32, 3, true);
+        let y = make_tensor(&[5, 7], DType::F32, 11, true);
+        let shape = [5usize, 7];
+        let got = eval_fused_compiled_refs(&plan, &[&x, &y], &shape, DType::F32).unwrap();
+        fn eval_tree(expr: &ElemExpr, args: &[&Tensor]) -> Tensor {
+            match expr {
+                ElemExpr::Input(i) => args[*i as usize].clone(),
+                ElemExpr::Unary(op, a) => eval_tensor_unary(*op, &eval_tree(a, args)).unwrap(),
+                ElemExpr::Bin(op, a, b) => {
+                    eval_tensor_bin(*op, &eval_tree(a, args), &eval_tree(b, args)).unwrap()
+                }
+                _ => unreachable!("test expression only uses inputs, bin and unary"),
+            }
+        }
+        let want = eval_tree(&expr, &[&x, &y]);
+        assert_eq!(raw_bits(&got), raw_bits(&want));
+    }
 }

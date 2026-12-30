@@ -25,6 +25,9 @@ pub enum KernelClass {
     MatMulF32Scalar,
     MatMulF64,
     MatMulGeneric,
+    MatMulBiasF32Avx,
+    MatMulBiasF64,
+    MatMulBiasGeneric,
     ShapeView,
     Concat,
     Reduce,
@@ -43,6 +46,9 @@ impl KernelClass {
             KernelClass::MatMulF32Scalar => "cpu.matmul.f32.scalar",
             KernelClass::MatMulF64 => "cpu.matmul.f64.scalar",
             KernelClass::MatMulGeneric => "cpu.matmul.generic",
+            KernelClass::MatMulBiasF32Avx => "cpu.matmul_bias.f32.avx1",
+            KernelClass::MatMulBiasF64 => "cpu.matmul_bias.f64.scalar",
+            KernelClass::MatMulBiasGeneric => "cpu.matmul_bias.generic",
             KernelClass::ShapeView => "cpu.shape.view-or-copy",
             KernelClass::Concat => "cpu.concat.copy",
             KernelClass::Reduce => "cpu.reduce.axis",
@@ -113,6 +119,35 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
                 KernelClass::MatMulGeneric
             }
         }
+        OpCategory::MatMulBias => {
+            let a = graph.node(node.inputs[0]).unwrap();
+            let b = graph.node(node.inputs[1]).unwrap();
+            let bias = graph.node(node.inputs[2]).unwrap();
+            let two_d = a.shape.len() == 2
+                && b.shape.len() == 2
+                && (bias.shape.len() == 1 || bias.shape.len() == 2);
+            if node.dtype == DType::F32
+                && a.dtype == DType::F32
+                && b.dtype == DType::F32
+                && bias.dtype == DType::F32
+                && two_d
+            {
+                if cpu.features.avx {
+                    KernelClass::MatMulBiasF32Avx
+                } else {
+                    KernelClass::MatMulBiasGeneric
+                }
+            } else if node.dtype == DType::F64
+                && a.dtype == DType::F64
+                && b.dtype == DType::F64
+                && bias.dtype == DType::F64
+                && two_d
+            {
+                KernelClass::MatMulBiasF64
+            } else {
+                KernelClass::MatMulBiasGeneric
+            }
+        }
         OpCategory::Shape => KernelClass::ShapeView,
         OpCategory::Concat => KernelClass::Concat,
         OpCategory::Reduce => match node.op {
@@ -132,6 +167,16 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
                 KernelClass::MatMulF32Scalar => "scalar-dot+scratch-pool",
                 KernelClass::MatMulF64 => "f64-dot+scratch-pool",
                 _ => "generic-batched-f64acc",
+            };
+            (Some(a.dtype), Some(b.dtype), variant)
+        }
+        OpCategory::MatMulBias => {
+            let a = graph.node(node.inputs[0]).unwrap();
+            let b = graph.node(node.inputs[1]).unwrap();
+            let variant = match class {
+                KernelClass::MatMulBiasF32Avx => "avx1-gemm+epilogue-bias",
+                KernelClass::MatMulBiasF64 => "f64-fallback-matmul+add",
+                _ => "generic-fallback-matmul+add",
             };
             (Some(a.dtype), Some(b.dtype), variant)
         }
@@ -161,6 +206,13 @@ fn implementation_of(class: KernelClass) -> &'static str {
         }
         KernelClass::MatMulF64 => "nyx_tensor::ops::matmul (f64 scalar 2-D dot)",
         KernelClass::MatMulGeneric => "nyx_tensor::ops::matmul (batched/generic f64 accumulation)",
+        KernelClass::MatMulBiasF32Avx => {
+            "nyx_tensor::ops::matmul_bias -> cpu::gemm_f32*_bias (fused per-column bias epilogue, AVX1/scalar)"
+        }
+        KernelClass::MatMulBiasF64 => "nyx_tensor::ops::matmul_bias (f64 matmul + broadcast add fallback)",
+        KernelClass::MatMulBiasGeneric => {
+            "nyx_tensor::ops::matmul_bias (matmul + broadcast add fallback for non-fused layouts/dtypes/ranks)"
+        }
         KernelClass::ShapeView => {
             "nyx_tensor::Tensor view ops (reshape/transpose/permute/broadcast)"
         }
@@ -468,6 +520,11 @@ pub struct CompiledGraph {
     /// specs, lowered fused expressions).  Rebuilt if the public `graph`
     /// field is mutated so cached metadata can never go stale.
     legacy_plan: Option<PreparedLegacyPlan>,
+    /// Fingerprint for which `graph.validate_device()` last succeeded.  An
+    /// unchanged graph cannot change device validity, so the per-call node walk
+    /// is skipped while the fingerprint still matches; any mutation (including
+    /// a device change) produces a new fingerprint and forces revalidation.
+    validated_fingerprint: Option<u64>,
 }
 
 /// Structural fingerprint of a graph's execution-relevant contents: node
@@ -552,6 +609,7 @@ impl CompiledGraph {
             uir_compiled: None,
             uir_fingerprint: None,
             legacy_plan: Some(legacy_plan),
+            validated_fingerprint: None,
         })
     }
 
@@ -598,11 +656,14 @@ impl CompiledGraph {
     }
 
     fn run_backend(&mut self, inputs: &[Tensor], use_uir: bool) -> Result<Vec<Tensor>> {
-        self.graph.validate_device()?;
+        let fp = self.sync_cached_plan();
+        if self.validated_fingerprint != Some(fp) {
+            self.graph.validate_device()?;
+            self.validated_fingerprint = Some(fp);
+        }
         for sel in &self.kernel_plan.selected {
             self.cache.lookup(&sel.key);
         }
-        let fp = self.sync_cached_plan();
         if use_uir {
             if self.uir_module.is_none() || self.uir_fingerprint != Some(fp) {
                 let (module, _opt) = crate::uir_bridge::compile_graph_to_uir(&self.graph)?;

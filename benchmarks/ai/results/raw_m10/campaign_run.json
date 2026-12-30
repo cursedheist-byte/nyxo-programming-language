@@ -1,0 +1,636 @@
+{
+  "protocol_version": "10.0",
+  "runner": "benchmarks/ai/run_campaign_m10.py",
+  "started_utc": "2026-12-30T21:19:57.996086+00:00",
+  "repo_root": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077",
+  "raw_dir": "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10",
+  "python_executable": "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+  "python_version": "3.14.7",
+  "binaries": {
+    "m10": {
+      "path": "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench_m10.exe",
+      "exists": true,
+      "bytes": 10986281,
+      "sha256": "17cde7ba24b8b51f8fa8464ee01d5af0c7da8dac5fe13005917b3a7a42c38062",
+      "mtime_utc": "2026-12-30T21:18:23.256927+00:00"
+    },
+    "m9_frozen": {
+      "path": "E:\\nyxo-target\\scratch_objective\\nyx_ai_bench_m9_frozen_backup.exe",
+      "exists": true,
+      "bytes": 5143371,
+      "sha256": "a817288b820449aaa2d9f83ea6e64362d9470740a5326167dd97e56973b00904",
+      "mtime_utc": "2026-12-30T10:30:20.210326+00:00"
+    }
+  },
+  "side_roles": {
+    "m10": "current code (Iteration 3) + Protocol 10.0 harness_m10 timing",
+    "m9_frozen": "preserved Protocol 9.0 release binary built at bb05e7d + frozen harness_m9 timing (control)",
+    "python_m5": "pinned unchanged python_baseline_m5.py reference"
+  },
+  "source_hashes": {
+    "benchmarks/ai/benchmark_protocol_m10.json": "3db723f7981348d4180f391762f1b7929412de6fe0236037388ac6c376d51d3f",
+    "benchmarks/ai/run_campaign_m10.py": "041d4ffde68083c44d0cab4cba5d0c306e5f91f969e6eea1715804ba1bf5c21a",
+    "benchmarks/ai/compare_results_m10.py": "053dca4c47cf82796b96ed6967e0686fb2b12342e150224babc63574d6caef26",
+    "benchmarks/ai/python_baseline_m5.py": "e2165eab6666dbce92dfd5019ed3c02bf426decac571a5209d5b53e69c84c644",
+    "benchmarks/ai/benchmark_protocol_m9.json": "d2048901989b7d58cd4194b05de3401d778840b945567bab0ae4b2ed72c4296c",
+    "benchmarks/ai/harness_m10/Cargo.toml": "07641751c045cc30e4ff69077229825464f9cc9e3b3f6d7c7a854254b2f189f8",
+    "benchmarks/ai/harness_m10/src/main.rs": "8992632a97463e7134bebf4f707bd6a6bf9954f33825ee9aa3bf77e164dbeba9",
+    "benchmarks/ai/harness_m10/src/m5.rs": "a6283f4cc6ddc1363ec83ba4c9a79b91ef554165d1db809a72f297b8b4eeae7b",
+    "benchmarks/ai/harness_m10/src/common.rs": "f05c5da70ea6dafe708a560e4bde1b9c3fd2fedbf7a65addfdb9a2cd08eb52ca",
+    "benchmarks/ai/harness_m9/Cargo.toml": "29d3bd3387d7f38fa043e86729a78ededc349eb13dbd2ef93f90e2743e32a465",
+    "benchmarks/ai/harness_m9/src/main.rs": "06ab98acf1c8ae581b59b3974b0d2c25852c08a94ead1bb0d53d7c5a1a6f7eb7",
+    "benchmarks/ai/harness_m9/src/m5.rs": "4d8e9bae97c10eeedb55919260670f822dcc1aafa2978d8115dcf30e20895fcb",
+    "benchmarks/ai/harness_m9/src/common.rs": "f05c5da70ea6dafe708a560e4bde1b9c3fd2fedbf7a65addfdb9a2cd08eb52ca"
+  },
+  "runner_environment_note": "NYXO children: PYTHONUTF8=1; OPENBLAS/OMP/NYXO_NUM_THREADS, RUSTFLAGS and RAYON_NUM_THREADS removed. Python reference child: PYTHONUTF8=1, OPENBLAS_NUM_THREADS=8, OMP_NUM_THREADS=8; NYXO_NUM_THREADS/RUSTFLAGS/RAYON_NUM_THREADS removed.",
+  "runner_environment": {
+    "PYTHONUTF8": "1",
+    "OPENBLAS_NUM_THREADS": null,
+    "OMP_NUM_THREADS": null,
+    "NYXO_NUM_THREADS": null,
+    "RUSTFLAGS": null,
+    "RAYON_NUM_THREADS": null
+  },
+  "block_orders": [
+    "m10 -> m9_frozen -> python_m5",
+    "python_m5 -> m9_frozen -> m10",
+    "m10 -> m9_frozen -> python_m5",
+    "python_m5 -> m9_frozen -> m10"
+  ],
+  "blocks": [
+    {
+      "block": 1,
+      "started_utc": "2026-12-30T21:19:58.066623+00:00",
+      "host_processes_before_block": [
+        {
+          "name": "Wazi Code",
+          "pid": 11052,
+          "cpu_seconds": 316.640625,
+          "working_set_bytes": 193609728
+        },
+        {
+          "name": "Unity",
+          "pid": 6804,
+          "cpu_seconds": 87.984375,
+          "working_set_bytes": 2374574080
+        },
+        {
+          "name": "opencode-cli",
+          "pid": 11856,
+          "cpu_seconds": 83.796875,
+          "working_set_bytes": 354664448
+        },
+        {
+          "name": "chrome",
+          "pid": 12080,
+          "cpu_seconds": 39.359375,
+          "working_set_bytes": 439730176
+        },
+        {
+          "name": "explorer",
+          "pid": 3840,
+          "cpu_seconds": 26.6875,
+          "working_set_bytes": 122232832
+        },
+        {
+          "name": "node-gyp",
+          "pid": 2548,
+          "cpu_seconds": 20.921875,
+          "working_set_bytes": 6377472
+        },
+        {
+          "name": "chrome",
+          "pid": 12148,
+          "cpu_seconds": 19.765625,
+          "working_set_bytes": 214175744
+        },
+        {
+          "name": "dotnet",
+          "pid": 4924,
+          "cpu_seconds": 19.515625,
+          "working_set_bytes": 495390720
+        },
+        {
+          "name": "Unity",
+          "pid": 6952,
+          "cpu_seconds": 18.921875,
+          "working_set_bytes": 578613248
+        },
+        {
+          "name": "Cloudflare WARP",
+          "pid": 13608,
+          "cpu_seconds": 9.890625,
+          "working_set_bytes": 129777664
+        }
+      ],
+      "steps": [
+        {
+          "step": 1,
+          "kind": "m10",
+          "output": "block1_m10.json",
+          "log": "logs/block1_m10.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench_m10.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block1_m10.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.061,
+          "written": true,
+          "sha256": "eb25275e0f2fbefd5971360a2a762c3ba358e5c8fb6b30cbf72c66f6f97b0ca4",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "m9_frozen",
+          "output": "block1_m9_frozen.json",
+          "log": "logs/block1_m9_frozen.log",
+          "command": [
+            "E:\\nyxo-target\\scratch_objective\\nyx_ai_bench_m9_frozen_backup.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block1_m9_frozen.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.165,
+          "written": true,
+          "sha256": "e955c9b1baf8026783970f222b90c6cabd5b2793885a50e9280cf9c09f318221",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 3,
+          "kind": "python_m5",
+          "output": "block1_python_m5.json",
+          "log": "logs/block1_python_m5.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m5.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block1_python_m5.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 2.24,
+          "written": true,
+          "sha256": "3996213636319085cdc4b44f9900f3f2aaadeeef71f29405ed021b7ec7c7cf73",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ],
+      "finished_utc": "2026-12-30T21:20:03.595676+00:00"
+    },
+    {
+      "block": 2,
+      "started_utc": "2026-12-30T21:20:04.595748+00:00",
+      "host_processes_before_block": [
+        {
+          "name": "Wazi Code",
+          "pid": 11052,
+          "cpu_seconds": 316.71875,
+          "working_set_bytes": 193609728
+        },
+        {
+          "name": "Unity",
+          "pid": 6804,
+          "cpu_seconds": 88.046875,
+          "working_set_bytes": 2374574080
+        },
+        {
+          "name": "opencode-cli",
+          "pid": 11856,
+          "cpu_seconds": 84.4375,
+          "working_set_bytes": 328695808
+        },
+        {
+          "name": "chrome",
+          "pid": 12080,
+          "cpu_seconds": 39.390625,
+          "working_set_bytes": 440889344
+        },
+        {
+          "name": "explorer",
+          "pid": 3840,
+          "cpu_seconds": 26.765625,
+          "working_set_bytes": 122232832
+        },
+        {
+          "name": "node-gyp",
+          "pid": 2548,
+          "cpu_seconds": 20.921875,
+          "working_set_bytes": 6377472
+        },
+        {
+          "name": "chrome",
+          "pid": 12148,
+          "cpu_seconds": 19.828125,
+          "working_set_bytes": 214179840
+        },
+        {
+          "name": "dotnet",
+          "pid": 4924,
+          "cpu_seconds": 19.515625,
+          "working_set_bytes": 495390720
+        },
+        {
+          "name": "Unity",
+          "pid": 6952,
+          "cpu_seconds": 18.921875,
+          "working_set_bytes": 578613248
+        },
+        {
+          "name": "Cloudflare WARP",
+          "pid": 13608,
+          "cpu_seconds": 9.890625,
+          "working_set_bytes": 129777664
+        }
+      ],
+      "steps": [
+        {
+          "step": 1,
+          "kind": "python_m5",
+          "output": "block2_python_m5.json",
+          "log": "logs/block2_python_m5.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m5.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block2_python_m5.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 2.436,
+          "written": true,
+          "sha256": "88f4189a0c0bdbab593b22d4ef552b15adf794a0c03410537e4297f2f36fec16",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "m9_frozen",
+          "output": "block2_m9_frozen.json",
+          "log": "logs/block2_m9_frozen.log",
+          "command": [
+            "E:\\nyxo-target\\scratch_objective\\nyx_ai_bench_m9_frozen_backup.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block2_m9_frozen.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.107,
+          "written": true,
+          "sha256": "76c433949995c0f62d2829c8f4e9f4578366af636b0f711c1cb5ccbcb2fbbdfe",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 3,
+          "kind": "m10",
+          "output": "block2_m10.json",
+          "log": "logs/block2_m10.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench_m10.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block2_m10.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.156,
+          "written": true,
+          "sha256": "ebf0dd90aec9db31456bf9d5a54986c664494df7ec80fe1e591457cba8cdd4f2",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ],
+      "finished_utc": "2026-12-30T21:20:10.391884+00:00"
+    },
+    {
+      "block": 3,
+      "started_utc": "2026-12-30T21:20:11.392278+00:00",
+      "host_processes_before_block": [
+        {
+          "name": "Wazi Code",
+          "pid": 11052,
+          "cpu_seconds": 317.34375,
+          "working_set_bytes": 196468736
+        },
+        {
+          "name": "Unity",
+          "pid": 6804,
+          "cpu_seconds": 88.109375,
+          "working_set_bytes": 2374574080
+        },
+        {
+          "name": "opencode-cli",
+          "pid": 11856,
+          "cpu_seconds": null,
+          "working_set_bytes": 329084928
+        },
+        {
+          "name": "chrome",
+          "pid": 12080,
+          "cpu_seconds": 39.390625,
+          "working_set_bytes": 440889344
+        },
+        {
+          "name": "explorer",
+          "pid": 3840,
+          "cpu_seconds": 27,
+          "working_set_bytes": 122425344
+        },
+        {
+          "name": "node-gyp",
+          "pid": 2548,
+          "cpu_seconds": 20.921875,
+          "working_set_bytes": 6348800
+        },
+        {
+          "name": "chrome",
+          "pid": 12148,
+          "cpu_seconds": 19.828125,
+          "working_set_bytes": 214179840
+        },
+        {
+          "name": "dotnet",
+          "pid": 4924,
+          "cpu_seconds": 19.515625,
+          "working_set_bytes": 495390720
+        },
+        {
+          "name": "Unity",
+          "pid": 6952,
+          "cpu_seconds": 18.921875,
+          "working_set_bytes": 578613248
+        },
+        {
+          "name": "Cloudflare WARP",
+          "pid": 13608,
+          "cpu_seconds": 11.296875,
+          "working_set_bytes": 132227072
+        }
+      ],
+      "steps": [
+        {
+          "step": 1,
+          "kind": "m10",
+          "output": "block3_m10.json",
+          "log": "logs/block3_m10.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench_m10.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block3_m10.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.246,
+          "written": true,
+          "sha256": "c2022986debdb30daf76cd3073596cf1be388ade44a94b2a45fe69a26dbc394f",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "m9_frozen",
+          "output": "block3_m9_frozen.json",
+          "log": "logs/block3_m9_frozen.log",
+          "command": [
+            "E:\\nyxo-target\\scratch_objective\\nyx_ai_bench_m9_frozen_backup.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block3_m9_frozen.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.395,
+          "written": true,
+          "sha256": "37611c05645f25684c29354931b790e97bd3e761e69eb2dac25d3c3fa6fc3276",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 3,
+          "kind": "python_m5",
+          "output": "block3_python_m5.json",
+          "log": "logs/block3_python_m5.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m5.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block3_python_m5.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 2.315,
+          "written": true,
+          "sha256": "835ecd455fc3fa241aecef046f6d8c9206caa3836b66241f1b3b4b101eb411be",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ],
+      "finished_utc": "2026-12-30T21:20:17.501302+00:00"
+    },
+    {
+      "block": 4,
+      "started_utc": "2026-12-30T21:20:18.501634+00:00",
+      "host_processes_before_block": [
+        {
+          "name": "Wazi Code",
+          "pid": 11052,
+          "cpu_seconds": 318.890625,
+          "working_set_bytes": 199270400
+        },
+        {
+          "name": "Unity",
+          "pid": 6804,
+          "cpu_seconds": 88.171875,
+          "working_set_bytes": 2374631424
+        },
+        {
+          "name": "chrome",
+          "pid": 12080,
+          "cpu_seconds": 39.390625,
+          "working_set_bytes": 440889344
+        },
+        {
+          "name": "explorer",
+          "pid": 3840,
+          "cpu_seconds": 27.1875,
+          "working_set_bytes": 122425344
+        },
+        {
+          "name": "node-gyp",
+          "pid": 2548,
+          "cpu_seconds": 20.921875,
+          "working_set_bytes": 6348800
+        },
+        {
+          "name": "chrome",
+          "pid": 12148,
+          "cpu_seconds": 19.828125,
+          "working_set_bytes": 214183936
+        },
+        {
+          "name": "dotnet",
+          "pid": 4924,
+          "cpu_seconds": 19.515625,
+          "working_set_bytes": 495398912
+        },
+        {
+          "name": "Unity",
+          "pid": 6952,
+          "cpu_seconds": 18.9375,
+          "working_set_bytes": 578613248
+        },
+        {
+          "name": "Cloudflare WARP",
+          "pid": 13608,
+          "cpu_seconds": 12.046875,
+          "working_set_bytes": 124301312
+        },
+        {
+          "name": "opencode-cli",
+          "pid": 2172,
+          "cpu_seconds": 11.1875,
+          "working_set_bytes": 350748672
+        }
+      ],
+      "steps": [
+        {
+          "step": 1,
+          "kind": "python_m5",
+          "output": "block4_python_m5.json",
+          "log": "logs/block4_python_m5.log",
+          "command": [
+            "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\python_baseline_m5.py",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block4_python_m5.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 2.013,
+          "written": true,
+          "sha256": "063e0e98591fb88f4d8b1ee5db7b6508bf7e74b9392abda31751f4104a36a114",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": "8",
+            "OMP_NUM_THREADS": "8",
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 2,
+          "kind": "m9_frozen",
+          "output": "block4_m9_frozen.json",
+          "log": "logs/block4_m9_frozen.log",
+          "command": [
+            "E:\\nyxo-target\\scratch_objective\\nyx_ai_bench_m9_frozen_backup.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block4_m9_frozen.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.128,
+          "written": true,
+          "sha256": "891fce6f35c10e8a302fae9008d3c20a1d54b1c0f88ce5ebb50c426016af511f",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        },
+        {
+          "step": 3,
+          "kind": "m10",
+          "output": "block4_m10.json",
+          "log": "logs/block4_m10.log",
+          "command": [
+            "E:\\nyxo-target\\x86_64-pc-windows-gnu\\release\\nyx_ai_bench_m10.exe",
+            "--only",
+            "m5",
+            "--out",
+            "C:\\Users\\hp\\.deepai-code\\scratch\\2026-12-07-nyxo-master-project-specification-development-ccdf4077\\benchmarks\\ai\\results\\raw_m10\\block4_m10.json"
+          ],
+          "exit_code": 0,
+          "elapsed_seconds": 1.132,
+          "written": true,
+          "sha256": "d51c8443a2c1d2d9d0d471cb7fd19dd8a6fae862b99632d16df2daf9b33fcfc8",
+          "env": {
+            "PYTHONUTF8": "1",
+            "OPENBLAS_NUM_THREADS": null,
+            "OMP_NUM_THREADS": null,
+            "NYXO_NUM_THREADS": null,
+            "RUSTFLAGS": null,
+            "RAYON_NUM_THREADS": null
+          }
+        }
+      ],
+      "finished_utc": "2026-12-30T21:20:23.892954+00:00"
+    }
+  ],
+  "finished_utc": "2026-12-30T21:20:23.892986+00:00",
+  "ok": true
+}

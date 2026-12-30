@@ -115,6 +115,11 @@ pub enum Inst {
         min: f64,
         max: f64,
     },
+    /// Broadcast elementwise expression evaluated in one call.  All-F32
+    /// expressions (F32 operands/result, no embedded `Const`) round after
+    /// every operation like the unfused F32 chain and are bit-identical to
+    /// it; all other expressions evaluate in F64 and round once to the output
+    /// dtype.  See [`ElemExpr`] for the exact rule.
     FusedElementwise {
         inputs: Vec<ValueId>,
         expr: ElemExpr,
@@ -124,6 +129,13 @@ pub enum Inst {
     MatMul {
         lhs: ValueId,
         rhs: ValueId,
+    },
+    /// Fused `matmul(lhs, rhs)` followed by a broadcast add of `bias`;
+    /// bit-identical to executing `TensorBin Add(MatMul, bias)`.
+    MatMulBias {
+        lhs: ValueId,
+        rhs: ValueId,
+        bias: ValueId,
     },
     Reshape {
         value: ValueId,
@@ -296,6 +308,11 @@ impl Inst {
                 visit(*lhs);
                 visit(*rhs);
             }
+            Inst::MatMulBias { lhs, rhs, bias } => {
+                visit(*lhs);
+                visit(*rhs);
+                visit(*bias);
+            }
             Inst::FusedElementwise { inputs, .. } => {
                 for v in inputs {
                     visit(*v);
@@ -367,6 +384,11 @@ impl Inst {
             | Inst::MatMul { lhs, rhs } => {
                 f(lhs);
                 f(rhs);
+            }
+            Inst::MatMulBias { lhs, rhs, bias } => {
+                f(lhs);
+                f(rhs);
+                f(bias);
             }
             Inst::Phi(incoming) => {
                 for (_, v) in incoming {
@@ -481,6 +503,7 @@ impl Inst {
             Inst::Clamp { .. } => "clamp",
             Inst::FusedElementwise { .. } => "fused_elementwise",
             Inst::MatMul { .. } => "matmul",
+            Inst::MatMulBias { .. } => "matmul_bias",
             Inst::Reshape { .. } => "reshape",
             Inst::Transpose { .. } => "transpose",
             Inst::Permute { .. } => "permute",
@@ -600,6 +623,7 @@ impl Inst {
             | Inst::Clamp { .. }
             | Inst::FusedElementwise { .. }
             | Inst::MatMul { .. }
+            | Inst::MatMulBias { .. }
             | Inst::Concat { .. }
             | Inst::Reduce { .. }
             | Inst::Softmax { .. }

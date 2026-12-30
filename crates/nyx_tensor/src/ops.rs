@@ -381,11 +381,12 @@ pub fn scalar_op(a: &Tensor, scalar: f64, op: BinaryOp) -> Result<Tensor> {
         a.dtype()
     };
     let n = a.numel();
-    let src = a.contiguous();
+    let src = a.compact_cow();
     if out_dtype == DType::F32 && src.dtype() == DType::F32 {
         let xs = src.storage.as_f32_slice().expect("F32 storage");
         let s = scalar as f32;
-        let mut st = Storage::F32(AlignedVec::zeros(n));
+        // SAFETY: every branch below writes all `n` output elements.
+        let mut st = Storage::F32(unsafe { AlignedVec::uninit(n) });
         if n > 0 {
             let out = st.as_f32_slice_mut().expect("F32 output storage");
             let x = &xs[src.offset..src.offset + n];
@@ -425,7 +426,9 @@ pub fn scalar_op(a: &Tensor, scalar: f64, op: BinaryOp) -> Result<Tensor> {
         // which dominated F64 scalar operations.  Match outside the loop so
         // each branch is a tight, auto-vectorisable loop.
         let xs = src.storage.as_f64_slice().expect("F64 storage");
-        let mut st = Storage::F64(AlignedVec::zeros(n));
+        // SAFETY: the `iter_mut().zip(x.iter())` loop below writes all `n`
+        // output elements for every operator variant.
+        let mut st = Storage::F64(unsafe { AlignedVec::uninit(n) });
         if n > 0 {
             let out = st.as_f64_slice_mut().expect("F64 output storage");
             let x = &xs[src.offset..src.offset + n];
@@ -513,7 +516,7 @@ pub fn pow_scalar(a: &Tensor, s: f64) -> Result<Tensor> {
 
 /// Unary elementwise map preserving dtype for float tensors.
 pub fn unary_map(a: &Tensor, f: impl Fn(f64) -> f64) -> Result<Tensor> {
-    let src = a.contiguous();
+    let src = a.compact_cow();
     let n = src.numel();
     if src.dtype() == DType::F32 {
         let xs = src.storage.as_f32_slice().expect("F32 storage");
@@ -536,7 +539,8 @@ pub fn unary_map(a: &Tensor, f: impl Fn(f64) -> f64) -> Result<Tensor> {
     }
     if src.dtype() == DType::F64 {
         let xs = src.storage.as_f64_slice().expect("F64 storage");
-        let mut st = Storage::F64(AlignedVec::zeros(n));
+        // SAFETY: the loop below writes all `n` output elements.
+        let mut st = Storage::F64(unsafe { AlignedVec::uninit(n) });
         if n > 0 {
             let out = st.as_f64_slice_mut().expect("F64 output storage");
             let x = &xs[src.offset..src.offset + n];
@@ -953,6 +957,54 @@ fn matmul_2d_dtype(
     n: usize,
     out_dtype: DType,
 ) -> Tensor {
+    matmul_2d_dtype_bias(a, b, m, k, n, out_dtype, None)
+}
+
+/// Native f32 GEMM dispatch with an optional per-column f32 bias epilogue.
+fn gemm_packed_opt(
+    a: &[f32],
+    packed: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n_pad: usize,
+    n_out: usize,
+    bias: Option<&[f32]>,
+) {
+    match bias {
+        Some(bv) => cpu::gemm_f32_packed_panels_bias(a, packed, c, m, k, n_pad, n_out, bv),
+        None => cpu::gemm_f32_packed_panels(a, packed, c, m, k, n_pad, n_out),
+    }
+}
+
+fn gemm_dense_opt(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: Option<&[f32]>,
+) {
+    match bias {
+        Some(bv) => cpu::gemm_f32_bias(a, b, c, m, k, n, bv),
+        None => cpu::gemm_f32(a, b, c, m, k, n),
+    }
+}
+
+/// Bias-aware variant of [`matmul_2d_dtype`].  `bias` is only supported for
+/// the F32 CPU path (where it is a contiguous per-column slice of length `n`)
+/// and is added in f32 after the full k reduction, matching an unfused
+/// `matmul` followed by a broadcast `add` bit-for-bit.
+fn matmul_2d_dtype_bias(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    k: usize,
+    n: usize,
+    out_dtype: DType,
+    bias: Option<&[f32]>,
+) -> Tensor {
     if out_dtype == DType::F32
         && a.dtype() == DType::F32
         && b.dtype() == DType::F32
@@ -987,9 +1039,16 @@ fn matmul_2d_dtype(
                 let bslice = &bfull[b.offset..b.offset + k * n];
                 if let Some(packed) = get_packed_b(Arc::clone(&b.storage), bslice, k, n, false) {
                     if a_transposed {
-                        cpu::gemm_f32_a_transposed_packed(afull, a.offset, &packed, out, m, k, n);
+                        match bias {
+                            Some(bv) => cpu::gemm_f32_a_transposed_packed_bias(
+                                afull, a.offset, &packed, out, m, k, n, bv,
+                            ),
+                            None => cpu::gemm_f32_a_transposed_packed(
+                                afull, a.offset, &packed, out, m, k, n,
+                            ),
+                        }
                     } else if a_contig {
-                        cpu::gemm_f32_packed_panels(
+                        gemm_packed_opt(
                             &afull[a.offset..a.offset + m * k],
                             &packed,
                             out,
@@ -997,27 +1056,20 @@ fn matmul_2d_dtype(
                             k,
                             n,
                             n,
+                            bias,
                         );
                     } else {
                         let ac = a.contiguous();
                         let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
                         let a_off = ac.offset;
-                        cpu::gemm_f32_packed_panels(
-                            &av[a_off..a_off + m * k],
-                            &packed,
-                            out,
-                            m,
-                            k,
-                            n,
-                            n,
-                        );
+                        gemm_packed_opt(&av[a_off..a_off + m * k], &packed, out, m, k, n, n, bias);
                     }
                     done = true;
                 }
             } else if b_transposed && a_contig && n % 16 == 0 {
                 let bslice = &bfull[b.offset..b.offset + k * n];
                 if let Some(packed) = get_packed_b(Arc::clone(&b.storage), bslice, k, n, true) {
-                    cpu::gemm_f32_packed_panels(
+                    gemm_packed_opt(
                         &afull[a.offset..a.offset + m * k],
                         &packed,
                         out,
@@ -1025,6 +1077,7 @@ fn matmul_2d_dtype(
                         k,
                         n,
                         n,
+                        bias,
                     );
                     done = true;
                 }
@@ -1034,37 +1087,40 @@ fn matmul_2d_dtype(
                 // Tensor struct (including its shape/strides `Vec`s) even when
                 // the data is already dense.
                 if a_contig && b_contig {
-                    cpu::gemm_f32(
+                    gemm_dense_opt(
                         &afull[a.offset..a.offset + m * k],
                         &bfull[b.offset..b.offset + k * n],
                         out,
                         m,
                         k,
                         n,
+                        bias,
                     );
                 } else if a_contig {
                     let bc = b.contiguous();
                     let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
                     let b_off = bc.offset;
-                    cpu::gemm_f32(
+                    gemm_dense_opt(
                         &afull[a.offset..a.offset + m * k],
                         &bv[b_off..b_off + k * n],
                         out,
                         m,
                         k,
                         n,
+                        bias,
                     );
                 } else if b_contig {
                     let ac = a.contiguous();
                     let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
                     let a_off = ac.offset;
-                    cpu::gemm_f32(
+                    gemm_dense_opt(
                         &av[a_off..a_off + m * k],
                         &bfull[b.offset..b.offset + k * n],
                         out,
                         m,
                         k,
                         n,
+                        bias,
                     );
                 } else {
                     let ac = a.contiguous();
@@ -1073,13 +1129,14 @@ fn matmul_2d_dtype(
                     let bc = b.contiguous();
                     let bv = bc.storage.as_f32_slice().expect("contiguous F32 storage");
                     let b_off = bc.offset;
-                    cpu::gemm_f32(
+                    gemm_dense_opt(
                         &av[a_off..a_off + m * k],
                         &bv[b_off..b_off + k * n],
                         out,
                         m,
                         k,
                         n,
+                        bias,
                     );
                 }
             }
@@ -1087,6 +1144,7 @@ fn matmul_2d_dtype(
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
     if out_dtype == DType::F64 && a.dtype() == DType::F64 && b.dtype() == DType::F64 {
+        debug_assert!(bias.is_none());
         let ac = a.contiguous();
         let bc = b.contiguous();
         let av = ac.to_vec_f64();
@@ -1095,6 +1153,7 @@ fn matmul_2d_dtype(
         let storage = Storage::F64(AlignedVec::from_slice(&out));
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
+    debug_assert!(bias.is_none());
     matmul_generic_2d(a, b, m, k, n, out_dtype)
 }
 
@@ -1163,10 +1222,12 @@ pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tens
             let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
             {
                 let out = storage.as_f32_slice_mut().expect("F32 output storage");
-                cpu::gemm_f32_packed_panels(xslice, &packed, out, m, k, n, n);
-                if let Some(b) = bias {
-                    let bslice = b.as_f32_slice().expect("contiguous F32 bias");
-                    cpu::add_bias_rows_f32(out, bslice, m, n);
+                match bias {
+                    Some(b) => {
+                        let bslice = b.as_f32_slice().expect("contiguous F32 bias");
+                        cpu::gemm_f32_packed_panels_bias(xslice, &packed, out, m, k, n, n, bslice);
+                    }
+                    None => cpu::gemm_f32_packed_panels(xslice, &packed, out, m, k, n, n),
                 }
             }
             let mut out_shape = x.shape[..x.ndim() - 1].to_vec();
@@ -1187,6 +1248,41 @@ pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tens
         Some(b) => add(&y, b),
         None => Ok(y),
     }
+}
+
+/// Fused matrix multiply with a broadcast bias epilogue:
+/// `matmul_bias(a, b, bias) == add(matmul(a, b), bias)` bit-for-bit.
+///
+/// The fast path handles CPU F32 2-D x 2-D products with a contiguous
+/// per-column bias of shape `[n]` or `[1, n]`: the bias is added in f32
+/// inside the GEMM microkernels after the full k reduction, which is
+/// arithmetically identical to a separate broadcast add but avoids a second
+/// pass over the output.  Every other dtype, rank, layout or bias shape
+/// (scalars, `[m, 1]`, `[m, n]`, `[1, 1]`, ...) falls back to the exact
+/// unfused `matmul` + `add` composition, preserving its errors and rounding.
+pub fn matmul_bias(a: &Tensor, b: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    if a.ndim() == 2
+        && b.ndim() == 2
+        && a.dtype() == DType::F32
+        && b.dtype() == DType::F32
+        && bias.dtype() == DType::F32
+        && a.device() == Device::Cpu
+        && b.device() == Device::Cpu
+        && bias.device() == Device::Cpu
+    {
+        let m = a.shape[0];
+        let k = a.shape[1];
+        let n = b.shape[1];
+        let per_column = (bias.ndim() == 1 && bias.shape[0] == n)
+            || (bias.ndim() == 2 && bias.shape[0] == 1 && bias.shape[1] == n);
+        if b.shape[0] == k && per_column {
+            if let Some(bs) = bias.as_f32_slice() {
+                return Ok(matmul_2d_dtype_bias(a, b, m, k, n, DType::F32, Some(bs)));
+            }
+        }
+    }
+    let y = matmul(a, b)?;
+    add(&y, bias)
 }
 
 /// General matrix multiplication following NumPy semantics:

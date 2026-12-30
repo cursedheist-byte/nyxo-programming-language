@@ -557,8 +557,25 @@ impl fmt::Display for Const {
     }
 }
 
-/// Fused elementwise expression evaluated in f64 and rounded once to the
-/// output dtype.  Leaf inputs are broadcast to the fused node's output shape.
+/// Fused elementwise expression.  Leaf inputs are broadcast to the fused
+/// node's output shape.
+///
+/// Evaluation has two precisely documented numeric cases:
+///
+/// * **All-F32:** when every operand tensor is `F32`, the output dtype is
+///   `F32`, and the expression contains no [`ElemExpr::Const`], each operation
+///   runs in F32 with the same per-operation kernels and scalar tail twins as
+///   the corresponding unfused `nyx_tensor` F32 operator.  The result is
+///   bit-identical to the unfused F32 tensor chain (intermediates round to F32
+///   after every operation, exactly as the unfused chain materialises them).
+/// * **All other cases:** F64 operands/results, mixed dtypes, or any
+///   expression containing [`ElemExpr::Const`] (the optimizer never emits
+///   embedded constants, but hand-built modules may) evaluates every
+///   operation in F64 and rounds once to the output dtype.
+///
+/// The scalar helpers below (`ElemExpr::eval`, `apply_elem_*`) are the F64
+/// scalar reference definitions used by tests and tree fallbacks; they do not
+/// model the per-op F32 rounding case.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ElemExpr {
     Input(u32),
@@ -756,6 +773,43 @@ pub fn scalar_from_dtype(d: DType) -> Ty {
         DType::I8 | DType::I16 | DType::I32 | DType::I64 | DType::U8 | DType::U32 => Ty::Int,
         DType::Bool => Ty::Bool,
     }
+}
+
+/// Infer the matmul result shape and dtype shared by `MatMul` and
+/// `MatMulBias`.
+fn infer_matmul_shape_dtype(a: &TensorTy, b: &TensorTy, what: &str) -> Result<(Vec<usize>, DType)> {
+    if a.shape.is_empty() || b.shape.is_empty() {
+        return Err(UirError::ty(format!(
+            "{what} requires at least 1-D operands"
+        )));
+    }
+    let a_nd = a.shape.len();
+    let b_nd = b.shape.len();
+    let k = a.shape[a_nd - 1];
+    let kb = if b_nd == 1 {
+        b.shape[0]
+    } else {
+        b.shape[b_nd - 2]
+    };
+    if k != kb {
+        return Err(UirError::ty(format!(
+            "{what} inner dimension mismatch: {:?} vs {:?}",
+            a.shape, b.shape
+        )));
+    }
+    let a_batch: &[usize] = if a_nd <= 2 { &[] } else { &a.shape[..a_nd - 2] };
+    let b_batch: &[usize] = if b_nd <= 2 { &[] } else { &b.shape[..b_nd - 2] };
+    let mut out =
+        nyx_tensor::broadcast_shape(a_batch, b_batch).map_err(|e| UirError::ty(e.to_string()))?;
+    if a_nd != 1 {
+        out.push(a.shape[a_nd - 2]);
+    }
+    if b_nd != 1 {
+        out.push(b.shape[b_nd - 1]);
+    }
+    let p = promote_dtype(a.dtype, b.dtype);
+    let dtype = if p == DType::Bool { DType::I64 } else { p };
+    Ok((out, dtype))
 }
 
 pub fn broadcast_many(shapes: &[Vec<usize>]) -> Result<Vec<usize>> {
@@ -1280,36 +1334,23 @@ pub fn infer_inst_type(module: &Module, func: &Function, inst: &Inst) -> Result<
             expect_same_device(a, b, "MatMul")?;
             expect_unquantized(a, "MatMul")?;
             expect_unquantized(b, "MatMul")?;
-            if a.shape.is_empty() || b.shape.is_empty() {
-                return Err(UirError::ty("MatMul requires at least 1-D operands"));
-            }
-            let a_nd = a.shape.len();
-            let b_nd = b.shape.len();
-            let k = a.shape[a_nd - 1];
-            let kb = if b_nd == 1 {
-                b.shape[0]
-            } else {
-                b.shape[b_nd - 2]
-            };
-            if k != kb {
-                return Err(UirError::ty(format!(
-                    "MatMul inner dimension mismatch: {:?} vs {:?}",
-                    a.shape, b.shape
-                )));
-            }
-            let a_batch: &[usize] = if a_nd <= 2 { &[] } else { &a.shape[..a_nd - 2] };
-            let b_batch: &[usize] = if b_nd <= 2 { &[] } else { &b.shape[..b_nd - 2] };
-            let mut out = nyx_tensor::broadcast_shape(a_batch, b_batch)
-                .map_err(|e| UirError::ty(e.to_string()))?;
-            if a_nd != 1 {
-                out.push(a.shape[a_nd - 2]);
-            }
-            if b_nd != 1 {
-                out.push(b.shape[b_nd - 1]);
-            }
-            let p = promote_dtype(a.dtype, b.dtype);
-            let dtype = if p == DType::Bool { DType::I64 } else { p };
+            let (out, dtype) = infer_matmul_shape_dtype(a, b, "MatMul")?;
             Ok(Ty::Tensor(TensorTy::owned(dtype, out, a.device)))
+        }
+        Inst::MatMulBias { lhs, rhs, bias } => {
+            let a = expect_tensor(func, *lhs, "MatMulBias")?;
+            let b = expect_tensor(func, *rhs, "MatMulBias")?;
+            let bias = expect_tensor(func, *bias, "MatMulBias")?;
+            expect_same_device(a, b, "MatMulBias")?;
+            expect_same_device(a, bias, "MatMulBias")?;
+            expect_unquantized(a, "MatMulBias")?;
+            expect_unquantized(b, "MatMulBias")?;
+            expect_unquantized(bias, "MatMulBias")?;
+            let (mshape, mdtype) = infer_matmul_shape_dtype(a, b, "MatMulBias")?;
+            let shape = nyx_tensor::broadcast_shape(&mshape, &bias.shape)
+                .map_err(|e| UirError::ty(e.to_string()))?;
+            let dtype = promote_dtype(mdtype, bias.dtype);
+            Ok(Ty::Tensor(TensorTy::owned(dtype, shape, a.device)))
         }
         Inst::Reshape { value, shape } => {
             let a = expect_tensor(func, *value, "Reshape")?;

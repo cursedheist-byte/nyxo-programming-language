@@ -15,10 +15,16 @@
 //!   never applied except for `x ** 0`, which is exactly `1.0` for every
 //!   IEEE-754 value;
 //! * CSE merges structurally identical pure operations;
+//! * matmul-bias fusion rewrites `add(matmul(a, b), bias)` whose matmul has a
+//!   single use into one [`Op::MatMulBias`] node, which is bit-identical to
+//!   the unfused composition and lets the CPU GEMM add a per-column f32 bias
+//!   in the microkernel epilogue;
 //! * elementwise fusion merges single-use floating-point elementwise chains
-//!   into one [`Op::FusedElem`] node; intermediate values are kept in `f64`,
-//!   so results can differ from the unfused chain only by per-op rounding to
-//!   the tensor dtype;
+//!   into one [`Op::FusedElem`] node.  The shared evaluator runs all-F32
+//!   expressions (all operands and result F32, no embedded `Const`) in F32
+//!   with the same per-op kernels as the unfused F32 chain, making them
+//!   bit-identical; F64, mixed-dtype and constant-bearing expressions
+//!   evaluate in `f64` and round once to the output dtype;
 //! * dead code elimination removes nodes that do not reach a graph output.
 
 use std::collections::HashMap;
@@ -35,6 +41,7 @@ pub struct PassReport {
     pub folded: usize,
     pub simplified: usize,
     pub cse: usize,
+    pub matmul_bias_fused: usize,
     pub fused: usize,
     pub dead: usize,
 }
@@ -54,6 +61,7 @@ impl OptReport {
         self.passes.folded
             + self.passes.simplified
             + self.passes.cse
+            + self.passes.matmul_bias_fused
             + self.passes.fused
             + self.passes.dead
     }
@@ -471,8 +479,76 @@ fn remap_leaves(e: &ElemExpr, leaves: &[NodeId]) -> ElemExpr {
     }
 }
 
+/// Fuse `add(matmul(a, b), bias)` into [`Op::MatMulBias`] when the matmul
+/// result has exactly one use (the add) and is not itself a graph output.
+/// Only the `matmul + bias` operand order is rewritten so the kernel performs
+/// the same `matmul_result + bias` addition as the original graph.  Meaning is
+/// preserved bit-for-bit for every rank, dtype and broadcastable bias shape;
+/// only per-column f32 biases take the fused GEMM-epilogue fast path.
+/// Returns the number of add nodes rewritten.
+pub fn fuse_matmul_bias(graph: &mut Graph) -> usize {
+    let n = graph.nodes.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut uses = vec![0usize; n];
+    for id in graph.live_ids() {
+        for &src in &graph.node(id).unwrap().inputs {
+            if src < n {
+                uses[src] += 1;
+            }
+        }
+    }
+    let mut is_output = vec![false; n];
+    for &o in graph.outputs() {
+        if o < n {
+            is_output[o] = true;
+        }
+    }
+    let mut fused = 0usize;
+    for id in graph.live_ids() {
+        let (op, lhs, rhs) = {
+            let node = graph.node(id).unwrap();
+            match (&node.op, node.inputs.as_slice()) {
+                (Op::Binary(ElemBinary::Add), [l, r]) => (true, *l, *r),
+                _ => (false, 0, 0),
+            }
+        };
+        if !op || lhs == rhs || lhs >= n || rhs >= n {
+            continue;
+        }
+        if uses[lhs] != 1 || is_output[lhs] {
+            continue;
+        }
+        let (ma, mb) = {
+            let mat = match graph.node(lhs) {
+                Some(m) => m,
+                None => continue,
+            };
+            match (&mat.op, mat.inputs.as_slice()) {
+                (Op::MatMul, [a, b]) => (*a, *b),
+                _ => continue,
+            }
+        };
+        if ma >= id || mb >= id || rhs >= id {
+            continue;
+        }
+        let node = graph.node_mut(id).unwrap();
+        node.op = Op::MatMulBias;
+        node.inputs = vec![ma, mb, rhs];
+        fused += 1;
+    }
+    fused
+}
+
 /// Fuse chains of single-use floating-point elementwise operations into one
 /// [`Op::FusedElem`] node.  Returns the number of nodes eliminated.
+///
+/// Fusion does not change numeric results relative to the unfused chain under
+/// the shared evaluator contract: all-F32 expressions are evaluated
+/// operation-by-operation in F32 with the unfused kernels (bit-identical),
+/// while F64, mixed-dtype and `Const`-bearing expressions evaluate in F64 and
+/// round once to the output dtype.
 pub fn fuse_elementwise(graph: &mut Graph) -> usize {
     let n = graph.nodes.len();
     let mut uses = vec![0usize; n];
@@ -594,15 +670,21 @@ pub fn optimize(graph: &mut Graph) -> OptReport {
             0
         };
         let cse_count = cse(graph);
+        // Elementwise chains are fused first so `add(matmul, bias)` that is
+        // part of a longer elementwise chain (e.g. `add + relu`) stays inside
+        // one fused expression; remaining terminal bias adds are then folded
+        // into the GEMM epilogue as `MatMulBias`.
         let fused = fuse_elementwise(graph);
+        let matmul_bias_fused = fuse_matmul_bias(graph);
         let dead = eliminate_dead(graph);
         report.passes.folded += folded + folded2;
         report.passes.simplified += simplified;
         report.passes.cse += cse_count;
+        report.passes.matmul_bias_fused += matmul_bias_fused;
         report.passes.fused += fused;
         report.passes.dead += dead;
         report.iterations += 1;
-        if folded + folded2 + simplified + cse_count + fused + dead == 0 {
+        if folded + folded2 + simplified + cse_count + matmul_bias_fused + fused + dead == 0 {
             break;
         }
     }

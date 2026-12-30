@@ -1,0 +1,14 @@
+builder: matmul_bias matmul_bias [2, 2] float32 3
+stats: 1 0 0
+validate: True
+parity: True (2, 2) [[4.5, 4.5], [10.5, 10.5]]
+plan: 1 True [2, 2] float32
+implementation: True
+compiled parity: True True
+compiled stats: True True 4
+compiled report: 0 4
+fusion: 1 0 5 4 1 0
+fused parity: True [[4.5, 4.5], [10.5, 10.5]]
+swapped unfused: 0 0 0 True
+roundtrip: 1 True
+bad bias: ValueError

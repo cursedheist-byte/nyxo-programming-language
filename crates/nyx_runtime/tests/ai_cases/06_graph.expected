@@ -4,7 +4,7 @@ stats: 11 1 4 3 2 1 0
 node_info y: softmax softmax [2, 2] float32 cpu True
 node_info const: const const [4]
 validate: True
-compiled: CompiledGraph(inputs=1, kernels=5, peak_bytes=168)
+compiled: CompiledGraph(inputs=1, kernels=4, peak_bytes=168)
 mlp run: True True True
 mlp values: [[0.461, 0.539], [0.996, 0.004]]
 run stats: True True True True 1
@@ -14,7 +14,7 @@ memory: True True True True True
 kernel plan: True True True True True 2
 first kernel keys: ['class', 'dtype', 'implementation', 'label', 'node', 'shape']
 first kernel shape: [2, 4] float32 True
-report keys: ['cse', 'dead', 'folded', 'fused', 'fused_groups', 'iterations', 'nodes_after', 'nodes_before', 'simplified', 'total_changes'] nodes: True True
+report keys: ['cse', 'dead', 'folded', 'fused', 'fused_groups', 'iterations', 'matmul_bias_fused', 'nodes_after', 'nodes_before', 'simplified', 'total_changes'] nodes: True True
 compiled graph optimized: True True True
 run_named: True True True
 run positional var: True
@@ -54,7 +54,7 @@ compiled fused: True fused_nodes: True fewer ops: True
 fused memory: True True
 dead: 4 -> 2 True 2
 dead result: [2.0, 4.0, 6.0]
-mlp optimize: 16 -> 11 simplified: True dead: True folded: False
+mlp optimize: 16 -> 10 simplified: True dead: True folded: False
 optimized mlp equivalent: True True
 specialize: 5 -> 4 [4] 1
 specialize equivalent: True
@@ -62,7 +62,7 @@ specialize unknown input: KeyError
 specialize bad shape: ValueError
 json keys: ['format', 'nodes', 'outputs', 'version'] nodes: True outputs: 1 format: nyx_aig
 roundtrip runs: [True, True, True, True, True, True]
-roundtrip lens: [11, 11, 11, 11, 11, 11] saved: .tmp/ai_case06_graph.json
+roundtrip lens: [10, 10, 10, 10, 10, 10] saved: .tmp/ai_case06_graph.json
 roundtrip preserves fusion: [True, True]
 optimize after load: True True
 from json str: True

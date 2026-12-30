@@ -363,7 +363,7 @@ impl CoverageReport {
 
 fn opt_report_json(r: &OptReport) -> Json {
     let mut o = Json::obj();
-    let fields: [(&str, usize); 20] = [
+    let fields: [(&str, usize); 21] = [
         ("constant_folds", r.constant_folds),
         ("copy_propagations", r.copy_propagations),
         ("algebraic_simplifications", r.algebraic_simplifications),
@@ -378,6 +378,7 @@ fn opt_report_json(r: &OptReport) -> Json {
         ("device_transfers_inserted", r.device_transfers_inserted),
         ("fused_regions_created", r.fused_regions_created),
         ("elementwise_ops_fused", r.elementwise_ops_fused),
+        ("matmul_bias_fused", r.matmul_bias_fused),
         ("memory_slots_reused", r.memory_slots_reused),
         ("memory_allocatable_values", r.memory_allocatable_values),
         ("memory_peak_bytes", r.memory_peak_bytes),
@@ -393,7 +394,7 @@ fn opt_report_json(r: &OptReport) -> Json {
 
 pub fn opt_summary(r: &OptReport) -> String {
     format!(
-        "rounds={} folds={} tensor_folds={} views={} devices_elim={} fused_regions={} fused_ops={} cse={} dce={} slots_reused={} peak_bytes={}",
+        "rounds={} folds={} tensor_folds={} views={} devices_elim={} fused_regions={} fused_ops={} bias_fused={} cse={} dce={} slots_reused={} peak_bytes={}",
         r.optimizer_rounds,
         r.constant_folds,
         r.tensor_constant_folds,
@@ -401,6 +402,7 @@ pub fn opt_summary(r: &OptReport) -> String {
         r.device_transfers_eliminated,
         r.fused_regions_created,
         r.elementwise_ops_fused,
+        r.matmul_bias_fused,
         r.cse_eliminated,
         r.dead_code_eliminated,
         r.memory_slots_reused,

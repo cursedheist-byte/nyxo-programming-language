@@ -186,6 +186,7 @@ fn classify(f: &Function) -> (usize, usize, usize, usize, bool, Vec<String>) {
             | Inst::TensorScalar { .. }
             | Inst::Clamp { .. }
             | Inst::MatMul { .. }
+            | Inst::MatMulBias { .. }
             | Inst::Reshape { .. }
             | Inst::Transpose { .. }
             | Inst::Permute { .. }
@@ -226,6 +227,7 @@ fn classify(f: &Function) -> (usize, usize, usize, usize, bool, Vec<String>) {
         }
         match &v.inst {
             Inst::MatMul { .. } => gpu_candidates.push("matmul".to_string()),
+            Inst::MatMulBias { .. } => gpu_candidates.push("matmul_bias".to_string()),
             Inst::FusedElementwise { .. } => gpu_candidates.push("fused_elementwise".to_string()),
             Inst::Softmax { .. } | Inst::LogSoftmax { .. } => {
                 gpu_candidates.push("softmax".to_string())

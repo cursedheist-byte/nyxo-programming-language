@@ -448,6 +448,11 @@ fn check_node(graph: &Graph, id: NodeId, node: &Node) -> Result<()> {
             }
             Ok(())
         }
+        Op::MatMulBias => Err(unsupported(
+            id,
+            node,
+            "matmul_bias has no OpenCL kernel yet; execute it on the CPU backend (fused bias epilogue) or unfuse to matmul + add",
+        )),
         Op::ReduceAll(r) => match r {
             ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Max => Ok(()),
             ReduceOp::Min => Err(unsupported(
@@ -629,6 +634,11 @@ fn eval_node(
             need(2)?;
             Ok(args[0].matmul(args[1], stream)?)
         }
+        Op::MatMulBias => Err(unsupported(
+            id,
+            node,
+            "matmul_bias has no OpenCL kernel yet",
+        )),
         Op::ReduceAll(r) => {
             need(1)?;
             match r {

@@ -251,6 +251,7 @@ fn stats_to_value(s: &GraphStats) -> Value {
         ("elementwise", Value::Int(s.elementwise as i64)),
         ("fused", Value::Int(s.fused as i64)),
         ("matmuls", Value::Int(s.matmuls as i64)),
+        ("matmul_biases", Value::Int(s.matmul_biases as i64)),
         ("shape_ops", Value::Int(s.shape_ops as i64)),
         ("concat", Value::Int(s.concat as i64)),
         ("reductions", Value::Int(s.reductions as i64)),
@@ -266,6 +267,7 @@ fn pass_report_to_value(p: &PassReport) -> Value {
         ("folded", Value::Int(p.folded as i64)),
         ("simplified", Value::Int(p.simplified as i64)),
         ("cse", Value::Int(p.cse as i64)),
+        ("matmul_bias_fused", Value::Int(p.matmul_bias_fused as i64)),
         ("fused", Value::Int(p.fused as i64)),
         ("dead", Value::Int(p.dead as i64)),
     ])
@@ -280,6 +282,10 @@ fn opt_report_to_value(r: &OptReport) -> Value {
         ("folded", Value::Int(r.passes.folded as i64)),
         ("simplified", Value::Int(r.passes.simplified as i64)),
         ("cse", Value::Int(r.passes.cse as i64)),
+        (
+            "matmul_bias_fused",
+            Value::Int(r.passes.matmul_bias_fused as i64),
+        ),
         ("fused", Value::Int(r.passes.fused as i64)),
         ("dead", Value::Int(r.passes.dead as i64)),
         ("total_changes", Value::Int(r.total_changes() as i64)),
@@ -553,6 +559,12 @@ fn graph_method(
             let b = node_id_arg(args, 2, "matmul")?;
             Value::Int(g.matmul(a, b).map_err(gerr)? as i64)
         }
+        "matmul_bias" => {
+            let a = node_id_arg(args, 1, "matmul_bias")?;
+            let b = node_id_arg(args, 2, "matmul_bias")?;
+            let bias = node_id_arg(args, 3, "matmul_bias")?;
+            Value::Int(g.matmul_bias(a, b, bias).map_err(gerr)? as i64)
+        }
         "reshape" => {
             let a = node_id_arg(args, 1, "reshape")?;
             let shape_v = req_arg(args, kwargs, 2, "shape", "reshape")?;
@@ -744,6 +756,7 @@ fn graph_method(
                 OpCategory::Elementwise => "elementwise",
                 OpCategory::FusedElementwise => "fused_elementwise",
                 OpCategory::MatMul => "matmul",
+                OpCategory::MatMulBias => "matmul_bias",
                 OpCategory::Shape => "shape",
                 OpCategory::Concat => "concat",
                 OpCategory::Reduce => "reduce",

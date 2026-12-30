@@ -655,6 +655,7 @@ pub fn jit_unsupported_reason(module: &Module, idx: usize) -> Option<String> {
                 | Inst::Clamp { .. }
                 | Inst::FusedElementwise { .. }
                 | Inst::MatMul { .. }
+                | Inst::MatMulBias { .. }
                 | Inst::Reshape { .. }
                 | Inst::Transpose { .. }
                 | Inst::Permute { .. }

@@ -2278,6 +2278,12 @@ impl<'a> Interpreter<'a> {
                         let b = get_env(env, *rhs)?.as_tensor()?;
                         execute_tensor_inst(other, &[a, b], out_shape, out_dtype)?
                     }
+                    Inst::MatMulBias { lhs, rhs, bias } => {
+                        let a = get_env(env, *lhs)?.as_tensor()?;
+                        let b = get_env(env, *rhs)?.as_tensor()?;
+                        let c = get_env(env, *bias)?.as_tensor()?;
+                        execute_tensor_inst(other, &[a, b, c], out_shape, out_dtype)?
+                    }
                     Inst::Embedding { weight, indices } => {
                         let a = get_env(env, *weight)?.as_tensor()?;
                         let b = get_env(env, *indices)?.as_tensor()?;
@@ -2317,15 +2323,36 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     Inst::FusedElementwise { inputs, .. } => {
-                        let mut tensors: Vec<&Tensor> = Vec::with_capacity(inputs.len());
-                        for i in inputs {
-                            tensors.push(get_env(env, *i)?.as_tensor()?);
+                        // The common arities fit a stack array, avoiding a heap
+                        // allocation for the operand slice on every fused op.
+                        macro_rules! eval_fused_slice {
+                            ($tensors:expr) => {{
+                                let tensors: &[&Tensor] = $tensors;
+                                match compiled_fused {
+                                    Some(compiled) => eval_fused_compiled_refs(
+                                        compiled, tensors, out_shape, out_dtype,
+                                    )?,
+                                    None => {
+                                        execute_tensor_inst(other, tensors, out_shape, out_dtype)?
+                                    }
+                                }
+                            }};
                         }
-                        match compiled_fused {
-                            Some(compiled) => {
-                                eval_fused_compiled_refs(compiled, &tensors, out_shape, out_dtype)?
+                        if inputs.is_empty() {
+                            eval_fused_slice!(&[])
+                        } else if inputs.len() <= 4 {
+                            let first = get_env(env, inputs[0])?.as_tensor()?;
+                            let mut arr: [&Tensor; 4] = [first; 4];
+                            for (k, i) in inputs.iter().enumerate().skip(1) {
+                                arr[k] = get_env(env, *i)?.as_tensor()?;
                             }
-                            None => execute_tensor_inst(other, &tensors, out_shape, out_dtype)?,
+                            eval_fused_slice!(&arr[..inputs.len()])
+                        } else {
+                            let mut tensors: Vec<&Tensor> = Vec::with_capacity(inputs.len());
+                            for i in inputs {
+                                tensors.push(get_env(env, *i)?.as_tensor()?);
+                            }
+                            eval_fused_slice!(&tensors)
                         }
                     }
                     Inst::Concat { inputs, .. } => {
@@ -2527,6 +2554,7 @@ pub fn is_tensor_inst(inst: &Inst) -> bool {
             | Inst::Clamp { .. }
             | Inst::FusedElementwise { .. }
             | Inst::MatMul { .. }
+            | Inst::MatMulBias { .. }
             | Inst::Reshape { .. }
             | Inst::Transpose { .. }
             | Inst::Permute { .. }

@@ -225,6 +225,11 @@ pub fn graph_to_uir(graph: &Graph) -> Result<Module> {
                 lhs: operand(node.inputs[0])?,
                 rhs: operand(node.inputs[1])?,
             },
+            Op::MatMulBias => Inst::MatMulBias {
+                lhs: operand(node.inputs[0])?,
+                rhs: operand(node.inputs[1])?,
+                bias: operand(node.inputs[2])?,
+            },
             Op::Reshape(shape) => Inst::Reshape {
                 value: operand(node.inputs[0])?,
                 shape: shape.clone(),

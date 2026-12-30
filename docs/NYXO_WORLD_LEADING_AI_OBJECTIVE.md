@@ -58,6 +58,9 @@ PROFILE -> BENCHMARK -> IMPROVE -> REPEAT`.
 | `HEAD` after Iteration 1 commit | `bf57727da4d60cef5ffb237435bd9edc141590cc` (`feat: optimize UIR interpreter, autograd and SGD; add Protocol 8.0 evidence`) |
 | Protocol 9.0 evidence (Iteration 2) | New versioned files under `benchmarks/ai/` (`benchmark_protocol_m9.json`, `AI_BENCHMARK_PROTOCOL_9.md`, `harness_m9/`, `run_campaign_m9.py`, `compare_results_m9.py`, `results/raw_m9/`, `results/comparison_m9.*`, `results/methodology_audit_m9.json`, `protocol9_manifest.json`, `PROTOCOL_9_SCORECARD.md`); all 157 earlier frozen hashes verified; see Iteration 2 log below |
 | Working tree during Iteration 2 | Uncommitted Iteration 2 source + Protocol 9.0 artifacts on top of `bf57727`; preserved untracked `benchmarks/python/`, `benchmarks/rust/`, `handoff.md`, `rustup-init.sh` never edited/staged |
+| `HEAD` after Iteration 2 commit | `bb05e7d9b8fccb9d206a964251ac10bbec88cb0c` (`perf: add AVX fused evaluator, fused linear/MSE autograd and cached UIR/AIG plans; add Protocol 9.0 evidence`) |
+| Protocol 10.0 evidence (Iteration 3) | New versioned files under `benchmarks/ai/` (`benchmark_protocol_m10.json`, `AI_BENCHMARK_PROTOCOL_10.md`, `harness_m10/`, `run_campaign_m10.py`, `compare_results_m10.py`, `results/raw_m10/`, `results/comparison_m10.*`, `results/methodology_audit_m10.json`, `protocol10_manifest.json`, `PROTOCOL_10_SCORECARD.md`); all 203 earlier frozen hashes verified; see Iteration 3 log below |
+| Working tree during Iteration 3 | Uncommitted Iteration 3 source + Protocol 10.0 artifacts on top of `bb05e7d`; preserved untracked `benchmarks/python/`, `benchmarks/rust/`, `handoff.md`, `rustup-init.sh` never edited/staged |
 
 Frozen history that must remain byte-identical: Protocols 2.5, 3.0, 4.0, 5.0
 and 6.0 artifacts/raw data/manifests/scorecards/reports, plus the Protocol 6.0
@@ -176,28 +179,42 @@ verified; five-side decomposition exact on all 25 rows within 1e-9.
 1. **No framework-class comparison and no trustworthy competitive proof.**
    Current matched evidence is manual CPython/NumPy only; PyTorch, compiled
    PyTorch, JAX/XLA, TensorFlow/XLA, PEFT/Transformers, CUDA/Triton, Mojo,
-   Julia, C/C++/Rust DL frameworks are absent and unavailable offline. Wins
-   against manual NumPy loops are not framework-class wins. Need try available
-   real optimized baselines (e.g. C/Rust toolchains, ONNX Runtime CPU if
-   relevant/versioned, maybe check installed tools) and never fabricate absent
-   comparisons.
-2. **No usable GPU AI execution/training and zero Protocol 7.0 GPU rows.**
-   CUDA/nvcc unavailable; GT 730 cc 2.1 / OpenCL 1.1 only. OpenCL is an
-   inference-only explicit F32 subset, not wired into UIR/autograd/training/
-   `nyxo.ai`. Needs backend architecture/kernels/tests while honestly labeling
-   unverifiable CUDA and measuring the actual OpenCL device where possible.
-3. **Runtime performance losses and non-native AI/training path.**
-   UIR scalar interpreter 2.55x slower than CPython on `sum_loop`, BigInt
-   factorial 4.13x slower, CPU training step 2.15x slower than manual NumPy;
-   `nyxo.ai`/training not lowered to UIR (`lowered_to_uir=false`). Biggest
-   immediately actionable compiler/runtime/AI integration targets:
-   interpreter dispatch/value overhead, training step overhead/tensor-kernel
-   fusion/lowering, and native execution of real AI/training graphs.
-4. **Native compiler is a stack-slot scalar-subset backend.**
+   Julia and DL frameworks are absent and unavailable offline. Wins against
+   manual NumPy loops are not framework-class wins. Off-PATH clang 23.1.7 at
+   `E:\llvm-mingw\full\llvm-mingw-20261202-ucrt-x86_64\bin\clang.exe` is a
+   real optimized compiler candidate for C baselines and `NYXO_CC` AOT
+   experiments (verified for `doctor` only so far); C/Rust numerical baselines
+   have not yet been built or compared. Never fabricate absent comparisons.
+2. **Native compiler is a stack-slot scalar-subset backend.**
    No register allocator, no instruction scheduling/vectorization/loop
    optimizations, no tensors/BigInt/strings/containers/exceptions/general I/O
-   in native AOT/JIT; legacy C AOT unavailable (no C compiler on PATH).
-   Generated code quality is far below LLVM/GCC-class compilers.
+   in native AOT/JIT; legacy C AOT is still untested (`NYXO_CC` + clang now
+   available off-PATH) and native register allocation remains the largest
+   compiler-technology gap. Generated code quality is far below
+   LLVM/GCC-class compilers.
+3. **No usable GPU AI execution/training and zero GPU benchmark rows.**
+   CUDA/nvcc unavailable; GT 730 cc 2.1 / OpenCL 1.1 only. OpenCL is an
+   inference-only explicit F32 subset, not wired into UIR/autograd/training/
+   `nyxo.ai` and has no MatMulBias kernel. Needs backend architecture/kernels/
+   tests while honestly labeling unverifiable CUDA and measuring the actual
+   OpenCL device where possible.
+4. **Remaining runtime performance gaps and nondeterministic microsecond
+   latency.** Protocol 10.0 shows 24/24 wins vs manual CPython/NumPy and gains
+   over the frozen Protocol 9.0 binary, but: (a) the shared persistent row
+   thread pool (`parallel_rows_f32`) switches to all threads at
+   `rows * row_len >= 32_768` (exactly 64x512 softmax), producing bimodal
+   0.018 ms / 0.14-0.20 ms latencies from worker wake-up/host contention; this
+   is the top Iteration 4 target; (b) AIG->UIR wrapper overhead still makes UIR
+   slower than legacy on LayerNorm (+14.1%), RMSNorm (+11.3%), embedding
+   (+11.1%), attention (+3.5%), fused_elementwise (+1.6%) and matmul (+0.7%)
+   at 4-38 us scale; (c) the fused elementwise evaluator's all-F32 path is
+   fast, but F64 fused expressions still take the generic f64 pass/tree path
+   (profiling showed unchanged ~137-160 us on an F64 sigmoid chain); (d)
+   standalone AOT scalar row is 5.889 ms subprocess e2e; (e) the release
+   harness binary grew from 5.14 MB (m9) to 10.99 MB (m10) with monomorphized
+   kernel families; (f) training is still `lowered_to_uir=false` and
+   AI/training graph execution is not native-lowered; the CPU training step is
+   now 2.07x faster than manual NumPy (1.30x faster than m9_frozen).
 5. **AI capability gaps.** No GPU memory/streams/mixed precision, no
    FlashAttention (CPU online-softmax explicitly not FlashAttention), no
    PEFT/QLoRA tooling, no activation quantisation/quantized training, no
@@ -206,9 +223,8 @@ verified; five-side decomposition exact on all 25 rows within 1e-9.
 6. **Product/measurement/operational gaps.** No installer/archive/package
    manager/LSP, unresolved licence documentation inconsistency, website still
    Protocol 6.0, no live hosted-LLM/VS Code GUI test, shared-host contention,
-   only one current campaign, no cross-platform/energy/hardware-counter
-   evidence, 80 pre-existing `nyx_runtime` warnings. Preserve all frozen
-   evidence while fixing these.
+   no cross-platform/energy/hardware-counter evidence, 80 pre-existing
+   `nyx_runtime` warnings. Preserve all frozen evidence while fixing these.
 
 ## 5. Failed / incomplete work and constraints recorded at baseline
 
@@ -233,24 +249,31 @@ verified; five-side decomposition exact on all 25 rows within 1e-9.
 
 ## 6. Highest-priority bottleneck and immediate next action
 
-**Immediate bottleneck:** the runtime/AI path loses exactly where NYXO is not
-native: UIR interpreter scalar/BigInt execution and the training step
-(`lowered_to_uir=false`), while the native compiler itself lacks a register
-allocator and AI lowering. This is chosen over unavailable CUDA/framework
-comparisons because it is directly actionable, verifiable and foundational to
-the unified compiler/runtime/AI objective.
+**Immediate bottleneck (start of Iteration 4):** microsecond-scale execution
+determinism and per-call overhead in the shared tensor/UIR/AIG path, led by
+the bimodal softmax latency caused by `parallel_rows_f32` dispatching a
+32,768-element row batch to the persistent pool, followed by AIG->UIR wrapper
+overhead and the still-generic F64 fused evaluator. These are directly
+actionable, measurable and foundational; framework-class and GPU proof
+remain blocked by unavailable dependencies/hardware and must not be fabricated.
 
-**Immediate next action:**
-1. Directly verify baseline build/tests/doctor and inspect the actual hot paths
-   (UIR interpreter, BigInt handling, autograd/Linear/MSE/SGD, UIR lowering/
-   JIT/AOT, OpenCL integration).
-2. Choose the highest-leverage concrete change based on profiling (candidate:
-   fast-path UIR scalar execution and/or native lowering/JIT of scalar/AI
-   training kernels; optimize the training step with a real lowered/native
-   path, not a benchmark-specific shortcut).
-3. Implement, add layer-appropriate tests, run correctness checks, profile and
-   benchmark with fresh non-frozen versioned evidence against matched
-   references, then update this document and repeat.
+**Immediate next action (Iteration 4):**
+1. Fix `parallel_rows_f32` / shared-pool work-proportional scheduling and
+   wake-up latency for small row batches with general thresholds (profiled
+   across row counts/lengths, not benchmark-shape-only); add regression tests,
+   profile, and verify on the harness without weakening parity.
+2. Profile and reduce AIG->UIR per-call wrapper overhead on LayerNorm,
+   RMSNorm, embedding, attention, fused_elementwise and matmul microsecond
+   rows while keeping legacy/UIR outputs bit-identical.
+3. Build a fast pass-based F64 fused-evaluator path preserving the documented
+   f64 evaluate-then-round-once semantics and parity tests, targeting the
+   ~137-160 us F64 sigmoid-chain profile.
+4. Probe native AOT (`nyxo build --aot`/`nyxo deploy --aot`) with `NYXO_CC`
+   and the off-PATH clang; inspect `crates/nyx_uir/src/jit.rs` and plan real
+   register allocation/native coverage; evaluate general C/Rust numerical
+   baselines where honestly comparable.
+5. Publish fresh versioned Protocol 11.0 evidence for Iteration 4 changes,
+   preserving every frozen Protocol 2.5-10.0 file, and continue the loop.
 
 ## 7. Reproduction commands (baseline)
 
@@ -511,3 +534,175 @@ checks, 9/9 protocol audit checks, 157/157 frozen hashes, `audit_ok=true`,
    native coverage/AI lowering; OpenCL GPU integration beyond the inference
    subset; framework-class benchmarks only when real optimized ecosystems are
    available; never claim unavailable comparisons as wins.
+
+### Iteration 3 - F32 fused evaluator, dtype-homogeneous fusion, MatMulBias, F32 activations and aligned buffer pool; Protocol 10.0 (2026-12-30)
+
+**Baseline verified from current tree.** Protocol 9.0 `m9` was 24 WIN / 0
+LOSS / 0 TIE + 1 NYXO-ONLY with matched geomean S = 3.265013; workspace tests
+before Iteration 3 were 561 passed / 0 failed across 77 result lines at
+`bb05e7d`. Remaining gaps at that baseline were F64-only `ElemExpr`
+semantics for F32 elementwise chains, non-fused terminal `add(matmul,bias)` in
+AIG and UIR, F32 activation/math kernels still partly scalar/less accurate,
+per-call heap allocations in tensor paths, and UIR wrapper overhead on
+microsecond AIG rows.
+
+**Implemented (all general library/compiler capabilities, with parity tests
+and generic fallbacks; no benchmark-shape-only shortcuts):**
+
+- `crates/nyx_uir/src/eval.rs`: separate all-F32 fused evaluation path.
+  Expressions whose result dtype (`out_dtype`) is F32 and whose referenced
+  operands are all F32 and contain no `ElemExpr::Const` evaluate
+  operation-by-operation in F32 with the same per-op kernels and scalar-tail
+  twins as the unfused `nyx_tensor` F32 chain, making fusion bit-identical to
+  the unfused F32 chain. Other expressions (F64 operands/results, mixed
+  dtypes, `Const`) keep the f64 evaluate-then-round-once rule. `F32Pass`
+  compiles a slot pass program (up to `F32_SLOTS_MAX = 256` live slots) and
+  `F32Plan` selects `Program`, `F64Only` or `Tree`; larger expressions use
+  `eval_fused_f32_tree`/`eval_f32_tree_tile` tile-by-tile through the same
+  F32 kernels instead of falling back to f64. `used_inputs` excludes unused
+  extra arguments from path selection; `resolve_f32_leaf` handles deep slot
+  trees. Final/register pass fusion (`fuse_final_passes`) and 4x unrolled
+  unary kernels cut dispatch and loop overhead.
+- `crates/nyx_uir/src/opt.rs` and `types.rs`: UIR `pass_fuse` now fuses both
+  F32 and F64 dtype-homogeneous elementwise regions (previously F64 only),
+  requiring every inlined node/leaf to have the region dtype and no
+  quantization; mixed-dtype chains remain unfused. The cost model only inlines
+  direct inputs whose shape equals the output shape or whose numel is 1, and
+  skips regions with fewer than 2 internal operations. New
+  `pass_fuse_matmul_bias` preserves the general `MatMulBias` op through UIR
+  optimization and records `OptReport.matmul_bias_fused`. `pass_fuse` runs
+  before `pass_fuse_matmul_bias`; the cost model declines bias-broadcast
+  `add(matmul,bias)` fusion where not profitable.
+- `crates/nyx_tensor/src/{cpu.rs,vecmath.rs,nn_ops.rs,ops.rs}`: runtime-
+  dispatched AVX1 + scalar F32 kernels for exp (incl. subnormal helper),
+  tanh, sigmoid, silu, gelu, leaky-relu, relu, scale, row max, softmax
+  exp/sum, LayerNorm and RMSNorm rows, F32 views and elementwise ops.
+  `vecmath` uses pairwise polynomial evaluation and a single-division sigmoid;
+  documented ULP bounds are Tanh <= 4, Sigmoid <= 6, Exp <= 4, Silu <= 16
+  (Neg/Abs/Sqrt/Relu/Log/Gelu bit-identical). Scalar tails execute the same
+  scalar math as AVX lanes, preserving bit-identical batch-size invariance
+  (the `batch vs single max diff: 0.0` case remains covered).
+- General `MatMulBias` operation: `Tensor::matmul_bias(a, b, bias)` has exact
+  `add(matmul(a, b), bias)` semantics (bit-identical) with CPU F32 2-D fast
+  paths using fused GEMM bias epilogues (`gemm_f32_bias`,
+  `gemm_f32_a_transposed_packed_bias`, `gemm_f32_packed_panels_bias`, plus
+  1xN microkernels) and generic fallbacks for other dtypes/layouts/ranks.
+  AIG fuses terminal `add(matmul,bias)` into a `MatMulBias` node; serialization,
+  optimization, legacy/shared plans, the AIG-to-UIR bridge, runtime AI graph
+  plumbing and expected `06_graph.expected` / `13_graph_matmul_bias.{nyx,expected}`
+  were extended. Raw MLP-ReLU lowers to 2 `MatMulBias` + 1 `Relu` (legacy
+  graph nodes 9 -> 8, optimizer changes 1 -> 3; UIR values 10 -> 8, rounds
+  1 -> 2, zero fused elementwise regions) with bit-identical legacy/UIR
+  outputs.
+- `crates/nyx_tensor/src/lib.rs`: bounded reusable aligned buffer pool for
+  `AlignedVec` (`DEFAULT_ALLOC_POOL_BYTES = 64 MiB`, `NYXO_ALLOC_POOL_BYTES`
+  override, max 16 blocks per size class, `AllocPoolStats`, documented
+  `Send`/`uninit` invariants and SAFETY comments), removing repeated large
+  allocations from tensor paths without changing results.
+- Per-call overhead/stack-allocation reductions in AIG execution and UIR
+  evaluation (`exec.rs`, `plan.rs`, `interp.rs`, `strategy.rs`, `ir.rs`,
+  `runtime/src/ai/graph.rs`, `runtime/src/unified.rs`) and `jit.rs` plumbing;
+  no validation was skipped.
+- Tests added: `nyx_tensor/tests/{alloc_pool.rs,alloc_pool_disabled.rs,
+  simd_f32_activations.rs}`, extended `tensor_tests.rs`; new AIG MatMulBias
+  fusion/serialization/plan/bridge/gpu-rejection tests; UIR F32 fused parity
+  and fusion tests (every unary/binary/scalar/clamp op across tails/tiles,
+  compound chains, periodic/strided/non-contiguous broadcasts, NaN/Inf/signed
+  zeros, F64/mixed/`Const` path checks, >256-slot tree fallback, unused-arg
+  invariance); runtime AI case 13. Workspace after Iteration 3: **598 passed
+  / 0 failed / 0 ignored across 81 result lines** (+37), `cargo fmt --all --
+  --check` exit 0, `git diff --check` clean, all modified/new text files
+  verified LF-only. Release build of `nyx_ai_bench_m10` succeeded in 3m17s
+  (SHA-256 `17cde7ba24b8b51f8fa8464ee01d5af0c7da8dac5fe13005917b3a7a42c38062`,
+  10,986,281 bytes).
+
+**Local paired profiler evidence (diagnostic, not protocol evidence; release
+profilers in `E:/nyxo-target/scratch_objective/profile1/` alternating with
+`before_f32_*.exe`):** fused `Relu(Add)` bias 5.6-6.9 us after vs 8.5-9.0 us
+before; fused Add-only bias 4.2-5.1 vs 5.6-5.8 us; fused `Relu(x)` bias
+3.4-3.6 vs 5.4-5.5 us; fused `tanh(x)+0.5*y` [64,256] F32 45.3-48.8 us after
+vs 74.1-92.8 us before (~1.6-1.9x, matching/beating the unfused chain
+44.1-52.1 us); fused `Tanh(x)` 36.6-43.7 vs 68.2-87.6 us; F64 sigmoid chain
+136.7-159.7 vs 139.5-156.3 us (unchanged; recorded as Iteration 4 target);
+F64 Sigmoid 64.0-72.3 vs 66.2-83.8 us. A second bench confirmed fused
+`tanh+0.5*y` parity across legacy/UIR/eval_fused/unfused (~50-54 us) after
+~81-103 us before.
+
+**Protocol 10.0 (fresh, untouched frozen history).** New files under
+`benchmarks/ai/`: `benchmark_protocol_m10.json` (SHA-256
+`3db723f7981348d4180f391762f1b7929412de6fe0236037388ac6c376d51d3f`, 25
+rows, 203 frozen-history hashes, per-side MLP-ReLU optimizer metadata
+overrides), `harness_m10` (identical timing code to `harness_m9`; metadata
+only differs), `run_campaign_m10.py`, `compare_results_m10.py`,
+`AI_BENCHMARK_PROTOCOL_10.md`. Three sides on the same host: `m10` current
+Iteration 3 release, `m9_frozen` preserved control binary at `bb05e7d`
+(SHA-256 `a817288b820449aaa2d9f83ea6e64362d9470740a5326167dd97e56973b00904`,
+5,143,371 bytes; workspace `nyx_ai_bench_m9.exe` is byte-identical), and
+pinned `python_baseline_m5.py`. 4 ABBA blocks x 3 fresh processes = 12
+children, 120 pooled samples per side/row, run 2026-12-30T21:19:58Z to
+21:20:24Z, all exit 0, raw data in `results/raw_m10/`. Audit: **25/25 rows
+valid, 326/326 row checks passed, 0 failed, 11/11 global checks, 9/9
+protocol-audit checks, 203/203 frozen hashes, 0 on-disk hash mismatches,
+`audit_ok=true`**. Artifacts: `results/comparison_m10.{json,md}`,
+`results/methodology_audit_m10.json`, `protocol10_manifest.json`,
+`PROTOCOL_10_SCORECARD.md`.
+
+**Protocol 10.0 results (host shared/noisy):**
+
+- `m10` vs pinned manual CPython/NumPy: **24 WIN / 0 LOSS / 0 TIE + 1
+  NYXO-ONLY / 0 INVALID**; matched geomean **S = 3.756679** (n=24, context
+  only). Tier geomeans: runtime **2.198993** (5W), native **12.846671** (2W),
+  end-to-end **2.069010** (training win; AOT NYXO-ONLY), integrated
+  **3.953003** (16W). Every matched row wins via strict CI + Mann-Whitney
+  p<0.01; all legacy/UIR pairs bit-identical and correctness checks passed.
+- Control `m9_frozen` vs the same fresh Python samples: 24 WIN / 0 LOSS / 0
+  TIE + 1 NYXO-ONLY, matched geomean S = 2.770335 (runtime 1.689188, native
+  12.873165, end-to-end 1.590591, integrated 2.762746).
+- Code contrast `m10` vs `m9_frozen` (same methodology, attribution only):
+  **17 FASTER / 0 SLOWER / 8 NO SIGNIFICANT DIFFERENCE**, all-row geomean S
+  **1.338665**. Faster: `elem_chain` unfused 0.50895 -> 0.17695 ms (2.876x),
+  `elem_chain` fused 0.17550 -> 0.15690 ms (1.119x), training 0.04995 ->
+  0.03840 ms (1.301x), matmul legacy 1.018x / UIR 1.012x, softmax UIR
+  0.06140 -> 0.01960 ms (3.133x, see disclosure), LayerNorm 1.765x/1.660x,
+  RMSNorm 1.758x/1.696x, MLP-ReLU legacy 0.21815 -> 0.20920 ms (1.043x) /
+  UIR 0.22950 -> 0.20545 ms (1.117x), embedding UIR 1.067x, attention
+  2.024x/1.982x (0.07510/0.07610 -> 0.03710/0.03840 ms), fused_elementwise
+  2.265x/2.238x (0.10170/0.10205 -> 0.04490/0.04560 ms). NSD: interpreter sum
+  (0.996), JIT sum (0.994), AOT sum (0.982), BigInt (1.000), JIT float
+  (1.002), cross-domain mix (1.167), legacy embedding (1.046), legacy
+  softmax (0.414, bimodal).
+- **Disclosed unresolved issue: legacy softmax bimodality.** Individual reps
+  of `m5.aig_legacy.softmax.64x512_f32` cluster near 0.018-0.019 ms (warm/hot
+  pool) or 0.14-0.20 ms (worker wake-up/host contention); pooled medians
+  depend on how many of the 4 blocks landed in each mode (m10 fast in block 1,
+  slow in 2-4; m9_frozen fast in 1,3,4, slow in 2). The contrast is NSD
+  (MW p=0.152) but the median ratio is 0.414; the primary row remains a
+  validated WIN vs Python (S=2.1656) and UIR softmax's 3.13x gain is partly
+  scheduling noise. Root cause identified: `parallel_rows_f32` dispatches to
+  the shared persistent thread pool whenever `rows * row_len >= 32_768`,
+  exactly the 64x512 softmax size. This is Iteration 4 priority #1, not a
+  resolved result.
+- Remaining NYXO-internal gaps on `m10`: UIR is still slower than legacy on
+  every microsecond AIG row except MLP-ReLU (attention +3.5%, embedding
+  +11.1%, LayerNorm +14.1%, matmul +0.7%, RMSNorm +11.3%,
+  fused_elementwise +1.6%; all pair fingerprints bit-identical). No
+  framework-class comparison (PyTorch/JAX/TensorFlow/Triton/PEFT absent); no
+  GPU rows (CUDA unavailable; OpenCL subset not in campaign). Objective
+  remains far from met.
+
+**Next (Iteration 4 priorities, in order):**
+1. Fix the shared row-pool scheduling in `nyx_tensor::cpu::parallel_rows_f32`
+   so small row batches do not pay nondeterministic wake-up latency (measure
+   crossover across general row shapes, eliminate the 8x mode; add tests and
+   profile).
+2. Reduce AIG->UIR wrapper overhead on microsecond AIG rows while preserving
+   bit-identical legacy/UIR parity.
+3. Optimize the F64 fused evaluator (pass-based F64 path, same
+   evaluate-in-f64-then-round-once semantics) targeting the ~137-160 us F64
+   sigmoid chain.
+4. Probe native AOT via `NYXO_CC` + off-PATH clang, inspect `jit.rs`, and
+   start real native backend work (register allocation/native coverage);
+   evaluate honest C/Rust numerical baselines; plan OpenCL MatMulBias/UIR
+   integration.
+5. Publish fresh versioned Protocol 11.0 evidence after Iteration 4 changes;
+   preserve all frozen Protocol 2.5-10.0 artifacts.

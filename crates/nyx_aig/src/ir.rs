@@ -189,7 +189,11 @@ impl ReduceOp {
 /// An inline elementwise expression evaluated over broadcast leaf inputs.
 ///
 /// `Input(i)` reads the `i`-th input of the enclosing [`Op::FusedElem`] node.
-/// Intermediate values are computed in `f64` without materialising buffers.
+/// Expressions whose operands and result are all F32 and that contain no
+/// embedded `Const` are evaluated operation-by-operation in F32 with the same
+/// kernels as the unfused F32 chain (bit-identical, no materialised
+/// intermediates); all other expressions evaluate in `f64` and round once to
+/// the output dtype.
 #[derive(Clone, Debug)]
 pub enum ElemExpr {
     Input(usize),
@@ -391,6 +395,9 @@ pub enum Op {
     },
     FusedElem(ElemExpr),
     MatMul,
+    /// Fused `matmul(inputs[0], inputs[1])` followed by a broadcast add of
+    /// `inputs[2]`; numerically identical to the unfused composition.
+    MatMulBias,
     Reshape(Vec<usize>),
     Transpose(usize, usize),
     Permute(Vec<usize>),
@@ -437,6 +444,7 @@ impl PartialEq for Op {
             }
             (FusedElem(a), FusedElem(b)) => a == b,
             (MatMul, MatMul) => true,
+            (MatMulBias, MatMulBias) => true,
             (Reshape(a), Reshape(b)) => a == b,
             (Transpose(a0, a1), Transpose(b0, b1)) => a0 == b0 && a1 == b1,
             (Permute(a), Permute(b)) => a == b,
@@ -503,7 +511,7 @@ impl Hash for Op {
                 max.to_bits().hash(state);
             }
             Op::FusedElem(e) => e.hash(state),
-            Op::MatMul => {}
+            Op::MatMul | Op::MatMulBias => {}
             Op::Reshape(s) | Op::BroadcastTo(s) => s.hash(state),
             Op::Transpose(a, b) => {
                 a.hash(state);
@@ -543,6 +551,7 @@ pub enum OpCategory {
     Elementwise,
     FusedElementwise,
     MatMul,
+    MatMulBias,
     Shape,
     Concat,
     Reduce,
@@ -561,6 +570,7 @@ impl Op {
             }
             Op::FusedElem(_) => OpCategory::FusedElementwise,
             Op::MatMul => OpCategory::MatMul,
+            Op::MatMulBias => OpCategory::MatMulBias,
             Op::Reshape(_)
             | Op::Transpose(_, _)
             | Op::Permute(_)
@@ -591,6 +601,7 @@ impl Op {
             Op::Clip { .. } => "clip",
             Op::FusedElem(_) => "fused",
             Op::MatMul => "matmul",
+            Op::MatMulBias => "matmul_bias",
             Op::Reshape(_) => "reshape",
             Op::Transpose(_, _) => "transpose",
             Op::Permute(_) => "permute",
@@ -635,6 +646,40 @@ pub struct Node {
     pub dtype: DType,
     pub device: Device,
     pub name: Option<String>,
+}
+
+fn infer_matmul_node(a: &Node, b: &Node) -> Result<(Vec<usize>, DType)> {
+    if a.shape.is_empty() || b.shape.is_empty() {
+        return Err(AigError::Shape(
+            "matmul requires at least 1-D operands".to_string(),
+        ));
+    }
+    let a_nd = a.shape.len();
+    let b_nd = b.shape.len();
+    let k = a.shape[a_nd - 1];
+    let kb = if b_nd == 1 {
+        b.shape[0]
+    } else {
+        b.shape[b_nd - 2]
+    };
+    if k != kb {
+        return Err(AigError::Shape(format!(
+            "matmul dimension mismatch: {:?} and {:?} (inner dimensions {} and {})",
+            a.shape, b.shape, k, kb
+        )));
+    }
+    let a_batch: &[usize] = if a_nd <= 2 { &[] } else { &a.shape[..a_nd - 2] };
+    let b_batch: &[usize] = if b_nd <= 2 { &[] } else { &b.shape[..b_nd - 2] };
+    let mut out = broadcast_shape(a_batch, b_batch)?;
+    if a_nd != 1 {
+        out.push(a.shape[a_nd - 2]);
+    }
+    if b_nd != 1 {
+        out.push(b.shape[b_nd - 1]);
+    }
+    let p = promote_dtype(a.dtype, b.dtype);
+    let dtype = if p == DType::Bool { DType::I64 } else { p };
+    Ok((out, dtype))
 }
 
 /// Infer the output shape and dtype of `op` from its input nodes.
@@ -692,38 +737,14 @@ pub fn infer_node(op: &Op, inputs: &[&Node]) -> Result<(Vec<usize>, DType)> {
         }
         Op::MatMul => {
             need(2)?;
-            let (a, b) = (inputs[0], inputs[1]);
-            if a.shape.is_empty() || b.shape.is_empty() {
-                return Err(AigError::Shape(
-                    "matmul requires at least 1-D operands".to_string(),
-                ));
-            }
-            let a_nd = a.shape.len();
-            let b_nd = b.shape.len();
-            let k = a.shape[a_nd - 1];
-            let kb = if b_nd == 1 {
-                b.shape[0]
-            } else {
-                b.shape[b_nd - 2]
-            };
-            if k != kb {
-                return Err(AigError::Shape(format!(
-                    "matmul dimension mismatch: {:?} and {:?} (inner dimensions {} and {})",
-                    a.shape, b.shape, k, kb
-                )));
-            }
-            let a_batch: &[usize] = if a_nd <= 2 { &[] } else { &a.shape[..a_nd - 2] };
-            let b_batch: &[usize] = if b_nd <= 2 { &[] } else { &b.shape[..b_nd - 2] };
-            let mut out = broadcast_shape(a_batch, b_batch)?;
-            if a_nd != 1 {
-                out.push(a.shape[a_nd - 2]);
-            }
-            if b_nd != 1 {
-                out.push(b.shape[b_nd - 1]);
-            }
-            let p = promote_dtype(a.dtype, b.dtype);
-            let dtype = if p == DType::Bool { DType::I64 } else { p };
-            Ok((out, dtype))
+            infer_matmul_node(inputs[0], inputs[1])
+        }
+        Op::MatMulBias => {
+            need(3)?;
+            let (mshape, mdtype) = infer_matmul_node(inputs[0], inputs[1])?;
+            let shape = broadcast_shape(&mshape, &inputs[2].shape)?;
+            let dtype = promote_dtype(mdtype, inputs[2].dtype);
+            Ok((shape, dtype))
         }
         Op::Reshape(shape) => {
             need(1)?;
@@ -1020,6 +1041,7 @@ pub struct GraphStats {
     pub elementwise: usize,
     pub fused: usize,
     pub matmuls: usize,
+    pub matmul_biases: usize,
     pub shape_ops: usize,
     pub concat: usize,
     pub reductions: usize,
@@ -1204,6 +1226,10 @@ impl Graph {
     }
     pub fn matmul(&mut self, a: NodeId, b: NodeId) -> Result<NodeId> {
         self.add(Op::MatMul, &[a, b])
+    }
+    /// Fused `matmul(a, b)` followed by a broadcast add of `bias`.
+    pub fn matmul_bias(&mut self, a: NodeId, b: NodeId, bias: NodeId) -> Result<NodeId> {
+        self.add(Op::MatMulBias, &[a, b, bias])
     }
     pub fn reshape(&mut self, a: NodeId, shape: &[usize]) -> Result<NodeId> {
         self.add(Op::Reshape(shape.to_vec()), &[a])
@@ -1420,6 +1446,7 @@ impl Graph {
                 OpCategory::Elementwise => s.elementwise += 1,
                 OpCategory::FusedElementwise => s.fused += 1,
                 OpCategory::MatMul => s.matmuls += 1,
+                OpCategory::MatMulBias => s.matmul_biases += 1,
                 OpCategory::Shape => s.shape_ops += 1,
                 OpCategory::Concat => s.concat += 1,
                 OpCategory::Reduce => s.reductions += 1,

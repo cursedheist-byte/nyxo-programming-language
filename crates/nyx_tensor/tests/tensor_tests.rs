@@ -750,6 +750,191 @@ fn linear_matches_matmul_plus_bias_across_shapes_layouts_and_dtypes() {
     assert_tensors_bitwise_equal(&y0, &want0);
 }
 
+fn assert_matmul_bias_matches_unfused(a: &Tensor, b: &Tensor, bias: &Tensor) {
+    let got = matmul_bias(a, b, bias);
+    let want = matmul(a, b).and_then(|y| add(&y, bias));
+    match (got, want) {
+        (Ok(g), Ok(w)) => assert_tensors_bitwise_equal(&g, &w),
+        (Err(ge), Err(we)) => assert_eq!(ge.to_string(), we.to_string()),
+        (g, w) => panic!(
+            "matmul_bias diverged from matmul+add: got {:?} want {:?}",
+            g.map(|t| (t.shape().to_vec(), t.dtype())),
+            w.map(|t| (t.shape().to_vec(), t.dtype()))
+        ),
+    }
+}
+
+#[test]
+fn matmul_bias_matches_unfused_for_all_f32_gemm_paths() {
+    // Packed-panel path (n multiple of 16, weight >= 8 KiB) across row-tile
+    // remainders: 6-row, 4-row and 1-row microkernels, plus parallel m >= 64.
+    for &(m, k, n) in &[
+        (1usize, 32usize, 64usize),
+        (3, 32, 64),
+        (4, 32, 64),
+        (5, 32, 48),
+        (7, 32, 64),
+        (10, 32, 64),
+        (11, 32, 48),
+        (17, 48, 48),
+        (70, 32, 64),
+        (130, 32, 64),
+        (2, 256, 512),
+        (32, 256, 512),
+        (32, 512, 256),
+    ] {
+        let a = f32t_lcg(&[m, k], 100 + m as u64 * 7 + k as u64);
+        let b = f32t_lcg(&[k, n], 101 + n as u64 * 3 + k as u64);
+        let bias = f32t_lcg(&[n], 102 + m as u64 + n as u64);
+        let bias2 = bias.reshape(&[1, n]).unwrap();
+        assert_matmul_bias_matches_unfused(&a, &b, &bias);
+        assert_matmul_bias_matches_unfused(&a, &b, &bias2);
+    }
+
+    // Unpacked GEMM path with column tails (n not a multiple of 16) and
+    // 8-column AVX tiles plus scalar column tails; also small-k / small-work
+    // shapes that stay serial.
+    for &(m, k, n) in &[
+        (1usize, 7usize, 13usize),
+        (2, 5, 1),
+        (3, 9, 7),
+        (4, 11, 8),
+        (5, 13, 9),
+        (6, 17, 15),
+        (7, 19, 16),
+        (8, 21, 24),
+        (9, 23, 27),
+        (13, 31, 33),
+        (64, 9, 17),
+        (67, 33, 100),
+    ] {
+        let a = f32t_lcg(&[m, k], 200 + m as u64 * 5 + n as u64);
+        let b = f32t_lcg(&[k, n], 201 + k as u64 * 11 + n as u64);
+        let bias = f32t_lcg(&[n], 202 + m as u64 * 3);
+        assert_matmul_bias_matches_unfused(&a, &b, &bias);
+        let bias2 = bias.reshape(&[1, n]).unwrap();
+        assert_matmul_bias_matches_unfused(&a, &b, &bias2);
+    }
+
+    // Transposed A views (`strides == [1, m]`) hit the transposed-packed path.
+    let m = 9usize;
+    let k = 32usize;
+    let n = 64usize;
+    let a_t = f32t_lcg(&[k, m], 300).transpose(0, 1).unwrap();
+    assert!(!a_t.is_contiguous());
+    let b = f32t_lcg(&[k, n], 301);
+    let bias = f32t_lcg(&[n], 302);
+    assert_matmul_bias_matches_unfused(&a_t, &b, &bias);
+
+    // Transposed B views (`strides == [1, k]`, n % 16 == 0) hit the
+    // transposed-packed panel cache path.
+    let b_t = f32t_lcg(&[n, k], 303).transpose(0, 1).unwrap();
+    assert!(!b_t.is_contiguous());
+    let a = f32t_lcg(&[m, k], 304);
+    assert_matmul_bias_matches_unfused(&a, &b_t, &bias);
+
+    // Arbitrary non-contiguous layouts fall back to materialising copies
+    // inside the F32 path (or to the unfused composition for bias views).
+    let a_wide_t = f32t_lcg(&[k, m + 3], 305).transpose(0, 1).unwrap();
+    let a_bad = a_wide_t.slice(&[(0, m), (0, k)]).unwrap();
+    assert!(!a_bad.is_contiguous());
+    assert_matmul_bias_matches_unfused(&a_bad, &b, &bias);
+
+    let b_wide_t = f32t_lcg(&[n + 2, k], 306).transpose(0, 1).unwrap();
+    let b_bad = b_wide_t.slice(&[(0, k), (0, n)]).unwrap();
+    assert!(!b_bad.is_contiguous());
+    assert_matmul_bias_matches_unfused(&a, &b_bad, &bias);
+
+    // Offset contiguous slices exercise storage offsets for A, B and the
+    // packed-B cache slice.
+    let a_big = f32t_lcg(&[m + 4, k], 307);
+    let a_slice = a_big.slice(&[(2, 2 + m), (0, k)]).unwrap();
+    let b_big = f32t_lcg(&[k + 5, n], 308);
+    let b_slice = b_big.slice(&[(3, 3 + k), (0, n)]).unwrap();
+    let bias_big = f32t_lcg(&[n + 7], 309);
+    let bias_slice = bias_big.slice(&[(4, 4 + n)]).unwrap();
+    assert!(a_slice.is_contiguous() && b_slice.is_contiguous() && bias_slice.is_contiguous());
+    assert_matmul_bias_matches_unfused(&a_slice, &b_slice, &bias_slice);
+    let bias_row_big = f32t_lcg(&[3, n], 310);
+    let bias_row = bias_row_big.slice(&[(1, 2), (0, n)]).unwrap();
+    assert_eq!(bias_row.shape(), &[1, n]);
+    assert_matmul_bias_matches_unfused(&a_slice, &b_slice, &bias_row);
+
+    // Non-contiguous [1, n] bias view falls back to unfused add.
+    let bias_nc_base = f32t_lcg(&[n, 3], 311).transpose(0, 1).unwrap();
+    let bias_nc = bias_nc_base.slice(&[(0, 1), (0, n)]).unwrap();
+    assert_eq!(bias_nc.shape(), &[1, n]);
+    assert!(!bias_nc.is_contiguous());
+    assert_matmul_bias_matches_unfused(&a, &b, &bias_nc);
+}
+
+#[test]
+fn matmul_bias_matches_unfused_for_edge_shapes_dtypes_and_fallbacks() {
+    // k == 0: matmul produces zeros, then the bias is added in f32.
+    let a0 = Tensor::zeros(&[3, 0], DType::F32);
+    let b0 = Tensor::zeros(&[0, 16], DType::F32);
+    let z = f32t_lcg(&[16], 400);
+    assert_matmul_bias_matches_unfused(&a0, &b0, &z);
+
+    // Empty m / n dimensions preserve shape and dtype.
+    let a_empty_m = Tensor::zeros(&[0, 8], DType::F32);
+    let b8 = f32t_lcg(&[8, 16], 401);
+    let bias16 = f32t_lcg(&[16], 402);
+    assert_matmul_bias_matches_unfused(&a_empty_m, &b8, &bias16);
+    let a2 = f32t_lcg(&[2, 8], 403);
+    let b_empty_n = Tensor::zeros(&[8, 0], DType::F32);
+    let bias_empty = Tensor::zeros(&[0], DType::F32);
+    assert_matmul_bias_matches_unfused(&a2, &b_empty_n, &bias_empty);
+
+    // Bias broadcast shapes that are not per-column take the unfused path.
+    let a = f32t_lcg(&[11, 16], 404);
+    let b = f32t_lcg(&[16, 32], 405);
+    let y = matmul(&a, &b).unwrap();
+    let m = y.shape()[0];
+    let n = y.shape()[1];
+    let scalar = Tensor::scalar(0.25, DType::F32);
+    assert_matmul_bias_matches_unfused(&a, &b, &scalar);
+    for shape in [
+        vec![1],
+        vec![1, 1],
+        vec![m, 1],
+        vec![m, n],
+        vec![2, n],
+        vec![n],
+    ] {
+        let bias = f32t_lcg(&shape, 406 + shape.len() as u64 + shape[0] as u64);
+        assert_matmul_bias_matches_unfused(&a, &b, &bias);
+    }
+    // Incompatible bias length errors identically.
+    assert_matmul_bias_matches_unfused(&a, &b, &f32t_lcg(&[n - 1], 407));
+    assert_matmul_bias_matches_unfused(&a, &b, &f32t_lcg(&[n + 1], 408));
+    // Incompatible inner dimension errors identically.
+    assert_matmul_bias_matches_unfused(&a, &f32t_lcg(&[15, n], 409), &bias16);
+    // 0-D operands error identically.
+    let scalar_op = Tensor::scalar(2.0, DType::F32);
+    assert_matmul_bias_matches_unfused(&scalar_op, &b, &bias16);
+    assert_matmul_bias_matches_unfused(&a, &scalar_op, &bias16);
+
+    // Higher-rank / 1-D matmul shapes and mixed dtypes fall back to the
+    // unfused composition bit-for-bit.
+    let a3 = f32t_lcg(&[2, 4, 8], 410);
+    let b3 = f32t_lcg(&[1, 8, 16], 411);
+    assert_matmul_bias_matches_unfused(&a3, &b3, &bias16);
+    assert_matmul_bias_matches_unfused(&bias16, &b3, &bias16.reshape(&[1, 16]).unwrap());
+    let v1 = f32t_lcg(&[8], 412);
+    assert_matmul_bias_matches_unfused(&v1, &b, &bias16);
+
+    // F64 operands and mixed-precision bias promote and match bit-for-bit.
+    let a64 = f64t_lcg(&[5, 8], 413);
+    let b64 = f64t_lcg(&[8, 16], 414);
+    let bias64 = f64t_lcg(&[16], 415);
+    assert_matmul_bias_matches_unfused(&a64, &b64, &bias64);
+    let bias_mixed = f32t_lcg(&[16], 416).cast(DType::F64);
+    assert_matmul_bias_matches_unfused(&a, &b, &bias_mixed);
+    let bias_f32_of_f64_gemm = f32t_lcg(&[16], 417);
+    assert_matmul_bias_matches_unfused(&a64, &b64, &bias_f32_of_f64_gemm);
+}
+
 #[test]
 fn linear_packed_cache_is_invalidated_when_weight_changes() {
     // Large enough to hit the packed-B cache (>= 8 KiB, Amd64 out dim).

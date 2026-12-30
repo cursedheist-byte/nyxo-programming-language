@@ -30,15 +30,16 @@ pub use nn_ops::{
 };
 pub use ops::{
     abs, add, add_scalar, arange, argmax, clamp, compare_scalar, div, div_scalar, dot, equal, eye,
-    matmul, max_all, max_axis, maximum, mean_all, mean_axis, min_all, min_axis, minimum, mul,
-    mul_scalar, neg, pow, pow_scalar, rand, randn, scalar_op, sqrt, sub, sub_scalar, sum_all,
-    sum_axis, unary_map, BinaryOp, CompareKind, Rng,
+    matmul, matmul_bias, max_all, max_axis, maximum, mean_all, mean_axis, min_all, min_axis,
+    minimum, mul, mul_scalar, neg, pow, pow_scalar, rand, randn, scalar_op, sqrt, sub, sub_scalar,
+    sum_all, sum_axis, unary_map, BinaryOp, CompareKind, Rng,
 };
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
+use std::collections::HashMap;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use cpu::{
     detect_cpu, dot_f32, dot_f32_scalar, pool_stats, probe_cuda, reset_pool_stats, CpuFeatures,
@@ -244,12 +245,152 @@ pub struct AlignedVec<T: Copy> {
 unsafe impl<T: Copy + Send> Send for AlignedVec<T> {}
 unsafe impl<T: Copy + Sync> Sync for AlignedVec<T> {}
 
+// ---------------------------------------------------------------------------
+// Reusable aligned-buffer pool
+// ---------------------------------------------------------------------------
+//
+// Tensor operations allocate a fresh output buffer for every op and drop the
+// previous intermediate immediately.  Round-tripping large (>= 64 KiB) blocks
+// through the OS allocator on every op forced repeated page faults (~tens of
+// microseconds per 128 KiB tensor on Windows), which dominated elementwise
+// chains.  Freed buffers are therefore retained in a bounded, exact-size pool
+// and reused.  `zeros` always zeroes a recycled block and `uninit` never
+// exposes stale contents unless the caller initialises every element.
+
+const DEFAULT_ALLOC_POOL_BYTES: usize = 64 * 1024 * 1024;
+const ALLOC_POOL_MAX_BLOCKS_PER_SIZE: usize = 16;
+
+struct BlockPool {
+    buckets: HashMap<usize, Vec<*mut u8>>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    returns: u64,
+    max_bytes: usize,
+}
+
+// SAFETY: every stored pointer came from `alloc`/`alloc_zeroed` with
+// `BUFFER_ALIGNMENT` and the recorded byte size, and is handed out at most once
+// at a time; the pool owns each stored block exclusively.
+unsafe impl Send for BlockPool {}
+
+static ALLOC_POOL: OnceLock<Mutex<BlockPool>> = OnceLock::new();
+
+fn alloc_pool() -> &'static Mutex<BlockPool> {
+    ALLOC_POOL.get_or_init(|| {
+        let max_bytes = std::env::var("NYXO_ALLOC_POOL_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ALLOC_POOL_BYTES);
+        Mutex::new(BlockPool {
+            buckets: HashMap::new(),
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+            returns: 0,
+            max_bytes,
+        })
+    })
+}
+
+fn block_layout(size: usize) -> Layout {
+    Layout::from_size_align(size, BUFFER_ALIGNMENT).expect("valid tensor allocation layout")
+}
+
+fn take_block(size: usize, zeroed: bool) -> *mut u8 {
+    debug_assert!(size > 0);
+    let mut g = match alloc_pool().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(ptr) = g.buckets.get_mut(&size).and_then(|v| v.pop()) {
+        g.bytes -= size;
+        g.hits += 1;
+        drop(g);
+        if zeroed {
+            // SAFETY: `ptr` is an owned allocation of `size` bytes, exclusively
+            // handed to this caller; writing `size` zero bytes initialises it.
+            unsafe { std::ptr::write_bytes(ptr, 0, size) };
+        }
+        return ptr;
+    }
+    g.misses += 1;
+    drop(g);
+    let layout = block_layout(size);
+    // SAFETY: `size > 0` so the layout has non-zero size.
+    let raw = if zeroed {
+        unsafe { alloc_zeroed(layout) }
+    } else {
+        unsafe { alloc(layout) }
+    };
+    if raw.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    raw
+}
+
+fn give_block(ptr: *mut u8, size: usize) {
+    debug_assert!(size > 0);
+    let mut g = match alloc_pool().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let fits = size <= g.max_bytes
+        && g.bytes + size <= g.max_bytes
+        && g.buckets
+            .get(&size)
+            .map_or(true, |v| v.len() < ALLOC_POOL_MAX_BLOCKS_PER_SIZE);
+    if fits {
+        g.bytes += size;
+        g.returns += 1;
+        g.buckets.entry(size).or_default().push(ptr);
+        return;
+    }
+    drop(g);
+    // SAFETY: `ptr` was allocated by `take_block` with this exact size/layout.
+    unsafe { dealloc(ptr, block_layout(size)) };
+}
+
+/// Snapshot of the aligned-buffer pool counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocPoolStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub returns: u64,
+    pub cached_bytes: usize,
+    pub max_bytes: usize,
+}
+
+/// Current aligned-buffer pool statistics.
+pub fn alloc_pool_stats() -> AllocPoolStats {
+    let g = match alloc_pool().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    AllocPoolStats {
+        hits: g.hits,
+        misses: g.misses,
+        returns: g.returns,
+        cached_bytes: g.bytes,
+        max_bytes: g.max_bytes,
+    }
+}
+
+/// Reset the hit/miss/return counters (keeps cached blocks).
+pub fn reset_alloc_pool_stats() {
+    let mut g = match alloc_pool().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    g.hits = 0;
+    g.misses = 0;
+    g.returns = 0;
+}
+
 impl<T: Copy> AlignedVec<T> {
-    fn layout(len: usize) -> Layout {
-        let size = len
-            .checked_mul(std::mem::size_of::<T>())
-            .expect("tensor allocation size overflow");
-        Layout::from_size_align(size, BUFFER_ALIGNMENT).expect("valid tensor allocation layout")
+    fn byte_len(len: usize) -> usize {
+        len.checked_mul(std::mem::size_of::<T>())
+            .expect("tensor allocation size overflow")
     }
 
     pub fn zeros(len: usize) -> Self {
@@ -260,10 +401,9 @@ impl<T: Copy> AlignedVec<T> {
                 _marker: std::marker::PhantomData,
             };
         }
-        let layout = Self::layout(len);
-        // SAFETY: layout has non-zero size; alloc_zeroed returns null on OOM.
-        let raw = unsafe { alloc_zeroed(layout) } as *mut T;
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        let raw = take_block(Self::byte_len(len), true) as *mut T;
+        // SAFETY: `take_block` only returns non-null pointers.
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
         Self {
             ptr,
             len,
@@ -272,7 +412,12 @@ impl<T: Copy> AlignedVec<T> {
     }
 
     pub fn from_slice(data: &[T]) -> Self {
-        let mut out = Self::zeros(data.len());
+        if data.is_empty() {
+            return Self::zeros(0);
+        }
+        // SAFETY: every element is written by `copy_from_slice` before `out` is
+        // returned or read.
+        let mut out = unsafe { Self::uninit(data.len()) };
         out.as_mut_slice().copy_from_slice(data);
         out
     }
@@ -292,9 +437,9 @@ impl<T: Copy> AlignedVec<T> {
                 _marker: std::marker::PhantomData,
             };
         }
-        let layout = Self::layout(len);
-        let raw = std::alloc::alloc(layout) as *mut T;
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        let raw = take_block(Self::byte_len(len), false) as *mut T;
+        // SAFETY: `take_block` only returns non-null pointers.
+        let ptr = NonNull::new_unchecked(raw);
         Self {
             ptr,
             len,
@@ -342,9 +487,7 @@ impl<T: Copy> Clone for AlignedVec<T> {
 impl<T: Copy> Drop for AlignedVec<T> {
     fn drop(&mut self) {
         if self.len != 0 {
-            let layout = Self::layout(self.len);
-            // SAFETY: allocated with the same layout in `zeros`.
-            unsafe { dealloc(self.ptr.as_ptr() as *mut u8, layout) }
+            give_block(self.ptr.as_ptr() as *mut u8, Self::byte_len(self.len));
         }
     }
 }
@@ -1172,6 +1315,20 @@ impl Tensor {
     /// Read logical multi-index element as i64.
     pub fn get_i64(&self, index: &[usize]) -> Result<i64> {
         Ok(self.storage.get_i64(self.flat_index(index)?))
+    }
+
+    /// Borrow `self` when it is already compact contiguous (contiguous layout,
+    /// zero offset, storage length equal to `numel`), otherwise return an owned
+    /// contiguous copy.  Kernels that only need a contiguous slice use this to
+    /// avoid cloning the tensor header (two `Vec` allocations) on the common
+    /// compact case while preserving exactly [`Tensor::contiguous`]'s layout.
+    #[inline]
+    pub fn compact_cow(&self) -> std::borrow::Cow<'_, Tensor> {
+        if self.is_contiguous() && self.offset == 0 && self.storage.len() == self.numel() {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(self.contiguous())
+        }
     }
 
     /// Return a contiguous copy in the same dtype.

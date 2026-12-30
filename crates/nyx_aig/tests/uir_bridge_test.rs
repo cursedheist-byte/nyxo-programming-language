@@ -479,3 +479,70 @@ fn f32_graph_with_single_and_multiple_outputs_roundtrips() {
     let via_uir2 = run_graph_via_uir(&g2, &inputs2).unwrap();
     assert_outputs_close(&legacy2, &via_uir2, 1e-5, 1e-6);
 }
+
+#[test]
+fn matmul_bias_lowers_and_matches_legacy_on_both_backends() {
+    let take = |shape: &[usize], seed: u64, dtype: DType| -> Tensor {
+        let t = seeded_f64(shape, seed);
+        match dtype {
+            DType::F32 => {
+                let vals: Vec<f32> = t.to_vec_f64().iter().map(|v| *v as f32).collect();
+                Tensor::from_slice_f32(shape, &vals).unwrap()
+            }
+            DType::F64 => t,
+            _ => panic!("unsupported test dtype"),
+        }
+    };
+    for dtype in [DType::F32, DType::F64] {
+        // Direct MatMulBias graph: raw lowering emits Inst::MatMulBias and
+        // the UIR pipeline matches the legacy executor bit for bit.
+        let mut g = Graph::new();
+        let x = g.input("x", &[3, 4], dtype).unwrap();
+        let w = g.input("w", &[4, 5], dtype).unwrap();
+        let b = g.input("b", &[5], dtype).unwrap();
+        let y = g.matmul_bias(x, w, b).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let (module, _) = compile_graph_to_uir(&g).unwrap();
+        nyx_uir::verify(&module).unwrap();
+        assert!(
+            module.funcs[0]
+                .values
+                .iter()
+                .any(|v| matches!(v.inst, nyx_uir::Inst::MatMulBias { .. })),
+            "MatMulBias must lower to Inst::MatMulBias ({:?})",
+            dtype
+        );
+        let inputs = vec![
+            take(&[3, 4], 71, dtype),
+            take(&[4, 5], 72, dtype),
+            take(&[5], 73, dtype),
+        ];
+        let legacy = run_graph(&g, &inputs).unwrap();
+        let via_uir = run_graph_via_uir(&g, &inputs).unwrap();
+        assert_eq!(legacy[0].shape(), via_uir[0].shape());
+        assert_eq!(legacy[0].dtype(), via_uir[0].dtype());
+        assert_eq!(
+            legacy[0].to_raw_bytes(),
+            via_uir[0].to_raw_bytes(),
+            "MatMulBias legacy/UIR mismatch for {:?}",
+            dtype
+        );
+
+        // Compiled unfused graph is optimized to MatMulBias; both backends
+        // agree bit for bit with the direct MatMulBias output.
+        let mut gu = Graph::new();
+        let ux = gu.input("x", &[3, 4], dtype).unwrap();
+        let uw = gu.input("w", &[4, 5], dtype).unwrap();
+        let ub = gu.input("b", &[5], dtype).unwrap();
+        let um = gu.matmul(ux, uw).unwrap();
+        let uy = gu.add_op(um, ub).unwrap();
+        gu.set_outputs(&[uy]).unwrap();
+        let mut compiled = CompiledGraph::compile(&gu).unwrap();
+        assert_eq!(compiled.report.passes.matmul_bias_fused, 1);
+        assert_eq!(compiled.graph.stats().matmul_biases, 1);
+        let l = compiled.run_legacy(&inputs).unwrap();
+        let u = compiled.run_uir(&inputs).unwrap();
+        assert_eq!(l[0].to_raw_bytes(), legacy[0].to_raw_bytes());
+        assert_eq!(u[0].to_raw_bytes(), legacy[0].to_raw_bytes());
+    }
+}
