@@ -2626,7 +2626,19 @@ fn coalesce_and_schedule(
 
     // 1) Targeted sinking of phi-source definitions.
     for bi in 0..bcount {
+        // Reordering parallel-phi copies can swap two definitions back and
+        // forth forever (e.g. a two-value swap cycle where each copy's last
+        // use is the other copy).  Sinking is only a coalescing aid, so bound
+        // the total moves per block and keep the final schedule.
+        let mut moves = 0usize;
+        let max_moves = blocks[bi]
+            .ops
+            .len()
+            .saturating_mul(blocks[bi].ops.len().saturating_add(1));
         loop {
+            if moves >= max_moves {
+                break;
+            }
             let mut moved = false;
             let candidates: Vec<(usize, usize)> = out_edges[bi]
                 .iter()
@@ -2677,6 +2689,7 @@ fn coalesce_and_schedule(
                 let op = blocks[bi].ops.remove(p);
                 blocks[bi].ops.insert(u, op);
                 moved = true;
+                moves += 1;
                 break;
             }
             if !moved {

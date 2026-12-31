@@ -1055,3 +1055,223 @@ failed, 11/11 global checks, 9/9 protocol-audit checks, 297/297 frozen hashes,
 5. Run a fresh quiet-host versioned Protocol 13.0 with more ABBA blocks for
    sub-millisecond rows, freeze all Protocol 12.0 artifacts in history, keep
    every earlier frozen artifact byte-identical, and continue the loop.
+
+### Iteration 6 - general graph-colouring x64 register allocator, native RangeCond/copy-coalescing fixes and Protocol 13.0 (2027-01-01)
+
+**Baseline verified from current tree.** Protocol 12.0 `m12` was 24 WIN / 0
+LOSS / 0 TIE + 1 NYXO-ONLY with matched geomean S = 6.054439; control
+`m11_rebuild` was 24 WIN, S = 4.709846; contrast `m12` vs `m11_rebuild` was
+12 FASTER / 1 SLOWER / 12 NSD, all-row geomean 1.274717 (host loaded).
+Workspace tests before Iteration 6: 626 passed / 0 failed / 0 ignored across
+86 result lines at `11b9c86`. The selected bottleneck was the native x64
+backend's scalar code generator: despite Iteration 5 interpreter work, JIT
+rows still ran `sum_loop.jit` at 1.43670 ms and `float_loop.jit` at 2.01430 ms
+(m12 paired medians in Protocol 13.0), because the MASM backend mapped every
+SSA value to a stack slot and reloaded/spilled on every instruction, with no
+register allocation at all.
+
+**Implemented (all uncommitted at start of Iteration 6, now part of this
+commit):**
+- `crates/nyx_uir/src/asm_x64.rs`: general native-backend graph-colouring
+  register allocator for the supported scalar value classes (GPR Int/Bool/
+  None; XMM F32/F64). It uses 7 callee-saved GPRs (`rbx`, `rsi`, `rdi`,
+  `r12`-`r15`) and 10 callee-saved XMMs (`xmm6`-`xmm15`); computes exact CFG
+  liveness with phi operands modelled as uses on incoming edges; builds
+  same-class interference edges at definitions, phi destinations, parameters
+  and live-range boundaries; and colours greedily in deterministic
+  descending-degree order. Uncoloured values stay in their dedicated stack
+  slots (spill fallback), so register pressure changes speed, never
+  semantics. Phi destinations and parameters are kept in distinct registers,
+  parallel-copy phi moves are emitted explicitly, and each generated function
+  saves/restores exactly the callee-saved registers it uses. Bounded
+  (`MAX_REGALLOC_VALUES = 8192`); larger functions and non-scalar value
+  classes fall back to stack slots. Native supported subset is unchanged
+  (BigInt, strings/containers/tensors/IO and float Mod still rejected or
+  explicitly fell back).
+- `crates/nyx_uir/src/asm_x64.rs`: native `RangeCond` step==0 correctness fix.
+  The lowering tested only the sign of the step and treated zero like a
+  positive step. It now tests `rdx` (`test rdx, rdx; js negative; jz zero`)
+  before the forward comparison, returning false for step zero for every
+  input, matching interpreter/reference semantics.
+- `crates/nyx_uir/src/interp.rs`: fast-interpreter parallel-phi coalescing
+  termination fix. `coalesce_and_schedule` could oscillate forever when sinking
+  parallel phi-swap copies whose last use was each other; the per-block
+  move-sinking loop now has a bounded budget of `n * (n + 1)` moves for `n`
+  ops in the block, preserving the final schedule and all outputs while
+  guaranteeing termination. Found by the new parity suite; a correctness fix,
+  not a benchmark-specific rule.
+- `crates/nyx_uir/tests/uir_regalloc.rs`: new 6-test parity suite covering GPR
+  register pressure/spills, XMM/F64 pressure and float phi moves, parallel-copy
+  phi swap and 3-cycle rotation CFGs, live values across calls/recursion with
+  callee-saved save/restore checks, scalar casts/ops/builtins/`RangeCond`
+  (including step==0) across interpreter/JIT/AOT, and variadic print parity.
+  Float results are compared bit-for-bit (`to_bits()`); every test requires the
+  native decision plus interpreter equality.
+- `Cargo.toml` / `Cargo.lock`: workspace member `benchmarks/ai/harness_m13`.
+  No tensor/AIG/autograd/optimizer code was changed in Iteration 6.
+
+**Verification.** `cargo fmt --all -- --check` exit 0; `git diff --check`
+clean; all new/modified tracked text files LF-only. Final full workspace test
+run `cargo test --offline --workspace --no-fail-fast` (log
+`E:/nyxo-target/scratch_objective/workspace_tests_it6_full3.log`, RC=0, 300.1 s):
+**632 passed / 0 failed / 0 ignored across 88 result lines** (626 baseline + 6
+new `uir_regalloc` tests). Earlier full rerun `workspace_tests_it6_full2.log`
+during heavy host load had 628 passed / 4 failed: four timing-sensitive
+`nyx_agents` tests (`agent_runs_tool_batch_in_parallel` 2.646 s > 900 ms,
+`provider_stream_cancel_mid_stream_stops_promptly` 2.718 s > 1500 ms,
+`provider_retries_transient_statuses_and_honours_capped_retry_after` 3.653 s >
+1500 ms, `winhttp_connection_refused_is_typed_transport_error` WinHTTP
+timeout); all four passed when re-run in isolation (`provider_stream_cancel`
+0.79 s, `agent_runs_tool_batch` immediate) and in the final full run; no test
+tolerance was changed. Release build pinned as
+`E:/nyxo-target/scratch_objective/nyx_ai_bench_m13_frozen.exe` (SHA-256
+`72a6fec8e202c32df5e91217e7b832790f345932a534c707d714850a04a08866`,
+11,298,891 bytes); pre-campaign smoke run matched frozen `m12_control` on
+25/25 rows' non-timing values/fingerprints (0 mismatches), provenance
+`harness_m13` / `nyx_ai_bench_m13` / `13.0`.
+
+**Protocol 13.0 (fresh, untouched frozen history).** New files under
+`benchmarks/ai/`: `benchmark_protocol_m13.json` (SHA-256
+`8e30b98465171fe8f1afbb68a9873bba99e5d5a4a9cec37d728403ba7911f4e1`, 344
+frozen-history hashes = 297 inherited + 47 Protocol 12.0 evidence files),
+`harness_m13` (metadata-only change from `harness_m12`: package/binary names,
+crate path, protocol 13.0, header/comment text; timing code identical),
+`run_campaign_m13.py` (SHA-256
+`9eced61e861d0d1d912ebc06c7497493d24205dfcb7f2ff851e6a910ccdab44d`),
+`compare_results_m13.py` (SHA-256
+`8d4cb3227d2430d8e67c1e790934148beb9d0ce0c191217961801836546f33f9`),
+`AI_BENCHMARK_PROTOCOL_13.md`. Three sides on the same host: `m13` current
+Iteration 6 release + `harness_m13`; `m12_control` the **exact pinned frozen
+Protocol 12.0 primary binary** `nyx_ai_bench_m12_frozen.exe` (SHA-256
+`f7a4cf72b3f9640a36fb1c13022d792b5213fefd638b7efbf46090214bb38313`,
+11,262,539 bytes, frozen `harness_m12` metadata, reused unchanged and **not
+rebuilt**); and unchanged pinned `python_baseline_m5.py`. 8 ABBA blocks x 3
+fresh processes = 24 children, 240 pooled samples per side/row, run
+2026-12-31T20:54:27Z to 20:55:39Z (~71 s), all exit 0, raw data in
+`results/raw_m13/`. **Lost original m11 disclosure carried forward
+unchanged:** the original Protocol 11.0 `m11` binary
+(`061709f7...`) remains unrecoverable; Protocol 13.0 does not rely on the
+source-equivalent rebuild because its control is the exact frozen Protocol
+12.0 primary binary. Audit: **25/25 rows valid, 326/326 row checks passed
+(325 base + 1 auxiliary close-comparison pooled-reps check), 0 failed, 11/11
+global checks, 9/9 protocol-audit checks, 344/344 frozen hashes verified, 0
+on-disk hash mismatches, `audit_ok=true`**. Artifacts:
+`results/comparison_m13.json` (SHA-256
+`6287dbff8ec7803dee1653bda26574533a98710e17b91616508b80f21243716d`),
+`results/comparison_m13.md` (`38c05f86e372f24e867498d524977efe4c83f8010fa6809090e941709ecb265b`),
+`results/methodology_audit_m13.json`
+(`943b2faca3f0718d1a9518cab3dc26538f9692b5365d61a3e725c388a9f93efc`),
+`protocol13_manifest.json`
+(`9ae7afba5aa3add90176bb997d34f8e8895219dee4bac4d22b4303cdc0888a85`),
+`PROTOCOL_13_SCORECARD.md`
+(`d1f859458fcbe9414c3b0699b6ffcb60eda5fc4e14fd85a895003a8e4102e414`), and
+`results/raw_m13/campaign_run.json` (`8c87ffbe055b3a7b83c7b3bc15dbbdf186b6fd770fb1a5d2cbb36f59729dcc2a`).
+
+**Protocol 13.0 results (host NOT quiet; disclosed):**
+
+- `m13` vs pinned manual CPython/NumPy: **23 WIN / 1 LOSS / 0 TIE + 1
+  NYXO-ONLY / 0 INVALID**; matched geomean **S = 4.099121** (n=24, context
+  only). Tier geomeans: runtime **4.1974** (5W), native **37.3003** (2W),
+  end-to-end **2.2216** (1W + 1 NYXO-ONLY AOT), integrated **3.2079**
+  (15W / 1L). Domain geomeans: unified compiler/runtime 7.835137 (7W + 1
+  NYXO-ONLY), ML training 2.221563 (1W), numerical computing 3.207928
+  (15W / 1L).
+- Control `m12_control` (exact frozen Protocol 12.0 primary binary) vs the
+  same fresh Python samples: **22 WIN / 1 LOSS / 1 TIE + 1 NYXO-ONLY / 0
+  INVALID**, matched geomean **S = 3.745474**; tiers runtime 4.0647 (5W),
+  native 13.3112 (2W), end-to-end 1.6964 (1W + NYXO-ONLY), integrated 3.2739
+  (14W / 1L / 1T). Its Protocol 12.0 predecessor reported 24W/0L/0T against
+  different fresh Python samples; cross-protocol absolute numbers are not
+  substituted.
+- Code contrast `m13` vs `m12_control` (attribution only): **7 FASTER / 2
+  SLOWER / 16 NO SIGNIFICANT DIFFERENCE / 0 INVALID**, all-row geomean
+  **S = 1.101259** (n=25); tiers runtime 1.032657 (1F/4NSD), native 2.802167
+  (2F), end-to-end 1.294141 (2F), integrated 0.979844 (2F/2S/12NSD); domains
+  G 1.361286, B 1.309594, A 0.979844.
+- **Attributable Iteration 6 FASTER rows (native/end-to-end code actually
+  changed):** `sum_loop.jit` 1.43670 -> 0.41260 ms, **S = 3.4821**, CI
+  [3.373, 3.831], p = 0 (every m13 block median 0.292-0.681 ms below every
+  control block 1.127-1.763 ms); `float_loop.jit` 2.01430 -> 0.89325 ms,
+  **S = 2.2550**, CI [2.128, 2.967], p = 0; `sum_loop.aot` 7.90770 -> 6.18335
+  ms, **S = 1.2789**, CI [1.116, 1.451], p = 0 (end-to-end subprocess row,
+  NYXO-ONLY).
+- **Unchanged tensor/training paths with frozen strict FASTER contrast
+  verdicts (timing-noise/layout-confounded, not attributable to Iteration 6
+  code):** `elem_chain.fused` 0.28300 -> 0.25745 ms, S = 1.0992, CI [1.042,
+  1.315], p = 9.64e-4; `train.linear_mse_step` 0.06620 -> 0.05055 ms,
+  S = 1.3096, CI [1.095, 1.456], p = 4.0e-6; `aig_legacy.matmul` 0.59330 ->
+  0.48390 ms, S = 1.2261, CI [1.083, 1.393], p = 6.5e-5; `aig_uir.softmax`
+  0.06965 -> 0.06745 ms, S = 1.0326, CI [1.004, 1.169], p = 9.8e-5.
+- **Unresolved frozen SLOWER rows (unchanged tensor paths, code untouched by
+  Iteration 6):** `aig_legacy.fused_elementwise` 0.11260 -> 0.13900 ms,
+  **S = 0.8101**, CI [0.773, 0.962], p = 0 (UIR sibling NSD with opposite
+  point direction: 0.13950 -> 0.13175 ms, S = 1.0588, p = 0.940);
+  `aig_uir.attention_single_head` 0.05135 -> 0.05700 ms, **S = 0.9009**, CI
+  [0.883, 0.930], p = 2.65e-3 (legacy sibling NSD: 0.05350 -> 0.05790 ms,
+  S = 0.9240, p = 0.373). Both are Iteration 7 priorities.
+- **UIR matmul strict LOSS on both sides (clearest unresolved matched-row
+  weakness).** `m5.aig_uir.matmul.256x256_f32`: m13 0.86255 ms vs Python
+  0.64435 ms, **S = 0.7470**, CI [0.679, 0.792], p = 3.0e-6; control 0.81725
+  ms, S = 0.7884. Legacy sibling m13 0.48390 ms vs Python 0.62020 ms,
+  S = 1.2817 WIN; control 0.59330 ms, S = 1.0453 TIE. On both sides UIR
+  matmul is much slower than legacy matmul: m13 0.48390 -> 0.86255 ms (+78.2%
+  time, pair p = 0.0), control 0.59330 -> 0.81725 ms (+37.7%, pair p = 0.0).
+  The code contrast on UIR matmul is NSD (S = 0.9475, CI [0.874, 1.034],
+  p = 0.523), so this is not a register-allocator regression; it is a
+  pre-existing UIR tensor-entry/GEMM-path weakness.
+- Pair deltas on m13: all 9 legacy/UIR and unfused/fused fingerprints are
+  bit-identical on both sides; UIR/fused faster by point estimate on 4/9
+  pairs (attention -1.6%, fused_elementwise -5.2%, MLP-ReLU -7.2%, RMSNorm
+  -2.5%) and slower on 5/9 (elem_chain +1.3%, embedding +4.1%, layernorm
+  +5.1%, matmul +78.2%, softmax +0.6%).
+- **Host-load disclosure:** host was busy throughout the campaign. Block
+  snapshots show Wazi Code 881.5 -> 893.1 CPU-s cumulative (+11.6 CPU-s),
+  `opencode-cli` 219.3 -> 222.6, Antcloud 159.6 -> 162.5, Unity and Discord
+  present, and eight `UnityShaderCompiler` processes (~507-537 CPU-s) in the
+  first two snapshots. Block wall times 13.69 / 6.47 / 6.70 / 6.20 / 6.76 /
+  6.84 / 8.70 / 8.13 s (~71 s total); Python children 6.52 / 3.05 / 2.89 /
+  2.40 / 3.67 / 3.74 / 4.73 / 3.47 s; NYXO children 0.83-1.87 s. Raw
+  excursions: Python sum_loop JIT block medians 24.63 / 17.74 / 24.53 / 18.61
+  / 27.45 / 19.54 / 34.05 / 19.59 ms; Python float_loop JIT 48.73 / 21.21 /
+  21.37 / 18.31 / 27.97 / 20.96 / 35.93 / 18.77 ms; Python UIR matmul 1.459 /
+  0.621 / 0.617 / 0.319 / 0.386 / 0.658 / 0.922 / 0.908 ms; m13 UIR matmul
+  0.650 / 0.896 / 0.845 / 0.946 / 0.368 / 0.481 / 1.046 / 1.770 ms vs control
+  1.050 / 0.598 / 0.788 / 0.924 / 0.727 / 0.848 / 0.756 / 1.455 ms. Because
+  unchanged tensor rows received strict verdicts in both directions, those
+  non-native contrast verdicts cannot be attributed to the Iteration 6
+  changes; the three native/end-to-end gains are coherent and large. No user
+  process was killed; strict thresholds were not weakened and no
+  benchmark-specific shortcuts were added. A clean-host campaign remains
+  required for sub-millisecond rows.
+- The absolute S values versus Python (native `sum_loop.jit` S = 54.18,
+  `float_loop.jit` S = 25.68, etc.) combine real native speedups with noisy
+  fresh Python reference samples and must not be read as clean absolute
+  speedups; the paired contrast is the attribution view. `m13` legacy matmul
+  flipped to strict WIN (S = 1.28) while frozen control `m12_control` on the
+  same fresh Python samples is TIE (S = 1.0453), illustrating cross-campaign
+  reference drift.
+- No framework-class comparison (PyTorch/JAX/TensorFlow/Triton/PEFT absent);
+  no GPU rows (CUDA toolkit/usable GPU unavailable; OpenCL subset not wired
+  into UIR/autograd/training); AOT remains NYXO-ONLY; native coverage remains
+  the scalar subset; objective remains far from met.
+
+**Next (Iteration 7 priorities, in order):**
+1. Fix the `aig_uir.matmul.256x256_f32` strict LOSS and the 1.78x UIR-vs-legacy
+   matmul gap: profile `CompiledGraph::run_uir` / `run_entry_tensors` /
+   `execute_tensor_inst` dispatch, TensorPlan and `matmul_2d_dtype`/packed-B
+   behavior with real measurements, remove any wrapper or layout overhead, and
+   add bit-exact UIR/legacy parity tests for the fix.
+2. Resolve the two frozen SLOWER unchanged tensor rows (`fused_elementwise`
+   legacy, `attention` UIR) and the other unchanged-row noise with a clean
+   paired probe: determine whether they are host noise or real evaluator/
+   wrapper overhead, fix real regressions with parity tests.
+3. Attack lowest-S matched rows and tensor-entry overheads generally: UIR and
+   legacy matmul, training step, elementwise chain, embedding, fused_elementwise
+   and MLP-ReLU; keep all UIR/legacy and fused/unfused fingerprints bit-identical.
+4. Continue native backend capability and performance work beyond the scalar
+   register-allocated subset: broaden supported operations/types, loop-aware
+   allocation/coalescing, call/save-overhead reductions, and interpreter/JIT/AOT
+   parity tests at every layer.
+5. Re-verify under a fresh quiet-host versioned Protocol 14.0 (more ABBA
+   blocks for sub-millisecond rows), freeze all Protocol 13.0 artifacts in
+   history byte-identically, and continue the loop.

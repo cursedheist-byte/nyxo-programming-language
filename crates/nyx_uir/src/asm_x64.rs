@@ -13,9 +13,11 @@
 //!   `rdx` = pointer to a 64-bit return slot
 //!   `eax` = 0 on success, non-zero on a runtime trap
 //!
-//! Values live in fixed stack slots ("stack-slot SSA"); this favours
-//! correctness and small code size over register allocation.  Phi nodes are
-//! destroyed with parallel edge copies through dedicated temporary slots.
+//! Scalar SSA values are assigned to callee-saved GPR/XMM registers by CFG
+//! liveness analysis and greedy graph colouring; values that cannot be
+//! coloured (or functions above the analysis bound) stay in dedicated stack
+//! slots.  Phi nodes are destroyed with parallel edge copies through
+//! dedicated temporary slots, with cycle breaking when registers are swapped.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -160,8 +162,335 @@ fn slot_mem(slot: usize) -> String {
     format!("QWORD PTR [rbp - {}]", 8 * (slot + 1))
 }
 
-fn val_mem(v: ValueId) -> String {
-    slot_mem(v as usize)
+/// Callee-saved general-purpose registers on the Windows x64 ABI.  `rbp` is
+/// reserved as the frame pointer and `rsp` is the stack pointer; values that
+/// are live across calls stay in these registers because every generated
+/// function saves/restores the subset it uses.
+const CALLEE_GPRS: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+/// Callee-saved XMM registers (low 128 bits) on the Windows x64 ABI.
+const CALLEE_XMMS: [&str; 10] = [
+    "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+];
+
+const GPR_SAVE_SLOTS: usize = CALLEE_GPRS.len();
+const XMM_SAVE_SLOTS: usize = CALLEE_XMMS.len() * 2; // 16 bytes per saved XMM
+/// Upper bound on per-function values considered for graph-colouring register
+/// allocation.  Larger functions fall back cleanly to stack slots so emitter
+/// memory stays bounded.
+const MAX_REGALLOC_VALUES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loc {
+    Gpr(u8),
+    Xmm(u8),
+    Stack(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueClass {
+    Gpr,
+    Xmm,
+    Other,
+}
+
+fn value_class(ty: &Ty) -> ValueClass {
+    match ty {
+        Ty::None | Ty::Bool | Ty::Int | Ty::Str | Ty::Tensor(_) => ValueClass::Gpr,
+        Ty::Float32 | Ty::Float64 => ValueClass::Xmm,
+        _ => ValueClass::Other,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Allocation {
+    locs: Vec<Loc>,
+    used_gprs: u16,
+    used_xmms: u16,
+}
+
+fn bitset_words(n: usize) -> usize {
+    (n + 63) / 64
+}
+
+fn bs_set(bits: &mut [u64], i: usize) {
+    if i / 64 < bits.len() {
+        bits[i / 64] |= 1u64 << (i % 64);
+    }
+}
+
+fn bs_clear(bits: &mut [u64], i: usize) {
+    if i / 64 < bits.len() {
+        bits[i / 64] &= !(1u64 << (i % 64));
+    }
+}
+
+fn bs_test(bits: &[u64], i: usize) -> bool {
+    bits.get(i / 64)
+        .map(|w| (w >> (i % 64)) & 1 != 0)
+        .unwrap_or(false)
+}
+
+fn bs_or(dst: &mut [u64], src: &[u64]) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d |= *s;
+    }
+}
+
+fn add_interference(adj: &mut [u64], w: usize, a: usize, b: usize) {
+    if a == b {
+        return;
+    }
+    adj[a * w + b / 64] |= 1u64 << (b % 64);
+    adj[b * w + a / 64] |= 1u64 << (a % 64);
+}
+
+/// Perform a linear-scan-independent graph-colouring pass for scalar values.
+///
+/// Liveness is computed exactly over the CFG (with phi operands modelled as
+/// uses on incoming edges), an interference graph is built from live sets at
+/// every definition and every phi/parameter entry, and each class is coloured
+/// greedily in descending-degree order.  Uncoloured values remain in their
+/// dedicated stack slot, so register pressure only changes speed, never
+/// semantics.
+fn allocate_registers(f: &Function) -> Allocation {
+    let n = f.values.len();
+    let mut alloc = Allocation {
+        locs: (0..n).map(Loc::Stack).collect(),
+        used_gprs: 0,
+        used_xmms: 0,
+    };
+    if n == 0 || n > MAX_REGALLOC_VALUES {
+        return alloc;
+    }
+    let nb = f.blocks.len();
+    if nb == 0 {
+        return alloc;
+    }
+    let w = bitset_words(n);
+    let classes: Vec<ValueClass> = f.values.iter().map(|v| value_class(&v.ty)).collect();
+    let mut used = vec![false; n];
+    for block in &f.blocks {
+        for &v in &block.insts {
+            f.values[v as usize].inst.for_each_use(&mut |u| {
+                if let Some(slot) = used.get_mut(u as usize) {
+                    *slot = true;
+                }
+            });
+        }
+        block.term.for_each_use(&mut |u| {
+            if let Some(slot) = used.get_mut(u as usize) {
+                *slot = true;
+            }
+        });
+    }
+    let eligible: Vec<bool> = (0..n)
+        .map(|v| used[v] && classes[v] != ValueClass::Other)
+        .collect();
+
+    // Phi sources are uses on the edge from their predecessor block.
+    let mut phi_src = vec![vec![0u64; w]; nb];
+    for target in &f.blocks {
+        for &v in &target.insts {
+            if let Inst::Phi(incoming) = &f.values[v as usize].inst {
+                for (pred, src) in incoming {
+                    if (*pred as usize) < nb {
+                        bs_set(&mut phi_src[*pred as usize], *src as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut use_local = vec![vec![0u64; w]; nb];
+    let mut defs = vec![vec![0u64; w]; nb];
+    for b in 0..nb {
+        let block = &f.blocks[b];
+        let mut local_def = vec![0u64; w];
+        for &v in &block.insts {
+            if matches!(f.values[v as usize].inst, Inst::Phi(_)) {
+                bs_set(&mut defs[b], v as usize);
+                bs_set(&mut local_def, v as usize);
+            }
+        }
+        for &v in &block.insts {
+            let inst = &f.values[v as usize].inst;
+            if matches!(inst, Inst::Phi(_)) {
+                continue;
+            }
+            inst.for_each_use(&mut |u| {
+                if !bs_test(&local_def, u as usize) {
+                    bs_set(&mut use_local[b], u as usize);
+                }
+            });
+            bs_set(&mut defs[b], v as usize);
+            bs_set(&mut local_def, v as usize);
+        }
+        block.term.for_each_use(&mut |u| {
+            if !bs_test(&local_def, u as usize) {
+                bs_set(&mut use_local[b], u as usize);
+            }
+        });
+    }
+
+    let mut in_sets = vec![vec![0u64; w]; nb];
+    let mut out_sets = vec![vec![0u64; w]; nb];
+    loop {
+        let mut changed = false;
+        for b in 0..nb {
+            let mut out = vec![0u64; w];
+            for s in f.blocks[b].term.successors() {
+                if (s as usize) < nb {
+                    bs_or(&mut out, &in_sets[s as usize]);
+                }
+            }
+            bs_or(&mut out, &phi_src[b]);
+            let mut inn = use_local[b].clone();
+            for i in 0..w {
+                inn[i] |= out[i] & !defs[b][i];
+            }
+            if out != out_sets[b] || inn != in_sets[b] {
+                out_sets[b] = out;
+                in_sets[b] = inn;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut adj = vec![0u64; n * w];
+    let add_live_edges = |v: usize, live: &[u64], adj: &mut [u64]| {
+        if !eligible[v] {
+            return;
+        }
+        for (wi, &word) in live.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let q = wi * 64 + tz;
+                if q != v && q < n && eligible[q] && classes[q] == classes[v] {
+                    add_interference(adj, w, v, q);
+                }
+            }
+        }
+    };
+    for b in 0..nb {
+        let block = &f.blocks[b];
+        let mut live = out_sets[b].clone();
+        block.term.for_each_use(&mut |u| {
+            if (u as usize) < n {
+                bs_set(&mut live, u as usize);
+            }
+        });
+        for &v in block.insts.iter().rev() {
+            let val = &f.values[v as usize];
+            if matches!(val.inst, Inst::Phi(_)) {
+                continue;
+            }
+            let vi = v as usize;
+            add_live_edges(vi, &live, &mut adj);
+            bs_clear(&mut live, vi);
+            val.inst.for_each_use(&mut |u| {
+                if (u as usize) < n {
+                    bs_set(&mut live, u as usize);
+                }
+            });
+        }
+        let mut phi_vals: Vec<usize> = block
+            .insts
+            .iter()
+            .map(|v| *v as usize)
+            .filter(|v| matches!(f.values[*v].inst, Inst::Phi(_)))
+            .collect();
+        for &p in &phi_vals {
+            add_live_edges(p, &live, &mut adj);
+        }
+        // All phi destinations in a block are written on entry; keep them in
+        // distinct registers even when one is dead so an edge copy cannot
+        // clobber a live phi result.
+        phi_vals.sort_unstable();
+        for i in 0..phi_vals.len() {
+            for j in (i + 1)..phi_vals.len() {
+                let (a, b) = (phi_vals[i], phi_vals[j]);
+                if eligible[a] && eligible[b] && classes[a] == classes[b] {
+                    add_interference(&mut adj, w, a, b);
+                }
+            }
+        }
+    }
+    // Parameters are materialised together in the prologue, so every pair of
+    // same-class parameters must occupy different locations.
+    for i in 0..f.params.len() {
+        for j in (i + 1)..f.params.len() {
+            let (a, b) = (f.params[i] as usize, f.params[j] as usize);
+            if a < n && b < n && eligible[a] && eligible[b] && classes[a] == classes[b] {
+                add_interference(&mut adj, w, a, b);
+            }
+        }
+    }
+
+    for (class, k) in [
+        (ValueClass::Gpr, CALLEE_GPRS.len()),
+        (ValueClass::Xmm, CALLEE_XMMS.len()),
+    ] {
+        let mut order: Vec<usize> = (0..n)
+            .filter(|&v| eligible[v] && classes[v] == class)
+            .collect();
+        let mut deg = vec![0u32; n];
+        for &v in &order {
+            deg[v] = adj[v * w..(v + 1) * w]
+                .iter()
+                .map(|x| x.count_ones())
+                .sum::<u32>();
+        }
+        order.sort_by_key(|&v| (std::cmp::Reverse(deg[v]), v));
+        let mut colors = vec![-1i16; n];
+        for &v in &order {
+            let mut forbidden = 0u32;
+            let row = &adj[v * w..(v + 1) * w];
+            for (wi, &word) in row.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let q = wi * 64 + tz;
+                    if q < n {
+                        let c = colors[q];
+                        if c >= 0 {
+                            forbidden |= 1u32 << (c as u32);
+                        }
+                    }
+                }
+            }
+            for c in 0..k {
+                if forbidden & (1u32 << c as u32) == 0 {
+                    colors[v] = c as i16;
+                    break;
+                }
+            }
+        }
+        for &v in &order {
+            let c = colors[v];
+            if c < 0 {
+                continue;
+            }
+            let c = c as u8;
+            match class {
+                ValueClass::Gpr => {
+                    alloc.locs[v] = Loc::Gpr(c);
+                    alloc.used_gprs |= 1u16 << c;
+                }
+                ValueClass::Xmm => {
+                    alloc.locs[v] = Loc::Xmm(c);
+                    alloc.used_xmms |= 1u16 << c;
+                }
+                ValueClass::Other => {}
+            }
+        }
+    }
+    alloc
 }
 
 fn data_bytes(label: &str, bytes: &[u8], out: &mut String) {
@@ -184,6 +513,7 @@ struct ModuleEmitter {
     call_targets: BTreeMap<String, usize>,
     label_count: usize,
     print_symbols: bool,
+    locs: Vec<Loc>,
 }
 
 impl ModuleEmitter {
@@ -195,7 +525,162 @@ impl ModuleEmitter {
             call_targets: BTreeMap::new(),
             label_count: 0,
             print_symbols: false,
+            locs: Vec::new(),
         }
+    }
+
+    fn loc(&self, v: ValueId) -> Loc {
+        self.locs
+            .get(v as usize)
+            .copied()
+            .unwrap_or(Loc::Stack(v as usize))
+    }
+
+    fn gpr_operand_for(&self, loc: Loc) -> String {
+        match loc {
+            Loc::Gpr(r) => CALLEE_GPRS[r as usize].to_string(),
+            Loc::Stack(s) => slot_mem(s),
+            Loc::Xmm(_) => unreachable!("XMM location used as GPR operand"),
+        }
+    }
+
+    fn gpr_operand(&self, v: ValueId) -> String {
+        self.gpr_operand_for(self.loc(v))
+    }
+
+    fn float_operand(&self, f: &Function, v: ValueId) -> String {
+        let ty = &f.values[v as usize].ty;
+        let mem = match ty {
+            Ty::Float32 => "DWORD PTR",
+            _ => "QWORD PTR",
+        };
+        match self.loc(v) {
+            Loc::Xmm(r) => CALLEE_XMMS[r as usize].to_string(),
+            Loc::Stack(s) => format!("{} [rbp - {}]", mem, 8 * (s + 1)),
+            Loc::Gpr(_) => unreachable!("GPR location used as float operand"),
+        }
+    }
+
+    fn float_move(&self, ty: &Ty) -> &'static str {
+        if matches!(ty, Ty::Float32) {
+            "movss"
+        } else {
+            "movsd"
+        }
+    }
+
+    fn emit_load_gpr(&mut self, v: ValueId, reg: &str) {
+        let op = self.gpr_operand(v);
+        let _ = writeln!(self.code, "  mov {}, {}", reg, op);
+    }
+
+    fn emit_store_gpr(&mut self, v: ValueId, reg: &str) {
+        let op = self.gpr_operand(v);
+        let _ = writeln!(self.code, "  mov {}, {}", op, reg);
+    }
+
+    fn emit_load_float(&mut self, f: &Function, v: ValueId, xmm: &str) {
+        let insn = self.float_move(&f.values[v as usize].ty);
+        let op = self.float_operand(f, v);
+        let _ = writeln!(self.code, "  {} {}, {}", insn, xmm, op);
+    }
+
+    fn emit_store_float(&mut self, f: &Function, v: ValueId, xmm: &str) {
+        let insn = self.float_move(&f.values[v as usize].ty);
+        let op = self.float_operand(f, v);
+        let _ = writeln!(self.code, "  {} {}, {}", insn, op, xmm);
+    }
+
+    fn float_slot_operand(ty: &Ty, slot: usize) -> String {
+        let width = if matches!(ty, Ty::Float32) {
+            "DWORD PTR"
+        } else {
+            "QWORD PTR"
+        };
+        format!("{} [rbp - {}]", width, 8 * (slot + 1))
+    }
+
+    /// Move one scalar value between arbitrary allocated locations.  Scratch
+    /// registers are volatile only; callee-saved values are never touched.
+    fn emit_move_loc(&mut self, ty: &Ty, dst: Loc, src: Loc) -> Result<()> {
+        if dst == src {
+            return Ok(());
+        }
+        match (value_class(ty), src, dst) {
+            (ValueClass::Gpr, Loc::Gpr(s), Loc::Gpr(d)) => {
+                let _ = writeln!(
+                    self.code,
+                    "  mov {}, {}",
+                    CALLEE_GPRS[d as usize], CALLEE_GPRS[s as usize]
+                );
+            }
+            (ValueClass::Gpr, Loc::Gpr(s), Loc::Stack(d)) => {
+                let _ = writeln!(
+                    self.code,
+                    "  mov {}, {}",
+                    slot_mem(d),
+                    CALLEE_GPRS[s as usize]
+                );
+            }
+            (ValueClass::Gpr, Loc::Stack(s), Loc::Gpr(d)) => {
+                let _ = writeln!(
+                    self.code,
+                    "  mov {}, {}",
+                    CALLEE_GPRS[d as usize],
+                    slot_mem(s)
+                );
+            }
+            (ValueClass::Gpr, Loc::Stack(s), Loc::Stack(d)) => {
+                let _ = writeln!(self.code, "  mov rax, {}", slot_mem(s));
+                let _ = writeln!(self.code, "  mov {}, rax", slot_mem(d));
+            }
+            (ValueClass::Xmm, Loc::Xmm(s), Loc::Xmm(d)) => {
+                let insn = self.float_move(ty);
+                let _ = writeln!(
+                    self.code,
+                    "  {} {}, {}",
+                    insn, CALLEE_XMMS[d as usize], CALLEE_XMMS[s as usize]
+                );
+            }
+            (ValueClass::Xmm, Loc::Xmm(s), Loc::Stack(d)) => {
+                let insn = self.float_move(ty);
+                let dst_op = Self::float_slot_operand(ty, d);
+                let _ = writeln!(
+                    self.code,
+                    "  {} {}, {}",
+                    insn, dst_op, CALLEE_XMMS[s as usize]
+                );
+            }
+            (ValueClass::Xmm, Loc::Stack(s), Loc::Xmm(d)) => {
+                let insn = self.float_move(ty);
+                let src_op = Self::float_slot_operand(ty, s);
+                let _ = writeln!(
+                    self.code,
+                    "  {} {}, {}",
+                    insn, CALLEE_XMMS[d as usize], src_op
+                );
+            }
+            (ValueClass::Xmm, Loc::Stack(s), Loc::Stack(d)) => {
+                let insn = self.float_move(ty);
+                let src_op = Self::float_slot_operand(ty, s);
+                let dst_op = Self::float_slot_operand(ty, d);
+                let _ = writeln!(self.code, "  {} xmm0, {}", insn, src_op);
+                let _ = writeln!(self.code, "  {} {}, xmm0", insn, dst_op);
+            }
+            (ValueClass::Other, _, _) => {
+                return Err(UirError::unsupported(format!(
+                    "cannot move value of type {} between registers",
+                    ty
+                )));
+            }
+            (ValueClass::Gpr, _, _) | (ValueClass::Xmm, _, _) => {
+                return Err(UirError::unsupported(format!(
+                    "misclassified value of type {} in register allocator",
+                    ty
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -228,6 +713,10 @@ impl ModuleEmitter {
     }
 
     fn emit_function(&mut self, fidx: usize, f: &Function) -> Result<()> {
+        let alloc = allocate_registers(f);
+        let used_gprs = alloc.used_gprs;
+        let used_xmms = alloc.used_xmms;
+        self.locs = alloc.locs;
         let nslots_values = f.values.len();
         let max_phis = f
             .blocks
@@ -252,7 +741,9 @@ impl ModuleEmitter {
         let call_ret_slot = nslots_values;
         let phi_tmp_base = nslots_values + 1;
         let out_slot = nslots_values + 1 + max_phis;
-        let total_slots = out_slot + 1;
+        let gpr_save_base = out_slot + 1;
+        let xmm_save_base = gpr_save_base + GPR_SAVE_SLOTS;
+        let total_slots = xmm_save_base + XMM_SAVE_SLOTS;
         // The bottom 32 bytes are the Win64 shadow space; above that sits the
         // outgoing argument array for nested UIR calls at [rsp + 32].
         let raw_frame = 8 * total_slots + 32 + 8 * max_call_args;
@@ -263,10 +754,32 @@ impl ModuleEmitter {
         let _ = writeln!(self.code, "uir_fn_{} PROC", fidx);
         self.code.push_str("  push rbp\n  mov rbp, rsp\n");
         let _ = writeln!(self.code, "  sub rsp, {}", frame);
+        for (gi, reg) in CALLEE_GPRS.iter().enumerate() {
+            if used_gprs & (1u16 << gi) != 0 {
+                let _ = writeln!(self.code, "  mov {}, {}", slot_mem(gpr_save_base + gi), reg);
+            }
+        }
+        for (xi, reg) in CALLEE_XMMS.iter().enumerate() {
+            if used_xmms & (1u16 << xi) != 0 {
+                let off = 8 * (xmm_save_base + 2 * xi + 2);
+                let _ = writeln!(self.code, "  movups XMMWORD PTR [rbp - {}], {}", off, reg);
+            }
+        }
         let _ = writeln!(self.code, "  mov {}, rdx", slot_mem(out_slot));
         for (i, p) in f.params.iter().enumerate() {
-            let _ = writeln!(self.code, "  mov rax, QWORD PTR [rcx + {}]", 8 * i);
-            let _ = writeln!(self.code, "  mov {}, rax", val_mem(*p));
+            let ty = &f.values[*p as usize].ty;
+            if value_class(ty) == ValueClass::Xmm {
+                let (insn, width) = if matches!(ty, Ty::Float32) {
+                    ("movss", "DWORD PTR")
+                } else {
+                    ("movsd", "QWORD PTR")
+                };
+                let _ = writeln!(self.code, "  {} xmm0, {} [rcx + {}]", insn, width, 8 * i);
+                self.emit_store_float(f, *p, "xmm0");
+            } else {
+                let _ = writeln!(self.code, "  mov rax, QWORD PTR [rcx + {}]", 8 * i);
+                self.emit_store_gpr(*p, "rax");
+            }
         }
         let _ = writeln!(self.code, "  jmp L_f{}_bb0", fidx);
 
@@ -286,7 +799,7 @@ impl ModuleEmitter {
                     else_block,
                 } => {
                     let else_edge = self.fresh(&format!("f{}_else", fidx));
-                    let _ = writeln!(self.code, "  mov rax, {}", val_mem(*cond));
+                    self.emit_load_gpr(*cond, "rax");
                     self.code.push_str("  test rax, rax\n");
                     let _ = writeln!(self.code, "  jz {}", else_edge);
                     self.emit_phi_copies(f, bi as BlockId, *then_block, phi_tmp_base, max_phis)?;
@@ -296,10 +809,25 @@ impl ModuleEmitter {
                     let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, else_block);
                 }
                 Term::Return(Some(v)) => {
-                    let _ = writeln!(self.code, "  mov rax, {}", val_mem(*v));
-                    let _ = writeln!(self.code, "  mov rcx, {}", slot_mem(out_slot));
-                    self.code
-                        .push_str("  mov QWORD PTR [rcx], rax\n  xor eax, eax\n");
+                    let ty = &f.values[*v as usize].ty;
+                    match value_class(ty) {
+                        ValueClass::Xmm => {
+                            self.emit_load_float(f, *v, "xmm0");
+                            let _ = writeln!(self.code, "  mov rcx, {}", slot_mem(out_slot));
+                            if matches!(ty, Ty::Float32) {
+                                self.code.push_str("  movd eax, xmm0\n");
+                                self.code.push_str("  mov QWORD PTR [rcx], rax\n");
+                            } else {
+                                self.code.push_str("  movsd QWORD PTR [rcx], xmm0\n");
+                            }
+                        }
+                        _ => {
+                            self.emit_load_gpr(*v, "rax");
+                            let _ = writeln!(self.code, "  mov rcx, {}", slot_mem(out_slot));
+                            self.code.push_str("  mov QWORD PTR [rcx], rax\n");
+                        }
+                    }
+                    self.code.push_str("  xor eax, eax\n");
                     let _ = writeln!(self.code, "  jmp {}", epi);
                 }
                 Term::Return(None) => {
@@ -321,6 +849,17 @@ impl ModuleEmitter {
         self.code.push_str("  mov eax, 1\n");
         let _ = writeln!(self.code, "  jmp {}", epi);
         let _ = writeln!(self.code, "{}:", epi);
+        for (xi, reg) in CALLEE_XMMS.iter().enumerate() {
+            if used_xmms & (1u16 << xi) != 0 {
+                let off = 8 * (xmm_save_base + 2 * xi + 2);
+                let _ = writeln!(self.code, "  movups {}, XMMWORD PTR [rbp - {}]", reg, off);
+            }
+        }
+        for (gi, reg) in CALLEE_GPRS.iter().enumerate() {
+            if used_gprs & (1u16 << gi) != 0 {
+                let _ = writeln!(self.code, "  mov {}, {}", reg, slot_mem(gpr_save_base + gi));
+            }
+        }
         self.code.push_str("  mov rsp, rbp\n  pop rbp\n  ret\n");
         let _ = writeln!(self.code, "uir_fn_{} ENDP", fidx);
         Ok(())
@@ -360,13 +899,48 @@ impl ModuleEmitter {
         if phis.len() > max_phis {
             return Err(UirError::unsupported("phi copy scratch overflow"));
         }
-        for (k, (_, src)) in phis.iter().enumerate() {
-            let _ = writeln!(self.code, "  mov rax, {}", val_mem(*src));
-            let _ = writeln!(self.code, "  mov {}, rax", slot_mem(tmp_base + k));
+        struct Pending {
+            dst: Loc,
+            src: Loc,
+            dst_v: ValueId,
         }
-        for (k, (dst, _)) in phis.iter().enumerate() {
-            let _ = writeln!(self.code, "  mov rax, {}", slot_mem(tmp_base + k));
-            let _ = writeln!(self.code, "  mov {}, rax", val_mem(*dst));
+        let mut pending: Vec<Pending> = phis
+            .iter()
+            .map(|&(dst, src)| Pending {
+                dst: self.loc(dst),
+                src: self.loc(src),
+                dst_v: dst,
+            })
+            .collect();
+        let mut temps_used = 0usize;
+        loop {
+            pending.retain(|m| m.dst != m.src);
+            if pending.is_empty() {
+                break;
+            }
+            let ready = pending
+                .iter()
+                .position(|m| !pending.iter().any(|o| o.src == m.dst));
+            if let Some(i) = ready {
+                let m = pending.remove(i);
+                let ty = f.values[m.dst_v as usize].ty.clone();
+                self.emit_move_loc(&ty, m.dst, m.src)?;
+            } else {
+                if temps_used >= max_phis {
+                    return Err(UirError::unsupported("phi copy scratch overflow"));
+                }
+                let old_src = pending[0].src;
+                let dst_v = pending[0].dst_v;
+                let ty = f.values[dst_v as usize].ty.clone();
+                let tmp = Loc::Stack(tmp_base + temps_used);
+                temps_used += 1;
+                self.emit_move_loc(&ty, tmp, old_src)?;
+                for m in pending.iter_mut() {
+                    if m.src == old_src {
+                        m.src = tmp;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -388,32 +962,33 @@ impl ModuleEmitter {
                 v, ty, f.name
             )));
         }
-        let dst = val_mem(v);
         match &val.inst {
             Inst::Param(_, _) | Inst::Phi(_) => Ok(()),
             Inst::Const(c) => {
                 match c {
                     Const::Int(x) => {
                         let _ = writeln!(self.code, "  mov rax, 0{:016X}h", *x as u64);
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     Const::Bool(b) => {
                         let _ = writeln!(self.code, "  mov eax, {}", if *b { 1 } else { 0 });
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     Const::Float64(x) => {
                         let _ = writeln!(self.code, "  mov rax, 0{:016X}h", x.to_bits());
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.code.push_str("  movq xmm0, rax\n");
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     Const::Float32(x) => {
                         let _ = writeln!(self.code, "  mov eax, 0{:08X}h", x.to_bits());
-                        let _ = writeln!(self.code, "  mov DWORD PTR {}, eax", dst);
+                        self.code.push_str("  movd xmm0, eax\n");
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     Const::None | Const::Str(_) => {
                         // Strings are resolved by `print` directly from their data
                         // label; the slot itself holds a harmless placeholder.
                         self.code.push_str("  xor eax, eax\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     other => {
                         return Err(UirError::unsupported(format!(
@@ -425,78 +1000,72 @@ impl ModuleEmitter {
                 Ok(())
             }
             Inst::Copy(x) => {
-                let _ = writeln!(self.code, "  mov rax, {}", val_mem(*x));
-                let _ = writeln!(self.code, "  mov {}, rax", dst);
-                Ok(())
+                let xty = f.values[*x as usize].ty.clone();
+                self.emit_move_loc(&xty, self.loc(v), self.loc(*x))
             }
             Inst::Cast { value, to } => {
-                let from = &f.values[*value as usize].ty;
-                let src = val_mem(*value);
-                match (from, to) {
-                    (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
-                    }
-                    (Ty::Bool, Ty::Int) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                let from = f.values[*value as usize].ty.clone();
+                match (from.clone(), to.clone()) {
+                    (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Bool, Ty::Int) => {
+                        self.emit_load_gpr(*value, "rax");
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Int, Ty::Bool) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
+                        self.emit_load_gpr(*value, "rax");
                         self.code
                             .push_str("  cmp rax, 0\n  setne al\n  movzx eax, al\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Int | Ty::Bool, Ty::Float64) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
+                        self.emit_load_gpr(*value, "rax");
                         self.code.push_str("  cvtsi2sd xmm0, rax\n");
-                        let _ = writeln!(self.code, "  movsd QWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     (Ty::Int | Ty::Bool, Ty::Float32) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
+                        self.emit_load_gpr(*value, "rax");
                         self.code.push_str("  cvtsi2ss xmm0, rax\n");
-                        let _ = writeln!(self.code, "  movss DWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     (Ty::Float32, Ty::Float64) => {
-                        let _ = writeln!(self.code, "  movss xmm0, DWORD PTR {}", src);
+                        self.emit_load_float(f, *value, "xmm0");
                         self.code.push_str("  cvtss2sd xmm0, xmm0\n");
-                        let _ = writeln!(self.code, "  movsd QWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     (Ty::Float64, Ty::Float32) => {
-                        let _ = writeln!(self.code, "  movsd xmm0, QWORD PTR {}", src);
+                        self.emit_load_float(f, *value, "xmm0");
                         self.code.push_str("  cvtsd2ss xmm0, xmm0\n");
-                        let _ = writeln!(self.code, "  movss DWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     (Ty::Float64, Ty::Int) => {
-                        let _ = writeln!(self.code, "  movsd xmm0, QWORD PTR {}", src);
+                        self.emit_load_float(f, *value, "xmm0");
                         // cvttsd2si matches Rust `as i64` for in-range values;
                         // out-of-range and NaN map to i64::MIN here (disclosed
                         // subset difference; normal numeric programs agree).
                         self.code.push_str("  cvttsd2si rax, xmm0\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float32, Ty::Int) => {
-                        let _ = writeln!(self.code, "  movss xmm0, DWORD PTR {}", src);
+                        self.emit_load_float(f, *value, "xmm0");
                         self.code.push_str("  cvttss2si rax, xmm0\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float64 | Ty::Float32, Ty::Bool) => {
-                        let (mv, ucom, mem) = if matches!(from, Ty::Float64) {
-                            ("movsd", "ucomisd", "QWORD PTR")
+                        let ucom = if matches!(from, Ty::Float64) {
+                            "ucomisd"
                         } else {
-                            ("movss", "ucomiss", "DWORD PTR")
+                            "ucomiss"
                         };
-                        let _ = writeln!(self.code, "  {} xmm0, {} {}", mv, mem, src);
+                        self.emit_load_float(f, *value, "xmm0");
                         self.code
                             .push_str("  xorps xmm1, xmm1\n  xor eax, eax\n  xor edx, edx\n");
                         let _ = writeln!(self.code, "  {} xmm0, xmm1", ucom);
                         self.code
                             .push_str("  setne al\n  setp dl\n  or al, dl\n  movzx eax, al\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (a, b) if a == b && matches!(a, Ty::Str | Ty::None) => {
                         self.code.push_str("  xor eax, eax\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (a, b) => {
                         return Err(UirError::unsupported(format!(
@@ -508,42 +1077,42 @@ impl ModuleEmitter {
                 Ok(())
             }
             Inst::Un { op, value } => {
-                let src = val_mem(*value);
                 match (ty, op) {
                     (Ty::Int, UnOp::Neg) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
+                        self.emit_load_gpr(*value, "rax");
                         self.code.push_str("  neg rax\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Int, UnOp::Pos) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_load_gpr(*value, "rax");
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Int, UnOp::Invert) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
+                        self.emit_load_gpr(*value, "rax");
                         self.code.push_str("  not rax\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Bool, UnOp::Not) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
+                        self.emit_load_gpr(*value, "rax");
                         self.code.push_str("  xor rax, 1\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float64, UnOp::Neg) => {
-                        let _ =
-                            writeln!(self.code, "  mov rax, 0{:016X}h", 0x8000_0000_0000_0000u64);
-                        let _ = writeln!(self.code, "  mov rdx, {}", src);
-                        self.code.push_str("  xor rax, rdx\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_load_float(f, *value, "xmm0");
+                        self.code.push_str(
+                            "  movq rax, xmm0\n  mov rcx, 8000000000000000h\n  xor rax, rcx\n  movq xmm0, rax\n",
+                        );
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     (Ty::Float32, UnOp::Neg) => {
-                        let _ = writeln!(self.code, "  mov eax, DWORD PTR {}", src);
-                        self.code.push_str("  xor eax, 80000000h\n");
-                        let _ = writeln!(self.code, "  mov DWORD PTR {}, eax", dst);
+                        self.emit_load_float(f, *value, "xmm0");
+                        self.code
+                            .push_str("  movd eax, xmm0\n  xor eax, 80000000h\n  movd xmm0, eax\n");
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     (Ty::Float64 | Ty::Float32, UnOp::Pos) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", src);
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        let vty = f.values[*value as usize].ty.clone();
+                        self.emit_move_loc(&vty, self.loc(v), self.loc(*value))?;
                     }
                     (t, o) => {
                         return Err(UirError::unsupported(format!(
@@ -574,8 +1143,8 @@ impl ModuleEmitter {
                 let rt = &f.values[*rhs as usize].ty;
                 match (lt, rt) {
                     (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool) => {
-                        let _ = writeln!(self.code, "  mov rax, {}", val_mem(*lhs));
-                        let _ = writeln!(self.code, "  mov rcx, {}", val_mem(*rhs));
+                        self.emit_load_gpr(*lhs, "rax");
+                        self.emit_load_gpr(*rhs, "rcx");
                         self.code.push_str("  cmp rax, rcx\n");
                         let set = match op {
                             CmpOp::Eq => "sete",
@@ -587,15 +1156,14 @@ impl ModuleEmitter {
                         };
                         let _ = writeln!(self.code, "  {} al", set);
                         self.code.push_str("  movzx eax, al\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float64, Ty::Float64) | (Ty::Float32, Ty::Float32) => {
                         let is64 = matches!(lt, Ty::Float64);
-                        let mem = if is64 { "QWORD PTR" } else { "DWORD PTR" };
-                        let mov = if is64 { "movsd" } else { "movss" };
                         let ucom = if is64 { "ucomisd" } else { "ucomiss" };
-                        let _ = writeln!(self.code, "  {} xmm0, {} {}", mov, mem, val_mem(*lhs));
-                        let _ = writeln!(self.code, "  {} xmm0, {} {}", ucom, mem, val_mem(*rhs));
+                        let rhs_op = self.float_operand(f, *rhs);
+                        self.emit_load_float(f, *lhs, "xmm0");
+                        let _ = writeln!(self.code, "  {} xmm0, {}", ucom, rhs_op);
                         match op {
                             CmpOp::Eq => self.code.push_str("  sete al\n  setnp dl\n  and al, dl\n"),
                             CmpOp::NotEq => self.code.push_str("  setne al\n  setp dl\n  or al, dl\n"),
@@ -605,7 +1173,7 @@ impl ModuleEmitter {
                             CmpOp::GtE => self.code.push_str("  setae al\n"),
                         }
                         self.code.push_str("  movzx eax, al\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     (a, b) => {
                         return Err(UirError::unsupported(format!(
@@ -626,16 +1194,44 @@ impl ModuleEmitter {
                 // Outgoing argument array lives at [rsp + 32], above the 32-byte
                 // shadow space reserved at the bottom of the frame.
                 for (i, a) in args.iter().enumerate() {
-                    let _ = writeln!(self.code, "  mov rax, {}", val_mem(*a));
-                    let _ = writeln!(self.code, "  mov QWORD PTR [rsp + {}], rax", 32 + 8 * i);
+                    let aty = &f.values[*a as usize].ty;
+                    let off = 32 + 8 * i;
+                    if value_class(aty) == ValueClass::Xmm {
+                        self.emit_load_float(f, *a, "xmm0");
+                        let insn = self.float_move(aty);
+                        let width = if matches!(aty, Ty::Float32) {
+                            "DWORD PTR"
+                        } else {
+                            "QWORD PTR"
+                        };
+                        let _ = writeln!(self.code, "  {} {} [rsp + {}], xmm0", insn, width, off);
+                    } else {
+                        self.emit_load_gpr(*a, "rax");
+                        let _ = writeln!(self.code, "  mov QWORD PTR [rsp + {}], rax", off);
+                    }
                 }
                 self.code.push_str("  lea rcx, [rsp + 32]\n");
                 let _ = writeln!(self.code, "  lea rdx, {}", slot_mem(call_ret_slot));
                 let _ = writeln!(self.code, "  call uir_fn_{}", target);
                 self.code.push_str("  test eax, eax\n");
                 let _ = writeln!(self.code, "  jne {}", trap);
-                let _ = writeln!(self.code, "  mov rax, {}", slot_mem(call_ret_slot));
-                let _ = writeln!(self.code, "  mov {}, rax", dst);
+                match value_class(ty) {
+                    ValueClass::Xmm => {
+                        let insn = self.float_move(ty);
+                        let width = if matches!(ty, Ty::Float32) {
+                            "DWORD PTR"
+                        } else {
+                            "QWORD PTR"
+                        };
+                        let raw = format!("[rbp - {}]", 8 * (call_ret_slot + 1));
+                        let _ = writeln!(self.code, "  {} xmm0, {} {}", insn, width, raw);
+                        self.emit_store_float(f, v, "xmm0");
+                    }
+                    _ => {
+                        let _ = writeln!(self.code, "  mov rax, {}", slot_mem(call_ret_slot));
+                        self.emit_store_gpr(v, "rax");
+                    }
+                }
                 Ok(())
             }
             Inst::Builtin { op, args } => self.emit_builtin(fidx, f, op, args, v, trap),
@@ -657,7 +1253,6 @@ impl ModuleEmitter {
         trap: &str,
     ) -> Result<()> {
         self.print_symbols = true;
-        let dst = val_mem(v);
         match op {
             Builtin::Print => {
                 for (i, a) in args.iter().enumerate() {
@@ -665,17 +1260,17 @@ impl ModuleEmitter {
                         self.code
                             .push_str("  lea rcx, uir_fmt_space\n  xor eax, eax\n  call printf\n");
                     }
-                    let aty = &f.values[*a as usize].ty;
-                    match aty {
+                    let aty = f.values[*a as usize].ty.clone();
+                    match &aty {
                         Ty::Int => {
-                            let _ = writeln!(self.code, "  lea rcx, uir_fmt_i64");
-                            let _ = writeln!(self.code, "  mov rdx, {}", val_mem(*a));
+                            self.code.push_str("  lea rcx, uir_fmt_i64\n");
+                            self.emit_load_gpr(*a, "rdx");
                             self.code.push_str("  xor eax, eax\n  call printf\n");
                         }
                         Ty::Bool => {
                             let lfalse = self.fresh(&format!("f{}_pfalse", fidx));
                             let ldone = self.fresh(&format!("f{}_pdone", fidx));
-                            let _ = writeln!(self.code, "  mov rax, {}", val_mem(*a));
+                            self.emit_load_gpr(*a, "rax");
                             self.code.push_str("  test rax, rax\n");
                             let _ = writeln!(self.code, "  jz {}", lfalse);
                             self.code.push_str("  lea rdx, uir_str_true\n");
@@ -705,16 +1300,17 @@ impl ModuleEmitter {
                             // passed in the matching integer slot (RDX here)
                             // *and* in XMM1, so the callee's va_arg reads the
                             // same bit pattern from either side.
-                            let _ = writeln!(self.code, "  lea rcx, uir_fmt_f64");
-                            let _ = writeln!(self.code, "  mov rdx, QWORD PTR {}", val_mem(*a));
-                            let _ = writeln!(self.code, "  movsd xmm1, QWORD PTR {}", val_mem(*a));
-                            self.code.push_str("  mov eax, 1\n  call printf\n");
+                            self.code.push_str("  lea rcx, uir_fmt_f64\n");
+                            self.emit_load_float(f, *a, "xmm1");
+                            self.code
+                                .push_str("  movq rdx, xmm1\n  mov eax, 1\n  call printf\n");
                         }
                         Ty::Float32 => {
-                            let _ = writeln!(self.code, "  lea rcx, uir_fmt_f32");
-                            let _ = writeln!(self.code, "  movss xmm1, DWORD PTR {}", val_mem(*a));
-                            self.code
-                                .push_str("  cvtss2sd xmm1, xmm1\n  movsd QWORD PTR [rsp + 8], xmm1\n  mov rdx, QWORD PTR [rsp + 8]\n  mov eax, 1\n  call printf\n");
+                            self.code.push_str("  lea rcx, uir_fmt_f32\n");
+                            self.emit_load_float(f, *a, "xmm1");
+                            self.code.push_str(
+                                "  cvtss2sd xmm1, xmm1\n  movq rdx, xmm1\n  mov eax, 1\n  call printf\n",
+                            );
                         }
                         other => {
                             return Err(UirError::unsupported(format!(
@@ -727,36 +1323,36 @@ impl ModuleEmitter {
                 self.code.push_str(
                     "  lea rcx, uir_fmt_nl\n  xor eax, eax\n  call printf\n  xor eax, eax\n",
                 );
-                let _ = writeln!(self.code, "  mov {}, rax", dst);
+                self.emit_store_gpr(v, "rax");
                 Ok(())
             }
             Builtin::Abs => {
                 let a = args
                     .first()
                     .ok_or_else(|| UirError::runtime("abs expects 1 argument"))?;
-                let aty = &f.values[*a as usize].ty;
-                match aty {
+                let aty = f.values[*a as usize].ty.clone();
+                match &aty {
                     Ty::Int => {
-                        let l_neg = self.fresh("abs_neg");
                         let l_done = self.fresh("abs_done");
-                        let _ = writeln!(self.code, "  mov rax, {}", val_mem(*a));
+                        self.emit_load_gpr(*a, "rax");
                         self.code.push_str("  test rax, rax\n");
                         let _ = writeln!(self.code, "  jns {}", l_done);
                         self.code.push_str("  neg rax\n");
-                        let _ = writeln!(self.code, "{}:", l_neg);
                         let _ = writeln!(self.code, "{}:", l_done);
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     Ty::Float64 => {
-                        let _ = writeln!(self.code, "  mov rax, {}", val_mem(*a));
-                        self.code
-                            .push_str("  mov rcx, 7FFFFFFFFFFFFFFFh\n  and rax, rcx\n");
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_load_float(f, *a, "xmm0");
+                        self.code.push_str(
+                            "  movq rax, xmm0\n  mov rcx, 7FFFFFFFFFFFFFFFh\n  and rax, rcx\n  movq xmm0, rax\n",
+                        );
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     Ty::Float32 => {
-                        let _ = writeln!(self.code, "  mov eax, DWORD PTR {}", val_mem(*a));
-                        self.code.push_str("  and eax, 7FFFFFFFh\n");
-                        let _ = writeln!(self.code, "  mov DWORD PTR {}, eax", dst);
+                        self.emit_load_float(f, *a, "xmm0");
+                        self.code
+                            .push_str("  movd eax, xmm0\n  and eax, 7FFFFFFFh\n  movd xmm0, eax\n");
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     _ => {
                         return Err(UirError::unsupported(format!(
@@ -771,40 +1367,39 @@ impl ModuleEmitter {
                 if args.len() != 2 {
                     return Err(UirError::runtime("min/max expect 2 arguments"));
                 }
-                let aty = &f.values[args[0] as usize].ty;
+                let aty = f.values[args[0] as usize].ty.clone();
                 let is_min = matches!(op, Builtin::Min);
-                match aty {
+                match &aty {
                     Ty::Int => {
-                        let _ = writeln!(self.code, "  mov rax, {}", val_mem(args[0]));
-                        let _ = writeln!(self.code, "  mov rcx, {}", val_mem(args[1]));
+                        self.emit_load_gpr(args[0], "rax");
+                        self.emit_load_gpr(args[1], "rcx");
                         self.code.push_str("  cmp rax, rcx\n");
                         let _ = writeln!(
                             self.code,
                             "  {} rax, rcx",
                             if is_min { "cmovg" } else { "cmovl" }
                         );
-                        let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        self.emit_store_gpr(v, "rax");
                     }
                     Ty::Float64 => {
-                        let mem = "QWORD PTR";
-                        let _ = writeln!(self.code, "  movsd xmm0, {} {}", mem, val_mem(args[0]));
-                        let _ = writeln!(self.code, "  movsd xmm1, {} {}", mem, val_mem(args[1]));
+                        self.emit_load_float(f, args[0], "xmm0");
+                        self.emit_load_float(f, args[1], "xmm1");
                         let _ = writeln!(
                             self.code,
                             "  {} xmm0, xmm1",
                             if is_min { "minsd" } else { "maxsd" }
                         );
-                        let _ = writeln!(self.code, "  movsd {} {}, xmm0", mem, dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     Ty::Float32 => {
-                        let _ = writeln!(self.code, "  movss xmm0, DWORD PTR {}", val_mem(args[0]));
-                        let _ = writeln!(self.code, "  movss xmm1, DWORD PTR {}", val_mem(args[1]));
+                        self.emit_load_float(f, args[0], "xmm0");
+                        self.emit_load_float(f, args[1], "xmm1");
                         let _ = writeln!(
                             self.code,
                             "  {} xmm0, xmm1",
                             if is_min { "minss" } else { "maxss" }
                         );
-                        let _ = writeln!(self.code, "  movss DWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     _ => {
                         return Err(UirError::unsupported(format!(
@@ -819,17 +1414,17 @@ impl ModuleEmitter {
                 let a = args
                     .first()
                     .ok_or_else(|| UirError::runtime("sqrt expects 1 argument"))?;
-                let aty = &f.values[*a as usize].ty;
-                match aty {
+                let aty = f.values[*a as usize].ty.clone();
+                match &aty {
                     Ty::Float64 => {
-                        let _ = writeln!(self.code, "  movsd xmm0, QWORD PTR {}", val_mem(*a));
+                        self.emit_load_float(f, *a, "xmm0");
                         self.code.push_str("  sqrtsd xmm0, xmm0\n");
-                        let _ = writeln!(self.code, "  movsd QWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     Ty::Float32 => {
-                        let _ = writeln!(self.code, "  movss xmm0, DWORD PTR {}", val_mem(*a));
+                        self.emit_load_float(f, *a, "xmm0");
                         self.code.push_str("  sqrtss xmm0, xmm0\n");
-                        let _ = writeln!(self.code, "  movss DWORD PTR {}, xmm0", dst);
+                        self.emit_store_float(f, v, "xmm0");
                     }
                     _ => {
                         return Err(UirError::unsupported(format!(
@@ -844,39 +1439,36 @@ impl ModuleEmitter {
                 if args.len() != 3 {
                     return Err(UirError::runtime("range_cond expects 3 arguments"));
                 }
-                let l_pos = self.fresh("rc_pos");
                 let l_neg = self.fresh("rc_neg");
+                let l_zero = self.fresh("rc_zero");
                 let l_done = self.fresh("rc_done");
-                let _ = writeln!(self.code, "  mov rax, {}", val_mem(args[0]));
-                let _ = writeln!(self.code, "  mov rcx, {}", val_mem(args[1]));
-                let _ = writeln!(self.code, "  mov rdx, {}", val_mem(args[2]));
+                self.emit_load_gpr(args[0], "rax");
+                self.emit_load_gpr(args[1], "rcx");
+                self.emit_load_gpr(args[2], "rdx");
                 self.code.push_str("  test rdx, rdx\n");
                 let _ = writeln!(self.code, "  js {}", l_neg);
+                let _ = writeln!(self.code, "  jz {}", l_zero);
                 self.code.push_str("  cmp rax, rcx\n  setl al\n");
                 let _ = writeln!(self.code, "  jmp {}", l_done);
                 let _ = writeln!(self.code, "{}:", l_neg);
-                self.code.push_str("  cmp rdx, 0\n");
-                let l_zero = self.fresh("rc_zero");
-                let _ = writeln!(self.code, "  je {}", l_zero);
                 self.code.push_str("  cmp rax, rcx\n  setg al\n");
                 let _ = writeln!(self.code, "  jmp {}", l_done);
                 let _ = writeln!(self.code, "{}:", l_zero);
                 self.code.push_str("  xor eax, eax\n");
                 let _ = writeln!(self.code, "{}:", l_done);
                 self.code.push_str("  movzx eax, al\n");
-                let _ = writeln!(self.code, "  mov {}, rax", dst);
-                let _ = l_pos;
+                self.emit_store_gpr(v, "rax");
                 Ok(())
             }
             Builtin::Assert => {
                 let a = args
                     .first()
                     .ok_or_else(|| UirError::runtime("assert expects a condition"))?;
-                let _ = writeln!(self.code, "  mov rax, {}", val_mem(*a));
+                self.emit_load_gpr(*a, "rax");
                 self.code.push_str("  test rax, rax\n");
                 let _ = writeln!(self.code, "  jz {}", trap);
                 self.code.push_str("  xor eax, eax\n");
-                let _ = writeln!(self.code, "  mov {}, rax", dst);
+                self.emit_store_gpr(v, "rax");
                 Ok(())
             }
             Builtin::Len | Builtin::ToStr => Err(UirError::unsupported(format!(
@@ -896,9 +1488,8 @@ impl ModuleEmitter {
         trap: &str,
         f: &Function,
     ) -> Result<()> {
-        let dst = val_mem(v);
-        let _ = writeln!(self.code, "  mov rax, {}", val_mem(lhs));
-        let _ = writeln!(self.code, "  mov rcx, {}", val_mem(rhs));
+        self.emit_load_gpr(lhs, "rax");
+        self.emit_load_gpr(rhs, "rcx");
         match op {
             BinOp::Add => self.code.push_str("  add rax, rcx\n"),
             BinOp::Sub => self.code.push_str("  sub rax, rcx\n"),
@@ -982,7 +1573,7 @@ impl ModuleEmitter {
             BinOp::BitOr => self.code.push_str("  or rax, rcx\n"),
             BinOp::BitXor => self.code.push_str("  xor rax, rcx\n"),
         }
-        let _ = writeln!(self.code, "  mov {}, rax", dst);
+        self.emit_store_gpr(v, "rax");
         let _ = f;
         Ok(())
     }
@@ -997,17 +1588,13 @@ impl ModuleEmitter {
         trap: &str,
         f: &Function,
     ) -> Result<()> {
-        let dst = val_mem(v);
-        let (mov, suffix, mem) = if is64 {
-            ("movsd", "sd", "QWORD PTR")
-        } else {
-            ("movss", "ss", "DWORD PTR")
-        };
+        let suffix = if is64 { "sd" } else { "ss" };
+        let ucom = if is64 { "ucomisd" } else { "ucomiss" };
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 // UIR traps on float division by zero (see eval::eval_float_bin).
                 if matches!(op, BinOp::Div) {
-                    let _ = writeln!(self.code, "  {} xmm1, {} {}", mov, mem, val_mem(rhs));
+                    self.emit_load_float(f, rhs, "xmm1");
                     let zero = if is64 {
                         "xorpd xmm2, xmm2"
                     } else {
@@ -1016,11 +1603,7 @@ impl ModuleEmitter {
                     self.code.push_str("  ");
                     self.code.push_str(zero);
                     self.code.push('\n');
-                    let _ = writeln!(
-                        self.code,
-                        "  {} xmm1, xmm2",
-                        if is64 { "ucomisd" } else { "ucomiss" }
-                    );
+                    let _ = writeln!(self.code, "  {} xmm1, xmm2", ucom);
                     let l_ok = self.fresh("fdiv_ok");
                     let _ = writeln!(self.code, "  jne {}", l_ok);
                     let _ = writeln!(self.code, "  jp {}", l_ok);
@@ -1034,16 +1617,10 @@ impl ModuleEmitter {
                     BinOp::Div => "div",
                     _ => unreachable!(),
                 };
-                let _ = writeln!(self.code, "  {} xmm0, {} {}", mov, mem, val_mem(lhs));
-                let _ = writeln!(
-                    self.code,
-                    "  {}{} xmm0, {} {}",
-                    insn,
-                    suffix,
-                    mem,
-                    val_mem(rhs)
-                );
-                let _ = writeln!(self.code, "  {} {} {}, xmm0", mov, mem, dst);
+                self.emit_load_float(f, lhs, "xmm0");
+                let rhs_op = self.float_operand(f, rhs);
+                let _ = writeln!(self.code, "  {}{} xmm0, {}", insn, suffix, rhs_op);
+                self.emit_store_float(f, v, "xmm0");
                 Ok(())
             }
             BinOp::Mod => {
