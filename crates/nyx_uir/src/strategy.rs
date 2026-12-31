@@ -413,6 +413,18 @@ impl StrategyEngine {
                     self.jit.module.func_index(function).ok_or_else(|| {
                         UirError::runtime(format!("unknown function '{}'", function))
                     })?;
+                let mut fast_steps = 0u64;
+                if let Some(outcome) = self.jit.try_run_fast_typed(idx, args, &mut fast_steps) {
+                    let value = outcome?;
+                    return Ok(StrategyRun {
+                        value,
+                        strategy: StrategyKind::Interpreter,
+                        decision: JitDecision::Interpreted,
+                        notes,
+                        output: String::new(),
+                        steps: fast_steps,
+                    });
+                }
                 let mut interp = self.jit.new_interpreter();
                 let value = interp.call_index(idx, args)?;
                 let output = std::mem::take(&mut interp.output);
@@ -473,5 +485,218 @@ impl StrategyEngine {
 
     pub fn jit_engine(&self) -> &JitEngine {
         &self.jit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::Interpreter;
+    use crate::verify::verify;
+
+    fn finish(m: &mut Module) {
+        m.refresh_metadata();
+        verify(m).unwrap();
+    }
+
+    fn sum_module(n: i64) -> Module {
+        let mut m = Module::new("strategy_sum");
+        let mut f = Function::new("main", &[], Ty::Int);
+        let n_v = f.emit(0, Inst::Const(Const::Int(n)), Ty::Int);
+        let zero = f.emit(0, Inst::Const(Const::Int(0)), Ty::Int);
+        let one = f.emit(0, Inst::Const(Const::Int(1)), Ty::Int);
+        let c0 = f.emit(
+            0,
+            Inst::Cmp {
+                op: CmpOp::LtE,
+                lhs: one,
+                rhs: n_v,
+            },
+            Ty::Bool,
+        );
+        let loop_b = f.add_block("loop");
+        let exit_b = f.add_block("exit");
+        f.set_term(
+            0,
+            Term::CondBr {
+                cond: c0,
+                then_block: loop_b,
+                else_block: exit_b,
+            },
+        );
+        let i_phi = f.emit(loop_b, Inst::Phi(vec![]), Ty::Int);
+        let s_phi = f.emit(loop_b, Inst::Phi(vec![]), Ty::Int);
+        let next_i = f.emit(
+            loop_b,
+            Inst::Bin {
+                op: BinOp::Add,
+                lhs: i_phi,
+                rhs: one,
+            },
+            Ty::Int,
+        );
+        let next_s = f.emit(
+            loop_b,
+            Inst::Bin {
+                op: BinOp::Add,
+                lhs: s_phi,
+                rhs: i_phi,
+            },
+            Ty::Int,
+        );
+        let cond = f.emit(
+            loop_b,
+            Inst::Cmp {
+                op: CmpOp::LtE,
+                lhs: next_i,
+                rhs: n_v,
+            },
+            Ty::Bool,
+        );
+        f.set_term(
+            loop_b,
+            Term::CondBr {
+                cond,
+                then_block: loop_b,
+                else_block: exit_b,
+            },
+        );
+        f.values[i_phi as usize].inst = Inst::Phi(vec![(0, one), (loop_b, next_i)]);
+        f.values[s_phi as usize].inst = Inst::Phi(vec![(0, zero), (loop_b, next_s)]);
+        let res = f.emit(exit_b, Inst::Phi(vec![]), Ty::Int);
+        f.values[res as usize].inst = Inst::Phi(vec![(0, zero), (loop_b, next_s)]);
+        f.set_term(exit_b, Term::Return(Some(res)));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        m
+    }
+
+    fn add_pair_module() -> Module {
+        let mut m = Module::new("strategy_pair");
+        let mut f = Function::new("add", &[("a", Ty::Int), ("b", Ty::Int)], Ty::Int);
+        let a = f.params[0];
+        let b = f.params[1];
+        let s = f.emit(
+            0,
+            Inst::Bin {
+                op: BinOp::Add,
+                lhs: a,
+                rhs: b,
+            },
+            Ty::Int,
+        );
+        f.set_term(0, Term::Return(Some(s)));
+        m.add_function(f);
+        m.entry = Some("add".into());
+        m
+    }
+
+    fn print_module() -> Module {
+        let mut m = Module::new("strategy_print");
+        let mut f = Function::new("main", &[], Ty::None);
+        let s = f.emit(0, Inst::Const(Const::Str("hi".into())), Ty::Str);
+        let _ = f.emit(
+            0,
+            Inst::Builtin {
+                op: Builtin::Print,
+                args: vec![s],
+            },
+            Ty::None,
+        );
+        f.set_term(0, Term::Return(None));
+        m.add_function(f);
+        m.entry = Some("main".into());
+        m
+    }
+
+    fn interpreter_config() -> StrategyConfig {
+        StrategyConfig {
+            preferred: StrategyOverride::Interpreter,
+            ..StrategyConfig::default()
+        }
+    }
+
+    fn same_value(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Float64(x), Value::Float64(y)) => x.to_bits() == y.to_bits(),
+            (Value::Float32(x), Value::Float32(y)) => x.to_bits() == y.to_bits(),
+            _ => format!("{a:?}") == format!("{b:?}"),
+        }
+    }
+
+    #[test]
+    fn interpreter_override_fast_path_matches_interpreter_and_repeats() {
+        let mut m = sum_module(1000);
+        finish(&mut m);
+        let mut eng = StrategyEngine::new(m.clone(), interpreter_config());
+        for _ in 0..3 {
+            let run = eng.run_function("main", &[]).unwrap();
+            assert_eq!(run.strategy, StrategyKind::Interpreter);
+            assert!(matches!(run.decision, JitDecision::Interpreted));
+            assert!(run.output.is_empty());
+            assert_eq!(run.steps, 1002);
+            assert!(
+                matches!(run.value, Value::Int(500_500)),
+                "got {:?}",
+                run.value
+            );
+
+            let mut reference = Interpreter::new(&m);
+            let want = reference.run_entry(&[]).unwrap();
+            assert!(same_value(&want, &run.value));
+            assert_eq!(reference.steps, run.steps);
+            assert_eq!(reference.output, run.output);
+        }
+
+        // Wrong argument count keeps the general interpreter's error text.
+        let err_engine = eng.run_function("main", &[Value::Int(1)]).unwrap_err();
+        let mut reference = Interpreter::new(&m);
+        let err_ref = reference.run_entry(&[Value::Int(1)]).unwrap_err();
+        assert_eq!(format!("{err_engine:?}"), format!("{err_ref:?}"));
+        assert!(format!("{err_engine:?}").contains("expects 0 argument(s), got 1"));
+    }
+
+    #[test]
+    fn interpreter_override_falls_back_for_prints_and_kind_mismatch() {
+        // Side-effecting functions are outside the verified scalar plan and
+        // must still capture interpreter print output.
+        let mut pm = print_module();
+        finish(&mut pm);
+        let mut peng = StrategyEngine::new(pm.clone(), interpreter_config());
+        let prun = peng.run_function("main", &[]).unwrap();
+        assert_eq!(prun.output, "hi");
+        assert_eq!(prun.strategy, StrategyKind::Interpreter);
+        let mut prefer = Interpreter::new(&pm);
+        prefer.run_entry(&[]).unwrap();
+        assert_eq!(prefer.output, prun.output);
+        assert_eq!(prefer.steps, prun.steps);
+
+        // Matching kinds take the fast path; mismatched kinds decline it and
+        // fall back to the dynamic reference executor with identical results.
+        let mut am = add_pair_module();
+        finish(&mut am);
+        let mut aeng = StrategyEngine::new(am.clone(), interpreter_config());
+        let fast = aeng
+            .run_function("add", &[Value::Int(2), Value::Int(3)])
+            .unwrap();
+        let mut aref = Interpreter::new(&am);
+        let want_fast = aref.run_entry(&[Value::Int(2), Value::Int(3)]).unwrap();
+        assert!(same_value(&fast.value, &want_fast));
+        assert_eq!(fast.steps, aref.steps);
+        assert!(matches!(fast.value, Value::Int(5)));
+
+        let slow = aeng.run_function("add", &[Value::Float64(1.5), Value::Int(3)]);
+        let mut aref2 = Interpreter::new(&am);
+        let want_slow = aref2.run_entry(&[Value::Float64(1.5), Value::Int(3)]);
+        match (&slow, &want_slow) {
+            (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+            (Ok(a), Ok(b)) => {
+                assert!(same_value(&a.value, b));
+                assert_eq!(a.steps, aref2.steps);
+                assert_eq!(a.output, aref2.output);
+            }
+            _ => panic!("slow={slow:?} reference={want_slow:?}"),
+        }
+        assert!(slow.is_err());
     }
 }

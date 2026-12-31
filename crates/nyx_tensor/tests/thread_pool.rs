@@ -37,8 +37,8 @@ fn physical_core_count_is_bounded_by_configured_threads() {
 
 #[test]
 fn row_batch_below_threshold_runs_serially_on_caller_thread() {
-    let rows = 64usize;
-    let row_len = 256usize; // 16_384 elements < ROW_PARALLEL_MIN_ELEMS
+    let rows = 32usize;
+    let row_len = 64usize; // 2_048 elements < ROW_PARALLEL_MIN_ELEMS
     assert!(rows * row_len < ROW_PARALLEL_MIN_ELEMS);
     let mut out = vec![f32::NAN; rows * row_len];
     let caller = std::thread::current().id();
@@ -197,5 +197,97 @@ fn parallel_norm_batches_match_single_row_bitwise() {
                 j
             );
         }
+    }
+}
+
+#[test]
+fn mixed_small_and_large_teams_do_not_skip_work_or_wrap_counters() {
+    // Alternate 2-thread and full-team dispatch across several concurrent
+    // callers.  A worker that is not selected for a small team must never
+    // mistake the next large team's participant count for its own, and every
+    // task of every dispatch must run exactly once.
+    let mut handles = Vec::new();
+    for t in 0usize..4 {
+        handles.push(std::thread::spawn(move || {
+            for round in 0usize..60 {
+                let threads = if round % 3 == 0 {
+                    2
+                } else {
+                    configured_threads().max(2)
+                };
+                let tasks = 53usize;
+                let hits: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+                let want = t * 100_000 + round * 1000;
+                cpu::parallel_for(tasks, threads, |i| {
+                    let spins = (i * 131 + round * 17 + t) % 97;
+                    for _ in 0..spins {
+                        std::hint::spin_loop();
+                    }
+                    hits[i].store(want + i + 1, Ordering::Relaxed);
+                });
+                for (i, slot) in hits.iter().enumerate() {
+                    assert_eq!(
+                        slot.load(Ordering::Relaxed),
+                        want + i + 1,
+                        "round={} i={}",
+                        round,
+                        i
+                    );
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("dispatcher thread panicked");
+    }
+}
+
+#[test]
+fn panicking_parallel_job_propagates_and_leaves_pool_usable() {
+    let result = std::panic::catch_unwind(|| {
+        cpu::parallel_for(16, configured_threads().max(2), |i| {
+            if i == 7 {
+                panic!("intentional worker panic");
+            }
+        });
+    });
+    assert!(result.is_err(), "parallel_for must propagate job panics");
+    let tasks = 64usize;
+    let hits: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+    cpu::parallel_for(tasks, configured_threads().max(2), |i| {
+        hits[i].store(i + 1, Ordering::Relaxed);
+    });
+    for (i, slot) in hits.iter().enumerate() {
+        assert_eq!(slot.load(Ordering::Relaxed), i + 1);
+    }
+}
+
+#[test]
+fn helper_panics_propagate_in_every_round() {
+    let threads = configured_threads().max(2);
+    let tasks = threads * 8;
+    for round in 0..40usize {
+        let result = std::panic::catch_unwind(|| {
+            cpu::parallel_for(tasks, threads, |i| {
+                if i == tasks - 1 {
+                    panic!("helper panic round {}", round);
+                }
+            });
+        });
+        assert!(
+            result.is_err(),
+            "panic in task {} was swallowed in round {}",
+            tasks - 1,
+            round
+        );
+    }
+    // The pool stays usable after repeated helper panics.
+    let tasks = 64usize;
+    let hits: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+    cpu::parallel_for(tasks, threads, |i| {
+        hits[i].store(i + 1, Ordering::Relaxed);
+    });
+    for (i, slot) in hits.iter().enumerate() {
+        assert_eq!(slot.load(Ordering::Relaxed), i + 1);
     }
 }

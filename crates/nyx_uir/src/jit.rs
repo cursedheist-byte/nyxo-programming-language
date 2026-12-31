@@ -243,6 +243,16 @@ impl JitEngine {
         Interpreter::with_compiled(&self.module, Arc::clone(&self.compiled))
     }
 
+    /// Try the verified scalar fast path without constructing an interpreter.
+    pub(crate) fn try_run_fast_typed(
+        &self,
+        idx: usize,
+        args: &[Value],
+        steps: &mut u64,
+    ) -> Option<Result<Value>> {
+        crate::interp::try_run_fast_typed(&self.module, &self.compiled, idx, args, steps)
+    }
+
     pub fn stats(&self) -> &JitStats {
         &self.stats
     }
@@ -296,6 +306,7 @@ impl JitEngine {
     }
 
     /// Run a function with automatic tiering.
+    /// Run a function with automatic tiering.
     pub fn run_function(&mut self, function: &str, args: &[Value]) -> Result<JitRun> {
         let idx = self.module.func_index(function).ok_or_else(|| {
             UirError::runtime(format!("call to undefined function '{}'", function))
@@ -314,67 +325,86 @@ impl JitEngine {
             Ok(sig) => sig,
             Err(_) => ArgSignature { bits: Vec::new() },
         };
-        // In specialized mode the cache holds at most one compiled entry per
-        // function; the entry stores the argument signature it was built for and
-        // is guarded at every call.  Generic mode holds a shape-independent
-        // entry with no value guard.
-        let cache_key = if self.config.specialize_args {
-            format!("{}#{}#specialized", function, self.engine_id)
-        } else {
-            format!("{}#{}#generic", function, self.engine_id)
-        };
 
-        // Observed signature tracking and call counters.
-        {
-            let p = self.profiles.entry(function.to_string()).or_default();
-            p.calls += 1;
-            if !signature.bits.is_empty() && !p.observed_signatures.contains(&signature) {
-                if p.observed_signatures.len() < 16 {
+        // Observed signature tracking and call counters.  Update the existing
+        // profile in place to avoid allocating the function-name key on every
+        // call.
+        let (calls, already_failed) = match self.profiles.get_mut(function) {
+            Some(p) => {
+                p.calls += 1;
+                if !signature.bits.is_empty() && !p.observed_signatures.contains(&signature) {
+                    if p.observed_signatures.len() < 16 {
+                        p.observed_signatures.push(signature.clone());
+                    }
+                }
+                (p.calls, p.unsupported_reason.is_some())
+            }
+            None => {
+                let mut p = FunctionProfile::default();
+                p.calls = 1;
+                if !signature.bits.is_empty() {
                     p.observed_signatures.push(signature.clone());
                 }
+                let calls = p.calls;
+                let failed = p.unsupported_reason.is_some();
+                self.profiles.insert(function.to_string(), p);
+                (calls, failed)
             }
-        }
+        };
 
-        // Existing code: guard it before calling.
-        if let Some(entry) = self.cache.get_mut(&cache_key) {
-            let guard_ok = match &entry.signature {
-                Some(expected) => *expected == signature,
-                None => true,
+        // Existing code: guard it before calling.  A function whose native
+        // compilation already failed can never hold a cache entry, and an
+        // empty cache cannot hit, so skip the cache-key allocation on those
+        // interpreted paths.
+        if !already_failed && !self.cache.is_empty() {
+            // In specialized mode the cache holds at most one compiled entry
+            // per function; the entry stores the argument signature it was
+            // built for and is guarded at every call.  Generic mode holds a
+            // shape-independent entry with no value guard.
+            let cache_key = if self.config.specialize_args {
+                format!("{}#{}#specialized", function, self.engine_id)
+            } else {
+                format!("{}#{}#generic", function, self.engine_id)
             };
-            if !guard_ok {
-                let reason = "argument guard mismatch".to_string();
-                if let Some(entry) = self.cache.remove(&cache_key) {
-                    let _ = std::fs::remove_file(&entry.dll_path);
+            if let Some(entry) = self.cache.get_mut(&cache_key) {
+                let guard_ok = match &entry.signature {
+                    Some(expected) => *expected == signature,
+                    None => true,
+                };
+                if !guard_ok {
+                    let reason = "argument guard mismatch".to_string();
+                    if let Some(entry) = self.cache.remove(&cache_key) {
+                        let _ = std::fs::remove_file(&entry.dll_path);
+                    }
+                    self.cache_order.retain(|k| k != &cache_key);
+                    let p = self.profiles.entry(function.to_string()).or_default();
+                    p.deopts += 1;
+                    p.guard_mismatches += 1;
+                    p.compiled = 0;
+                    p.calls = 0;
+                    self.stats.deopts += 1;
+                    self.stats.guard_mismatches += 1;
+                    return self.run_interpreted(
+                        function,
+                        idx,
+                        args,
+                        JitDecision::Deopt { reason },
+                    );
                 }
-                self.cache_order.retain(|k| k != &cache_key);
-                let p = self.profiles.entry(function.to_string()).or_default();
-                p.deopts += 1;
-                p.guard_mismatches += 1;
-                p.compiled = 0;
-                p.calls = 0;
-                self.stats.deopts += 1;
-                self.stats.guard_mismatches += 1;
-                return self.run_interpreted(function, idx, args, JitDecision::Deopt { reason });
+                entry.uses += 1;
+                self.stats.cache_hits += 1;
+                let compiled_this_call = false;
+                return self.run_native(
+                    function,
+                    idx,
+                    args,
+                    &cache_key,
+                    compiled_this_call,
+                    &signature,
+                );
             }
-            entry.uses += 1;
-            self.stats.cache_hits += 1;
-            let compiled_this_call = false;
-            return self.run_native(
-                function,
-                idx,
-                args,
-                &cache_key,
-                compiled_this_call,
-                &signature,
-            );
         }
 
-        let calls = self.profiles.get(function).map(|p| p.calls).unwrap_or(0);
-        let already_failed = self
-            .profiles
-            .get(function)
-            .map(|p| p.unsupported_reason.is_some())
-            .unwrap_or(false);
         let hot = self.config.native_enabled
             && !already_failed
             && calls >= self.config.hot_threshold
@@ -384,6 +414,11 @@ impl JitEngine {
             return self.run_interpreted(function, idx, args, JitDecision::Interpreted);
         }
 
+        let cache_key = if self.config.specialize_args {
+            format!("{}#{}#specialized", function, self.engine_id)
+        } else {
+            format!("{}#{}#generic", function, self.engine_id)
+        };
         // Hot: compile (or report why we cannot).
         match self.compile_native(idx, &cache_key, &signature) {
             Ok(()) => {
@@ -412,12 +447,24 @@ impl JitEngine {
         args: &[Value],
         decision: JitDecision,
     ) -> Result<JitRun> {
-        let mut interp = self.new_interpreter();
-        let value = interp.call_index(idx, args)?;
-        let output = std::mem::take(&mut interp.output);
-        let steps = interp.steps;
-        let p = self.profiles.entry(function.to_string()).or_default();
-        p.interpreted += 1;
+        let mut steps = 0u64;
+        let (value, output) = if let Some(outcome) = self.try_run_fast_typed(idx, args, &mut steps)
+        {
+            (outcome?, String::new())
+        } else {
+            let mut interp = self.new_interpreter();
+            let value = interp.call_index(idx, args)?;
+            let output = std::mem::take(&mut interp.output);
+            steps = interp.steps;
+            (value, output)
+        };
+        if let Some(p) = self.profiles.get_mut(function) {
+            p.interpreted += 1;
+        } else {
+            let mut p = FunctionProfile::default();
+            p.interpreted = 1;
+            self.profiles.insert(function.to_string(), p);
+        }
         self.stats.interpreted_calls += 1;
         Ok(JitRun {
             value,

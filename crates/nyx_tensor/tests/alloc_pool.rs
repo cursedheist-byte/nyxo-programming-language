@@ -4,8 +4,19 @@
 
 use nyx_tensor::{alloc_pool_stats, reset_alloc_pool_stats, AlignedVec, BUFFER_ALIGNMENT};
 
+/// The pool is process-global, so the tests in this binary allocate and return
+/// blocks to the same counters.  Serialize them so snapshot assertions around
+/// `alloc_pool_stats` / `reset_alloc_pool_stats` observe only this test's
+/// traffic instead of racing with another test thread's allocations.
+static POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn recycled_zero_blocks_are_zeroed_and_uninit_blocks_are_owned() {
+    let _g = serial();
     let len = 1024usize;
     // Dirty a buffer of this exact size, then drop it back into the pool.
     {
@@ -48,6 +59,7 @@ fn recycled_zero_blocks_are_zeroed_and_uninit_blocks_are_owned() {
 
 #[test]
 fn pool_reuses_freed_blocks_of_the_same_size() {
+    let _g = serial();
     // Choose an odd, unique byte size unlikely to be requested by parallel
     // tests.  Global counters may see unrelated traffic, so we check that the
     // allocation accounting advances for this exact size class.
@@ -80,6 +92,7 @@ fn pool_reuses_freed_blocks_of_the_same_size() {
 
 #[test]
 fn alignment_holds_for_many_element_types_and_sizes() {
+    let _g = serial();
     for len in [1usize, 3, 7, 8, 15, 16, 31, 33, 100, 1000] {
         let a = AlignedVec::<u8>::zeros(len);
         assert_eq!(a.len(), len);

@@ -367,7 +367,7 @@ impl Linear {
 
 impl Module for Linear {
     fn forward(&self, x: &Var) -> Result<Var> {
-        let last = x.shape().last().copied().unwrap_or(0);
+        let last = x.last_dim().unwrap_or(0);
         if last != self.in_features {
             return Err(NnError::Shape(format!(
                 "Linear expects last dimension {}, got input shape {:?}",
@@ -375,8 +375,13 @@ impl Module for Linear {
                 x.shape()
             )));
         }
-        let w = self.effective_weight()?;
-        Ok(A::linear(x, &w, self.bias.as_ref())?)
+        match &self.lora {
+            None => Ok(A::linear(x, &self.weight, self.bias.as_ref())?),
+            Some(_) => {
+                let w = self.effective_weight()?;
+                Ok(A::linear(x, &w, self.bias.as_ref())?)
+            }
+        }
     }
 
     fn parameters(&self) -> Vec<Parameter> {

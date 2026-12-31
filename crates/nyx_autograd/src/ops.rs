@@ -5,7 +5,7 @@ use nyx_tensor::ops as T;
 use nyx_tensor::{broadcast_shape, DType, Device, Rng, Tensor};
 
 use crate::backward_ops as B;
-use crate::{make_op, unbroadcast, AutogradError, VResult, Var};
+use crate::{is_grad_enabled, make_op, unbroadcast, AutogradError, VResult, Var};
 
 fn norm_axis(axis: isize, ndim: usize) -> VResult<usize> {
     let n = ndim as isize;
@@ -505,57 +505,81 @@ pub fn matmul(a: &Var, b: &Var) -> VResult<Var> {
 /// Higher-rank (batched) inputs delegate to the generic matmul + add chain so
 /// broadcast reductions keep their exact per-batch accumulation order.
 pub fn linear(input: &Var, weight: &Var, bias: Option<&Var>) -> VResult<Var> {
-    let xd = input.data();
-    let wd = weight.data();
-    if wd.ndim() != 2 {
-        return Err(AutogradError::Shape(format!(
-            "linear weight must be 2-D, got shape {:?}",
-            wd.shape()
-        )));
-    }
-    if xd.ndim() == 0 {
-        return Err(AutogradError::Shape(
-            "matmul requires at least 1-D operands; use '*' for scalars".to_string(),
-        ));
-    }
-    let out_f = wd.shape()[0];
-    let in_f = wd.shape()[1];
-    if *xd.shape().last().unwrap() != in_f {
-        return Err(AutogradError::Shape(format!(
-            "linear input last dimension {:?} does not match weight in_features {}",
-            xd.shape().last().unwrap(),
-            in_f
-        )));
-    }
-    let bd = match bias {
-        Some(b) => {
-            let d = b.data();
-            if d.ndim() != 1 || d.shape()[0] != out_f {
+    let need_x = input.requires_grad();
+    let need_w = weight.requires_grad();
+    let has_bias = bias.is_some();
+    let need_b = bias.map_or(false, |b| b.requires_grad());
+    // Validate operands and run the forward kernel while borrowing the input,
+    // weight and bias tensors directly.  Cloning each Tensor only to pass it
+    // to the kernel also cloned its shape/stride vectors on every call.
+    let (out, x_1d, in_f, out_f) = input.with_data(|xd| {
+        weight.with_data(|wd| -> VResult<(Option<Tensor>, bool, usize, usize)> {
+            if wd.ndim() != 2 {
                 return Err(AutogradError::Shape(format!(
-                    "linear bias shape {:?} does not match out_features {}",
-                    d.shape(),
-                    out_f
+                    "linear weight must be 2-D, got shape {:?}",
+                    wd.shape()
                 )));
             }
-            Some(d)
-        }
-        None => None,
-    };
-    if xd.ndim() > 2 {
+            if xd.ndim() == 0 {
+                return Err(AutogradError::Shape(
+                    "matmul requires at least 1-D operands; use '*' for scalars".to_string(),
+                ));
+            }
+            let out_f = wd.shape()[0];
+            let in_f = wd.shape()[1];
+            if *xd.shape().last().unwrap() != in_f {
+                return Err(AutogradError::Shape(format!(
+                    "linear input last dimension {:?} does not match weight in_features {}",
+                    xd.shape().last().unwrap(),
+                    in_f
+                )));
+            }
+            if let Some(b) = bias {
+                b.with_data(|bdata| -> VResult<()> {
+                    if bdata.ndim() != 1 || bdata.shape()[0] != out_f {
+                        return Err(AutogradError::Shape(format!(
+                            "linear bias shape {:?} does not match out_features {}",
+                            bdata.shape(),
+                            out_f
+                        )));
+                    }
+                    Ok(())
+                })?;
+            }
+            if xd.ndim() > 2 {
+                // Higher-rank inputs take the generic broadcast path below.
+                return Ok((None, false, in_f, out_f));
+            }
+            let out = match bias {
+                Some(b) => b.with_data(|bd| T::linear(xd, wd, Some(bd)))?,
+                None => T::linear(xd, wd, None)?,
+            };
+            Ok((Some(out), xd.ndim() == 1, in_f, out_f))
+        })
+    })?;
+    let Some(out) = out else {
         let wt = transpose(weight, 0, 1)?;
         let y = matmul(input, &wt)?;
         return match bias {
             Some(b) => add(&y, b),
             None => Ok(y),
         };
+    };
+    if !is_grad_enabled() || !(need_x || need_w || need_b) {
+        return Ok(Var::new(out, false));
     }
-    let out = T::linear(&xd, &wd, bd.as_ref())?;
-    let x_shape = xd.shape().to_vec();
-    let x_1d = xd.ndim() == 1;
-    let has_bias = bd.is_some();
-    let need_x = input.requires_grad();
-    let need_w = weight.requires_grad();
-    let need_b = bias.map_or(false, |b| b.requires_grad());
+    // A 1-D input needs its original shape for the backward reshape; for the
+    // common >=2-D case avoid allocating an unused shape vector.
+    let x_shape = if x_1d {
+        input.with_data(|xd| xd.shape().to_vec())
+    } else {
+        Vec::new()
+    };
+    // Only keep the operand snapshots the backward closure actually reads:
+    // the training-step input does not require grad, so its weight snapshot is
+    // not needed to compute dW and can be released before the node is built.
+    let wd_bwd = if need_x { Some(weight.data()) } else { None };
+    let xd_bwd = if need_w { Some(input.data()) } else { None };
     let mut inputs = Vec::with_capacity(if has_bias { 3 } else { 2 });
     inputs.push(input.clone());
     inputs.push(weight.clone());
@@ -578,18 +602,24 @@ pub fn linear(input: &Var, weight: &Var, bias: Option<&Var>) -> VResult<Var> {
             gc
         };
         let dx = if need_x {
-            let d2 = T::matmul(g2, &wd)?;
+            let w = wd_bwd.as_ref().ok_or_else(|| {
+                AutogradError::Invalid("internal: linear weight snapshot missing".to_string())
+            })?;
+            let d2 = T::matmul(g2, w)?;
             Some(if x_1d { d2.reshape(&x_shape)? } else { d2 })
         } else {
             None
         };
         let dw = if need_w {
+            let x = xd_bwd.as_ref().ok_or_else(|| {
+                AutogradError::Invalid("internal: linear input snapshot missing".to_string())
+            })?;
             let x2_tmp;
             let x2 = if x_1d {
-                x2_tmp = xd.reshape(&[1, in_f])?;
+                x2_tmp = x.reshape(&[1, in_f])?;
                 &x2_tmp
             } else {
-                &xd
+                x
             };
             let gt = g2.transpose(0, 1)?;
             Some(T::matmul(&gt, x2)?)
@@ -686,28 +716,31 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
             reduction
         )));
     }
-    let pd = pred.data();
-    let td = target.data();
-    if pd.shape() != td.shape() {
-        return Err(AutogradError::Shape(format!(
-            "mse_loss shape mismatch: {:?} vs {:?}",
-            pd.shape(),
-            td.shape()
-        )));
-    }
-    let shape = pd.shape().to_vec();
-    let count = pd.numel();
+    let need_p = pred.requires_grad();
+    let need_t = target.requires_grad();
+    let (fast, count) = pred.with_data(|pd| {
+        target.with_data(|td| -> VResult<(bool, usize)> {
+            if pd.shape() != td.shape() {
+                return Err(AutogradError::Shape(format!(
+                    "mse_loss shape mismatch: {:?} vs {:?}",
+                    pd.shape(),
+                    td.shape()
+                )));
+            }
+            let fast = pd.dtype() == DType::F32
+                && td.dtype() == DType::F32
+                && pd.device() == Device::Cpu
+                && td.device() == Device::Cpu
+                && pd.is_contiguous()
+                && td.is_contiguous();
+            Ok((fast, pd.numel()))
+        })
+    })?;
     if reduction == "mean" && count == 0 {
         return Err(AutogradError::Invalid(
             "cannot take the mean of an empty loss tensor".to_string(),
         ));
     }
-    let fast = pd.dtype() == DType::F32
-        && td.dtype() == DType::F32
-        && pd.device() == Device::Cpu
-        && td.device() == Device::Cpu
-        && pd.is_contiguous()
-        && td.is_contiguous();
     if !fast {
         let diff = sub(pred, target)?;
         let sq = mul(&diff, &diff)?;
@@ -722,43 +755,50 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
     }
     let mean = reduction == "mean";
     let scalar_loss = reduction != "none";
-    let out = {
-        let ps = pd.as_f32_slice().ok_or_else(|| {
-            AutogradError::Invalid("internal: contiguous F32 pred slice unavailable".to_string())
-        })?;
-        let ts = td.as_f32_slice().ok_or_else(|| {
-            AutogradError::Invalid("internal: contiguous F32 target slice unavailable".to_string())
-        })?;
-        if scalar_loss {
-            let mut acc = 0.0f64;
-            for i in 0..count {
-                let d = ps[i] - ts[i];
-                let sq = d * d;
-                acc += sq as f64;
+    let out = pred.with_data(|pd| {
+        target.with_data(|td| -> VResult<Tensor> {
+            let ps = pd.as_f32_slice().ok_or_else(|| {
+                AutogradError::Invalid(
+                    "internal: contiguous F32 pred slice unavailable".to_string(),
+                )
+            })?;
+            let ts = td.as_f32_slice().ok_or_else(|| {
+                AutogradError::Invalid(
+                    "internal: contiguous F32 target slice unavailable".to_string(),
+                )
+            })?;
+            if scalar_loss {
+                let mut acc = 0.0f64;
+                for i in 0..count {
+                    let d = ps[i] - ts[i];
+                    let sq = d * d;
+                    acc += sq as f64;
+                }
+                let mut val = acc as f32;
+                if mean {
+                    val /= count as f32;
+                }
+                Ok(Tensor::scalar(val as f64, DType::F32))
+            } else {
+                Ok(Tensor::from_fn_f32(pd.shape(), |i| {
+                    let d = ps[i] - ts[i];
+                    d * d
+                }))
             }
-            let mut val = acc as f32;
-            if mean {
-                val /= count as f32;
-            }
-            Tensor::scalar(val as f64, DType::F32)
-        } else {
-            Tensor::from_fn_f32(&shape, |i| {
-                let d = ps[i] - ts[i];
-                d * d
-            })
-        }
-    };
-    let need_p = pred.requires_grad();
-    let need_t = target.requires_grad();
+        })
+    })?;
+    if !is_grad_enabled() || (!need_p && !need_t) {
+        return Ok(Var::new(out, false));
+    }
+    // Snapshot the operands for backward only when a graph node is built.
+    let pd = pred.data();
+    let td = target.data();
     let count_f32 = count as f32;
     Ok(make_op(
         vec![pred.clone(), target.clone()],
         out,
         "mse_loss",
         move |g| {
-            if !need_p && !need_t {
-                return Ok(vec![None, None]);
-            }
             let gc_owned;
             let gc: &Tensor = if g.is_contiguous() {
                 g
@@ -792,7 +832,7 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                 let s = if mean { g0 / count_f32 } else { g0 };
                 let mut grads = Vec::with_capacity(2);
                 if need_p {
-                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
                         let d = ps[i] - ts[i];
                         let t = s * d;
                         t + t
@@ -801,7 +841,7 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                     grads.push(None);
                 }
                 if need_t {
-                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
                         let d = ps[i] - ts[i];
                         let t = s * d;
                         -(t + t)
@@ -820,7 +860,7 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                 }
                 let mut grads = Vec::with_capacity(2);
                 if need_p {
-                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
                         let d = ps[i] - ts[i];
                         let t = gs[i] * d;
                         t + t
@@ -829,7 +869,7 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                     grads.push(None);
                 }
                 if need_t {
-                    grads.push(Some(Tensor::from_fn_f32(&shape, |i| {
+                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
                         let d = ps[i] - ts[i];
                         let t = gs[i] * d;
                         -(t + t)

@@ -245,8 +245,28 @@ impl Var {
         self.inner.borrow().data.clone()
     }
 
+    /// Borrow the underlying tensor for a read-only closure without cloning
+    /// its shape/stride metadata.  The closure must not mutate this variable.
+    pub fn with_data<R>(&self, f: impl FnOnce(&Tensor) -> R) -> R {
+        let i = self.inner.borrow();
+        f(&i.data)
+    }
+
+    /// Borrow both the data and current gradient without cloning either.
+    /// Used by fused optimisers that only read the tensors to build an updated
+    /// parameter value.
+    pub fn with_data_grad<R>(&self, f: impl FnOnce(&Tensor, Option<&Tensor>) -> R) -> R {
+        let i = self.inner.borrow();
+        f(&i.data, i.grad.as_ref())
+    }
+
     pub fn shape(&self) -> Vec<usize> {
         self.inner.borrow().data.shape().to_vec()
+    }
+
+    /// Size of the last dimension without allocating a full shape vector.
+    pub fn last_dim(&self) -> Option<usize> {
+        self.inner.borrow().data.shape().last().copied()
     }
 
     pub fn ndim(&self) -> usize {
@@ -406,30 +426,65 @@ impl Var {
 
     /// Run backpropagation with an explicit gradient for this variable.
     pub fn backward_from(&self, grad_out: &Tensor) -> VResult<()> {
-        let (self_shape, self_dtype, self_requires_grad) = {
+        let (shape_ok, self_dtype, self_requires_grad) = {
             let i = self.inner.borrow();
-            (i.data.shape().to_vec(), i.data.dtype(), i.requires_grad)
+            (
+                grad_out.shape() == i.data.shape(),
+                i.data.dtype(),
+                i.requires_grad,
+            )
         };
         if !self_requires_grad {
             return Err(AutogradError::NoGrad(
                 "backward() called on a tensor that does not require grad".to_string(),
             ));
         }
-        if grad_out.shape() != self_shape.as_slice() {
+        if !shape_ok {
             return Err(AutogradError::Shape(format!(
                 "backward seed shape {:?} does not match output shape {:?}",
                 grad_out.shape(),
-                self_shape
+                self.shape()
             )));
         }
+        // Small graphs (a training step has only a handful of nodes) allocated
+        // fresh traversal vectors and a hash map on every `backward()` call.
+        // Reuse a per-thread workspace instead, clearing all retained `Var` /
+        // `Tensor` references before returning so the thread-local never keeps
+        // a graph or its gradients alive.
+        BACKWARD_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut ws) => {
+                let result = self.backward_from_with_scratch(grad_out, self_dtype, &mut ws);
+                ws.clear();
+                result
+            }
+            Err(_) => {
+                // Re-entrant backward (a backward closure cannot recurse in
+                // the built-in ops, but stay safe): use a private workspace.
+                let mut ws = BackwardScratch::new();
+                self.backward_from_with_scratch(grad_out, self_dtype, &mut ws)
+            }
+        })
+    }
+
+    fn backward_from_with_scratch(
+        &self,
+        grad_out: &Tensor,
+        self_dtype: DType,
+        ws: &mut BackwardScratch,
+    ) -> VResult<()> {
+        ws.clear();
+        let BackwardScratch {
+            index,
+            vars,
+            order,
+            stack,
+            grads,
+        } = ws;
         // Iterative post-order DFS so deep graphs do not overflow the stack.
         // Reachable graph nodes get dense indices; gradients live in a dense
         // slot vector instead of a hash map, and the id map only translates
         // pointer identities to slots once per node.
-        let mut index: FastMap<usize, u32> = FastMap::default();
-        let mut vars: Vec<Var> = Vec::new();
-        let mut order: Vec<u32> = Vec::new();
-        let mut stack: Vec<(Var, bool)> = vec![(self.clone(), false)];
+        stack.push((self.clone(), false));
         while let Some((v, expanded)) = stack.pop() {
             let id = var_id(&v);
             if expanded {
@@ -455,7 +510,6 @@ impl Var {
                 }
             }
         }
-        let mut grads: Vec<Option<Tensor>> = Vec::with_capacity(vars.len());
         grads.resize_with(vars.len(), || None);
         let seed = if grad_out.dtype() == self_dtype {
             grad_out.clone()
@@ -536,6 +590,40 @@ impl Var {
         }
         Ok(())
     }
+}
+
+/// Reusable per-thread traversal storage for [`Var::backward_from`].
+struct BackwardScratch {
+    index: FastMap<usize, u32>,
+    vars: Vec<Var>,
+    order: Vec<u32>,
+    stack: Vec<(Var, bool)>,
+    grads: Vec<Option<Tensor>>,
+}
+
+impl BackwardScratch {
+    fn new() -> Self {
+        Self {
+            index: FastMap::default(),
+            vars: Vec::new(),
+            order: Vec::new(),
+            stack: Vec::new(),
+            grads: Vec::new(),
+        }
+    }
+
+    /// Release every retained graph reference while keeping backing capacity.
+    fn clear(&mut self) {
+        self.index.clear();
+        self.vars.clear();
+        self.order.clear();
+        self.stack.clear();
+        self.grads.clear();
+    }
+}
+
+thread_local! {
+    static BACKWARD_SCRATCH: RefCell<BackwardScratch> = RefCell::new(BackwardScratch::new());
 }
 
 fn accumulate_grad_owned(v: &Var, g: Tensor) -> VResult<()> {

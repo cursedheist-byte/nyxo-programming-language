@@ -8,7 +8,7 @@
 //! performs separate multiply and add instructions, preserving IEEE-754
 //! evaluation order relative to the scalar loop when FMA is absent.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -162,8 +162,23 @@ fn give_scratch<T>(pool: &'static std::thread::LocalKey<RefCell<Vec<Vec<T>>>>, m
     });
 }
 
-pub(crate) fn take_f32_scratch(len: usize) -> Vec<f32> {
-    take_scratch(&F32_SCRATCH, len)
+/// Take an empty (length-zero) scratch buffer, reusing pooled capacity when
+/// available.  Used when the caller overwrites every element before reading.
+pub(crate) fn take_empty_f32_scratch() -> Vec<f32> {
+    if let Ok(out) = F32_SCRATCH.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(mut v) = p.pop() {
+            POOL_HITS.fetch_add(1, Ordering::Relaxed);
+            v.clear();
+            v
+        } else {
+            POOL_MISSES.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+    }) {
+        return out;
+    }
+    Vec::new()
 }
 
 pub(crate) fn give_f32_scratch(buf: Vec<f32>) {
@@ -2148,46 +2163,78 @@ pub fn axpy_f32_scalar(alpha: f32, x: &[f32], y: &mut [f32]) {
 // Reusable work-sharing thread pool
 // ---------------------------------------------------------------------------
 
-type Job = Arc<dyn Fn(usize) + Send + Sync + 'static>;
-
-struct PoolState {
-    job: Option<Job>,
-    busy: bool,
+/// Type-erased borrow of the stack closure that describes one parallel job.
+/// The closure is owned by the dispatching stack frame and remains valid until
+/// every helper has returned and decremented `remaining`, so the pool never
+/// allocates or refcounts a job object on the dispatch hot path.
+#[derive(Clone, Copy)]
+struct Job {
+    data: *const (),
+    run: unsafe fn(*const (), usize, usize),
 }
+// SAFETY: the pointed-to closure is `Sync` (the bound on `dispatch_pool`'s
+// generic parameter) and outlives every helper call; see `dispatch_pool`.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+/// Job slot written by the dispatcher before it publishes a new `epoch`
+/// (release) and read by selected workers after they acquire that epoch.
+/// It is only overwritten after `remaining` reaches zero, which happens after
+/// all helpers have returned from the job, so no lock is needed on the worker
+/// or dispatcher fast paths.
+struct JobCell(UnsafeCell<Option<Job>>);
+// SAFETY: access is synchronized by `epoch` / `remaining` as described
+// on `JobCell` and in `dispatch_pool` / `worker_loop`.
+unsafe impl Sync for JobCell {}
 
 struct ThreadPool {
-    state: Mutex<PoolState>,
-    /// One wake-up condvar per worker.  A dispatch only signals the workers
-    /// that actually participate in the job, so idle workers stay parked and
-    /// do not compete for CPU with the active math threads.
-    worker_cvs: Vec<Condvar>,
+    /// Guards nothing on the hot path; it only makes condvar waits atomic for
+    /// completion waiters, queued dispatchers and helpers that have to wake a
+    /// parked dispatcher.  The hot path uses atomics plus `Thread::park`/
+    /// `unpark` (whose token is sticky, so a wake-up cannot be lost).
+    state: Mutex<()>,
     done_cv: Condvar,
-    generation: AtomicU64,
-    /// Number of participants in the current job, written before `generation`
-    /// is bumped and read by workers after observing the generation change.
-    participants: AtomicUsize,
+    busy: AtomicBool,
+    /// Packed job publication: high 32 bits are the generation number, low
+    /// 32 bits are the participant count.  Publication order is job cell,
+    /// `remaining`, then this single atomic word with SeqCst, so a worker
+    /// observes a generation together with its own participant count and can
+    /// never act on a newer job's participant count while thinking it is late
+    /// for an older generation.
+    epoch: AtomicU64,
     /// Number of participating helpers that have not yet finished the current
     /// job.  Job completion is published through this atomic counter (the
     /// single source of truth) so the dispatcher's hot path never has to take
-    /// the mutex to observe that helpers finished.
+    /// a mutex to observe that helpers finished.
     remaining: AtomicUsize,
-    /// Per-worker "currently parked on its condvar" flags, guarded by `state`
-    /// so the dispatcher only issues a condvar notification when needed.
-    sleeping: Vec<AtomicBool>,
+    /// Jobs are borrowed from the dispatcher stack; this cell is written
+    /// before `epoch` is published and read lock-free by selected workers.
+    job: JobCell,
+    /// Thread handles used only to unpark a worker that is actually parked.
+    worker_threads: Vec<OnceLock<std::thread::Thread>>,
+    /// Per-worker "currently parked" handshake.  The dispatcher only issues an
+    /// `unpark` when this flag is set; the worker rechecks `epoch` after
+    /// setting it, so a wake-up racing with `park` is never lost.
+    parked: Vec<AtomicBool>,
+    /// Dispatchers waiting for `busy` to clear.
+    dispatch_waiters: AtomicUsize,
+    /// Dispatchers parked waiting for helpers to finish a long job.
+    completion_waiters: AtomicUsize,
     workers: AtomicUsize,
+    /// Set by a helper whose slice of the current job unwound.  The dispatch
+    /// owner clears it before publishing a job and re-raises after every
+    /// participant has finished, so a panic in a helper is never swallowed.
+    worker_panicked: AtomicBool,
 }
 
-fn lock_state(m: &Mutex<PoolState>) -> std::sync::MutexGuard<'_, PoolState> {
+fn lock_state(m: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     match m.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
 }
 
-fn wait_state<'a>(
-    cv: &Condvar,
-    g: std::sync::MutexGuard<'a, PoolState>,
-) -> std::sync::MutexGuard<'a, PoolState> {
+fn wait_state<'a>(cv: &Condvar, g: std::sync::MutexGuard<'a, ()>) -> std::sync::MutexGuard<'a, ()> {
     match cv.wait(g) {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -2216,11 +2263,11 @@ pub fn configured_threads() -> usize {
 /// [`configured_threads`].  Falls back to the configured logical count when
 /// the platform cannot report topology.
 ///
-/// Short row-parallel batches (softmax / normalisation) cap their team at the
-/// physical core count: on SMT hosts, waking 7 helpers for ~15 us of work
-/// means two threads share every physical core and host scheduling jitter can
-/// turn the wake-up into a ~150 us stall, while three helpers plus the caller
-/// (one per physical core) stay stable and just as fast.
+/// Small row-parallel teams are capped at this value (see
+/// [`row_parallel_team`]): a full logical-CPU team is only ~20% faster in an
+/// isolated quiet run (softmax 64x512: 15 us vs 18-20 us) but collapses into
+/// 150 us / 1.1 ms scheduler-quantum stalls as soon as any co-resident work
+/// competes for the logical CPUs.
 pub fn physical_cores() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
     *CORES.get_or_init(|| {
@@ -2323,37 +2370,46 @@ fn pool() -> &'static Arc<ThreadPool> {
     POOL.get_or_init(|| {
         let planned = configured_threads().saturating_sub(1);
         let p = Arc::new(ThreadPool {
-            state: Mutex::new(PoolState {
-                job: None,
-                busy: false,
-            }),
-            worker_cvs: (0..planned).map(|_| Condvar::new()).collect(),
+            state: Mutex::new(()),
             done_cv: Condvar::new(),
-            generation: AtomicU64::new(0),
-            participants: AtomicUsize::new(1),
+            busy: AtomicBool::new(false),
+            // Generation 0 with a single participant (the caller).
+            epoch: AtomicU64::new(1),
             remaining: AtomicUsize::new(0),
-            sleeping: (0..planned).map(|_| AtomicBool::new(false)).collect(),
-            workers: AtomicUsize::new(planned),
+            job: JobCell(UnsafeCell::new(None)),
+            worker_threads: (0..planned).map(|_| OnceLock::new()).collect(),
+            parked: (0..planned).map(|_| AtomicBool::new(false)).collect(),
+            dispatch_waiters: AtomicUsize::new(0),
+            completion_waiters: AtomicUsize::new(0),
+            workers: AtomicUsize::new(0),
+            worker_panicked: AtomicBool::new(false),
         });
+        // Worker ids are assigned contiguously from 1, so stop at the first
+        // spawn failure instead of leaving a hole that dispatch would count
+        // as a participant.
+        let mut spawned = 0usize;
         for idx in 0..planned {
             let pc = Arc::clone(&p);
-            let spawned = std::thread::Builder::new()
+            let ok = std::thread::Builder::new()
                 .name(format!("nyx-tensor-{}", idx + 1))
-                .spawn(move || worker_loop(pc, idx + 1));
-            if spawned.is_err() {
-                p.workers.fetch_sub(1, Ordering::Relaxed);
+                .spawn(move || worker_loop(pc, idx + 1))
+                .is_ok();
+            if !ok {
+                break;
             }
+            spawned += 1;
         }
+        p.workers.store(spawned, Ordering::Relaxed);
         p
     })
 }
 
-/// Workers spin briefly before parking on the condvar.  A hot pool avoids the
-/// OS wake-up cost for back-to-back dispatches inside a single op (GEMM pack +
-/// compute, batched matmul, attention) and across repeated calls; when idle for
-/// longer than the window they park and consume no CPU.  Workers that are not
-/// selected for a job park immediately instead of spinning, so a 2- or
-/// 4-thread dispatch never burns CPU on the remaining pool threads.
+/// Workers spin briefly before parking.  A hot pool avoids the OS wake-up cost
+/// for back-to-back dispatches inside a single op (GEMM pack + compute, batched
+/// matmul, attention) and across repeated calls; when idle for longer than the
+/// window they park and consume no CPU.  Workers that are not selected for a
+/// job park promptly instead of spinning, so a smaller-team dispatch never
+/// burns CPU on the remaining pool threads.
 const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
 /// The dispatching thread spins this long for its helpers, then parks on the
 /// condvar instead of burning CPU on the tail of long jobs.  This window must
@@ -2364,109 +2420,181 @@ const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros
 /// bimodal mode.
 const DISPATCHER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(2_000);
 
+unsafe fn invoke_job<F: Fn(usize, usize) + Sync>(data: *const (), id: usize, team_size: usize) {
+    // SAFETY: `data` points at the `F` owned by `dispatch_pool`'s stack frame,
+    // which outlives every helper call because dispatch waits for `remaining`.
+    let job = &*(data as *const F);
+    job(id, team_size);
+}
+
 fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
     let idx = id - 1;
+    let _ = pool.worker_threads[idx].set(std::thread::current());
     let mut seen = 0u64;
-    'outer: loop {
+    loop {
+        // Wait until an epoch change selects this worker.  Hot workers spin
+        // on the epoch with periodic clock checks; idle or non-selected
+        // workers park and are woken by the dispatcher's sticky `unpark`.
         let mut deadline = std::time::Instant::now() + WORKER_SPIN_WINDOW;
-        loop {
-            let g = pool.generation.load(Ordering::Acquire);
-            if g != seen {
-                seen = g;
-                if id < pool.participants.load(Ordering::Relaxed) {
-                    break;
+        let mut spins = 0u32;
+        let participants = loop {
+            let e = pool.epoch.load(Ordering::Acquire);
+            if e != seen {
+                seen = e;
+                let p = (e & 0xffff_ffff) as usize;
+                if id < p {
+                    break p;
                 }
-                // Not selected for this job: park right away for the next one.
+                // Not selected for this job: park promptly for the next one.
                 deadline = std::time::Instant::now();
             }
-            if std::time::Instant::now() >= deadline {
-                let mut st = lock_state(&pool.state);
-                pool.sleeping[idx].store(true, Ordering::Release);
-                while pool.generation.load(Ordering::Acquire) == seen {
-                    st = wait_state(&pool.worker_cvs[idx], st);
-                }
-                pool.sleeping[idx].store(false, Ordering::Relaxed);
-                drop(st);
-                continue 'outer;
-            }
-            let mut spins = 0u32;
-            while spins < 256 {
-                if pool.generation.load(Ordering::Acquire) != seen {
-                    break;
-                }
+            if spins < 256 {
                 spins += 1;
                 std::hint::spin_loop();
+                continue;
             }
-        }
-        let job = {
-            let st = lock_state(&pool.state);
-            match st.job.clone() {
-                Some(j) => j,
-                None => continue 'outer,
+            spins = 0;
+            if std::time::Instant::now() >= deadline {
+                pool.parked[idx].store(true, Ordering::SeqCst);
+                if pool.epoch.load(Ordering::SeqCst) == seen {
+                    std::thread::park();
+                }
+                pool.parked[idx].store(false, Ordering::SeqCst);
+                deadline = std::time::Instant::now() + WORKER_SPIN_WINDOW;
             }
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(id)));
-        // Publish completion atomically so the dispatcher's hot-path spin sees
-        // it without the mutex.  Only the helper that removes the last count
-        // wakes a dispatcher parked on `done_cv`.
-        if pool.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let job = match unsafe { *pool.job.0.get() } {
+            Some(job) => job,
+            None => continue,
+        };
+        // SAFETY: `job` was published (with its stack closure pointer) before
+        // the epoch this worker just acquired, and the dispatcher does not
+        // return or reuse the job cell until `remaining` reaches zero.  This
+        // worker has not decremented `remaining` yet, so the job cell is still
+        // this epoch's job even if later dispatches are queued.
+        let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (job.run)(job.data, id, participants)
+        }));
+        if worker_result.is_err() {
+            pool.worker_panicked.store(true, Ordering::SeqCst);
+        }
+        // Publish completion atomically.  Only the helper that removes the
+        // last count needs to wake a dispatcher parked for a long job.  The
+        // SeqCst handshake with the dispatcher's completion-waiter counter
+        // guarantees no wake-up is lost.
+        if pool.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && pool.completion_waiters.load(Ordering::SeqCst) != 0
+        {
             let _st = lock_state(&pool.state);
             pool.done_cv.notify_all();
         }
     }
 }
 
-fn dispatch_pool(threads: usize, job: Job) {
+fn dispatch_pool<F>(threads: usize, job: F)
+where
+    F: Fn(usize, usize) + Sync,
+{
     let p = pool();
     let capacity = p.workers.load(Ordering::Relaxed).saturating_add(1);
-    let participants = threads.min(capacity).max(1);
+    let participants = threads.min(capacity).min(u32::MAX as usize).max(1);
     if participants <= 1 {
-        job(0);
+        job(0, 1);
         return;
     }
-    let mut st = lock_state(&p.state);
-    while st.busy {
-        st = wait_state(&p.done_cv, st);
+    // Acquire the single dispatch slot.  The uncontended hot path is one CAS;
+    // only a second concurrent dispatcher touches the mutex/condvar.
+    'acquire: loop {
+        if p.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            break 'acquire;
+        }
+        let mut st = lock_state(&p.state);
+        p.dispatch_waiters.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if p.busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+            st = wait_state(&p.done_cv, st);
+        }
+        p.dispatch_waiters.fetch_sub(1, Ordering::SeqCst);
+        drop(st);
+        break 'acquire;
     }
-    st.busy = true;
-    st.job = Some(Arc::clone(&job));
-    // Publication order: the job and participant count are visible before the
-    // generation bump; workers acquire the generation and then read them.
-    p.remaining.store(participants - 1, Ordering::Release);
-    p.participants.store(participants, Ordering::Relaxed);
-    p.generation.fetch_add(1, Ordering::Release);
+
+    // Only the dispatch owner writes this flag; no helper from a previous job
+    // touches it after decrementing `remaining`, which was observed as zero
+    // before `busy` was released.
+    p.worker_panicked.store(false, Ordering::SeqCst);
+    let job_ref = &job;
+    let erased = Job {
+        data: job_ref as *const F as *const (),
+        run: invoke_job::<F>,
+    };
+    // Publication order: the stack closure pointer, job and remaining
+    // counter are all visible before the packed epoch (generation +
+    // participants) is stored; workers acquire the epoch before reading any
+    // of them.  No worker reads the job cell after its `remaining` decrement,
+    // and `remaining == 0` is acquired below before this stack frame returns
+    // or the cell is reused.
+    unsafe { *p.job.0.get() = Some(erased) };
+    p.remaining.store(participants - 1, Ordering::SeqCst);
+    let prev_gen = p.epoch.load(Ordering::Relaxed) >> 32;
+    let next_gen = prev_gen.wrapping_add(1) & 0xffff_ffff;
+    let epoch = (next_gen << 32) | participants as u64;
+    p.epoch.store(epoch, Ordering::SeqCst);
     for idx in 0..participants - 1 {
-        if p.sleeping[idx].load(Ordering::Relaxed) {
-            p.worker_cvs[idx].notify_one();
+        if p.parked[idx].load(Ordering::SeqCst) {
+            if let Some(thread) = p.worker_threads[idx].get() {
+                thread.unpark();
+            }
         }
     }
-    drop(st);
 
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0))).is_err();
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0, participants))).is_err();
 
     // Spin on the atomic completion counter (no mutex on the hot path), then
     // park on the condvar only for genuinely long jobs so the caller's core is
     // not wasted on the tail.
-    let deadline = std::time::Instant::now() + DISPATCHER_SPIN_WINDOW;
-    while p.remaining.load(Ordering::Acquire) != 0 {
-        if std::time::Instant::now() >= deadline {
+    let spin_deadline = std::time::Instant::now() + DISPATCHER_SPIN_WINDOW;
+    let mut spins = 0u32;
+    while p.remaining.load(Ordering::SeqCst) != 0 {
+        if spins < 256 {
+            spins += 1;
+            std::hint::spin_loop();
+            continue;
+        }
+        spins = 0;
+        if std::time::Instant::now() >= spin_deadline {
             let mut st = lock_state(&p.state);
-            while p.remaining.load(Ordering::Acquire) != 0 {
+            p.completion_waiters.fetch_add(1, Ordering::SeqCst);
+            while p.remaining.load(Ordering::SeqCst) != 0 {
                 st = wait_state(&p.done_cv, st);
             }
+            p.completion_waiters.fetch_sub(1, Ordering::SeqCst);
             drop(st);
             break;
         }
-        std::hint::spin_loop();
     }
-    // Every helper has returned from `job`: release the pool for the next
-    // dispatch and wake any dispatcher that queued behind this one.
-    let mut st = lock_state(&p.state);
-    st.job = None;
-    st.busy = false;
-    p.done_cv.notify_all();
-    drop(st);
-    if panicked {
+    // Read the helper panic flag while this dispatcher still owns the busy
+    // slot: once `busy` is cleared a queued dispatcher may acquire it and
+    // reset the flag for its own job.
+    let helper_panicked = p.worker_panicked.load(Ordering::SeqCst);
+    // Every helper has returned from the job and no worker will read the job
+    // cell again for this epoch: clear it and release the pool.
+    unsafe { *p.job.0.get() = None };
+    p.busy.store(false, Ordering::SeqCst);
+    if p.dispatch_waiters.load(Ordering::SeqCst) != 0 {
+        let _st = lock_state(&p.state);
+        p.done_cv.notify_all();
+    }
+    if panicked || helper_panicked {
         panic!("nyx_tensor parallel job panicked");
     }
 }
@@ -2487,18 +2615,13 @@ pub fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, threads: usize, f: F) {
         return;
     }
     let next = AtomicUsize::new(0);
-    // SAFETY: `dispatch_pool` does not return until all workers have finished,
-    // so the borrowed closure outlives every use of the erased reference.
-    let f_dyn: &(dyn Fn(usize) + Sync) = &f;
-    let f_static: &'static (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(f_dyn) };
-    let job: Job = Arc::new(move |_wid: usize| loop {
+    dispatch_pool(threads, |_wid, _team| loop {
         let t = next.fetch_add(1, Ordering::Relaxed);
         if t >= n_tasks {
             break;
         }
-        f_static(t);
+        f(t);
     });
-    dispatch_pool(threads, job);
 }
 
 // ---------------------------------------------------------------------------
@@ -3027,77 +3150,129 @@ unsafe fn gemm_f32_task(
     }
 }
 
-/// Pack the full 16-column panels of `b` (k x n row-major) into a panel-major
-/// buffer of `k * n_full` floats: panel `jp` holds rows `p` with 16 contiguous
-/// columns, so microkernels stream sequentially through each panel.
-fn pack_b_panels_into(b: &[f32], k: usize, n: usize, n_full: usize, packed: &mut [f32]) {
-    let panels = n_full / 16;
-    for jp in 0..panels {
-        let dst = &mut packed[jp * k * 16..(jp + 1) * k * 16];
-        let src_col = jp * 16;
-        for p in 0..k {
-            let s = p * n + src_col;
-            dst[p * 16..p * 16 + 16].copy_from_slice(&b[s..s + 16]);
-        }
-    }
-}
-
 /// Pack a logically transposed `k x n` matrix into the same panel-major
 /// layout as [`pack_b_panels_f32`].  `src` is the underlying dense `n x k`
 /// row-major buffer, so `B[p, j] = src[j * k + p]`.
 pub fn pack_b_panels_transposed_f32(src: &[f32], k: usize, n: usize) -> Vec<f32> {
+    let mut packed = Vec::new();
+    pack_b_panels_transposed_into(src, k, n, &mut packed);
+    packed
+}
+
+/// Buffer-reusing form of [`pack_b_panels_transposed_f32`]: writes the packed
+/// panels into `packed` after clearing it, reusing the existing allocation
+/// when it is large enough.
+pub fn pack_b_panels_transposed_into(src: &[f32], k: usize, n: usize, packed: &mut Vec<f32>) {
     debug_assert!(src.len() >= k * n);
+    packed.clear();
     let n_full = (n / 16) * 16;
     let panels = n_full / 16;
     if panels == 0 || k == 0 {
-        return Vec::new();
+        return;
     }
-    let mut packed = vec![0.0f32; n_full * k];
+    let elems = n_full * k;
+    if packed.capacity() < elems {
+        packed.reserve_exact(elems);
+    }
     let sptr = SendConstF32(src.as_ptr());
     let pptr = SendMutF32(packed.as_mut_ptr());
-    let pack_threads = if n_full * k >= 65_536 {
+    let pack_threads = if elems >= 65_536 {
         configured_threads().min(panels).max(1)
     } else {
         1
     };
     parallel_for(panels, pack_threads, move |jp: usize| {
-        // SAFETY: each panel owns a disjoint range of `packed`, and `src` is
-        // immutable for the duration of this synchronous call.
+        // SAFETY: each panel owns a disjoint range of `packed`, `src` is
+        // immutable for the duration of this synchronous call, and every
+        // element of the destination panel is written below before the vector
+        // length is set.
         unsafe {
             let dst = pptr.get().add(jp * k * 16);
             let j_base = jp * 16;
-            for lane in 0..16 {
-                let col = sptr.get().add((j_base + lane) * k);
-                for p in 0..k {
-                    *dst.add(p * 16 + lane) = *col.add(p);
+            let mut p0 = 0usize;
+            // 4x4 blocked transpose: read four adjacent columns' contiguous
+            // p-blocks, transpose them in SSE2 registers (baseline on
+            // x86_64), and write four full panel rows.  The previous scalar
+            // lane-major loop wrote with a 64-byte stride and ran ~2x slower
+            // on the cold-weight path of a training step.
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::arch::x86_64::*;
+                while p0 + 4 <= k {
+                    for lb in 0..4 {
+                        let base = j_base + lb * 4;
+                        let sp = sptr.get();
+                        let v0 = _mm_loadu_ps(sp.add(base * k + p0));
+                        let v1 = _mm_loadu_ps(sp.add((base + 1) * k + p0));
+                        let v2 = _mm_loadu_ps(sp.add((base + 2) * k + p0));
+                        let v3 = _mm_loadu_ps(sp.add((base + 3) * k + p0));
+                        let t0 = _mm_unpacklo_ps(v0, v1);
+                        let t1 = _mm_unpackhi_ps(v0, v1);
+                        let t2 = _mm_unpacklo_ps(v2, v3);
+                        let t3 = _mm_unpackhi_ps(v2, v3);
+                        let r0 = _mm_movelh_ps(t0, t2);
+                        let r1 = _mm_movehl_ps(t2, t0);
+                        let r2 = _mm_movelh_ps(t1, t3);
+                        let r3 = _mm_movehl_ps(t3, t1);
+                        let out = dst.add(p0 * 16 + lb * 4);
+                        _mm_storeu_ps(out, r0);
+                        _mm_storeu_ps(out.add(16), r1);
+                        _mm_storeu_ps(out.add(32), r2);
+                        _mm_storeu_ps(out.add(48), r3);
+                    }
+                    p0 += 4;
                 }
+            }
+            while p0 < k {
+                for lane in 0..16 {
+                    let col = sptr.get().add((j_base + lane) * k);
+                    *dst.add(p0 * 16 + lane) = *col.add(p0);
+                }
+                p0 += 1;
             }
         }
     });
-    packed
+    // SAFETY: every element in `0..elems` was written above.
+    unsafe {
+        packed.set_len(elems);
+    }
 }
 
 /// Pack the full 16-column panels of a row-major `k x n` matrix into the
 /// panel-major layout consumed by [`gemm_f32_packed_panels`].  Large panels
 /// are packed in parallel over the shared pool.
 pub fn pack_b_panels_f32(b: &[f32], k: usize, n: usize) -> Vec<f32> {
+    let mut packed = Vec::new();
+    pack_b_panels_into(b, k, n, &mut packed);
+    packed
+}
+
+/// Buffer-reusing form of [`pack_b_panels_f32`]: writes the packed panels
+/// into `packed` after clearing it, reusing the existing allocation when it
+/// is large enough.
+pub fn pack_b_panels_into(b: &[f32], k: usize, n: usize, packed: &mut Vec<f32>) {
     debug_assert!(b.len() >= k * n);
+    packed.clear();
     let n_full = (n / 16) * 16;
     let panels = n_full / 16;
     if panels == 0 || k == 0 {
-        return Vec::new();
+        return;
     }
-    let mut packed = vec![0.0f32; n_full * k];
+    let elems = n_full * k;
+    if packed.capacity() < elems {
+        packed.reserve_exact(elems);
+    }
     let bptr = SendConstF32(b.as_ptr());
     let pptr = SendMutF32(packed.as_mut_ptr());
-    let pack_threads = if n_full * k >= 65_536 {
+    let pack_threads = if elems >= 65_536 {
         configured_threads().min(panels).max(1)
     } else {
         1
     };
     parallel_for(panels, pack_threads, move |jp: usize| {
-        // SAFETY: each panel owns a disjoint range of `packed`, and `b` is
-        // immutable for the duration of this synchronous call.
+        // SAFETY: each panel owns a disjoint range of `packed`, `b` is
+        // immutable for the duration of this synchronous call, and the loop
+        // writes every destination element before `set_len`.
         unsafe {
             let dst = pptr.get().add(jp * k * 16);
             let src_col = jp * 16;
@@ -3106,7 +3281,10 @@ pub fn pack_b_panels_f32(b: &[f32], k: usize, n: usize) -> Vec<f32> {
             }
         }
     });
-    packed
+    // SAFETY: every element in `0..elems` was written above.
+    unsafe {
+        packed.set_len(elems);
+    }
 }
 
 /// Serial native f32 matrix multiply (never touches the thread pool).  Used
@@ -3130,8 +3308,8 @@ pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, 
         return;
     }
     let n_full = (n / 16) * 16;
-    let mut packed = take_f32_scratch(n_full * k);
-    pack_b_panels_into(b, k, n, n_full, &mut packed);
+    let mut packed = take_empty_f32_scratch();
+    pack_b_panels_into(b, k, n, &mut packed);
     // SAFETY: pointers come from live slices sized above; `packed` has
     // `n_full * k` floats and `gemm_f32_task` only reads full panels from it.
     unsafe {
@@ -3149,40 +3327,6 @@ pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, 
         );
     }
     give_f32_scratch(packed);
-}
-
-/// Native f32 matrix multiply: `c[m, n] = a[m, k] * b[k, n]`, all row-major
-/// contiguous.  Large products pack B into 16-column panels, then use the
-/// reusable thread pool with AVX1 4x16 register-blocked microkernels and
-/// dynamic row-band scheduling; small products stay on the calling thread.
-fn pack_b_for_gemm(b: &[f32], k: usize, n: usize, n_full: usize) -> Vec<f32> {
-    let panels = n_full / 16;
-    let mut packed = vec![0.0f32; n_full * k];
-    if panels > 0 {
-        let bptr = SendConstF32(b.as_ptr());
-        let pptr = SendMutF32(packed.as_mut_ptr());
-        let pack_threads = if n_full * k >= 65_536 {
-            configured_threads().min(panels).max(1)
-        } else {
-            1
-        };
-        parallel_for(panels, pack_threads, move |jp: usize| {
-            // SAFETY: each panel owns a disjoint range of `packed`, and `b`
-            // is immutable for the duration of this synchronous call.
-            unsafe {
-                let dst = pptr.get().add(jp * k * 16);
-                let src_col = jp * 16;
-                for p in 0..k {
-                    std::ptr::copy_nonoverlapping(
-                        bptr.get().add(p * n + src_col),
-                        dst.add(p * 16),
-                        16,
-                    );
-                }
-            }
-        });
-    }
-    packed
 }
 
 /// Native f32 matrix multiply: `c[m, n] = a[m, k] * b[k, n]`, all row-major
@@ -3242,8 +3386,17 @@ fn gemm_f32_impl(
         return;
     }
     let work = m * n * k;
+    // Small shapes are latency-bound: on SMT hosts using every logical CPU
+    // adds dispatch/synchronisation cost and hyperthread contention.  Cap
+    // small GEMMs at 4 workers, matching the packed/transposed kernels; large
+    // GEMMs still use the full pool.
+    let cap = if work < 16_000_000 {
+        configured_threads().min(4)
+    } else {
+        configured_threads()
+    };
     let threads = if work >= GEMM_PARALLEL_MIN_WORK {
-        configured_threads().min((m + 3) / 4).max(1)
+        cap.min((m + 3) / 4).max(1)
     } else {
         1
     };
@@ -3253,7 +3406,7 @@ fn gemm_f32_impl(
     // Pack B into 16-column panels (panel-major layout).  Only full panels are
     // packed; the remaining <16 columns are handled directly from `b`.
     let n_full = (n / 16) * 16;
-    let packed = pack_b_for_gemm(b, k, n, n_full);
+    let packed = pack_b_panels_f32(b, k, n);
 
     let a_ptr = SendConstF32(a.as_ptr());
     let b_ptr = SendConstF32(b.as_ptr());
@@ -3373,24 +3526,45 @@ fn gemm_f32_a_transposed_packed_impl(
         let r1 = (r0 + task_rows).min(m);
         if r0 < r1 {
             let band = r1 - r0;
-            let mut abuf = vec![0.0f32; band * k];
+            // Small bands (the common case: at most 16 rows by a few dozen
+            // columns) are gathered into a stack buffer; heap allocation per
+            // worker task showed up on latency-bound small GEMMs.
+            let ab_len = band * k;
+            // The stack buffer is intentionally left uninitialised: the gather
+            // below writes every element before `gemm_f32_packed_task` reads
+            // it, and zeroing up to 8 KiB per task was pure overhead on
+            // latency-bound GEMMs.
+            let mut stack_buf = std::mem::MaybeUninit::<[f32; 2048]>::uninit();
+            let mut heap_buf: Vec<f32> = Vec::new();
+            let abuf: *mut f32 = if ab_len <= 2048 {
+                stack_buf.as_mut_ptr() as *mut f32
+            } else {
+                heap_buf.resize(ab_len, 0.0);
+                heap_buf.as_mut_ptr()
+            };
             // Gather the band from the transposed source; reads are contiguous
             // along the band for each p, writes are row-major into abuf.
-            for p in 0..k {
-                let src_base = a_off + p * m + r0;
-                // SAFETY: indices are bounded by the assertions above and r0 + band <= m.
-                unsafe {
-                    let src = a_ptr.get().add(src_base);
+            // SAFETY: indices are bounded by the assertions above and
+            // r0 + band <= m, so every read lies inside `a` and every write
+            // inside the buffer (which has room for band * k elements).
+            unsafe {
+                let src_base = a_ptr.get().add(a_off + r0);
+                let dst = abuf;
+                for p in 0..k {
+                    let src = src_base.add(p * m);
+                    let mut d = p;
                     for li in 0..band {
-                        abuf[li * k + p] = *src.add(li);
+                        *dst.add(d) = *src.add(li);
+                        d += k;
                     }
                 }
             }
-            // SAFETY: abuf is row-major `band x k`, all inputs are alive, and
-            // distinct tasks write disjoint output row bands.
+            // SAFETY: abuf is row-major `band x k` and fully initialised by
+            // the gather above, all inputs are alive, and distinct tasks write
+            // disjoint output row bands.
             unsafe {
                 gemm_f32_packed_task(
-                    abuf.as_ptr(),
+                    abuf,
                     pb_ptr.get(),
                     c_ptr.get().add(r0 * n),
                     k,
@@ -3643,22 +3817,38 @@ pub fn gemm_f32_batched(
 
 /// Minimum elements in a row batch before the persistent row team is used.
 /// Below this size dispatch/wake-up latency exceeds the parallel speedup for
-/// softmax and normalisation rows, so the caller executes rows serially.
-pub const ROW_PARALLEL_MIN_ELEMS: usize = 32_768;
+/// the cheapest row kernels, so the caller executes rows serially.  Measured
+/// on the work-stealing pool (paired A/B against a 32_768 threshold): at
+/// >=4_096 elements softmax batches improve sharply because each row pays
+/// scalar `exp` calls (64x64: 10.0 us -> 3.9 us; 64x256: 29.6 us -> 8.8 us)
+/// and LayerNorm/RMSNorm batches at 64x256 also improve (7.1 -> 4.3 us and
+/// 5.3 -> 3.9 us); the only regressions are sub-microsecond RMSNorm rows
+/// (64x64: 2.6 -> 3.3 us), far outweighed by the softmax gains.
+pub const ROW_PARALLEL_MIN_ELEMS: usize = 4_096;
 
 /// Parallel row-wise helper: calls `f(row, &mut out[row*row_len..])` for every
 /// row.  Used by softmax / normalisation kernels so they share the persistent
 /// pool with GEMM instead of spawning threads per call.
 ///
 /// Batches below [`ROW_PARALLEL_MIN_ELEMS`] execute serially on the caller's
-/// thread.  Larger batches use at most [`physical_cores`] threads (never more
-/// than the configured thread count or the row count): for small row batches
-/// an SMT-oversubscribed team had bimodal latency (about 17 us hot versus
-/// 150 us when a helper wake-up stalled), while a physical-core team stays
-/// stable at the hot-path speed.
+/// thread.  Larger batches use up to [`physical_cores`] threads (never more
+/// than the row count), not [`configured_threads`].
+///
+/// Why cap at physical cores rather than using every logical CPU: on an SMT
+/// host a full logical team fills every hardware thread with spin-waiting
+/// pool participants, leaving no logical CPU headroom for the OS and any
+/// co-resident process.  A single preempted helper then holds the row job's
+/// completion counter for an entire scheduler quantum and the 16-32K element
+/// rows collapse from ~15-20 us to ~150 us or ~1.1 ms plateaus.  Measured with
+/// the persistent pool on the 4-core/8-thread host: with co-resident CPU load
+/// the logical team showed repeated 10-50x slow reps in every run (softmax
+/// 64x512 medians 0.56-0.86 ms in bad runs) and was never free of them, while
+/// the physical-core team stayed within 0.02-0.03 ms on every run (no slow
+/// reps in 6/9 runs; softmax 0.020 ms vs 0.015 ms best-case logical team).
+/// The small best-case SMT gain is far outweighed by the collapse risk.
 fn row_parallel_team(rows: usize, row_len: usize) -> usize {
     if rows.saturating_mul(row_len) >= ROW_PARALLEL_MIN_ELEMS {
-        configured_threads().min(physical_cores()).min(rows).max(1)
+        physical_cores().min(rows).max(1)
     } else {
         1
     }
@@ -3670,8 +3860,8 @@ where
 {
     let threads = row_parallel_team(rows, row_len);
     if threads <= 1 {
-        // Serial rows run directly on the caller's thread: no Arc job
-        // allocation, closure erasure or atomic row claiming.
+        // Serial rows run directly on the caller's thread: no closure erasure
+        // or atomic row claiming.
         for r in 0..rows {
             let dst = &mut out[r * row_len..(r + 1) * row_len];
             f(r, dst);
@@ -3680,24 +3870,25 @@ where
     }
     let out_ptr = SendMutF32(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
-    // SAFETY: closure reference is alive until dispatch_pool returns.
-    let f_dyn: &(dyn Fn(usize, &mut [f32]) + Sync) = &f;
-    let f_static: &'static (dyn Fn(usize, &mut [f32]) + Sync + 'static) =
-        unsafe { std::mem::transmute(f_dyn) };
-    let job: Job = Arc::new(move |_wid: usize| {
-        loop {
-            let r = next.fetch_add(1, Ordering::Relaxed);
-            if r >= rows {
-                break;
-            }
-            // SAFETY: every row index is claimed by exactly one worker, and the
-            // output slice is alive for the duration of the synchronous job.
+    // Claim small contiguous chunks so uniform rows keep good load balance
+    // (a late-waking helper simply finds no rows left) without one shared
+    // atomic read-modify-write per row.
+    let chunk = (rows / (threads * 8)).max(1);
+    dispatch_pool(threads, |_wid, _team| loop {
+        let start = next.fetch_add(chunk, Ordering::Relaxed);
+        if start >= rows {
+            break;
+        }
+        let end = start.saturating_add(chunk).min(rows);
+        for r in start..end {
+            // SAFETY: each chunk index range is claimed by exactly one worker,
+            // and the output slice is alive for the duration of the
+            // synchronous job.
             let row =
                 unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(r * row_len), row_len) };
-            f_static(r, row);
+            f(r, row);
         }
     });
-    dispatch_pool(threads, job);
 }
 
 #[cfg(test)]
@@ -3707,10 +3898,14 @@ mod tests {
     #[test]
     fn row_team_respects_threshold_rows_and_topology() {
         assert_eq!(row_parallel_team(0, 512), 1);
-        assert_eq!(row_parallel_team(64, 511), 1);
+        assert_eq!(row_parallel_team(64, 63), 1);
         assert_eq!(row_parallel_team(1, 1_000_000), 1);
-        let expected = configured_threads().min(physical_cores()).min(64).max(1);
+        let expected = physical_cores().min(64).max(1);
         assert_eq!(row_parallel_team(64, 512), expected);
+        // 64 rows x 64 cols = 4096 elements: at threshold, team is bounded by
+        // physical cores and row count.
+        assert_eq!(row_parallel_team(64, 64), expected);
+        assert_eq!(row_parallel_team(64, 63), 1);
         assert!(physical_cores() >= 1);
         assert!(physical_cores() <= configured_threads());
     }

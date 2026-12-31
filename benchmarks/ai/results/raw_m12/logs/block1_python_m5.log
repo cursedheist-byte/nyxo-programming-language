@@ -1,0 +1,35 @@
+== Python/NumPy Protocol 5.0 reference (Mission 5 rows) ==
+  python_version: 3.14.7
+  numpy_version: 2.5.2
+  blas_name: scipy-openblas
+  blas_version: 0.3.34.0.0
+  openblas_num_threads_env: 8
+  omp_num_threads_env: 8
+  logical_cpus: 8
+
+m5.uir.scalar.sum_loop.interpreter              14.569 ms         68.64 ops/s
+m5.uir.scalar.sum_loop.jit                      16.666 ms         60.00 ops/s
+m5.uir.bigint.factorial50.interpreter            0.003 ms     294117.65 ops/s
+m5.uir.scalar.float_loop.jit                    14.013 ms         71.36 ops/s
+m5.uir.cross_domain.scalar_tensor_mix            0.015 ms      68027.21 ops/s
+m5.uir.tensor.elem_chain.unfused                 0.548 ms       1823.65 ops/s
+m5.uir.tensor.elem_chain.fused                   0.552 ms       1811.92 ops/s
+m5.train.linear_mse_step.b32x64_f32              0.077 ms      12961.76 steps/s
+m5.aig_legacy.matmul.256x256_f32                 0.495 ms       2019.18 ops/s
+m5.aig_uir.matmul.256x256_f32                    0.501 ms       1996.21 ops/s
+m5.aig_legacy.softmax.64x512_f32                 0.322 ms       3105.59 ops/s
+m5.aig_uir.softmax.64x512_f32                    0.319 ms       3130.38 ops/s
+m5.aig_legacy.layernorm.64x256_f32               0.122 ms       8179.96 ops/s
+m5.aig_uir.layernorm.64x256_f32                  0.132 ms       7572.89 ops/s
+m5.aig_legacy.rmsnorm.64x256_f32                 0.057 ms      17513.13 ops/s
+m5.aig_uir.rmsnorm.64x256_f32                    0.057 ms      17621.15 ops/s
+m5.aig_legacy.mlp_relu.32x256x512_f32           42.814 ms         23.36 ops/s
+m5.aig_uir.mlp_relu.32x256x512_f32              23.593 ms         42.39 ops/s
+m5.aig_legacy.embedding.1024x64_idx32x8_f32      0.023 ms      42826.55 ops/s
+m5.aig_uir.embedding.1024x64_idx32x8_f32         0.023 ms      44150.11 ops/s
+m5.aig_legacy.attention_single_head.64x64_f32     0.226 ms       4432.62 ops/s
+m5.aig_uir.attention_single_head.64x64_f32       0.249 ms       4019.29 ops/s
+m5.aig_legacy.fused_elementwise.64x256_f32       0.193 ms       5174.64 ops/s
+m5.aig_uir.fused_elementwise.64x256_f32          0.265 ms       3777.15 ops/s
+
+wrote 24 benchmark rows to C:\Users\hp\.deepai-code\scratch\2026-12-07-nyxo-master-project-specification-development-ccdf4077\benchmarks\ai\results\raw_m12\block1_python_m5.json

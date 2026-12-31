@@ -870,3 +870,188 @@ Artifacts: `results/comparison_m11.{json,md}`,
    calls or heavy work during the campaign; more ABBA blocks for sub-ms
    rows), pin all Protocol 11.0 artifacts in frozen history, keep all
    earlier frozen artifacts byte-identical, and continue the loop.
+
+### Iteration 5 - lock-free epoch pool, typed-register UIR executor, allocation-focused wrappers and physical-core row teams; Protocol 12.0 (2027-01-01)
+
+**Baseline verified from current tree.** Protocol 11.0 `m11` was 23 WIN /
+1 LOSS / 0 TIE + 1 NYXO-ONLY with matched geomean S = 4.378564; `m10_frozen`
+was 23 WIN / 0 LOSS / 1 TIE + 1 NYXO-ONLY, S = 3.242705; contrast `m11` vs
+`m10_frozen` was 1 FASTER / 1 SLOWER / 23 NSD, all-row geomean 1.336476.
+Workspace tests before Iteration 5: 610 passed / 0 failed / 0 ignored across
+84 result lines at `6dbdac0`. The largest open defects were the softmax
+row-team fast-mode regression (23-30 us vs old 18-19 us fast mode), the BigInt
+factorial strict LOSS exposed by microsecond host noise, interpreter dispatch
+overhead on scalar/BigInt loops, per-call tensor/autograd/optimizer
+allocations, and the unvalidated thread-pool slow mode.
+
+**Implemented (all uncommitted at start of Iteration 5, now part of this
+commit):**
+- `crates/nyx_tensor/src/cpu.rs`: lock-free work-sharing pool rewrite with a
+  packed 64-bit `epoch` (32-bit generation + 32-bit participant count), a
+  `JobCell` borrowing the dispatcher's stack closure with no per-dispatch job
+  allocation/refcount, an atomic `remaining` completion counter, one CAS to
+  own the dispatch slot, selected-worker short spin with sticky
+  `Thread::park`/`unpark` parking, and a helper panic flag that is re-raised
+  by the dispatcher so panics propagate without poisoning the pool.
+  `row_parallel_team` now lowers `ROW_PARALLEL_MIN_ELEMS` from 32,768 to
+  4,096 and caps row teams at `min(physical_cores, rows)` (4 on this host);
+  small GEMMs cap at 4 workers; `pack_b_panels_*_into` helpers reuse packed-B
+  buffers with a 4x4 SSE2 transpose and stack-backed packed scratch.
+  `crates/nyx_tensor/tests/thread_pool.rs` grew to 9 tests, adding mixed
+  small/large teams without skipped work or counter wrap, panicking parallel
+  jobs leaving the pool usable, and helper panics propagating in every round.
+- `crates/nyx_uir/src/interp.rs`: verified scalar `FastTypedFunction`
+  executor with five unboxed register banks (Int/Bool/F64/F32/BigInt), flat
+  jump-table instruction stream, split-loop/diamond CFG lowering, liveness/
+  interference-based phi-copy scheduling and coalescing, compare-and-branch
+  fusion, loop-step superinstructions, `Cast Int -> BigInt` times `BigInt`
+  multiply fusion (no heap BigInt per factorial iteration), dead phi-source
+  move-instead-of-clone, per-thread reusable scratch, and fallback to the
+  dynamic executor on side effects or argument-kind mismatch with identical
+  results/errors/steps. `crates/nyx_uir/src/jit.rs` and `strategy.rs` try
+  this fast path without constructing an interpreter and avoid per-call
+  cache-key/profile allocations on interpreted paths; 15 interp tests and 2
+  new strategy tests cover banks, casts, branches, loops, fusions,
+  coalescing, mismatches and override behavior.
+- `crates/nyx_autograd/src/{lib,ops}.rs`, `crates/nyx_nn/src/{layers,optim}.rs`:
+  `Var::with_data` / `with_data_grad` / `last_dim`, thread-local reusable
+  `BackwardScratch`; `linear` and `mse_loss` borrow operands, keep only needed
+  backward snapshots and take the no-grad early return while preserving exact
+  F32 MSE summation; `Linear::forward` avoids building an effective LoRA
+  weight when no LoRA is attached; `Sgd::step` borrows parameter/gradient data
+  directly for the fused update.
+- `crates/nyx_tensor/src/lib.rs` and tests: allocation-free `Tensor::is_contiguous`
+  (no temporary stride vector); new `tests/is_contiguous.rs` checks reference
+  density semantics across views/broadcasts/empty/size-1 tensors and asserts
+  zero heap allocations for 1,000 contiguity/slice checks via a counting
+  global allocator; allocator-pool tests serialize around global counters.
+  Existing fused/autograd parity and batch-size invariants remain bit-exact.
+
+**Verification.** `cargo fmt --all -- --check` exit 0; `git diff --check`
+clean; all modified/new tracked-text files LF-only. Workspace tests after
+Iteration 5: **626 passed / 0 failed / 0 ignored across 86 result lines**
+(`cargo test --workspace --offline`, RC=0; log
+`E:/nyxo-target/scratch_objective/test_workspace_it5_final.log`; +16 tests).
+Release build pinned as
+`E:/nyxo-target/scratch_objective/nyx_ai_bench_m12_frozen.exe` (SHA-256
+`f7a4cf72b3f9640a36fb1c13022d792b5213fefd638b7efbf46090214bb38313`,
+11,262,539 bytes); smoke run matched the earlier m12 smoke on 25/25 rows with
+0 value mismatches excluding dynamic `process_memory`, provenance
+`harness_m12` / `nyx_ai_bench_m12` / `12.0`.
+
+**Protocol 12.0 (fresh, untouched frozen history).** New files under
+`benchmarks/ai/`: `benchmark_protocol_m12.json` (SHA-256
+`08206e3260c35384ef89420b4385233bc0d39073aa944d4a9d6c2637b6ca40e9`, 25 rows,
+297 frozen-history hashes = 250 inherited + 47 Protocol 11.0 evidence files),
+`harness_m12` (timing code identical to `harness_m11`; metadata only: package
+`nyx_ai_bench_m12`, harness path, protocol 12.0, header/comment text),
+`run_campaign_m12.py`, `compare_results_m12.py`,
+`AI_BENCHMARK_PROTOCOL_12.md`. Three sides on the same host: `m12` current
+Iteration 5 release, `m11_rebuild` clean checkout of `6dbdac0` rebuilt with
+frozen `harness_m11` (SHA-256
+`3a8bb3c4475934241b308dedcacff8ecd6c45c4b5c2f464012ddb96e887c880a`,
+11,148,437 bytes), and pinned `python_baseline_m5.py`. **Lost original m11
+disclosure:** the original Protocol 11.0 campaign binary (SHA-256
+`061709f705d971fddb71d973e28fba9ceeb537e36ccb676b2d7665e4bf56eddc`,
+11,148,878 bytes) was overwritten during Iteration 5 development builds and
+is unrecoverable; only committed Protocol 11.0 raw evidence/manifest hashes
+remain. `m11_rebuild` is disclosed as source-equivalent, not bit-identical,
+and Protocol 11.0 artifacts remain frozen byte-identical. 4 ABBA blocks x 3
+fresh processes = 12 children, 120 pooled samples per side/row, run
+2026-12-31T18:39:47Z to 18:40:26Z (~40 s), all exit 0, raw data in
+`results/raw_m12/`. Audit: **25/25 rows valid, 325/325 row checks passed, 0
+failed, 11/11 global checks, 9/9 protocol-audit checks, 297/297 frozen hashes,
+0 on-disk hash mismatches, `audit_ok=true`**. Artifacts:
+`results/comparison_m12.{json,md}`,
+`results/methodology_audit_m12.json`, `protocol12_manifest.json`,
+`PROTOCOL_12_SCORECARD.md`.
+
+**Protocol 12.0 results (host NOT quiet; disclosed):**
+
+- `m12` vs pinned manual CPython/NumPy: **24 WIN / 0 LOSS / 0 TIE + 1
+  NYXO-ONLY / 0 INVALID**; matched geomean **S = 6.054439** (n=24, context
+  only). Tier geomeans: runtime **3.738559** (5W), native **12.894726**
+  (2W), end-to-end **1.825860** (training W + AOT NYXO-ONLY), integrated
+  **6.902360** (16W). Domain geomeans: unified compiler/runtime 5.325189
+  (7W + 1 NYXO-ONLY), ML training 1.825860 (1W), numerical computing
+  6.902360 (16W).
+- Control `m11_rebuild` vs the same fresh Python samples: 24 WIN / 0 LOSS /
+  0 TIE + 1 NYXO-ONLY; matched geomean S = 4.709846 (runtime 1.915851, native
+  13.093516, end-to-end 1.449503, integrated 5.909677). Its Protocol 11.0
+  predecessor was 23W/1L +1 NYXO-ONLY, S = 4.378564 against different fresh
+  Python samples; cross-protocol absolute numbers are not substituted.
+- Code contrast `m12` vs `m11_rebuild` (attribution only): **12 FASTER / 1
+  SLOWER / 12 NO SIGNIFICANT DIFFERENCE / 0 INVALID**, all-row geomean
+  S = **1.274717** (n=25); tiers: runtime 1.951383 (3F/2NSD), native
+  0.984818 (2NSD), end-to-end 1.145484 (2NSD), integrated 1.167976
+  (9F/1S/6NSD); domains: G 1.520615, B 1.259645, A 1.167976. FASTER:
+  interpreter sum_loop 13.84385 -> 1.42680 ms, S = 9.7027, CI [9.065,
+  11.847], p = 0; BigInt factorial 0.00385 -> 0.00140 ms, S = 2.7500, CI
+  [2.500, 2.857], p = 0; cross_domain 0.00540 -> 0.00390 ms, S = 1.3846;
+  UIR matmul 0.45730 -> 0.40065 ms, S = 1.1414, CI [1.042, 1.274], p =
+  8.1e-5; softmax legacy/UIR S = 1.0586 / 1.0712; layernorm legacy/UIR
+  1.3900 / 1.4124; rmsnorm legacy/UIR 1.3973 / 1.4067; attention legacy/UIR
+  1.5101 / 1.5013. SLOWER (frozen, unresolved):
+  `m5.aig_uir.fused_elementwise.64x256_f32` 0.07720 -> 0.09305 ms,
+  S = 0.8297, CI [0.748, 0.958], p = 1e-6; its legacy sibling is NSD but
+  points slower (0.08980 -> 0.10245 ms, S = 0.8765). A pre-campaign
+  interleaved ABBA diagnostic on the identical binary hash (`abba_rowcap4`,
+  not protocol evidence) measured fused_elementwise 0.04330/0.04360 ms vs
+  m11_rebuild 0.05070/0.05055 ms (S = 1.1709/1.1594 faster), so host noise is
+  plausible; the frozen verdict stands and is Iteration 6 priority #1. NSD
+  watch items: elem_chain unfused/fused 0.21665 -> 0.24960 / 0.20850 ->
+  0.23630 ms (S = 0.8680 / 0.8824, ~13% slower point estimates), float_loop
+  JIT S = 0.9704, matmul legacy S = 1.0460, training S = 1.2596, embedding
+  S = 1.1508 / 1.1337.
+- **BigInt factorial loss resolved by real paired speedup, with reference
+  drift disclosed.** m12 1.40 us (block medians 1.5/1.4/1.5/1.4 us) vs fresh
+  Python 5.50 us -> S = 3.9286 WIN; m11_rebuild 3.85 us -> S = 1.4286 WIN;
+  contrast m12 is 2.75x faster than m11_rebuild. Protocol 11.0's Python
+  reference measured 3.50 us; the fresh Python samples drifted to 5.50 us
+  (blocks 3.4/5.1/6.5/5.6 us) under host load, so the fresh S = 3.93 is not
+  directly comparable to Protocol 11's S = 0.7527. The prior frozen LOSS
+  remains history; the paired 2.75x gain is the genuine new evidence.
+- **MLP win inflation disclosed.** m12 MLP S = 63.43 (legacy) / 47.12 (UIR)
+  is dominated by Python-side contention: Python MLP block medians legacy
+  42.81/0.49/25.16/21.92 ms and UIR 23.59/0.72/18.54/32.13 ms, while m12
+  is 0.33895/0.32320 ms. It is protocol-valid but not credible as a real
+  63x speedup; the code contrast shows MLP S = 1.0143 / 1.0523 NSD.
+- Legacy/UIR and unfused/fused pairs on m12: all 9 fingerprints
+  bit-identical; UIR/fused faster by point estimate on 7/9 pairs
+  (attention -1.0%, elem_chain -5.3%, embedding -3.9%, fused_elementwise
+  -9.2%, layernorm -3.0%, MLP -4.6%, softmax -1.3%); matmul +10.3%
+  (p=0.0090), rmsnorm +2.7% (p=0.0479).
+- **Host-load disclosure**: host remained busy throughout the campaign.
+  Block snapshots show Wazi Code (~320-321 CPU-s cumulative), `dotnet`
+  34.16 -> 58.31 -> 69.48 -> 83.95 CPU-s (+49.8 CPU-s in ~40 s, ~1.26 busy
+  cores), `opencode-cli` 41.75 -> 43.125 CPU-s, Unity ~24-24.8 CPU-s,
+  node-gyp ~19.75 CPU-s. Block wall times ~10.2/7.4/8.8/10.1 s, Python child
+  times 4.86/2.64/4.80/4.70 s. Raw excursions include Python MLP 0.49-42.81 ms
+  blocks and m12 sum_loop interpreter 1.12-2.25 ms vs m11_rebuild
+  10.32-20.70 ms. All correctness/fingerprint/training/AOT checks passed;
+  strict thresholds were not weakened and no benchmark-specific shortcuts
+  were added. The paired contrast is the reliable attribution view; a
+  quiet-host larger-block campaign is still required.
+- No framework-class comparison (PyTorch/JAX/TensorFlow/Triton/PEFT absent);
+  no GPU rows (CUDA toolkit/usable GPU unavailable; OpenCL subset not wired
+  into UIR/autograd/training); objective remains far from met.
+
+**Next (Iteration 6 priorities, in order):**
+1. Resolve the `fused_elementwise` strict SLOWER verdict and the elem_chain /
+   float_loop point slowdowns: run quiet interleaved probes, inspect the UIR
+   tensor-entry and typed-plan dispatch path for per-call/allocation
+   overhead, fix real regressions with parity tests, and re-verify.
+2. Attack the lowest-S matched rows: matmul legacy/UIR (S ~1.62-1.63),
+   training step (1.83), elem_chain (2.44/2.61), fused_elementwise legacy
+   (2.13), embedding (~2.85). Expand packed GEMM/small-matrix optimization,
+   reduce tensor-entry wrapper hops, and tighten training wrappers without
+   changing output bits.
+3. Continue interpreter/JIT/native performance: sum_loop JIT 1.068 ms,
+   float_loop JIT 1.949 ms, AOT e2e 6.835 ms; broaden native backend coverage
+   beyond the scalar subset, investigate startup/allocation overheads.
+4. Broaden real AI capability gaps: verifiable GPU/OpenCL integration only
+   where hardware/tools exist, real framework-class comparisons only where
+   ecosystems are installed, native coverage and developer tooling.
+5. Run a fresh quiet-host versioned Protocol 13.0 with more ABBA blocks for
+   sub-millisecond rows, freeze all Protocol 12.0 artifacts in history, keep
+   every earlier frozen artifact byte-identical, and continue the loop.

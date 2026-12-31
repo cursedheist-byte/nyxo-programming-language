@@ -1238,19 +1238,24 @@ impl Tensor {
     }
 
     pub fn is_contiguous(&self) -> bool {
-        if self.numel() <= 1 {
+        // Allocation-free equivalent of comparing `self.strides` against
+        // `contiguous_strides(&self.shape)`: this runs on every op dispatch
+        // (including each `as_f32_slice`), so the former temporary `Vec` was
+        // a measurable per-call cost on small tensors.
+        let mut n = 1usize;
+        for &dim in &self.shape {
+            n *= dim;
+        }
+        if n <= 1 {
             return true;
         }
-        let expected = contiguous_strides(&self.shape);
-        for ((&s, &e), &dim) in self
-            .strides
-            .iter()
-            .zip(expected.iter())
-            .zip(self.shape.iter())
-        {
-            if dim != 1 && s != e {
+        let mut acc = 1usize;
+        for d in (0..self.shape.len()).rev() {
+            let dim = self.shape[d];
+            if dim != 1 && self.strides[d] != acc {
                 return false;
             }
+            acc *= dim.max(1);
         }
         true
     }

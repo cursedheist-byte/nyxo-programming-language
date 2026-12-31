@@ -130,7 +130,6 @@ fn fused_sgd_f32(
             }
         }
     }
-    let shape = data.shape().to_vec();
     let wd_on = weight_decay != 0.0;
     let has_mom = momentum != 0.0;
     let wd = weight_decay as f32;
@@ -149,6 +148,8 @@ fn fused_sgd_f32(
         }
     }
 
+    // Only the general/transposed paths need an owned shape copy.
+    let shape = data.shape().to_vec();
     let mut out = Tensor::full(&shape, 0.0, DType::F32);
     let os = out.as_f32_slice_mut()?;
 
@@ -334,46 +335,55 @@ impl Optimizer for Sgd {
         let weight_decay = self.weight_decay;
         let nesterov = self.nesterov;
         with_no_grad(|| -> Result<()> {
-            for i in 0..self.params.len() {
-                let Some(mut g) = self.params[i].grad() else {
-                    continue;
-                };
-                let data = self.params[i].data();
-                if data.dtype() == DType::F32 && g.dtype() == DType::F32 {
-                    if let Some(updated) = fused_sgd_f32(
-                        &data,
-                        &g,
-                        lr,
-                        momentum,
-                        dampening,
-                        weight_decay,
-                        nesterov,
-                        &mut self.buffers[i],
-                    ) {
-                        self.params[i].var.set_data(updated)?;
-                        continue;
+            let params = &self.params;
+            let buffers = &mut self.buffers;
+            for i in 0..params.len() {
+                let var = &params[i].var;
+                // Borrow the parameter and gradient directly for the fused
+                // update; cloning both Tensors here only duplicated their
+                // shape/stride vectors on every optimiser step.
+                let updated = var.with_data_grad(|data, grad| -> Result<Option<Tensor>> {
+                    let Some(g) = grad else {
+                        return Ok(None);
+                    };
+                    if data.dtype() == DType::F32 && g.dtype() == DType::F32 {
+                        if let Some(updated) = fused_sgd_f32(
+                            data,
+                            g,
+                            lr,
+                            momentum,
+                            dampening,
+                            weight_decay,
+                            nesterov,
+                            &mut buffers[i],
+                        ) {
+                            return Ok(Some(updated));
+                        }
                     }
+                    let mut g = g.clone();
+                    if weight_decay != 0.0 {
+                        g = add_opt(&g, &T::mul_scalar(data, weight_decay)?)?;
+                    }
+                    if momentum != 0.0 {
+                        let buf = match &buffers[i] {
+                            Some(b) => T::add(
+                                &T::mul_scalar(b, momentum)?,
+                                &T::mul_scalar(&g, 1.0 - dampening)?,
+                            )?,
+                            None => g.clone(),
+                        };
+                        buffers[i] = Some(buf.clone());
+                        g = if nesterov {
+                            add_opt(&g, &T::mul_scalar(&buf, momentum)?)?
+                        } else {
+                            buf
+                        };
+                    }
+                    Ok(Some(T::sub(data, &T::mul_scalar(&g, lr)?)?))
+                })?;
+                if let Some(updated) = updated {
+                    var.set_data(updated)?;
                 }
-                if weight_decay != 0.0 {
-                    g = add_opt(&g, &T::mul_scalar(&data, weight_decay)?)?;
-                }
-                if momentum != 0.0 {
-                    let buf = match &self.buffers[i] {
-                        Some(b) => T::add(
-                            &T::mul_scalar(b, momentum)?,
-                            &T::mul_scalar(&g, 1.0 - dampening)?,
-                        )?,
-                        None => g.clone(),
-                    };
-                    self.buffers[i] = Some(buf.clone());
-                    g = if nesterov {
-                        add_opt(&g, &T::mul_scalar(&buf, momentum)?)?
-                    } else {
-                        buf
-                    };
-                }
-                let updated = T::sub(&data, &T::mul_scalar(&g, lr)?)?;
-                self.params[i].var.set_data(updated)?;
             }
             Ok(())
         })
