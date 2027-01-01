@@ -244,6 +244,217 @@ fn add_interference(adj: &mut [u64], w: usize, a: usize, b: usize) {
     adj[b * w + a / 64] |= 1u64 << (a % 64);
 }
 
+/// Side-effect-free, non-trapping scalar instructions that may be reordered
+/// inside a straight-line basic-block region to shorten live ranges and make
+/// loop-carried values coalesce with their phi destinations.
+fn is_pure_schedulable(inst: &Inst) -> bool {
+    match inst {
+        Inst::Const(Const::BigInt(_)) => false,
+        Inst::Const(_) | Inst::Copy(_) | Inst::Cast { .. } | Inst::Un { .. } | Inst::Cmp { .. } => {
+            true
+        }
+        Inst::Bin { op, .. } => !op.may_trap() && !matches!(op, BinOp::Shl | BinOp::Shr),
+        _ => false,
+    }
+}
+
+fn schedule_pure_region(f: &Function, vals: &[ValueId], is_phi: &[bool]) -> Vec<ValueId> {
+    let m = vals.len();
+    if m <= 1 {
+        return vals.to_vec();
+    }
+    let nvals = f.values.len();
+    let mut pos: Vec<Option<usize>> = vec![None; nvals];
+    for (i, &v) in vals.iter().enumerate() {
+        if (v as usize) < nvals {
+            pos[v as usize] = Some(i);
+        }
+    }
+    let mut indeg = vec![0usize; m];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut prio: Vec<(usize, usize)> = vec![(0, 0); m];
+    for (i, &v) in vals.iter().enumerate() {
+        let mut uses = Vec::new();
+        f.values[v as usize]
+            .inst
+            .for_each_use(&mut |u| uses.push(u));
+        let mut deps: Vec<usize> = Vec::new();
+        let mut phi_uses = 0usize;
+        let mut ext_uses = 0usize;
+        for &u in &uses {
+            if (u as usize) < nvals {
+                if is_phi[u as usize] {
+                    phi_uses += 1;
+                }
+                match pos[u as usize] {
+                    Some(j) => {
+                        if j != i && !deps.contains(&j) {
+                            deps.push(j);
+                        }
+                    }
+                    None => ext_uses += 1,
+                }
+            }
+        }
+        for j in deps {
+            indeg[i] += 1;
+            dependents[j].push(i);
+        }
+        prio[i] = (phi_uses, ext_uses);
+    }
+    let mut done = vec![false; m];
+    let mut out = Vec::with_capacity(m);
+    for _ in 0..m {
+        let mut best: Option<usize> = None;
+        for i in 0..m {
+            if done[i] || indeg[i] != 0 {
+                continue;
+            }
+            best = match best {
+                None => Some(i),
+                Some(b) => {
+                    let ki = (prio[i].0, prio[i].1, std::cmp::Reverse(i));
+                    let kb = (prio[b].0, prio[b].1, std::cmp::Reverse(b));
+                    if ki > kb {
+                        Some(i)
+                    } else {
+                        Some(b)
+                    }
+                }
+            };
+        }
+        let pick = match best {
+            Some(i) => i,
+            None => match (0..m).find(|&k| !done[k]) {
+                Some(k) => k,
+                None => break,
+            },
+        };
+        done[pick] = true;
+        out.push(vals[pick]);
+        for &d in &dependents[pick] {
+            indeg[d] = indeg[d].saturating_sub(1);
+        }
+    }
+    out
+}
+
+fn scheduled_block_order(f: &Function, b: usize) -> Vec<ValueId> {
+    let block = &f.blocks[b];
+    let mut is_phi = vec![false; f.values.len()];
+    for &v in &block.insts {
+        if matches!(f.values[v as usize].inst, Inst::Phi(_)) {
+            is_phi[v as usize] = true;
+        }
+    }
+    let mut out = Vec::with_capacity(block.insts.len());
+    let mut region: Vec<ValueId> = Vec::new();
+    for &v in &block.insts {
+        if is_pure_schedulable(&f.values[v as usize].inst) {
+            region.push(v);
+        } else {
+            if !region.is_empty() {
+                out.extend(schedule_pure_region(f, &region, &is_phi));
+                region.clear();
+            }
+            out.push(v);
+        }
+    }
+    if !region.is_empty() {
+        out.extend(schedule_pure_region(f, &region, &is_phi));
+    }
+    out
+}
+
+fn cmp_operands_fusable(f: &Function, lhs: ValueId, rhs: ValueId) -> bool {
+    let lt = f.values.get(lhs as usize).map(|v| &v.ty);
+    let rt = f.values.get(rhs as usize).map(|v| &v.ty);
+    match (lt, rt) {
+        (Some(Ty::Int) | Some(Ty::Bool), Some(Ty::Int) | Some(Ty::Bool)) => true,
+        (Some(Ty::Float64), Some(Ty::Float64)) => true,
+        (Some(Ty::Float32), Some(Ty::Float32)) => true,
+        _ => false,
+    }
+}
+
+struct FunctionAnalysis {
+    orders: Vec<Vec<ValueId>>,
+    fused_cmps: Vec<Option<ValueId>>,
+}
+
+fn analyze_function(f: &Function) -> FunctionAnalysis {
+    let orders: Vec<Vec<ValueId>> = (0..f.blocks.len())
+        .map(|b| scheduled_block_order(f, b))
+        .collect();
+    let n = f.values.len();
+    let mut uses = vec![0u32; n];
+    for block in &f.blocks {
+        for &v in &block.insts {
+            f.values[v as usize].inst.for_each_use(&mut |u| {
+                if let Some(cnt) = uses.get_mut(u as usize) {
+                    *cnt = cnt.saturating_add(1);
+                }
+            });
+        }
+        block.term.for_each_use(&mut |u| {
+            if let Some(cnt) = uses.get_mut(u as usize) {
+                *cnt = cnt.saturating_add(1);
+            }
+        });
+    }
+    let mut fused_cmps = vec![None; f.blocks.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        if let Term::CondBr { cond, .. } = &block.term {
+            if orders[b].last().copied() != Some(*cond) {
+                continue;
+            }
+            if uses.get(*cond as usize).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let val = match f.values.get(*cond as usize) {
+                Some(v) => v,
+                None => continue,
+            };
+            if !matches!(val.ty, Ty::Bool) {
+                continue;
+            }
+            if let Inst::Cmp { lhs, rhs, .. } = &val.inst {
+                if cmp_operands_fusable(f, *lhs, *rhs) {
+                    fused_cmps[b] = Some(*cond);
+                }
+            }
+        }
+    }
+    FunctionAnalysis { orders, fused_cmps }
+}
+
+fn add_hint(hints: &mut [Vec<usize>], v: ValueId, pref: ValueId, n: usize) {
+    let vi = v as usize;
+    let pi = pref as usize;
+    if vi == pi || vi >= n || pi >= n {
+        return;
+    }
+    if !hints[vi].contains(&pi) {
+        hints[vi].push(pi);
+    }
+}
+
+fn color_is_free(adj: &[u64], w: usize, n: usize, colors: &[i16], v: usize, c: i16) -> bool {
+    let row = &adj[v * w..(v + 1) * w];
+    for (wi, &word) in row.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let q = wi * 64 + tz;
+            if q < n && colors[q] == c {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Perform a linear-scan-independent graph-colouring pass for scalar values.
 ///
 /// Liveness is computed exactly over the CFG (with phi operands modelled as
@@ -252,7 +463,7 @@ fn add_interference(adj: &mut [u64], w: usize, a: usize, b: usize) {
 /// greedily in descending-degree order.  Uncoloured values remain in their
 /// dedicated stack slot, so register pressure only changes speed, never
 /// semantics.
-fn allocate_registers(f: &Function) -> Allocation {
+fn allocate_registers(f: &Function, analysis: &FunctionAnalysis) -> Allocation {
     let n = f.values.len();
     let mut alloc = Allocation {
         locs: (0..n).map(Loc::Stack).collect(),
@@ -263,9 +474,10 @@ fn allocate_registers(f: &Function) -> Allocation {
         return alloc;
     }
     let nb = f.blocks.len();
-    if nb == 0 {
+    if nb == 0 || analysis.orders.len() != nb {
         return alloc;
     }
+    let orders = &analysis.orders;
     let w = bitset_words(n);
     let classes: Vec<ValueClass> = f.values.iter().map(|v| value_class(&v.ty)).collect();
     let mut used = vec![false; n];
@@ -283,8 +495,16 @@ fn allocate_registers(f: &Function) -> Allocation {
             }
         });
     }
+    let mut fused_flag = vec![false; n];
+    for fc in &analysis.fused_cmps {
+        if let Some(v) = fc {
+            if (*v as usize) < n {
+                fused_flag[*v as usize] = true;
+            }
+        }
+    }
     let eligible: Vec<bool> = (0..n)
-        .map(|v| used[v] && classes[v] != ValueClass::Other)
+        .map(|v| used[v] && classes[v] != ValueClass::Other && !fused_flag[v])
         .collect();
 
     // Phi sources are uses on the edge from their predecessor block.
@@ -306,13 +526,13 @@ fn allocate_registers(f: &Function) -> Allocation {
     for b in 0..nb {
         let block = &f.blocks[b];
         let mut local_def = vec![0u64; w];
-        for &v in &block.insts {
+        for &v in &orders[b] {
             if matches!(f.values[v as usize].inst, Inst::Phi(_)) {
                 bs_set(&mut defs[b], v as usize);
                 bs_set(&mut local_def, v as usize);
             }
         }
-        for &v in &block.insts {
+        for &v in &orders[b] {
             let inst = &f.values[v as usize].inst;
             if matches!(inst, Inst::Phi(_)) {
                 continue;
@@ -384,7 +604,7 @@ fn allocate_registers(f: &Function) -> Allocation {
                 bs_set(&mut live, u as usize);
             }
         });
-        for &v in block.insts.iter().rev() {
+        for &v in orders[b].iter().rev() {
             let val = &f.values[v as usize];
             if matches!(val.inst, Inst::Phi(_)) {
                 continue;
@@ -398,8 +618,7 @@ fn allocate_registers(f: &Function) -> Allocation {
                 }
             });
         }
-        let mut phi_vals: Vec<usize> = block
-            .insts
+        let mut phi_vals: Vec<usize> = orders[b]
             .iter()
             .map(|v| *v as usize)
             .filter(|v| matches!(f.values[*v].inst, Inst::Phi(_)))
@@ -427,6 +646,34 @@ fn allocate_registers(f: &Function) -> Allocation {
             let (a, b) = (f.params[i] as usize, f.params[j] as usize);
             if a < n && b < n && eligible[a] && eligible[b] && classes[a] == classes[b] {
                 add_interference(&mut adj, w, a, b);
+            }
+        }
+    }
+
+    // Copy-coalescing hints: results prefer the location of their source
+    // operand/copy source, and loop-edge phi sources prefer their phi
+    // destination.  Hints are only applied when the colour is not used by an
+    // interfering neighbour, so they can never invalidate the colouring.
+    let mut hints: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (vi, val) in f.values.iter().enumerate() {
+        match &val.inst {
+            Inst::Copy(x) => add_hint(&mut hints, vi as ValueId, *x, n),
+            Inst::Cast { value, .. } | Inst::Un { value, .. } => {
+                add_hint(&mut hints, vi as ValueId, *value, n)
+            }
+            Inst::Bin { lhs, rhs, .. } => {
+                add_hint(&mut hints, vi as ValueId, *lhs, n);
+                add_hint(&mut hints, vi as ValueId, *rhs, n);
+            }
+            _ => {}
+        }
+    }
+    for block in &f.blocks {
+        for &v in &block.insts {
+            if let Inst::Phi(incoming) = &f.values[v as usize].inst {
+                for (_, src) in incoming {
+                    add_hint(&mut hints, *src, v, n);
+                }
             }
         }
     }
@@ -471,6 +718,37 @@ fn allocate_registers(f: &Function) -> Allocation {
                 }
             }
         }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for v in 0..n {
+            if !eligible[v] || classes[v] != class {
+                continue;
+            }
+            for &pref in &hints[v] {
+                if pref < n && eligible[pref] && classes[pref] == class && pref != v {
+                    pairs.push((v, pref));
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut changed = false;
+            for &(v, pref) in &pairs {
+                let cv = colors[v];
+                let cp = colors[pref];
+                if cv == cp {
+                    continue;
+                }
+                if cp >= 0 && color_is_free(&adj, w, n, &colors, v, cp) {
+                    colors[v] = cp;
+                    changed = true;
+                } else if cv >= 0 && color_is_free(&adj, w, n, &colors, pref, cv) {
+                    colors[pref] = cv;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         for &v in &order {
             let c = colors[v];
             if c < 0 {
@@ -504,6 +782,19 @@ fn scalar_ty_supported(ty: &Ty) -> bool {
         ty,
         Ty::None | Ty::Bool | Ty::Int | Ty::Float32 | Ty::Float64 | Ty::Str | Ty::Tensor(_)
     )
+}
+
+/// Return the immediate encoding of a constant Int/Bool value when it fits in
+/// a signed 32-bit x86 immediate operand (the hardware sign-extends it for
+/// 64-bit operations).
+fn int_const_i32(f: &Function, v: ValueId) -> Option<i32> {
+    match &f.values.get(v as usize)?.inst {
+        Inst::Const(Const::Int(x)) if *x >= i32::MIN as i64 && *x <= i32::MAX as i64 => {
+            Some(*x as i32)
+        }
+        Inst::Const(Const::Bool(b)) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
 }
 
 struct ModuleEmitter {
@@ -589,6 +880,178 @@ impl ModuleEmitter {
         let insn = self.float_move(&f.values[v as usize].ty);
         let op = self.float_operand(f, v);
         let _ = writeln!(self.code, "  {} {}, {}", insn, op, xmm);
+    }
+
+    /// Materialise the operand comparison flags for an Int/Bool/Float Cmp.
+    fn emit_cmp_flags(&mut self, f: &Function, lhs: ValueId, rhs: ValueId) {
+        let lt = f.values[lhs as usize].ty.clone();
+        let rt = f.values[rhs as usize].ty.clone();
+        let lt_is_f64 = matches!(lt, Ty::Float64);
+        match (lt, rt) {
+            (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool) => {
+                let lhs_op = self.gpr_operand(lhs);
+                let rhs_op = self.gpr_operand(rhs);
+                if let Some(imm) = int_const_i32(f, rhs) {
+                    let _ = writeln!(self.code, "  cmp {}, {}", lhs_op, imm);
+                } else if let Loc::Gpr(r) = self.loc(lhs) {
+                    let _ = writeln!(self.code, "  cmp {}, {}", CALLEE_GPRS[r as usize], rhs_op);
+                } else {
+                    self.emit_load_gpr(lhs, "rax");
+                    let _ = writeln!(self.code, "  cmp rax, {}", rhs_op);
+                }
+            }
+            (Ty::Float64, Ty::Float64) | (Ty::Float32, Ty::Float32) => {
+                let ucom = if lt_is_f64 { "ucomisd" } else { "ucomiss" };
+                let rhs_op = self.float_operand(f, rhs);
+                if let Loc::Xmm(r) = self.loc(lhs) {
+                    let _ = writeln!(
+                        self.code,
+                        "  {} {}, {}",
+                        ucom, CALLEE_XMMS[r as usize], rhs_op
+                    );
+                } else {
+                    self.emit_load_float(f, lhs, "xmm0");
+                    let _ = writeln!(self.code, "  {} xmm0, {}", ucom, rhs_op);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_fused_cmp_setup(&mut self, f: &Function, cmpv: ValueId) -> (CmpOp, bool) {
+        match &f.values[cmpv as usize].inst {
+            Inst::Cmp { op, lhs, rhs } => {
+                let is_float = matches!(f.values[*lhs as usize].ty, Ty::Float64 | Ty::Float32);
+                self.emit_cmp_flags(f, *lhs, *rhs);
+                (*op, is_float)
+            }
+            _ => unreachable!("fused comparison is not a Cmp instruction"),
+        }
+    }
+
+    fn emit_jump_if_cond_true(&mut self, op: CmpOp, is_float: bool, target: &str) {
+        if !is_float {
+            let jcc = match op {
+                CmpOp::Eq => "je",
+                CmpOp::NotEq => "jne",
+                CmpOp::Lt => "jl",
+                CmpOp::LtE => "jle",
+                CmpOp::Gt => "jg",
+                CmpOp::GtE => "jge",
+            };
+            let _ = writeln!(self.code, "  {} {}", jcc, target);
+            return;
+        }
+        match op {
+            CmpOp::Eq => {
+                let skip = self.fresh("fcmp_t");
+                let _ = writeln!(self.code, "  jp {}", skip);
+                let _ = writeln!(self.code, "  je {}", target);
+                let _ = writeln!(self.code, "{}:", skip);
+            }
+            CmpOp::NotEq => {
+                let _ = writeln!(self.code, "  jp {}", target);
+                let _ = writeln!(self.code, "  jne {}", target);
+            }
+            CmpOp::Lt => {
+                let skip = self.fresh("fcmp_t");
+                let _ = writeln!(self.code, "  jp {}", skip);
+                let _ = writeln!(self.code, "  jb {}", target);
+                let _ = writeln!(self.code, "{}:", skip);
+            }
+            CmpOp::LtE => {
+                let skip = self.fresh("fcmp_t");
+                let _ = writeln!(self.code, "  jp {}", skip);
+                let _ = writeln!(self.code, "  jbe {}", target);
+                let _ = writeln!(self.code, "{}:", skip);
+            }
+            CmpOp::Gt => {
+                let _ = writeln!(self.code, "  ja {}", target);
+            }
+            CmpOp::GtE => {
+                let _ = writeln!(self.code, "  jae {}", target);
+            }
+        }
+    }
+
+    fn emit_jump_if_cond_false(&mut self, op: CmpOp, is_float: bool, target: &str) {
+        if !is_float {
+            let jcc = match op {
+                CmpOp::Eq => "jne",
+                CmpOp::NotEq => "je",
+                CmpOp::Lt => "jge",
+                CmpOp::LtE => "jg",
+                CmpOp::Gt => "jle",
+                CmpOp::GtE => "jl",
+            };
+            let _ = writeln!(self.code, "  {} {}", jcc, target);
+            return;
+        }
+        match op {
+            CmpOp::Eq => {
+                let _ = writeln!(self.code, "  jp {}", target);
+                let _ = writeln!(self.code, "  jne {}", target);
+            }
+            CmpOp::NotEq => {
+                let ltrue = self.fresh("fcmp_t");
+                let _ = writeln!(self.code, "  jp {}", ltrue);
+                let _ = writeln!(self.code, "  jne {}", ltrue);
+                let _ = writeln!(self.code, "  jmp {}", target);
+                let _ = writeln!(self.code, "{}:", ltrue);
+            }
+            CmpOp::Lt => {
+                let _ = writeln!(self.code, "  jae {}", target);
+                let _ = writeln!(self.code, "  jp {}", target);
+            }
+            CmpOp::LtE => {
+                let _ = writeln!(self.code, "  ja {}", target);
+                let _ = writeln!(self.code, "  jp {}", target);
+            }
+            CmpOp::Gt => {
+                let _ = writeln!(self.code, "  jbe {}", target);
+            }
+            CmpOp::GtE => {
+                let _ = writeln!(self.code, "  jb {}", target);
+            }
+        }
+    }
+
+    fn emit_bool_test(&mut self, cond: ValueId) {
+        match self.loc(cond) {
+            Loc::Gpr(r) => {
+                let reg = CALLEE_GPRS[r as usize];
+                let _ = writeln!(self.code, "  test {}, {}", reg, reg);
+            }
+            _ => {
+                self.emit_load_gpr(cond, "rax");
+                self.code.push_str("  test rax, rax\n");
+            }
+        }
+    }
+
+    fn edge_needs_copies(&self, f: &Function, from: BlockId, to: BlockId) -> Result<bool> {
+        let target = f
+            .blocks
+            .get(to as usize)
+            .ok_or_else(|| UirError::unsupported(format!("branch to missing bb{}", to)))?;
+        for &v in &target.insts {
+            if let Inst::Phi(incoming) = &f.values[v as usize].inst {
+                let src = incoming
+                    .iter()
+                    .find(|(p, _)| *p == from)
+                    .map(|(_, s)| *s)
+                    .ok_or_else(|| {
+                        UirError::unsupported(format!(
+                            "phi v{} in bb{} has no incoming edge from bb{}",
+                            v, to, from
+                        ))
+                    })?;
+                if self.loc(v) != self.loc(src) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn float_slot_operand(ty: &Ty, slot: usize) -> String {
@@ -713,7 +1176,8 @@ impl ModuleEmitter {
     }
 
     fn emit_function(&mut self, fidx: usize, f: &Function) -> Result<()> {
-        let alloc = allocate_registers(f);
+        let analysis = analyze_function(f);
+        let alloc = allocate_registers(f, &analysis);
         let used_gprs = alloc.used_gprs;
         let used_xmms = alloc.used_xmms;
         self.locs = alloc.locs;
@@ -785,28 +1249,65 @@ impl ModuleEmitter {
 
         for (bi, block) in f.blocks.iter().enumerate() {
             let _ = writeln!(self.code, "L_f{}_bb{}:", fidx, bi);
-            for &v in &block.insts {
+            let next_idx = bi + 1;
+            for &v in &analysis.orders[bi] {
+                if analysis.fused_cmps[bi] == Some(v) {
+                    continue;
+                }
                 self.emit_inst(fidx, f, v, call_ret_slot, &epi, &trap)?;
             }
             match &block.term {
                 Term::Br(t) => {
-                    self.emit_phi_copies(f, bi as BlockId, *t, phi_tmp_base, max_phis)?;
-                    let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, t);
+                    let bi_id = bi as BlockId;
+                    if self.edge_needs_copies(f, bi_id, *t)? {
+                        self.emit_phi_copies(f, bi_id, *t, phi_tmp_base, max_phis)?;
+                    }
+                    if *t as usize != next_idx {
+                        let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, t);
+                    }
                 }
                 Term::CondBr {
                     cond,
                     then_block,
                     else_block,
                 } => {
-                    let else_edge = self.fresh(&format!("f{}_else", fidx));
-                    self.emit_load_gpr(*cond, "rax");
-                    self.code.push_str("  test rax, rax\n");
-                    let _ = writeln!(self.code, "  jz {}", else_edge);
-                    self.emit_phi_copies(f, bi as BlockId, *then_block, phi_tmp_base, max_phis)?;
-                    let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, then_block);
-                    let _ = writeln!(self.code, "{}:", else_edge);
-                    self.emit_phi_copies(f, bi as BlockId, *else_block, phi_tmp_base, max_phis)?;
-                    let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, else_block);
+                    let bi_id = bi as BlockId;
+                    let then_copies = self.edge_needs_copies(f, bi_id, *then_block)?;
+                    let else_copies = self.edge_needs_copies(f, bi_id, *else_block)?;
+                    if !then_copies {
+                        let then_label = format!("L_f{}_bb{}", fidx, then_block);
+                        if let Some(cmpv) = analysis.fused_cmps[bi] {
+                            let (op, is_float) = self.emit_fused_cmp_setup(f, cmpv);
+                            self.emit_jump_if_cond_true(op, is_float, &then_label);
+                        } else {
+                            self.emit_bool_test(*cond);
+                            let _ = writeln!(self.code, "  jnz {}", then_label);
+                        }
+                        if else_copies {
+                            self.emit_phi_copies(f, bi_id, *else_block, phi_tmp_base, max_phis)?;
+                        }
+                        if *else_block as usize != next_idx {
+                            let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, else_block);
+                        }
+                    } else {
+                        let else_edge = self.fresh(&format!("f{}_else", fidx));
+                        if let Some(cmpv) = analysis.fused_cmps[bi] {
+                            let (op, is_float) = self.emit_fused_cmp_setup(f, cmpv);
+                            self.emit_jump_if_cond_false(op, is_float, &else_edge);
+                        } else {
+                            self.emit_bool_test(*cond);
+                            let _ = writeln!(self.code, "  jz {}", else_edge);
+                        }
+                        self.emit_phi_copies(f, bi_id, *then_block, phi_tmp_base, max_phis)?;
+                        let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, then_block);
+                        let _ = writeln!(self.code, "{}:", else_edge);
+                        if else_copies {
+                            self.emit_phi_copies(f, bi_id, *else_block, phi_tmp_base, max_phis)?;
+                        }
+                        if *else_block as usize != next_idx {
+                            let _ = writeln!(self.code, "  jmp L_f{}_bb{}", fidx, else_block);
+                        }
+                    }
                 }
                 Term::Return(Some(v)) => {
                     let ty = &f.values[*v as usize].ty;
@@ -966,29 +1467,71 @@ impl ModuleEmitter {
             Inst::Param(_, _) | Inst::Phi(_) => Ok(()),
             Inst::Const(c) => {
                 match c {
-                    Const::Int(x) => {
-                        let _ = writeln!(self.code, "  mov rax, 0{:016X}h", *x as u64);
-                        self.emit_store_gpr(v, "rax");
-                    }
-                    Const::Bool(b) => {
-                        let _ = writeln!(self.code, "  mov eax, {}", if *b { 1 } else { 0 });
-                        self.emit_store_gpr(v, "rax");
-                    }
-                    Const::Float64(x) => {
-                        let _ = writeln!(self.code, "  mov rax, 0{:016X}h", x.to_bits());
-                        self.code.push_str("  movq xmm0, rax\n");
-                        self.emit_store_float(f, v, "xmm0");
-                    }
-                    Const::Float32(x) => {
-                        let _ = writeln!(self.code, "  mov eax, 0{:08X}h", x.to_bits());
-                        self.code.push_str("  movd xmm0, eax\n");
-                        self.emit_store_float(f, v, "xmm0");
-                    }
+                    Const::Int(x) => match self.loc(v) {
+                        Loc::Gpr(r) => {
+                            let _ = writeln!(
+                                self.code,
+                                "  mov {}, 0{:016X}h",
+                                CALLEE_GPRS[r as usize], *x as u64
+                            );
+                        }
+                        _ => {
+                            let _ = writeln!(self.code, "  mov rax, 0{:016X}h", *x as u64);
+                            self.emit_store_gpr(v, "rax");
+                        }
+                    },
+                    Const::Bool(b) => match self.loc(v) {
+                        Loc::Gpr(r) => {
+                            let _ = writeln!(
+                                self.code,
+                                "  mov {}, {}",
+                                CALLEE_GPRS[r as usize],
+                                if *b { 1 } else { 0 }
+                            );
+                        }
+                        _ => {
+                            let _ = writeln!(self.code, "  mov eax, {}", if *b { 1 } else { 0 });
+                            self.emit_store_gpr(v, "rax");
+                        }
+                    },
+                    Const::Float64(x) => match self.loc(v) {
+                        Loc::Xmm(r) => {
+                            let _ = writeln!(self.code, "  mov rax, 0{:016X}h", x.to_bits());
+                            let _ = writeln!(self.code, "  movq {}, rax", CALLEE_XMMS[r as usize]);
+                        }
+                        _ => {
+                            let _ = writeln!(self.code, "  mov rax, 0{:016X}h", x.to_bits());
+                            self.code.push_str("  movq xmm0, rax\n");
+                            self.emit_store_float(f, v, "xmm0");
+                        }
+                    },
+                    Const::Float32(x) => match self.loc(v) {
+                        Loc::Xmm(r) => {
+                            let _ = writeln!(self.code, "  mov eax, 0{:08X}h", x.to_bits());
+                            let _ = writeln!(self.code, "  movd {}, eax", CALLEE_XMMS[r as usize]);
+                        }
+                        _ => {
+                            let _ = writeln!(self.code, "  mov eax, 0{:08X}h", x.to_bits());
+                            self.code.push_str("  movd xmm0, eax\n");
+                            self.emit_store_float(f, v, "xmm0");
+                        }
+                    },
                     Const::None | Const::Str(_) => {
                         // Strings are resolved by `print` directly from their data
                         // label; the slot itself holds a harmless placeholder.
-                        self.code.push_str("  xor eax, eax\n");
-                        self.emit_store_gpr(v, "rax");
+                        match self.loc(v) {
+                            Loc::Gpr(r) => {
+                                let _ = writeln!(
+                                    self.code,
+                                    "  xor {}, {}",
+                                    CALLEE_GPRS[r as usize], CALLEE_GPRS[r as usize]
+                                );
+                            }
+                            _ => {
+                                self.code.push_str("  xor eax, eax\n");
+                                self.emit_store_gpr(v, "rax");
+                            }
+                        }
                     }
                     other => {
                         return Err(UirError::unsupported(format!(
@@ -1007,8 +1550,7 @@ impl ModuleEmitter {
                 let from = f.values[*value as usize].ty.clone();
                 match (from.clone(), to.clone()) {
                     (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Bool, Ty::Int) => {
-                        self.emit_load_gpr(*value, "rax");
-                        self.emit_store_gpr(v, "rax");
+                        self.emit_move_loc(&Ty::Int, self.loc(v), self.loc(*value))?;
                     }
                     (Ty::Int, Ty::Bool) => {
                         self.emit_load_gpr(*value, "rax");
@@ -1143,9 +1685,7 @@ impl ModuleEmitter {
                 let rt = &f.values[*rhs as usize].ty;
                 match (lt, rt) {
                     (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool) => {
-                        self.emit_load_gpr(*lhs, "rax");
-                        self.emit_load_gpr(*rhs, "rcx");
-                        self.code.push_str("  cmp rax, rcx\n");
+                        self.emit_cmp_flags(f, *lhs, *rhs);
                         let set = match op {
                             CmpOp::Eq => "sete",
                             CmpOp::NotEq => "setne",
@@ -1159,11 +1699,7 @@ impl ModuleEmitter {
                         self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float64, Ty::Float64) | (Ty::Float32, Ty::Float32) => {
-                        let is64 = matches!(lt, Ty::Float64);
-                        let ucom = if is64 { "ucomisd" } else { "ucomiss" };
-                        let rhs_op = self.float_operand(f, *rhs);
-                        self.emit_load_float(f, *lhs, "xmm0");
-                        let _ = writeln!(self.code, "  {} xmm0, {}", ucom, rhs_op);
+                        self.emit_cmp_flags(f, *lhs, *rhs);
                         match op {
                             CmpOp::Eq => self.code.push_str("  sete al\n  setnp dl\n  and al, dl\n"),
                             CmpOp::NotEq => self.code.push_str("  setne al\n  setp dl\n  or al, dl\n"),
@@ -1488,6 +2024,133 @@ impl ModuleEmitter {
         trap: &str,
         f: &Function,
     ) -> Result<()> {
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let vloc = self.loc(v);
+                let lhs_loc = self.loc(lhs);
+                let rhs_loc = self.loc(rhs);
+                let lop = self.gpr_operand(lhs);
+                let rop = self.gpr_operand(rhs);
+                let lc = int_const_i32(f, lhs);
+                let rc = int_const_i32(f, rhs);
+                if let Loc::Gpr(r) = vloc {
+                    let dst = CALLEE_GPRS[r as usize];
+                    if matches!(op, BinOp::Mul) {
+                        if let Some(imm) = rc {
+                            let _ = writeln!(self.code, "  imul {}, {}, {}", dst, lop, imm);
+                            return Ok(());
+                        }
+                        if let Some(imm) = lc {
+                            let _ = writeln!(self.code, "  imul {}, {}, {}", dst, rop, imm);
+                            return Ok(());
+                        }
+                        if lhs_loc == vloc {
+                            let _ = writeln!(self.code, "  imul {}, {}", dst, rop);
+                        } else if rhs_loc == vloc {
+                            let _ = writeln!(self.code, "  imul {}, {}", dst, lop);
+                        } else {
+                            let _ = writeln!(self.code, "  mov {}, {}", dst, lop);
+                            let _ = writeln!(self.code, "  imul {}, {}", dst, rop);
+                        }
+                        return Ok(());
+                    }
+                    if matches!(op, BinOp::Sub) {
+                        if lhs_loc == vloc {
+                            if let Some(imm) = rc {
+                                let _ = writeln!(self.code, "  sub {}, {}", dst, imm);
+                            } else {
+                                let _ = writeln!(self.code, "  sub {}, {}", dst, rop);
+                            }
+                        } else if rhs_loc == vloc {
+                            let _ = writeln!(self.code, "  mov rax, {}", lop);
+                            let _ = writeln!(self.code, "  sub rax, {}", dst);
+                            let _ = writeln!(self.code, "  mov {}, rax", dst);
+                        } else {
+                            let _ = writeln!(self.code, "  mov {}, {}", dst, lop);
+                            if let Some(imm) = rc {
+                                let _ = writeln!(self.code, "  sub {}, {}", dst, imm);
+                            } else {
+                                let _ = writeln!(self.code, "  sub {}, {}", dst, rop);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let mnem = match op {
+                        BinOp::Add => "add",
+                        BinOp::BitAnd => "and",
+                        BinOp::BitOr => "or",
+                        BinOp::BitXor => "xor",
+                        _ => unreachable!(),
+                    };
+                    if let Some(imm) = rc {
+                        if lhs_loc == vloc {
+                            let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, imm);
+                        } else {
+                            let _ = writeln!(self.code, "  mov {}, {}", dst, lop);
+                            let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, imm);
+                        }
+                    } else if let Some(imm) = lc {
+                        if rhs_loc == vloc {
+                            let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, imm);
+                        } else {
+                            let _ = writeln!(self.code, "  mov {}, {}", dst, rop);
+                            let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, imm);
+                        }
+                    } else if lhs_loc == vloc {
+                        let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, rop);
+                    } else if rhs_loc == vloc {
+                        let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, lop);
+                    } else {
+                        let _ = writeln!(self.code, "  mov {}, {}", dst, lop);
+                        let _ = writeln!(self.code, "  {} {}, {}", mnem, dst, rop);
+                    }
+                    return Ok(());
+                }
+                // Spilled destination: compute in a volatile scratch register.
+                match op {
+                    BinOp::Mul => {
+                        if let Some(imm) = rc {
+                            let _ = writeln!(self.code, "  imul rax, {}, {}", lop, imm);
+                        } else if let Some(imm) = lc {
+                            let _ = writeln!(self.code, "  imul rax, {}, {}", rop, imm);
+                        } else {
+                            let _ = writeln!(self.code, "  mov rax, {}", lop);
+                            let _ = writeln!(self.code, "  imul rax, {}", rop);
+                        }
+                    }
+                    BinOp::Sub => {
+                        let _ = writeln!(self.code, "  mov rax, {}", lop);
+                        if let Some(imm) = rc {
+                            let _ = writeln!(self.code, "  sub rax, {}", imm);
+                        } else {
+                            let _ = writeln!(self.code, "  sub rax, {}", rop);
+                        }
+                    }
+                    _ => {
+                        let mnem = match op {
+                            BinOp::Add => "add",
+                            BinOp::BitAnd => "and",
+                            BinOp::BitOr => "or",
+                            BinOp::BitXor => "xor",
+                            _ => unreachable!(),
+                        };
+                        if let Some(imm) = rc {
+                            let _ = writeln!(self.code, "  mov rax, {}", lop);
+                            let _ = writeln!(self.code, "  {} rax, {}", mnem, imm);
+                        } else if let Some(imm) = lc {
+                            let _ = writeln!(self.code, "  mov rax, {}", rop);
+                            let _ = writeln!(self.code, "  {} rax, {}", mnem, imm);
+                        } else {
+                            let _ = writeln!(self.code, "  mov rax, {}", lop);
+                            let _ = writeln!(self.code, "  {} rax, {}", mnem, rop);
+                        }
+                    }
+                }
+                self.emit_store_gpr(v, "rax");
+                return Ok(());
+            }
+            _ => {}
+        }
         self.emit_load_gpr(lhs, "rax");
         self.emit_load_gpr(rhs, "rcx");
         match op {
@@ -1590,39 +2253,56 @@ impl ModuleEmitter {
     ) -> Result<()> {
         let suffix = if is64 { "sd" } else { "ss" };
         let ucom = if is64 { "ucomisd" } else { "ucomiss" };
-        match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                // UIR traps on float division by zero (see eval::eval_float_bin).
-                if matches!(op, BinOp::Div) {
-                    self.emit_load_float(f, rhs, "xmm1");
-                    let zero = if is64 {
-                        "xorpd xmm2, xmm2"
-                    } else {
-                        "xorps xmm2, xmm2"
-                    };
-                    self.code.push_str("  ");
-                    self.code.push_str(zero);
-                    self.code.push('\n');
-                    let _ = writeln!(self.code, "  {} xmm1, xmm2", ucom);
-                    let l_ok = self.fresh("fdiv_ok");
-                    let _ = writeln!(self.code, "  jne {}", l_ok);
-                    let _ = writeln!(self.code, "  jp {}", l_ok);
-                    let _ = writeln!(self.code, "  jmp {}", trap);
-                    let _ = writeln!(self.code, "{}:", l_ok);
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            if matches!(op, BinOp::Div) {
+                if is64 {
+                    self.code.push_str("  xorpd xmm2, xmm2\n");
+                } else {
+                    self.code.push_str("  xorps xmm2, xmm2\n");
                 }
-                let insn = match op {
-                    BinOp::Add => "add",
-                    BinOp::Sub => "sub",
-                    BinOp::Mul => "mul",
-                    BinOp::Div => "div",
-                    _ => unreachable!(),
-                };
-                self.emit_load_float(f, lhs, "xmm0");
                 let rhs_op = self.float_operand(f, rhs);
-                let _ = writeln!(self.code, "  {}{} xmm0, {}", insn, suffix, rhs_op);
-                self.emit_store_float(f, v, "xmm0");
-                Ok(())
+                let _ = writeln!(self.code, "  {} xmm2, {}", ucom, rhs_op);
+                let l_ok = self.fresh("fdiv_ok");
+                let _ = writeln!(self.code, "  jne {}", l_ok);
+                let _ = writeln!(self.code, "  jp {}", l_ok);
+                let _ = writeln!(self.code, "  jmp {}", trap);
+                let _ = writeln!(self.code, "{}:", l_ok);
             }
+            let insn = match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "sub",
+                BinOp::Mul => "mul",
+                BinOp::Div => "div",
+                _ => unreachable!(),
+            };
+            let mov = if is64 { "movsd" } else { "movss" };
+            let dstloc = self.loc(v);
+            let lhs_loc = self.loc(lhs);
+            let rhs_loc = self.loc(rhs);
+            let lhs_op = self.float_operand(f, lhs);
+            let rhs_op = self.float_operand(f, rhs);
+            if let Loc::Xmm(r) = dstloc {
+                let dst = CALLEE_XMMS[r as usize];
+                if lhs_loc == dstloc {
+                    let _ = writeln!(self.code, "  {}{} {}, {}", insn, suffix, dst, rhs_op);
+                } else if rhs_loc == dstloc {
+                    // Preserve lhs-before-rhs operand order even for commutative
+                    // Add/Mul: SSE NaN payload propagation is order-sensitive.
+                    let _ = writeln!(self.code, "  {} xmm0, {}", mov, lhs_op);
+                    let _ = writeln!(self.code, "  {}{} xmm0, {}", insn, suffix, dst);
+                    let _ = writeln!(self.code, "  {} {}, xmm0", mov, dst);
+                } else {
+                    let _ = writeln!(self.code, "  {} {}, {}", mov, dst, lhs_op);
+                    let _ = writeln!(self.code, "  {}{} {}, {}", insn, suffix, dst, rhs_op);
+                }
+                return Ok(());
+            }
+            self.emit_load_float(f, lhs, "xmm0");
+            let _ = writeln!(self.code, "  {}{} xmm0, {}", insn, suffix, rhs_op);
+            self.emit_store_float(f, v, "xmm0");
+            return Ok(());
+        }
+        match op {
             BinOp::Mod => {
                 // fmod via CRT `fmod`/`fmodf` would require the C runtime; keep
                 // the native subset explicit.

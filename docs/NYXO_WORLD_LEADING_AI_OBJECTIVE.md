@@ -1275,3 +1275,269 @@ on-disk hash mismatches, `audit_ok=true`**. Artifacts:
 5. Re-verify under a fresh quiet-host versioned Protocol 14.0 (more ABBA
    blocks for sub-millisecond rows), freeze all Protocol 13.0 artifacts in
    history byte-identically, and continue the loop.
+
+### Iteration 7 - general pure-region scheduler, fused compare/branch, coalescing-hinted allocator, destination-aware scalar codegen and Protocol 14.0 (2027-01-01)
+
+**Baseline verified from current tree.** Protocol 13.0 `m13` was 23 WIN / 1
+LOSS / 0 TIE + 1 NYXO-ONLY with matched geomean S = 4.099121; control
+`m12_control` was 22 WIN / 1 LOSS / 1 TIE + 1 NYXO-ONLY, S = 3.745474;
+contrast `m13` vs `m12_control` was 7 FASTER / 2 SLOWER / 16 NSD, all-row
+geomean 1.101259 (host heavily loaded). Workspace tests before Iteration 7:
+632 passed / 0 failed / 0 ignored across 88 result lines at commit
+`4f0a6364aa20b310d4005d52e008d2b5df03f3ea`. The selected bottleneck was the
+native x64 scalar backend's remaining instruction/move/spill overhead after
+the Iteration 6 graph-colouring allocator: no instruction scheduling, no fused
+compare/branch emission, no coalescing hints, round-trip value traffic through
+fixed scratch/stack destinations, and missing raw+optimized codegen parity
+coverage for NaN/trap/immediate boundaries. The Protocol 13.0 matmul LOSS was
+also an open priority; it is re-measured in Protocol 14.0 below.
+
+**Implemented (this commit):**
+- `crates/nyx_uir/src/asm_x64.rs`: deterministic contiguous pure-region
+  instruction scheduler (`is_pure_schedulable`, `schedule_pure_region`,
+  `scheduled_block_order`). Only pure, non-trapping scalar operations
+  (non-BigInt Const, Copy, Cast, Un, Cmp, non-trapping Add/Sub/Mul/BitAnd/
+  BitOr/BitXor) are reordered; Phi/Param/Call/Builtin/Div/FloorDiv/Mod/Pow/
+  Shl/Shr/BigInt and every other operation are barriers. Ordering respects
+  SSA producers and uses deterministic priority (number of phi-destination
+  uses, then external operand uses, then reverse original index). Side
+  effects and trapping semantics are never reordered.
+- `crates/nyx_uir/src/asm_x64.rs`: fused compare/branch emission. Analysis
+  returns `FunctionAnalysis { orders, fused_cmps }`; a `Cmp` is fused only if
+  it feeds a single `CondBr`, is the last scheduled instruction of its block,
+  and its operand types are Int/Bool, Float64/Float64 or Float32/Float32.
+  `emit_cmp_flags` supports register/memory/immediate operands with at most
+  one memory operand; fused and non-fused compares cover all six compare ops,
+  and `emit_jump_if_cond_true/false` implements NaN-correct jump sequences
+  (including unordered outcomes) verified against a truth table.
+- `crates/nyx_uir/src/asm_x64.rs`: register allocator over scheduled order
+  using CFG liveness and same-class interference, excluding fused compare
+  values. Coalescing hints prefer the same location for Copy/Cast/Un/Bin
+  operands (left then right) and for phi incoming values and their phi
+  destination. Greedy colouring uses 7 callee-saved GPRs and 10 callee-saved
+  XMMs, followed by up to 4 bounded safe recolour passes via `color_is_free`;
+  uncoloured values retain dedicated stack slots (spill fallback), and only
+  actually used callee-saved registers are saved/restored.
+- `crates/nyx_uir/src/asm_x64.rs`: destination-aware scalar/XMM codegen.
+  Constants (Int non-BigInt, Bool, Float64, Float32, None, Str) materialize
+  directly into the allocated GPR/XMM/stack destination; Int/Bool casts use
+  the `emit_move_loc` fast path; Int Add/Sub/Mul/BitAnd/BitOr/BitXor are
+  destination-aware with signed 32-bit immediate operands when legal and
+  alias-safe Sub/Mul; Float64/Float32 Add/Sub/Mul/Div use the destination XMM
+  with stack fallback, a zero-divisor trap check (`xorpd/xorps` + `ucomisd/
+  ucomiss` where NaN divisors do not trap), and a commutative right-hand
+  alias path that always does `mov xmm0, lhs; op xmm0, rhs(dst); mov dst, xmm0`
+  so SSE NaN payload selection order is bit-identical to the interpreter.
+  Calls, call arguments, returns and branches emit directly to allocated
+  locations with explicit edge-copy detection, fallthrough-aware branch
+  layout and phi edge copies.
+- `crates/nyx_uir/tests/uir_codegen_parity.rs`: new 3-test raw+optimized
+  JIT/interpreter/AOT parity suite:
+  `codegen_fused_cmp_immediates_phi_and_aot_match_parity` (all six fused
+  compare ops over Int/Float64/Float32 special values including signed zero,
+  infinities, subnormals, sNaN/qNaN; both branch layouts; i32/i64 immediate
+  boundaries; all six integer binary ops over boundary values; big-constant
+  chains; phi edge layouts; native-vs-interpreter and AOT driver stdout),
+  `codegen_float_div_traps_and_aliasing_match_parity` (signed-zero trap vs
+  NaN-divisor non-trap, mixed aliasing, raw and optimized) and
+  `codegen_float_arithmetic_bit_parity` (F64/F32 Add/Sub/Mul/Div special
+  values including distinct NaN payloads and chains forcing allocator alias
+  paths, raw and optimized, bit-exact `to_bits()` against the interpreter and
+  trap equality). Temporary diagnostic test files were removed.
+- `Cargo.toml` / `Cargo.lock`: workspace member `benchmarks/ai/harness_m14`.
+  No tensor/AIG/autograd/optimizer/kernel code was changed in Iteration 7.
+
+**Verification.** `cargo fmt --all -- --check` exit 0; `git diff --check`
+clean; all new/modified tracked text files LF-only. `cargo test --offline -p
+nyx_uir`: 81 passed / 0 failed / 0 ignored (`uir_tests_it7_full2.log`).
+Final full workspace run `cargo test --offline --workspace` (log
+`E:/nyxo-target/scratch_objective/workspace_tests_it7_full1.log`, RC=0):
+**635 passed / 0 failed / 0 ignored across 89 result lines** (632 baseline + 3
+new `uir_codegen_parity` tests). Release build pinned as
+`E:/nyxo-target/scratch_objective/nyx_ai_bench_m14_frozen.exe` (SHA-256
+`aa9dd04427b6a3a64d1b6790a7ab294e87d33b23615e8352998b51947951b6ea`,
+11,324,200 bytes); pre-campaign smoke run compared all 25 rows' non-timing
+values/fingerprints/extras with the frozen m13 binary: 0 mismatches (only
+timing-derived `gflops` and metadata `notes` differed), provenance
+`harness_m14` / `nyx_ai_bench_m14` / `14.0`.
+
+**Protocol 14.0 (fresh, untouched frozen history).** New files under
+`benchmarks/ai/`: `benchmark_protocol_m14.json` (SHA-256
+`db862767fa75f3e9c090d472408a1282897250cd2b9ec22b18913dfa3b984197`, 415
+frozen-history hashes = 344 inherited + 71 Protocol 13.0 evidence files),
+`harness_m14` (metadata-only change from `harness_m13`: package/binary names,
+crate path, protocol 14.0, header/comment text; timing code identical),
+`run_campaign_m14.py` (SHA-256
+`a6ccb2cb42e982932caa07a4b1e2558986a12cd053ae954998ea104d33458101`),
+`compare_results_m14.py` (SHA-256
+`73a5f89cb0122467bc1141d7b4e5ed266236da9b2c09adf9c0805c3fe4faf6ce`),
+`AI_BENCHMARK_PROTOCOL_14.md` (SHA-256
+`89c44b7e39a9dfe134fbea93dc86acc03838dffbd14637a0603a6cba2224da94`). Three sides on the same host: `m14` current
+Iteration 7 release + `harness_m14`; `m13_control` the **exact pinned frozen
+Protocol 13.0 primary binary** `nyx_ai_bench_m13_frozen.exe` (SHA-256
+`72a6fec8e202c32df5e91217e7b832790f345932a534c707d714850a04a08866`,
+11,298,891 bytes, frozen `harness_m13` metadata, reused unchanged and **not
+rebuilt**); and unchanged pinned `python_baseline_m5.py`. 8 ABBA blocks x 3
+fresh processes = 24 children, 240 pooled samples per side/row, run
+2027-01-01T00:00:49Z to 00:01:34Z (~45.1 s including pauses), all exit 0, raw
+data in `results/raw_m14/`. **Lost original m11 disclosure carried forward
+unchanged:** the original Protocol 11.0 `m11` binary (`061709f7...`) remains
+unrecoverable; Protocol 14.0 does not rely on the source-equivalent rebuild
+because its control is the exact frozen Protocol 13.0 primary binary. Audit:
+**25/25 rows valid, 325/325 row checks passed (325 base + 0 auxiliary
+close-comparison checks), 0 failed, 11/11 global checks, 9/9 protocol-audit
+checks, 415/415 frozen hashes verified, 0 on-disk hash mismatches,
+`audit_ok=true`**. Artifacts: `results/comparison_m14.json` (SHA-256
+`6cf10856ff7846b426f90a5d7f321246631ed30f135fa33f25fdf82d9d130aa4`),
+`results/comparison_m14.md`
+(`d52d3a6ece1ef60024b8a5c36bfbe389075c73d9d25e221dab5842908463469c`),
+`results/methodology_audit_m14.json`
+(`c22f5f039c9b838bc66c6b65242391bae5f664b9fa75735924180d98fd9fc280`),
+`protocol14_manifest.json`
+(`68081a77ebbde96a489929d59e405e96525fbf15f46007c188a5034861f212f7`),
+`PROTOCOL_14_SCORECARD.md`
+(`f176dd6ff06202e2da5408b52df78385c9e79d34fce3326db6a95cd6a2b72fe4`), and
+`results/raw_m14/campaign_run.json`
+(`ce11d311ee11a7f6d22e9882480631281138e477e62429b165fd59575343db1d`).
+
+**Protocol 14.0 results (host much quieter than Protocol 13.0 but not fully
+idle; disclosed):**
+
+- `m14` vs pinned manual CPython/NumPy: **24 WIN / 0 LOSS / 0 TIE + 1
+  NYXO-ONLY / 0 INVALID**; matched geomean **S = 6.389370** (n=24, context
+  only). Tier geomeans: runtime **4.167237** (5W), native **86.223671** (2W),
+  end-to-end **2.066313** (1W + 1 NYXO-ONLY AOT), integrated **5.660196**
+  (16W). Domain geomeans: unified compiler/runtime 9.903412 (7W + 1
+  NYXO-ONLY), ML training 2.066313 (1W), numerical computing 5.660196 (16W).
+- Control `m13_control` (exact frozen Protocol 13.0 primary binary) vs the
+  same fresh Python samples: **24 WIN / 0 LOSS / 0 TIE + 1 NYXO-ONLY / 0
+  INVALID**, matched geomean **S = 5.630647**; tiers runtime 4.287422 (5W),
+  native 40.936012 (2W), end-to-end 2.304734 (1W + 1 NYXO-ONLY), integrated
+  5.059401 (16W). The same frozen binary's Protocol 13.0 campaign reported
+  23W/1L because Python matmul reference medians were 0.64435 / 0.62020 ms
+  under heavy load versus 0.31205 / 0.32210 ms now, while the frozen m13
+  binary itself now ran UIR matmul at 0.20020 ms versus 0.86255 ms then.
+  The Protocol 13.0 LOSS remains frozen history; cross-protocol absolute
+  numbers are not substituted.
+- Code contrast `m14` vs `m13_control` (attribution only): **11 FASTER / 4
+  SLOWER / 10 NO SIGNIFICANT DIFFERENCE / 0 INVALID**, all-row geomean
+  **S = 1.130511** (n=25); tiers runtime 0.971968 (1F/2S/2NSD), native
+  2.106304 (2F), end-to-end 0.962557 (1F/1NSD), integrated 1.118748
+  (7F/2S/7NSD); domains G 1.188358, B 0.896552, A 1.118748.
+- **Attributable Iteration 7 FASTER rows (native/end-to-end code actually
+  changed):** `sum_loop.jit` 0.29065 -> 0.09955 ms, **S = 2.9196**, CI
+  [2.891, 2.955], p = 0 (every m14 block median 0.0958-0.10225 ms is far
+  below every control block median 0.27665-0.30235 ms; block geomean ratio
+  0.3406); `float_loop.jit` 0.65120 -> 0.42855 ms, **S = 1.5195**, CI
+  [1.489, 1.533], p = 0 (m14 blocks 0.4232-0.4456 ms vs control 0.6341-0.66055
+  ms; block geomean ratio 0.6675); `sum_loop.aot` 4.82520 -> 4.66915 ms,
+  **S = 1.0334**, CI [1.016, 1.049], p = 0 (end-to-end subprocess row,
+  NYXO-ONLY; overlapping blocks and block geomean ratio 0.9730, so the small
+  gain is subprocess/launch-related). The pre-campaign diagnostic pairs
+  (~2.8x sum_loop.jit, ~1.5x float_loop.jit) are consistent with the protocol
+  contrast and are not protocol evidence themselves.
+- **Unchanged paths with frozen strict FASTER contrast verdicts (not
+  attributable to Iteration 7 code):** `cross_domain.scalar_tensor_mix`
+  0.00320 -> 0.00290 ms, S = 1.1034, CI [1.065, 1.179], p = 0;
+  `aig_uir.softmax` 0.02200 -> 0.01760 ms, S = 1.2500, CI [1.237, 1.264],
+  p = 6.1e-5; `aig_legacy.layernorm` 0.00550 -> 0.00520 ms, S = 1.0577, CI
+  [1.037, 1.217], p = 0; `aig_uir.rmsnorm` 0.00470 -> 0.00400 ms, S = 1.1750,
+  CI [1.122, 1.175], p = 5.3e-5; `aig_legacy.mlp_relu` 0.21000 -> 0.13785 ms,
+  S = 1.5234, CI [1.314, 1.694], p = 0 and `aig_uir.mlp_relu` 0.21010 ->
+  0.14145 ms, S = 1.4853, CI [1.107, 1.677], p = 0; `aig_uir.embedding`
+  0.00500 -> 0.00490 ms, S = 1.0204, CI [1.020, 1.020], p = 0;
+  `aig_legacy.attention_single_head` 0.02540 -> 0.01865 ms, S = 1.3619, CI
+  [1.083, 1.388], p = 0.
+- **Unchanged paths with frozen strict SLOWER contrast verdicts (residual
+  noise/bimodality/layout, not Iteration 7 code regressions; frozen verdicts
+  stand):** `sum_loop.interpreter` 1.13130 -> 1.16070 ms, **S = 0.9747**, CI
+  [0.965, 0.988], p = 0 (interpreter unchanged; m14 block-3 outlier 1.8643 ms
+  vs 1.12-1.21 ms elsewhere, block geomean ratio 1.0799 opposite direction);
+  `elem_chain.fused` 0.13535 -> 0.16810 ms, **S = 0.8052**, CI [0.794, 0.853],
+  p = 0 (unfused sibling NSD 0.17170 -> 0.17140 ms, S = 1.0017, CI [0.992,
+  1.016], p = 0.409; block medians bimodal on both sides, m14 0.1296-0.13825
+  in 2 blocks and 0.16675-0.2688 in 6, control 0.13155-0.13335 in 4 and
+  0.1644-0.1709 in 4; largest unexplained point shift, 19%, must be
+  investigated); `aig_legacy.matmul` 0.20130 -> 0.20270 ms, **S = 0.9931**,
+  CI [0.959, 0.998], p = 4.59e-4 (+1.4 us, block geomean ratio 1.0114
+  opposite direction, m14 block-3 excursion 0.31205 ms);
+  `aig_uir.matmul` 0.20020 -> 0.20205 ms, **S = 0.9908**, CI [0.986, 0.996],
+  p = 0 (+1.85 us, block geomean ratio 1.0729 opposite direction, same m14
+  block-3 excursion 0.31195 ms). Tensor/interpreter kernels were untouched by
+  Iteration 7.
+- **Matmul under the quieter host:** `m5.aig_uir.matmul.256x256_f32` is
+  essentially equal to legacy matmul on both sides (m14 legacy 0.20270 vs UIR
+  0.20205 ms, pair time ratio 0.9968, p = 0.190; control legacy 0.20130 vs
+  UIR 0.20020 ms, ratio 0.9945, p = 4.1e-5), with bit-identical pair
+  fingerprints. Both rows are strict WIN against fresh Python: m14 legacy
+  S = 1.5890, UIR S = 1.5444 (control 1.6001 / 1.5587). Protocol 13.0's
+  strict LOSS (S = 0.7470 at 0.86255 ms vs Python 0.64435 ms) did not
+  reproduce even for the same frozen m13 binary (0.20020 ms here vs Python
+  0.31205 ms), consistent with Protocol 13.0's documented heavy host load and
+  Python OpenBLAS matmul reference block medians dropping from 0.319-1.459 ms
+  to 0.3068-0.476 ms. The frozen Protocol 13.0 LOSS remains history and is
+  not erased, but this fresh paired campaign shows no UIR matmul gap; matmul
+  is still the lowest-S matched row pair (1.54-1.59) and a real target.
+- Pair deltas m14: all 9 legacy/UIR and unfused/fused pair fingerprints are
+  bit-identical on both sides; UIR/fused faster by point estimate on 5/9
+  pairs (elem_chain -1.9%, embedding -3.9%, fused_elementwise -0.5%, matmul
+  -0.3%, RMSNorm -13.0%) and slower on 4/9 (attention +28.7%, layernorm
+  +1.9%, MLP-ReLU +2.6%, softmax +0.6%). Control UIR/fused faster or equal
+  on 6/9, slower on 3/9 (MLP +0.05%, RMSNorm +2.2%, softmax +2.3%).
+- **Host-load disclosure:** host was much quieter than Protocol 13.0 but not
+  fully idle. Top-10 snapshot processes were identical each block; cumulative
+  CPU from block 1 to block 8: Wazi Code 1445.31 -> 1445.88 (+0.57 CPU-s),
+  Discord 10844 186.08 -> 186.25 (+0.17), Discord 11948 +0.11, electron
+  66.98 -> 70.30 (+3.31), `opencode-cli` 59.73 -> 61.02 (+1.28), Antcloud
+  54.38 -> 54.59 (+0.22), audiodg 35.17 -> 35.95 (+0.78), explorer/svchost/
+  Cloudflare WARP flat; no `UnityShaderCompiler` in top-10 snapshots. Block
+  wall times 4.66 / 4.55 / 4.78 / 4.55 / 5.39 / 4.59 / 4.66 / 4.66 s (~45.1 s
+  window incl. pauses); Python children 2.18 / 1.99 / 2.18 / 2.06 / 2.17 /
+  2.08 / 2.12 / 2.15 s; NYXO children 0.67-0.99 s. Raw excursions: Python
+  sum_loop JIT reference block medians 15.32-16.92 ms (steadier than Protocol
+  13.0's 17.74-34.05), float_loop 15.63-21.09 ms, Python UIR matmul
+  0.3068-0.476 ms; m14 UIR matmul 0.19835-0.31195 ms (block-3 spike) vs
+  control 0.19785-0.2017 ms; elem_chain.fused bimodal blocks as above; MLP
+  block ranges overlap substantially yet produce strict pooled verdicts under
+  n=240. No user process was killed; thresholds were not weakened and no
+  benchmark-specific shortcuts were added. Absolute S vs Python are valid only
+  for this campaign's fresh samples; the paired native contrast is reliable
+  attribution; further quiet-host campaigns with more blocks remain required
+  for sub-millisecond rows.
+- Unresolved native semantic parity gaps tracked for Iteration 8 (not
+  exercised by the benchmark matrix): native float `Builtin::Min/Max` lowers
+  to SSE `minsd/maxsd/minss/maxss` while the interpreter uses Rust
+  `f64::min/max`/`f32::min/max`, which differ on NaN operands, signed zero and
+  equal-value selection; float-to-int `Cast` in native code maps NaN/
+  out-of-range operands to `i64::MIN` while the interpreter uses Rust
+  `as`-cast semantics. Native `Div` traps on zero divisor (NaN divisor does
+  not trap); float bit parity and NaN payload operand order are now covered by
+  the new parity tests.
+- No framework-class comparison (PyTorch/JAX/TensorFlow/Triton/PEFT absent);
+  no GPU rows (CUDA toolkit/usable GPU unavailable; OpenCL subset not wired
+  into UIR/autograd/training); AOT remains NYXO-ONLY; native coverage remains
+  the scalar subset; objective remains far from met.
+
+**Next (Iteration 8 priorities, in order):**
+1. Fix the native semantic parity gaps first: float `Builtin::Min/Max` NaN/
+   signed-zero/equal-value behavior and float-to-int cast edge cases, with
+   bit-exact raw+opt JIT/interpreter/AOT parity tests; then continue native
+   codegen quality work (destination-aware unary/cast/non-fused compare and
+   broader supported types/operations) without weakening fallbacks.
+2. Resolve the unexplained unchanged-path contrast verdicts with repeated
+   quiet-host measurement and profiling: investigate bimodal timing on
+   `elem_chain.fused`, block-3/4 spikes, interpreter outlier and unchanged
+   strict verdicts; confirm whether any real wrapper/evaluator/allocator
+   overhead exists and fix it with parity tests. No benchmark-specific paths.
+3. Attack lowest-S matched rows with real profiling and algorithmic/kernel
+   work: matmul legacy/UIR (1.59 / 1.54), training step (2.07), embedding
+   (~2.57), MLP-ReLU (~2.85-2.98), fused_elementwise (~3.0), elementwise
+   chain (~3.1). Reduce per-call dispatch/plan/allocation and fused-evaluator
+   setup overhead; improve general SIMD/packed GEMM and fused kernels while
+   preserving bit-exact pair fingerprints.
+4. Continue tensor/AIG/autograd/kernel capability work across general shapes
+   and dtypes; wire GPU paths only when a real usable device/toolchain is
+   verified, and keep unavailable framework/GPU baselines clearly disclosed.
+5. Re-verify with a fresh quiet-host versioned Protocol 15.0 (more ABBA blocks
+   for sub-millisecond rows), freeze all Protocol 14.0 artifacts in history,
+   keep every earlier frozen artifact byte-identical, and continue the loop.
