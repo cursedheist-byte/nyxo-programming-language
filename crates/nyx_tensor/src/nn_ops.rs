@@ -935,16 +935,6 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
             I32(&'a [i32]),
             Owned(Vec<i64>),
         }
-        impl Ids<'_> {
-            #[inline]
-            fn get(&self, k: usize) -> i64 {
-                match self {
-                    Ids::I64(s) => s[k],
-                    Ids::I32(s) => s[k] as i64,
-                    Ids::Owned(v) => v[k],
-                }
-            }
-        }
         let ids = match &*idx_c.storage {
             Storage::I64(v) if idx_c.offset + n <= v.len() => {
                 Ids::I64(&v.as_slice()[idx_c.offset..idx_c.offset + n])
@@ -954,17 +944,25 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
             }
             _ => Ids::Owned(idx_c.to_vec_i64()),
         };
+        fn validate_ids<T: Copy + Into<i64>>(slice: &[T], vocab: usize) -> Result<()> {
+            for &raw in slice {
+                let id: i64 = raw.into();
+                if id < 0 || id as usize >= vocab {
+                    return Err(TensorError::IndexOutOfBounds(format!(
+                        "embedding index {} out of range for vocab size {}",
+                        id, vocab
+                    )));
+                }
+            }
+            Ok(())
+        }
+        match &ids {
+            Ids::I64(s) => validate_ids(*s, vocab)?,
+            Ids::I32(s) => validate_ids(*s, vocab)?,
+            Ids::Owned(s) => validate_ids(s.as_slice(), vocab)?,
+        }
         let ws = wc.storage.as_f32_slice().expect("F32 storage");
         let base = wc.offset;
-        for k in 0..n {
-            let id = ids.get(k);
-            if id < 0 || id as usize >= vocab {
-                return Err(TensorError::IndexOutOfBounds(format!(
-                    "embedding index {} out of range for vocab size {}",
-                    id, vocab
-                )));
-            }
-        }
         // SAFETY: when `n * row > 0`, the parallel row copy below writes every
         // output element (all `n` rows and all `row` columns) before the
         // storage is wrapped in a Tensor; when `n * row == 0` the buffer is
@@ -980,13 +978,13 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
             unsafe impl Sync for MutF32 {}
             let ws_ptr = ConstF32(unsafe { ws.as_ptr().add(base) });
             let out_ptr = MutF32(out.as_mut_ptr());
-            // A 16 KiB-row gather already benefits from two workers on this
-            // pool; larger gathers scale with output size while staying capped
-            // at the configured/physical core count.  Very small gathers stay
-            // serial to avoid dispatch latency.
+            // A 16 KiB-row gather already benefits from the physical-core team
+            // once each worker has at least 4 KiB of rows; larger gathers stay
+            // capped at the configured/physical core count.  Very small
+            // gathers stay serial to avoid dispatch latency.
             let elems = n.saturating_mul(row);
             let threads = if elems >= 16_384 && n > 1 {
-                let by_work = (elems / 8_192).max(2);
+                let by_work = (elems / 4_096).max(2);
                 crate::cpu::configured_threads()
                     .min(crate::cpu::physical_cores())
                     .min(n)
@@ -997,6 +995,100 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
             };
             let wsrc = ws_ptr.0 as usize;
             let odst = out_ptr.0 as usize;
+            // Copy `row` floats.  A runtime-length `copy_nonoverlapping` per
+            // row lowers to a library memcpy call; for the common small/medium
+            // embedding rows that per-row call overhead dominates.  Run the
+            // whole index range under one AVX target-feature function so the
+            // vector copy is inlined and the loop can be unrolled.
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx")]
+            unsafe fn copy_rows_avx<T: Copy + Into<i64>>(
+                ids_slice: &[T],
+                k0: usize,
+                k1: usize,
+                wsrc: usize,
+                odst: usize,
+                row: usize,
+            ) {
+                use std::arch::x86_64::*;
+                let src_base = wsrc as *const f32;
+                let dst_base = odst as *mut f32;
+                let row_bytes = row * std::mem::size_of::<f32>();
+                let prefetch_bytes = row_bytes.min(256);
+                for k in k0..k1 {
+                    // Prefetch the leading lines of the row two iterations
+                    // ahead; random table gathers miss L2 and the sequential
+                    // copy loop otherwise waits on each row's first line.
+                    if k + 2 < k1 {
+                        let next: i64 = ids_slice[k + 2].into();
+                        let p = src_base.add(next as usize * row) as *const i8;
+                        let mut off = 0usize;
+                        while off < prefetch_bytes {
+                            _mm_prefetch(p.add(off), _MM_HINT_T0);
+                            off += 64;
+                        }
+                    }
+                    let id: i64 = ids_slice[k].into();
+                    let src = src_base.add(id as usize * row);
+                    let dst = dst_base.add(k * row);
+                    let mut j = 0usize;
+                    while j + 32 <= row {
+                        let v0 = _mm256_loadu_ps(src.add(j));
+                        let v1 = _mm256_loadu_ps(src.add(j + 8));
+                        let v2 = _mm256_loadu_ps(src.add(j + 16));
+                        let v3 = _mm256_loadu_ps(src.add(j + 24));
+                        _mm256_storeu_ps(dst.add(j), v0);
+                        _mm256_storeu_ps(dst.add(j + 8), v1);
+                        _mm256_storeu_ps(dst.add(j + 16), v2);
+                        _mm256_storeu_ps(dst.add(j + 24), v3);
+                        j += 32;
+                    }
+                    while j + 8 <= row {
+                        let v = _mm256_loadu_ps(src.add(j));
+                        _mm256_storeu_ps(dst.add(j), v);
+                        j += 8;
+                    }
+                    while j < row {
+                        *dst.add(j) = *src.add(j);
+                        j += 1;
+                    }
+                }
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            fn has_avx() -> bool {
+                std::arch::is_x86_feature_detected!("avx")
+            }
+
+            #[cfg(not(target_arch = "x86_64"))]
+            fn has_avx() -> bool {
+                false
+            }
+
+            unsafe fn copy_rows_fallback<T: Copy + Into<i64>>(
+                ids_slice: &[T],
+                k0: usize,
+                k1: usize,
+                wsrc: usize,
+                odst: usize,
+                row: usize,
+            ) {
+                let src_base = wsrc as *const f32;
+                let dst_base = odst as *mut f32;
+                for k in k0..k1 {
+                    let id: i64 = ids_slice[k].into();
+                    let src = src_base.add(id as usize * row);
+                    let dst = dst_base.add(k * row);
+                    if row < 8 {
+                        for j in 0..row {
+                            *dst.add(j) = *src.add(j);
+                        }
+                    } else {
+                        std::ptr::copy_nonoverlapping(src, dst, row);
+                    }
+                }
+            }
+
             // Dispatch on the concrete index slice type once instead of
             // matching an enum inside every row copy.
             fn gather_rows<T: Copy + Sync + Into<i64>>(
@@ -1007,21 +1099,26 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
                 row: usize,
                 threads: usize,
             ) {
-                let tasks = if threads > 1 { (threads * 4).min(n) } else { 1 };
+                let tasks = if threads > 1 { (threads * 2).min(n) } else { 1 };
+                let use_avx = has_avx() && row >= 8;
                 crate::cpu::parallel_for(tasks, threads.min(tasks), move |t| {
                     let k0 = t * n / tasks;
                     let k1 = (t + 1) * n / tasks;
-                    let src_base = wsrc as *const f32;
-                    let dst_base = odst as *mut f32;
                     // SAFETY: row ranges are disjoint per task, every index was
-                    // bounds-checked above, and both allocations outlive the
-                    // synchronous call.
+                    // bounds-checked above, both allocations outlive the
+                    // synchronous call, and `use_avx` only enables the AVX
+                    // function when the running CPU advertises AVX.
                     unsafe {
-                        for k in k0..k1 {
-                            let id: i64 = ids_slice[k].into();
-                            let src = src_base.add(id as usize * row);
-                            let dst = dst_base.add(k * row);
-                            std::ptr::copy_nonoverlapping(src, dst, row);
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx {
+                            copy_rows_avx(ids_slice, k0, k1, wsrc, odst, row);
+                        } else {
+                            copy_rows_fallback(ids_slice, k0, k1, wsrc, odst, row);
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let _ = use_avx;
+                            copy_rows_fallback(ids_slice, k0, k1, wsrc, odst, row);
                         }
                     }
                 });

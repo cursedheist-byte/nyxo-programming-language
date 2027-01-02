@@ -1406,3 +1406,62 @@ fn embedding_fast_paths_match_reference_for_layouts_and_errors() {
         reference(&w, &Tensor::from_slice_i64(&[4], &[3, 0, 63, 7]).unwrap()).to_vec_f32()
     );
 }
+
+#[test]
+fn embedding_copy_paths_match_reference_for_row_lengths_and_parallel_sizes() {
+    fn expected_f32(w: &Tensor, row: usize, ids: &[i64]) -> Vec<f32> {
+        let wv = w.to_vec_f32();
+        let mut out = Vec::with_capacity(ids.len() * row);
+        for &id in ids {
+            let base = id as usize * row;
+            out.extend_from_slice(&wv[base..base + row]);
+        }
+        out
+    }
+
+    // Exercise scalar (< 8 float) rows, AVX unrolled 32-float blocks, 8-float
+    // tail blocks and scalar tails across odd row lengths.
+    let vocab = 37usize;
+    let ids: Vec<i64> = (0..23).map(|i| ((i * 11 + 5) % vocab) as i64).collect();
+    let idx_i64 = Tensor::from_slice_i64(&[ids.len()], &ids).unwrap();
+    let idx_i32 = Tensor::from_slice_with_dtype(
+        &[ids.len()],
+        &ids.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        DType::I32,
+    )
+    .unwrap();
+    for row in [
+        1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+    ] {
+        let w = f32t_lcg(&[vocab, row], 900 + row as u64);
+        let want = expected_f32(&w, row, &ids);
+        assert_eq!(embedding(&w, &idx_i64).unwrap().to_vec_f32(), want);
+        assert_eq!(embedding(&w, &idx_i32).unwrap().to_vec_f32(), want);
+    }
+
+    // Parallel gather path (>= 16384 output elements), including an odd row
+    // length and I32 indices.
+    for &(vocab, row, n, use_i32) in &[
+        (128usize, 65usize, 260usize, false),
+        (1024, 64, 256, false),
+        (512, 33, 500, true),
+    ] {
+        assert!(n * row >= 16_384);
+        let w = f32t_lcg(&[vocab, row], 1000 + row as u64);
+        let ids: Vec<i64> = (0..n).map(|i| ((i * 97 + 13) % vocab) as i64).collect();
+        let want = expected_f32(&w, row, &ids);
+        let got = if use_i32 {
+            let idx = Tensor::from_slice_with_dtype(
+                &[n],
+                &ids.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                DType::I32,
+            )
+            .unwrap();
+            embedding(&w, &idx).unwrap()
+        } else {
+            let idx = Tensor::from_slice_i64(&[n], &ids).unwrap();
+            embedding(&w, &idx).unwrap()
+        };
+        assert_eq!(got.to_vec_f32(), want);
+    }
+}
