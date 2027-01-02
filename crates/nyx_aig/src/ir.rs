@@ -398,6 +398,12 @@ pub enum Op {
     /// Fused `matmul(inputs[0], inputs[1])` followed by a broadcast add of
     /// `inputs[2]`; numerically identical to the unfused composition.
     MatMulBias,
+    /// Fused `matmul(inputs[0], inputs[1])`, broadcast add of `inputs[2]`, and
+    /// elementwise unary activation `act`; bit-identical to applying `act` to
+    /// the result of `MatMulBias`.
+    MatMulBiasAct {
+        act: ElemUnary,
+    },
     Reshape(Vec<usize>),
     Transpose(usize, usize),
     Permute(Vec<usize>),
@@ -414,6 +420,14 @@ pub enum Op {
     ReduceAll(ReduceOp),
     Softmax {
         axis: usize,
+    },
+    /// Softmax of `inputs[0] * scale` along `axis`; bit-identical to the
+    /// unfused `softmax(scalar_op(Mul, scale), axis)` chain.  Contiguous F32
+    /// inputs normalized along the last axis fuse the multiply into the row
+    /// maximum and exp/sum passes without materialising the scaled tensor.
+    SoftmaxScaled {
+        axis: usize,
+        scale: f64,
     },
     LogSoftmax {
         axis: usize,
@@ -445,6 +459,7 @@ impl PartialEq for Op {
             (FusedElem(a), FusedElem(b)) => a == b,
             (MatMul, MatMul) => true,
             (MatMulBias, MatMulBias) => true,
+            (MatMulBiasAct { act: a }, MatMulBiasAct { act: b }) => a == b,
             (Reshape(a), Reshape(b)) => a == b,
             (Transpose(a0, a1), Transpose(b0, b1)) => a0 == b0 && a1 == b1,
             (Permute(a), Permute(b)) => a == b,
@@ -465,6 +480,9 @@ impl PartialEq for Op {
             ) => oa == ob && aa == ab && ka == kb,
             (ReduceAll(a), ReduceAll(b)) => a == b,
             (Softmax { axis: a }, Softmax { axis: b }) => a == b,
+            (SoftmaxScaled { axis: a, scale: sa }, SoftmaxScaled { axis: b, scale: sb }) => {
+                a == b && sa.to_bits() == sb.to_bits()
+            }
             (LogSoftmax { axis: a }, LogSoftmax { axis: b }) => a == b,
             (
                 LayerNorm {
@@ -512,6 +530,7 @@ impl Hash for Op {
             }
             Op::FusedElem(e) => e.hash(state),
             Op::MatMul | Op::MatMulBias => {}
+            Op::MatMulBiasAct { act } => act.hash(state),
             Op::Reshape(s) | Op::BroadcastTo(s) => s.hash(state),
             Op::Transpose(a, b) => {
                 a.hash(state);
@@ -527,6 +546,10 @@ impl Hash for Op {
             }
             Op::ReduceAll(op) => op.hash(state),
             Op::Softmax { axis } | Op::LogSoftmax { axis } => axis.hash(state),
+            Op::SoftmaxScaled { axis, scale } => {
+                axis.hash(state);
+                scale.to_bits().hash(state);
+            }
             Op::LayerNorm {
                 normalized_shape,
                 eps,
@@ -570,7 +593,7 @@ impl Op {
             }
             Op::FusedElem(_) => OpCategory::FusedElementwise,
             Op::MatMul => OpCategory::MatMul,
-            Op::MatMulBias => OpCategory::MatMulBias,
+            Op::MatMulBias | Op::MatMulBiasAct { .. } => OpCategory::MatMulBias,
             Op::Reshape(_)
             | Op::Transpose(_, _)
             | Op::Permute(_)
@@ -578,7 +601,9 @@ impl Op {
             | Op::BroadcastTo(_) => OpCategory::Shape,
             Op::Concat { .. } => OpCategory::Concat,
             Op::Reduce { .. } | Op::ReduceAll(_) => OpCategory::Reduce,
-            Op::Softmax { .. } | Op::LogSoftmax { .. } => OpCategory::Softmax,
+            Op::Softmax { .. } | Op::SoftmaxScaled { .. } | Op::LogSoftmax { .. } => {
+                OpCategory::Softmax
+            }
             Op::LayerNorm { .. } | Op::RmsNorm { .. } => OpCategory::Normalization,
             Op::Embedding => OpCategory::Embedding,
         }
@@ -602,6 +627,7 @@ impl Op {
             Op::FusedElem(_) => "fused",
             Op::MatMul => "matmul",
             Op::MatMulBias => "matmul_bias",
+            Op::MatMulBiasAct { .. } => "matmul_bias_act",
             Op::Reshape(_) => "reshape",
             Op::Transpose(_, _) => "transpose",
             Op::Permute(_) => "permute",
@@ -621,6 +647,7 @@ impl Op {
                 ReduceOp::Min => "reduce_all_min",
             },
             Op::Softmax { .. } => "softmax",
+            Op::SoftmaxScaled { .. } => "softmax_scaled",
             Op::LogSoftmax { .. } => "log_softmax",
             Op::LayerNorm { .. } => "layer_norm",
             Op::RmsNorm { .. } => "rms_norm",
@@ -745,6 +772,13 @@ pub fn infer_node(op: &Op, inputs: &[&Node]) -> Result<(Vec<usize>, DType)> {
             let shape = broadcast_shape(&mshape, &inputs[2].shape)?;
             let dtype = promote_dtype(mdtype, inputs[2].dtype);
             Ok((shape, dtype))
+        }
+        Op::MatMulBiasAct { act } => {
+            need(3)?;
+            let (mshape, mdtype) = infer_matmul_node(inputs[0], inputs[1])?;
+            let shape = broadcast_shape(&mshape, &inputs[2].shape)?;
+            let bias_dtype = promote_dtype(mdtype, inputs[2].dtype);
+            Ok((shape, unary_dtype(*act, bias_dtype)))
         }
         Op::Reshape(shape) => {
             need(1)?;
@@ -918,7 +952,7 @@ pub fn infer_node(op: &Op, inputs: &[&Node]) -> Result<(Vec<usize>, DType)> {
             };
             Ok((Vec::new(), dtype))
         }
-        Op::Softmax { axis } | Op::LogSoftmax { axis } => {
+        Op::Softmax { axis } | Op::SoftmaxScaled { axis, .. } | Op::LogSoftmax { axis } => {
             need(1)?;
             let ndim = inputs[0].shape.len();
             if ndim == 0 || *axis >= ndim {
@@ -1231,6 +1265,17 @@ impl Graph {
     pub fn matmul_bias(&mut self, a: NodeId, b: NodeId, bias: NodeId) -> Result<NodeId> {
         self.add(Op::MatMulBias, &[a, b, bias])
     }
+    /// Fused `act(matmul_bias(a, b, bias))`, bit-identical to the unfused
+    /// `matmul_bias` followed by `unary(act)`.
+    pub fn matmul_bias_act(
+        &mut self,
+        a: NodeId,
+        b: NodeId,
+        bias: NodeId,
+        act: ElemUnary,
+    ) -> Result<NodeId> {
+        self.add(Op::MatMulBiasAct { act }, &[a, b, bias])
+    }
     pub fn reshape(&mut self, a: NodeId, shape: &[usize]) -> Result<NodeId> {
         self.add(Op::Reshape(shape.to_vec()), &[a])
     }
@@ -1263,6 +1308,10 @@ impl Graph {
     }
     pub fn softmax(&mut self, a: NodeId, axis: usize) -> Result<NodeId> {
         self.add(Op::Softmax { axis }, &[a])
+    }
+    /// Softmax of `a * scale` along `axis`, fused into one op.
+    pub fn softmax_scaled(&mut self, a: NodeId, axis: usize, scale: f64) -> Result<NodeId> {
+        self.add(Op::SoftmaxScaled { axis, scale }, &[a])
     }
     pub fn log_softmax(&mut self, a: NodeId, axis: usize) -> Result<NodeId> {
         self.add(Op::LogSoftmax { axis }, &[a])

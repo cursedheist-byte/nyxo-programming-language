@@ -8,7 +8,7 @@
 //! performs separate multiply and add instructions, preserving IEEE-754
 //! evaluation order relative to the scalar loop when FMA is absent.
 
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -238,45 +238,63 @@ pub fn fast_exp_f32(x: f32) -> f32 {
     }
 }
 
-/// Scalar twin of [`exp_f32x8`]: the same Cody-Waite reduction, magic-number
-/// rounding, Horner polynomial and power-of-two scaling evaluated lane-wise in
-/// f32.  Every operation rounds identically to its SIMD counterpart, so scalar
-/// tails and short tensors produce the same bits as eight-wide vector lanes
+// Constants shared by the vector `exp` kernels and their scalar twin.
+const EXP_L2E: f32 = 1.442_695_040_888_963_4;
+const EXP_LN2_HI: f32 = 0.693_145_751_953_125;
+const EXP_LN2_LO: f32 = 1.428_606_765_330_187e-6;
+// Below this input, exp underflows to +0 because the clamped value's true
+// exponential is strictly below half the smallest subnormal.
+const EXP_LO: f32 = -104.0;
+const EXP_HI: f32 = 88.722_84;
+// Range-reduction coefficient range handled by exponent-field addition on the
+// normalized polynomial result (k = -126 goes through the subnormal path).
+const EXP_FAST_MIN_K: f32 = -125.0;
+const EXP_SUB_MIN_K: f32 = -150.0;
+const EXP_SUB_MAX_K: f32 = -126.0;
+// Degree-6 Chebyshev/minimax relative approximation of exp(r) on
+// [-ln2/2, ln2/2]; coefficient c1 rounds to 1.0 in f32 so `q0 = 1 + r`.
+const EXP_C0: f32 = 1.0;
+const EXP_C2: f32 = 0.500_000_004_711_797_2;
+const EXP_C3: f32 = 0.166_664_155_146_496_13;
+const EXP_C4: f32 = 0.041_666_352_896_198_126;
+const EXP_C5: f32 = 0.008_375_126_398_416_404;
+const EXP_C6: f32 = 0.001_394_110_846_934_711;
+
+/// Scalar twin of [`exp_f32x8`] (and, for non-positive inputs, of
+/// `exp_neg_f32x8`): the same integer range reduction, Estrin degree-6
+/// polynomial and exponent-field scaling evaluated lane-wise in f32.  Every
+/// operation rounds identically to its SIMD counterpart, so scalar tails and
+/// short tensors produce the same bits as eight-wide vector lanes
 /// (batch-size invariance) instead of drifting by a few ULP at length 7/8.
 #[inline]
 fn exp_lane_f32(x: f32) -> f32 {
-    const LO: f32 = -103.972_08;
-    const HI: f32 = 88.722_84;
     if x.is_nan() {
         return x;
     }
-    if x <= LO {
-        return 0.0;
-    }
-    if x >= HI {
-        return f32::INFINITY;
-    }
-    const MAGIC: f32 = 12_582_912.0;
-    let kf = (x * 1.442_695_040_888_963_4f32 + MAGIC) - MAGIC;
-    let r = (x - kf * 0.693_145_751_953_125f32) - kf * 1.428_606_765_330_187e-6f32;
-    let mut p = 1.0f32 / 5040.0;
-    p = p * r + 1.0 / 720.0;
-    p = p * r + 1.0 / 120.0;
-    p = p * r + 1.0 / 24.0;
-    p = p * r + 1.0 / 6.0;
-    p = p * r + 0.5;
-    p = p * r + 1.0;
-    p = p * r + 1.0;
-    if kf < -126.0 {
-        let ks = kf.max(-150.0).min(-127.0);
+    let xc = x.max(EXP_LO).min(EXP_HI);
+    let t = xc * EXP_L2E;
+    let ki = t.round_ties_even() as i32;
+    let kf = ki as f32;
+    let r = (xc - kf * EXP_LN2_HI) - kf * EXP_LN2_LO;
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let q0 = EXP_C0 + r;
+    let q1 = EXP_C2 + EXP_C3 * r;
+    let q2 = EXP_C4 + EXP_C5 * r;
+    let q3 = q2 + EXP_C6 * r2;
+    let p = (q0 + r2 * q1) + r4 * q3;
+    if kf < EXP_FAST_MIN_K {
+        let ks = kf.max(EXP_SUB_MIN_K).min(EXP_SUB_MAX_K);
         let k1 = ks + 64.0;
         let scale1 = f32::from_bits(((k1 as i32 + 127) as u32) << 23);
         let scale2 = f32::from_bits(63u32 << 23);
         (p * scale1) * scale2
+    } else if x >= EXP_HI {
+        f32::INFINITY
     } else {
-        let kn = kf.min(127.0);
-        let scale = f32::from_bits(((kn as i32 + 127) as u32) << 23);
-        p * scale
+        // Multiplying by 2^k is exact for normal results, so adding k to the
+        // exponent field of the normalized polynomial keeps its bits.
+        f32::from_bits(p.to_bits().wrapping_add((ki as u32).wrapping_shl(23)))
     }
 }
 
@@ -339,6 +357,74 @@ pub fn gelu_scalar_f32(x: f32) -> f32 {
     0.5 * x * (1.0 + erf)
 }
 
+/// AVX1 eight-wide A&S 7.1.26 GELU body.  Shared by the unfused
+/// [`gelu_f32_avx_io`] kernel and the fused F32 single-pass evaluator so every
+/// lane produces the same bits on both paths.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn gelu_f32x8(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let pp = _mm256_set1_ps(0.327_591_1);
+    let a1 = _mm256_set1_ps(0.254_829_6);
+    let a2 = _mm256_set1_ps(-0.284_496_74);
+    let a3 = _mm256_set1_ps(1.421_413_7);
+    let a4 = _mm256_set1_ps(-1.453_152);
+    let a5 = _mm256_set1_ps(1.061_405_4);
+    let signmask = _mm256_set1_ps(-0.0);
+    let z = _mm256_mul_ps(v, inv_sqrt2);
+    // min_ps(6, |z|) keeps NaN inputs NaN (second operand propagates).
+    let az = _mm256_min_ps(_mm256_set1_ps(6.0), _mm256_andnot_ps(signmask, z));
+    let d = _mm256_add_ps(one, _mm256_mul_ps(pp, az));
+    let t = _mm256_div_ps(one, d);
+    let mut poly = _mm256_add_ps(_mm256_mul_ps(a5, t), a4);
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a3);
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a2);
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a1);
+    poly = _mm256_mul_ps(poly, t);
+
+    // exp(-az*az) for az in [0, 6] -> exponent in [-36, 0], k in [-52, 0].
+    let earg = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(az, az));
+    let log2e = _mm256_set1_ps(1.442_695_1);
+    let ln2 = _mm256_set1_ps(0.693_147_2);
+    let kf = _mm256_round_ps(
+        _mm256_mul_ps(earg, log2e),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+    );
+    let r = _mm256_sub_ps(earg, _mm256_mul_ps(kf, ln2));
+    let c7 = _mm256_set1_ps(1.0 / 5040.0);
+    let c6 = _mm256_set1_ps(1.0 / 720.0);
+    let c5 = _mm256_set1_ps(1.0 / 120.0);
+    let c4 = _mm256_set1_ps(1.0 / 24.0);
+    let c3 = _mm256_set1_ps(1.0 / 6.0);
+    let mut ep = _mm256_add_ps(_mm256_mul_ps(c7, r), c6);
+    ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c5);
+    ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c4);
+    ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c3);
+    ep = _mm256_add_ps(_mm256_mul_ps(ep, r), _mm256_set1_ps(0.5));
+    ep = _mm256_add_ps(_mm256_mul_ps(ep, r), one);
+    ep = _mm256_add_ps(_mm256_mul_ps(ep, r), one);
+    let ki = _mm256_castsi256_ps(_mm256_cvtps_epi32(kf));
+    let lo = _mm_castps_si128(_mm256_extractf128_ps(ki, 0));
+    let hi = _mm_castps_si128(_mm256_extractf128_ps(ki, 1));
+    let bias = _mm_set1_epi32(127);
+    let lo = _mm_slli_epi32(_mm_add_epi32(lo, bias), 23);
+    let hi = _mm_slli_epi32(_mm_add_epi32(hi, bias), 23);
+    let scale = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(lo)),
+        _mm_castsi128_ps(hi),
+        1,
+    );
+    let e = _mm256_mul_ps(ep, scale);
+    let y_abs = _mm256_sub_ps(one, _mm256_mul_ps(poly, e));
+    let sign = _mm256_and_ps(z, signmask);
+    let erf = _mm256_or_ps(y_abs, sign);
+    _mm256_mul_ps(_mm256_mul_ps(half, v), _mm256_add_ps(one, erf))
+}
+
 /// AVX1 eight-wide A&S 7.1.26 GELU.  The polynomial order and constants match
 /// [`gelu_scalar_f32`]; the AVX exponential differs from `fast_exp_f32` by a
 /// few ULP, so both agree within the shared A&S approximation error (absolute
@@ -350,83 +436,21 @@ pub fn gelu_scalar_f32(x: f32) -> f32 {
 #[target_feature(enable = "avx")]
 unsafe fn gelu_f32_avx_io(x: *const f32, out: *mut f32, n: usize) {
     use std::arch::x86_64::*;
-    #[inline]
-    #[target_feature(enable = "avx")]
-    unsafe fn gelu8(v: __m256) -> __m256 {
-        let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
-        let one = _mm256_set1_ps(1.0);
-        let half = _mm256_set1_ps(0.5);
-        let pp = _mm256_set1_ps(0.327_591_1);
-        let a1 = _mm256_set1_ps(0.254_829_6);
-        let a2 = _mm256_set1_ps(-0.284_496_74);
-        let a3 = _mm256_set1_ps(1.421_413_7);
-        let a4 = _mm256_set1_ps(-1.453_152);
-        let a5 = _mm256_set1_ps(1.061_405_4);
-        let signmask = _mm256_set1_ps(-0.0);
-        let z = _mm256_mul_ps(v, inv_sqrt2);
-        // min_ps(6, |z|) keeps NaN inputs NaN (second operand propagates).
-        let az = _mm256_min_ps(_mm256_set1_ps(6.0), _mm256_andnot_ps(signmask, z));
-        let d = _mm256_add_ps(one, _mm256_mul_ps(pp, az));
-        let t = _mm256_div_ps(one, d);
-        let mut poly = _mm256_add_ps(_mm256_mul_ps(a5, t), a4);
-        poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a3);
-        poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a2);
-        poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a1);
-        poly = _mm256_mul_ps(poly, t);
-
-        // exp(-az*az) for az in [0, 6] -> exponent in [-36, 0], k in [-52, 0].
-        let earg = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(az, az));
-        let log2e = _mm256_set1_ps(1.442_695_1);
-        let ln2 = _mm256_set1_ps(0.693_147_2);
-        let kf = _mm256_round_ps(
-            _mm256_mul_ps(earg, log2e),
-            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
-        );
-        let r = _mm256_sub_ps(earg, _mm256_mul_ps(kf, ln2));
-        let c7 = _mm256_set1_ps(1.0 / 5040.0);
-        let c6 = _mm256_set1_ps(1.0 / 720.0);
-        let c5 = _mm256_set1_ps(1.0 / 120.0);
-        let c4 = _mm256_set1_ps(1.0 / 24.0);
-        let c3 = _mm256_set1_ps(1.0 / 6.0);
-        let mut ep = _mm256_add_ps(_mm256_mul_ps(c7, r), c6);
-        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c5);
-        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c4);
-        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), c3);
-        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), _mm256_set1_ps(0.5));
-        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), one);
-        ep = _mm256_add_ps(_mm256_mul_ps(ep, r), one);
-        let ki = _mm256_castsi256_ps(_mm256_cvtps_epi32(kf));
-        let lo = _mm_castps_si128(_mm256_extractf128_ps(ki, 0));
-        let hi = _mm_castps_si128(_mm256_extractf128_ps(ki, 1));
-        let bias = _mm_set1_epi32(127);
-        let lo = _mm_slli_epi32(_mm_add_epi32(lo, bias), 23);
-        let hi = _mm_slli_epi32(_mm_add_epi32(hi, bias), 23);
-        let scale = _mm256_insertf128_ps(
-            _mm256_castps128_ps256(_mm_castsi128_ps(lo)),
-            _mm_castsi128_ps(hi),
-            1,
-        );
-        let e = _mm256_mul_ps(ep, scale);
-        let y_abs = _mm256_sub_ps(one, _mm256_mul_ps(poly, e));
-        let sign = _mm256_and_ps(z, signmask);
-        let erf = _mm256_or_ps(y_abs, sign);
-        _mm256_mul_ps(_mm256_mul_ps(half, v), _mm256_add_ps(one, erf))
-    }
     let mut i = 0usize;
     while i + 32 <= n {
         let v0 = _mm256_loadu_ps(x.add(i));
         let v1 = _mm256_loadu_ps(x.add(i + 8));
         let v2 = _mm256_loadu_ps(x.add(i + 16));
         let v3 = _mm256_loadu_ps(x.add(i + 24));
-        _mm256_storeu_ps(out.add(i), gelu8(v0));
-        _mm256_storeu_ps(out.add(i + 8), gelu8(v1));
-        _mm256_storeu_ps(out.add(i + 16), gelu8(v2));
-        _mm256_storeu_ps(out.add(i + 24), gelu8(v3));
+        _mm256_storeu_ps(out.add(i), gelu_f32x8(v0));
+        _mm256_storeu_ps(out.add(i + 8), gelu_f32x8(v1));
+        _mm256_storeu_ps(out.add(i + 16), gelu_f32x8(v2));
+        _mm256_storeu_ps(out.add(i + 24), gelu_f32x8(v3));
         i += 32;
     }
     while i + 8 <= n {
         let v0 = _mm256_loadu_ps(x.add(i));
-        _mm256_storeu_ps(out.add(i), gelu8(v0));
+        _mm256_storeu_ps(out.add(i), gelu_f32x8(v0));
         i += 8;
     }
     while i < n {
@@ -435,19 +459,37 @@ unsafe fn gelu_f32_avx_io(x: *const f32, out: *mut f32, n: usize) {
     }
 }
 
-/// In-place exact GELU over a contiguous f32 slice.  Uses an AVX1 runtime
-/// kernel when available (about 8x faster than the scalar erf loop) and a
-/// scalar fallback elsewhere.
-pub fn gelu_f32_inplace(buf: &mut [f32]) {
+/// Serial body of exact GELU over one contiguous slice (AVX1 when available,
+/// scalar lanes otherwise).  Chunk boundaries are 32-element aligned so every
+/// element runs the same lane computation as in the whole-slice kernel.
+fn gelu_f32_io_slice(x: &[f32], out: &mut [f32]) {
+    let n = x.len();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if buf.len() >= 8 && is_x86_feature_detected!("avx") {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; `x` and `out` are live for `n` elements
+            // and do not alias (shared input, mutable output).
+            unsafe { gelu_f32_avx_io(x.as_ptr(), out.as_mut_ptr(), n) };
+            return;
+        }
+    }
+    for i in 0..n {
+        out[i] = gelu_lane_f32(x[i]);
+    }
+}
+
+/// Serial in-place exact GELU body matching [`gelu_f32_io_slice`] element-wise.
+fn gelu_f32_inplace_slice(buf: &mut [f32]) {
+    let n = buf.len();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
             let ptr = buf.as_mut_ptr();
             // SAFETY: feature detection above guards the AVX1 kernel; the
             // in-place aliasing is supported by `gelu_f32_avx_io` (each
             // element is loaded before its output is stored).
             unsafe {
-                gelu_f32_avx_io(ptr, ptr, buf.len());
+                gelu_f32_avx_io(ptr, ptr, n);
             }
             return;
         }
@@ -457,8 +499,34 @@ pub fn gelu_f32_inplace(buf: &mut [f32]) {
     }
 }
 
+/// In-place exact GELU over a contiguous f32 slice.  Uses an AVX1 runtime
+/// kernel when available (about 8x faster than the scalar erf loop) and a
+/// scalar fallback elsewhere.  Large slices are split into 32-aligned chunks
+/// across the tensor pool with per-element results identical to the serial
+/// kernel.
+pub fn gelu_f32_inplace(buf: &mut [f32]) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    let team = elementwise_team(n);
+    if team <= 1 {
+        gelu_f32_inplace_slice(buf);
+        return;
+    }
+    let ptr = buf.as_mut_ptr() as usize;
+    parallel_chunks(n, team, 32, move |start, end| {
+        // SAFETY: chunks are disjoint sub-ranges of the live mutable slice.
+        let part =
+            unsafe { std::slice::from_raw_parts_mut((ptr as *mut f32).add(start), end - start) };
+        gelu_f32_inplace_slice(part);
+    });
+}
+
 /// Out-of-place exact GELU (`out.len() == x.len()`), single pass over the
-/// input with an AVX1 runtime kernel and scalar fallback/tail.
+/// input with an AVX1 runtime kernel and scalar fallback/tail.  Large slices
+/// are split into 32-aligned chunks across the tensor pool with per-element
+/// results identical to the serial kernel.
 pub fn gelu_f32(x: &[f32], out: &mut [f32]) {
     assert_eq!(
         x.len(),
@@ -466,18 +534,24 @@ pub fn gelu_f32(x: &[f32], out: &mut [f32]) {
         "f32 activation input/output length mismatch"
     );
     let n = x.len();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if n >= 8 && is_x86_feature_detected!("avx") {
-            // SAFETY: AVX1 detected; `x` and `out` are distinct slice
-            // parameters (no aliasing), both valid for `n` elements.
-            unsafe { gelu_f32_avx_io(x.as_ptr(), out.as_mut_ptr(), n) };
-            return;
-        }
+    if n == 0 {
+        return;
     }
-    for i in 0..n {
-        out[i] = gelu_lane_f32(x[i]);
+    let team = elementwise_team(n);
+    if team <= 1 {
+        gelu_f32_io_slice(x, out);
+        return;
     }
+    let xp = x.as_ptr() as usize;
+    let op = out.as_mut_ptr() as usize;
+    parallel_chunks(n, team, 32, move |start, end| {
+        let len = end - start;
+        // SAFETY: chunks are disjoint sub-ranges of the live input/output
+        // slices, which are distinct (shared input, exclusive output borrow).
+        let xs = unsafe { std::slice::from_raw_parts((xp as *const f32).add(start), len) };
+        let os = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add(start), len) };
+        gelu_f32_io_slice(xs, os);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +563,10 @@ pub fn gelu_f32(x: &[f32], out: &mut [f32]) {
 #[inline]
 pub fn sigmoid_f32_scalar(x: f32) -> f32 {
     let ax = x.abs();
-    let e = exp_lane_f32(-ax);
+    // `0 - ax` keeps the positive quiet-NaN sign that the AVX twin
+    // (`zero - ax` then exp) propagates, so scalar tails and vector lanes are
+    // bit-identical even for NaN inputs.
+    let e = exp_lane_f32(0.0f32 - ax);
     let denom = 1.0f32 + e;
     let numer = if x < 0.0 { e } else { 1.0f32 };
     numer / denom
@@ -515,7 +592,7 @@ pub fn tanh_lane_f32(x: f32) -> f32 {
     let e = exp_lane_f32(-2.0f32 * ax);
     let mag = (1.0f32 - e) / (1.0f32 + e);
     let signed = f32::from_bits(mag.to_bits() ^ (x.to_bits() & 0x8000_0000));
-    if ax <= 0.25 {
+    if ax <= 0.35 {
         small
     } else {
         signed
@@ -531,7 +608,7 @@ unsafe fn sigmoid_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
     let one = _mm256_set1_ps(1.0);
     let signmask = _mm256_set1_ps(-0.0);
     let ax = _mm256_andnot_ps(signmask, x);
-    let e = exp_f32x8(_mm256_sub_ps(zero, ax));
+    let e = exp_neg_f32x8(_mm256_sub_ps(zero, ax));
     let denom = _mm256_add_ps(one, e);
     let neg = _mm256_cmp_ps::<_CMP_LT_OQ>(x, zero);
     let numer = _mm256_blendv_ps(one, e, neg);
@@ -543,7 +620,9 @@ unsafe fn sigmoid_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
 #[inline]
 unsafe fn tanh_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
-    // Taylor polynomial for |x| <= 0.25 (truncation error < 1e-10 at 0.25).
+    // Taylor polynomial for |x| <= 0.35 (truncation error below 5e-9 at
+    // 0.35).  Keeping the exp-based branch below |x| = 0.35 also starts it
+    // where exp(-2|x|) < 0.5, halving the ULP sensitivity of (1-e)/(1+e).
     const T3: f32 = -1.0 / 3.0;
     const T5: f32 = 2.0 / 15.0;
     const T7: f32 = -17.0 / 315.0;
@@ -559,11 +638,12 @@ unsafe fn tanh_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 
     p = _mm256_add_ps(_mm256_mul_ps(p, x2), _mm256_set1_ps(T5));
     p = _mm256_add_ps(_mm256_mul_ps(p, x2), _mm256_set1_ps(T3));
     let small = _mm256_mul_ps(x, _mm256_add_ps(one, _mm256_mul_ps(x2, p)));
-    // |x| > 0.25: sign(x) * (1 - e) / (1 + e) with e = exp(-2|x|).
-    let e = exp_f32x8(_mm256_mul_ps(_mm256_set1_ps(-2.0), ax));
+    // |x| > 0.35: sign(x) * (1 - e) / (1 + e) with e = exp(-2|x|).
+    let e = exp_neg_f32x8(_mm256_mul_ps(_mm256_set1_ps(-2.0), ax));
     let mag = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
     let signed = _mm256_xor_ps(mag, _mm256_and_ps(x, signmask));
-    let is_small = _mm256_cmp_ps::<_CMP_LE_OQ>(ax, _mm256_set1_ps(0.25));
+    // Same threshold as `tanh_lane_f32` (scalar/vector twin).
+    let is_small = _mm256_cmp_ps::<_CMP_LE_OQ>(ax, _mm256_set1_ps(0.35));
     _mm256_blendv_ps(signed, small, is_small)
 }
 
@@ -655,23 +735,51 @@ macro_rules! def_f32_act {
                 "f32 activation input/output length mismatch"
             );
             let n = x.len();
+            if n == 0 {
+                return;
+            }
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if n >= 8 && is_x86_feature_detected!("avx") {
-                    // SAFETY: AVX1 detected; x/out are live for n elements and
-                    // do not alias (distinct shared/mutable slice parameters).
-                    unsafe { $avx(x.as_ptr(), out.as_mut_ptr(), n) };
-                    let mut i = n & !7usize;
-                    while i < n {
-                        out[i] = ($scalar)(x[i]);
-                        i += 1;
+            let avx = n >= 8 && is_x86_feature_detected!("avx");
+            // Applies the same vector kernel and scalar tail to any sub-slice.
+            // Chunk boundaries are multiples of 8 so the scalar tail only runs
+            // on the final partial vector; per-element results are identical.
+            let run_slice = move |xs: &[f32], os: &mut [f32]| {
+                let len = xs.len();
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    if avx {
+                        // SAFETY: AVX1 detected; xs/os are live for len elements
+                        // and do not alias (shared input, mutable output).
+                        unsafe { $avx(xs.as_ptr(), os.as_mut_ptr(), len) };
+                        let mut i = len & !7usize;
+                        while i < len {
+                            os[i] = ($scalar)(xs[i]);
+                            i += 1;
+                        }
+                        return;
                     }
-                    return;
                 }
+                for i in 0..len {
+                    os[i] = ($scalar)(xs[i]);
+                }
+            };
+            let team = elementwise_team(n);
+            if team <= 1 {
+                run_slice(x, out);
+                return;
             }
-            for i in 0..n {
-                out[i] = ($scalar)(x[i]);
-            }
+            let xp = x.as_ptr() as usize;
+            let op = out.as_mut_ptr() as usize;
+            // SAFETY: every chunk is a disjoint contiguous range of the live
+            // input/output slices; `x` is shared and `out` is exclusively
+            // borrowed by this call, so all slices are valid and non-aliasing.
+            parallel_chunks(n, team, 8, move |start, end| {
+                let len = end - start;
+                let xs = unsafe { std::slice::from_raw_parts((xp as *const f32).add(start), len) };
+                let os =
+                    unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add(start), len) };
+                run_slice(xs, os);
+            });
         }
     };
 }
@@ -1136,6 +1244,1132 @@ pub fn relu_f32_inplace(buf: &mut [f32]) {
     }
 }
 
+/// Elementwise unary operations supported by the fused f32 elementwise
+/// kernels.  Every variant uses the same scalar/vector formulas and rounding
+/// as the corresponding unfused f32 operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum F32UnaryOp {
+    Neg,
+    Abs,
+    Sqrt,
+    Exp,
+    Log,
+    Tanh,
+    Sigmoid,
+    Relu,
+    Gelu,
+    Silu,
+}
+
+#[inline]
+fn f32_bin_scalar(op: F32BinOp, a: f32, b: f32) -> f32 {
+    match op {
+        F32BinOp::Add => a + b,
+        F32BinOp::Sub => a - b,
+        F32BinOp::Mul => a * b,
+        F32BinOp::Div => a / b,
+    }
+}
+
+/// Scalar fused unary step, matching the unfused per-op kernel semantics
+/// (`Neg`/`Abs`/`Sqrt` round-trip through f64, `Log` is f32 `ln`, and the
+/// activations use their scalar lane twins).
+#[inline]
+fn fused_unary_scalar(op: F32UnaryOp, x: f32) -> f32 {
+    match op {
+        F32UnaryOp::Neg => (-(x as f64)) as f32,
+        F32UnaryOp::Abs => ((x as f64).abs()) as f32,
+        F32UnaryOp::Sqrt => ((x as f64).sqrt()) as f32,
+        F32UnaryOp::Exp => exp_lane_f32(x),
+        F32UnaryOp::Log => x.ln(),
+        F32UnaryOp::Tanh => tanh_lane_f32(x),
+        F32UnaryOp::Sigmoid => sigmoid_f32_scalar(x),
+        F32UnaryOp::Relu => {
+            if x > 0.0 {
+                x
+            } else {
+                0.0
+            }
+        }
+        F32UnaryOp::Gelu => gelu_lane_f32(x),
+        F32UnaryOp::Silu => silu_f32_scalar(x),
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn relu_f32x8(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    _mm256_max_ps(v, _mm256_setzero_ps())
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! fused_bin_unary_loop {
+    ($simd:path, $bins:expr, $u8:path, $us:expr, $xp:ident, $yp:ident, $op:ident, $n:ident) => {{
+        let mut i = 0usize;
+        while i + 8 <= $n {
+            let va = std::arch::x86_64::_mm256_loadu_ps($xp.add(i));
+            let vb = std::arch::x86_64::_mm256_loadu_ps($yp.add(i));
+            let t = $simd(va, vb);
+            std::arch::x86_64::_mm256_storeu_ps($op.add(i), $u8(t));
+            i += 8;
+        }
+        while i < $n {
+            let t = ($bins)(*$xp.add(i), *$yp.add(i));
+            *$op.add(i) = ($us)(t);
+            i += 1;
+        }
+        true
+    }};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! def_fused_bin_unary_avx {
+    ($name:ident, $simd:path, $bins:expr) => {
+        #[target_feature(enable = "avx")]
+        unsafe fn $name(
+            unary: F32UnaryOp,
+            xp: *const f32,
+            yp: *const f32,
+            op: *mut f32,
+            n: usize,
+        ) -> bool {
+            match unary {
+                F32UnaryOp::Relu => fused_bin_unary_loop!(
+                    $simd,
+                    $bins,
+                    relu_f32x8,
+                    |t: f32| if t > 0.0 { t } else { 0.0 },
+                    xp,
+                    yp,
+                    op,
+                    n
+                ),
+                F32UnaryOp::Sigmoid => fused_bin_unary_loop!(
+                    $simd,
+                    $bins,
+                    sigmoid_f32x8,
+                    sigmoid_f32_scalar,
+                    xp,
+                    yp,
+                    op,
+                    n
+                ),
+                F32UnaryOp::Tanh => {
+                    fused_bin_unary_loop!($simd, $bins, tanh_f32x8, tanh_lane_f32, xp, yp, op, n)
+                }
+                F32UnaryOp::Exp => {
+                    fused_bin_unary_loop!($simd, $bins, exp_f32x8, exp_lane_f32, xp, yp, op, n)
+                }
+                F32UnaryOp::Gelu => {
+                    fused_bin_unary_loop!($simd, $bins, gelu_f32x8, gelu_lane_f32, xp, yp, op, n)
+                }
+                F32UnaryOp::Silu => {
+                    fused_bin_unary_loop!($simd, $bins, silu_f32x8, silu_f32_scalar, xp, yp, op, n)
+                }
+                _ => false,
+            }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_unary_avx!(
+    fused_bin_unary_avx_add,
+    std::arch::x86_64::_mm256_add_ps,
+    |a: f32, b: f32| a + b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_unary_avx!(
+    fused_bin_unary_avx_sub,
+    std::arch::x86_64::_mm256_sub_ps,
+    |a: f32, b: f32| a - b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_unary_avx!(
+    fused_bin_unary_avx_mul,
+    std::arch::x86_64::_mm256_mul_ps,
+    |a: f32, b: f32| a * b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_unary_avx!(
+    fused_bin_unary_avx_div,
+    std::arch::x86_64::_mm256_div_ps,
+    |a: f32, b: f32| a / b
+);
+
+/// Fused `unary(binary(a[i], b[i]))` over contiguous f32 slices.  Results are
+/// bit-identical to [`binary_f32`] followed by the matching unary kernel (the
+/// same per-op scalar/vector twins and rounding, with the intermediate kept
+/// in registers).  All four binary ops and all ten unary ops are supported;
+/// the AVX1 path handles `Relu`/`Sigmoid`/`Tanh`/`Exp`/`Gelu`/`Silu`, while
+/// the remaining unary ops use the exact scalar formulas.
+pub fn fused_bin_unary_f32(
+    bin: F32BinOp,
+    unary: F32UnaryOp,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            let (ap, bp, op) = (a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            // SAFETY: AVX1 detected; the slices are live for n elements and
+            // `out` is exclusively borrowed so it cannot alias `a` or `b`.
+            let done = unsafe {
+                match bin {
+                    F32BinOp::Add => fused_bin_unary_avx_add(unary, ap, bp, op, n),
+                    F32BinOp::Sub => fused_bin_unary_avx_sub(unary, ap, bp, op, n),
+                    F32BinOp::Mul => fused_bin_unary_avx_mul(unary, ap, bp, op, n),
+                    F32BinOp::Div => fused_bin_unary_avx_div(unary, ap, bp, op, n),
+                }
+            };
+            if done {
+                return;
+            }
+        }
+    }
+    for i in 0..n {
+        let t = f32_bin_scalar(bin, a[i], b[i]);
+        out[i] = fused_unary_scalar(unary, t);
+    }
+}
+
+/// Scalar reference for the f32 clamp kernels: widen to f64, apply Rust
+/// `f64::max(lo)` then `f64::min(hi)`, and narrow once to f32.  This is the
+/// exact expression `nyx_tensor::clamp` evaluates through `unary_map` for
+/// F32 tensors, so tails and scalar fallbacks stay bit-identical to it.
+#[inline]
+fn clamp_f32_scalar(x: f32, lo: f64, hi: f64) -> f32 {
+    ((x as f64).max(lo).min(hi)) as f32
+}
+
+/// Four-lane f64 clamp matching `((x).max(lo).min(hi))` as compiled by Rust:
+/// `f64::max(a, b)` is `if b.is_nan() { a } else if a > b { a } else { b }`
+/// and `f64::min(a, b)` is `if b.is_nan() { a } else if a < b { a } else { b }`.
+/// Since `lo` and `hi` are scalars, the NaN-bound cases are hoisted out of
+/// the vector loop; non-NaN bounds map directly onto `maxpd`/`minpd`, which
+/// return the bound when the data lane is NaN or compares equal.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn clamp_f64x4_rust(
+    v: std::arch::x86_64::__m256d,
+    lo_v: std::arch::x86_64::__m256d,
+    hi_v: std::arch::x86_64::__m256d,
+    lo_nan: bool,
+    hi_nan: bool,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    let y = if lo_nan { v } else { _mm256_max_pd(v, lo_v) };
+    if hi_nan {
+        y
+    } else {
+        _mm256_min_pd(y, hi_v)
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn clamp_f32_avx(x: *const f32, lo: f64, hi: f64, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let lo_nan = lo.is_nan();
+    let hi_nan = hi.is_nan();
+    let lo_v = _mm256_set1_pd(lo);
+    let hi_v = _mm256_set1_pd(hi);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let x0 = _mm_loadu_ps(x.add(i));
+        let x1 = _mm_loadu_ps(x.add(i + 4));
+        let x2 = _mm_loadu_ps(x.add(i + 8));
+        let x3 = _mm_loadu_ps(x.add(i + 12));
+        let r0 = clamp_f64x4_rust(_mm256_cvtps_pd(x0), lo_v, hi_v, lo_nan, hi_nan);
+        let r1 = clamp_f64x4_rust(_mm256_cvtps_pd(x1), lo_v, hi_v, lo_nan, hi_nan);
+        let r2 = clamp_f64x4_rust(_mm256_cvtps_pd(x2), lo_v, hi_v, lo_nan, hi_nan);
+        let r3 = clamp_f64x4_rust(_mm256_cvtps_pd(x3), lo_v, hi_v, lo_nan, hi_nan);
+        _mm_storeu_ps(out.add(i), _mm256_cvtpd_ps(r0));
+        _mm_storeu_ps(out.add(i + 4), _mm256_cvtpd_ps(r1));
+        _mm_storeu_ps(out.add(i + 8), _mm256_cvtpd_ps(r2));
+        _mm_storeu_ps(out.add(i + 12), _mm256_cvtpd_ps(r3));
+        i += 16;
+    }
+    while i + 4 <= n {
+        let r = clamp_f64x4_rust(
+            _mm256_cvtps_pd(_mm_loadu_ps(x.add(i))),
+            lo_v,
+            hi_v,
+            lo_nan,
+            hi_nan,
+        );
+        _mm_storeu_ps(out.add(i), _mm256_cvtpd_ps(r));
+        i += 4;
+    }
+    while i < n {
+        *out.add(i) = clamp_f32_scalar(*x.add(i), lo, hi);
+        i += 1;
+    }
+}
+
+/// Elementwise f32 clamp matching `((x as f64).max(lo).min(hi)) as f32`
+/// bit-for-bit, including signed zeros, NaN payloads and NaN bounds.
+pub fn clamp_f32(x: &[f32], lo: f64, hi: f64, out: &mut [f32]) {
+    assert_eq!(x.len(), out.len(), "clamp_f32 input/output length mismatch");
+    let n = out.len();
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 4 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; slices are live for `n` elements and
+            // `out` is exclusively borrowed so it cannot alias `x`.
+            unsafe {
+                clamp_f32_avx(x.as_ptr(), lo, hi, out.as_mut_ptr(), n);
+            }
+            return;
+        }
+    }
+    for i in 0..n {
+        out[i] = clamp_f32_scalar(x[i], lo, hi);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! def_bin_clamp_avx {
+    ($name:ident, $simd:path, $scalar:expr) => {
+        #[target_feature(enable = "avx")]
+        unsafe fn $name(ap: *const f32, bp: *const f32, lo: f64, hi: f64, op: *mut f32, n: usize) {
+            use std::arch::x86_64::*;
+            let lo_nan = lo.is_nan();
+            let hi_nan = hi.is_nan();
+            let lo_v = _mm256_set1_pd(lo);
+            let hi_v = _mm256_set1_pd(hi);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let va = _mm256_loadu_ps(ap.add(i));
+                let vb = _mm256_loadu_ps(bp.add(i));
+                let t = $simd(va, vb);
+                let rlo = clamp_f64x4_rust(
+                    _mm256_cvtps_pd(_mm256_castps256_ps128(t)),
+                    lo_v,
+                    hi_v,
+                    lo_nan,
+                    hi_nan,
+                );
+                let rhi = clamp_f64x4_rust(
+                    _mm256_cvtps_pd(_mm256_extractf128_ps(t, 1)),
+                    lo_v,
+                    hi_v,
+                    lo_nan,
+                    hi_nan,
+                );
+                let packed = _mm256_insertf128_ps(
+                    _mm256_castps128_ps256(_mm256_cvtpd_ps(rlo)),
+                    _mm256_cvtpd_ps(rhi),
+                    1,
+                );
+                _mm256_storeu_ps(op.add(i), packed);
+                i += 8;
+            }
+            while i < n {
+                let t = ($scalar)(*ap.add(i), *bp.add(i));
+                *op.add(i) = clamp_f32_scalar(t, lo, hi);
+                i += 1;
+            }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_bin_clamp_avx!(
+    bin_clamp_avx_add,
+    std::arch::x86_64::_mm256_add_ps,
+    |a: f32, b: f32| a + b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_bin_clamp_avx!(
+    bin_clamp_avx_sub,
+    std::arch::x86_64::_mm256_sub_ps,
+    |a: f32, b: f32| a - b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_bin_clamp_avx!(
+    bin_clamp_avx_mul,
+    std::arch::x86_64::_mm256_mul_ps,
+    |a: f32, b: f32| a * b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_bin_clamp_avx!(
+    bin_clamp_avx_div,
+    std::arch::x86_64::_mm256_div_ps,
+    |a: f32, b: f32| a / b
+);
+
+/// Fused `clamp(a op b, lo, hi)` for the AVX1 arithmetic binary ops, matching
+/// the f32 binary kernel followed by the exact f64 clamp round-trip of
+/// [`clamp_f32`] bit-for-bit.
+pub fn bin_clamp_f32(op: F32BinOp, a: &[f32], b: &[f32], lo: f64, hi: f64, out: &mut [f32]) {
+    let n = out.len();
+    assert!(
+        a.len() >= n && b.len() >= n,
+        "bin_clamp_f32 input/output length mismatch"
+    );
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            let (ap, bp, op_ptr) = (a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            // SAFETY: AVX1 detected; the inputs and output are live for `n`
+            // elements and `out` is exclusively borrowed so it cannot alias
+            // `a` or `b`.
+            unsafe {
+                match op {
+                    F32BinOp::Add => bin_clamp_avx_add(ap, bp, lo, hi, op_ptr, n),
+                    F32BinOp::Sub => bin_clamp_avx_sub(ap, bp, lo, hi, op_ptr, n),
+                    F32BinOp::Mul => bin_clamp_avx_mul(ap, bp, lo, hi, op_ptr, n),
+                    F32BinOp::Div => bin_clamp_avx_div(ap, bp, lo, hi, op_ptr, n),
+                }
+            }
+            return;
+        }
+    }
+    for i in 0..n {
+        let t = f32_bin_scalar(op, a[i], b[i]);
+        out[i] = clamp_f32_scalar(t, lo, hi);
+    }
+}
+
+/// Elementwise scalar operations supported by the fused f32 elementwise
+/// kernels (`Pow` keeps the exact scalar `f32::powf` path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F32ScalarOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+}
+
+#[inline]
+fn f32_scalar_op_scalar(op: F32ScalarOp, x: f32, s: f32) -> f32 {
+    match op {
+        F32ScalarOp::Add => x + s,
+        F32ScalarOp::Sub => x - s,
+        F32ScalarOp::Mul => x * s,
+        F32ScalarOp::Div => x / s,
+        F32ScalarOp::Pow => x.powf(s),
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! fused_bin_scalar_loop {
+    ($binsimd:path, $bins:expr, $ssimd:path, $ss:expr, $xp:ident, $yp:ident, $op:ident, $n:ident, $sv:ident, $sv_s:ident) => {{
+        let mut i = 0usize;
+        while i + 8 <= $n {
+            let va = std::arch::x86_64::_mm256_loadu_ps($xp.add(i));
+            let vb = std::arch::x86_64::_mm256_loadu_ps($yp.add(i));
+            let t = $binsimd(va, vb);
+            std::arch::x86_64::_mm256_storeu_ps($op.add(i), $ssimd(t, $sv));
+            i += 8;
+        }
+        while i < $n {
+            let t = ($bins)(*$xp.add(i), *$yp.add(i));
+            *$op.add(i) = ($ss)(t, $sv_s);
+            i += 1;
+        }
+        true
+    }};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! def_fused_bin_scalar_avx {
+    ($name:ident, $binsimd:path, $bins:expr) => {
+        #[target_feature(enable = "avx")]
+        unsafe fn $name(
+            scalar: F32ScalarOp,
+            s: f32,
+            xp: *const f32,
+            yp: *const f32,
+            op: *mut f32,
+            n: usize,
+        ) -> bool {
+            use std::arch::x86_64::*;
+            let sv = _mm256_set1_ps(s);
+            let sv_s = s;
+            match scalar {
+                F32ScalarOp::Add => fused_bin_scalar_loop!(
+                    $binsimd,
+                    $bins,
+                    _mm256_add_ps,
+                    |t: f32, s: f32| t + s,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Sub => fused_bin_scalar_loop!(
+                    $binsimd,
+                    $bins,
+                    _mm256_sub_ps,
+                    |t: f32, s: f32| t - s,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Mul => fused_bin_scalar_loop!(
+                    $binsimd,
+                    $bins,
+                    _mm256_mul_ps,
+                    |t: f32, s: f32| t * s,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Div => fused_bin_scalar_loop!(
+                    $binsimd,
+                    $bins,
+                    _mm256_div_ps,
+                    |t: f32, s: f32| t / s,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Pow => false,
+            }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_scalar_avx!(
+    fused_bin_scalar_avx_add,
+    std::arch::x86_64::_mm256_add_ps,
+    |a: f32, b: f32| a + b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_scalar_avx!(
+    fused_bin_scalar_avx_sub,
+    std::arch::x86_64::_mm256_sub_ps,
+    |a: f32, b: f32| a - b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_scalar_avx!(
+    fused_bin_scalar_avx_mul,
+    std::arch::x86_64::_mm256_mul_ps,
+    |a: f32, b: f32| a * b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_bin_scalar_avx!(
+    fused_bin_scalar_avx_div,
+    std::arch::x86_64::_mm256_div_ps,
+    |a: f32, b: f32| a / b
+);
+
+/// Fused `scalar(binary(a[i], b[i]), s)` over contiguous f32 slices.  Results
+/// are bit-identical to [`binary_f32`] followed by [`scalar_f32`] (or `powf`
+/// for `Pow`), with the intermediate kept in registers for the arithmetic
+/// scalar ops.  `Pow` writes the binary result to `out` and applies `powf`
+/// in place, preserving the same intermediate rounding without a slot.
+pub fn fused_bin_scalar_f32(
+    bin: F32BinOp,
+    scalar: F32ScalarOp,
+    s: f32,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            let (ap, bp, op) = (a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            // SAFETY: AVX1 detected; the slices are live for n elements and
+            // `out` is exclusively borrowed so it cannot alias `a` or `b`.
+            let done = unsafe {
+                match bin {
+                    F32BinOp::Add => fused_bin_scalar_avx_add(scalar, s, ap, bp, op, n),
+                    F32BinOp::Sub => fused_bin_scalar_avx_sub(scalar, s, ap, bp, op, n),
+                    F32BinOp::Mul => fused_bin_scalar_avx_mul(scalar, s, ap, bp, op, n),
+                    F32BinOp::Div => fused_bin_scalar_avx_div(scalar, s, ap, bp, op, n),
+                }
+            };
+            if done {
+                return;
+            }
+        }
+    }
+    for i in 0..n {
+        let t = f32_bin_scalar(bin, a[i], b[i]);
+        out[i] = f32_scalar_op_scalar(scalar, t, s);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! fused_scalar_bin_loop {
+    ($ssimd:path, $ss:expr, $binsimd:path, $bins:expr, $xp:ident, $yp:ident, $op:ident, $n:ident, $sv:ident, $sv_s:ident) => {{
+        let mut i = 0usize;
+        while i + 8 <= $n {
+            let va = std::arch::x86_64::_mm256_loadu_ps($xp.add(i));
+            let vb = std::arch::x86_64::_mm256_loadu_ps($yp.add(i));
+            let t = $ssimd(vb, $sv);
+            std::arch::x86_64::_mm256_storeu_ps($op.add(i), $binsimd(va, t));
+            i += 8;
+        }
+        while i < $n {
+            let t = ($ss)(*$yp.add(i), $sv_s);
+            *$op.add(i) = ($bins)(*$xp.add(i), t);
+            i += 1;
+        }
+        true
+    }};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! def_fused_scalar_bin_avx {
+    ($name:ident, $binsimd:path, $bins:expr) => {
+        #[target_feature(enable = "avx")]
+        unsafe fn $name(
+            scalar: F32ScalarOp,
+            s: f32,
+            xp: *const f32,
+            yp: *const f32,
+            op: *mut f32,
+            n: usize,
+        ) -> bool {
+            use std::arch::x86_64::*;
+            let sv = _mm256_set1_ps(s);
+            let sv_s = s;
+            match scalar {
+                F32ScalarOp::Add => fused_scalar_bin_loop!(
+                    _mm256_add_ps,
+                    |t: f32, s: f32| t + s,
+                    $binsimd,
+                    $bins,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Sub => fused_scalar_bin_loop!(
+                    _mm256_sub_ps,
+                    |t: f32, s: f32| t - s,
+                    $binsimd,
+                    $bins,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Mul => fused_scalar_bin_loop!(
+                    _mm256_mul_ps,
+                    |t: f32, s: f32| t * s,
+                    $binsimd,
+                    $bins,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Div => fused_scalar_bin_loop!(
+                    _mm256_div_ps,
+                    |t: f32, s: f32| t / s,
+                    $binsimd,
+                    $bins,
+                    xp,
+                    yp,
+                    op,
+                    n,
+                    sv,
+                    sv_s
+                ),
+                F32ScalarOp::Pow => false,
+            }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_scalar_bin_avx!(
+    fused_scalar_bin_avx_add,
+    std::arch::x86_64::_mm256_add_ps,
+    |a: f32, b: f32| a + b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_scalar_bin_avx!(
+    fused_scalar_bin_avx_sub,
+    std::arch::x86_64::_mm256_sub_ps,
+    |a: f32, b: f32| a - b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_scalar_bin_avx!(
+    fused_scalar_bin_avx_mul,
+    std::arch::x86_64::_mm256_mul_ps,
+    |a: f32, b: f32| a * b
+);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+def_fused_scalar_bin_avx!(
+    fused_scalar_bin_avx_div,
+    std::arch::x86_64::_mm256_div_ps,
+    |a: f32, b: f32| a / b
+);
+
+/// Fused `binary(a[i], scalar(b[i], s))` over contiguous f32 slices.  Results
+/// are bit-identical to [`scalar_f32`] on `b` followed by [`binary_f32`] (or
+/// `powf` for `Pow`), keeping the scalar intermediate in registers for the
+/// arithmetic scalar ops.  `Pow` falls back to the exact scalar loop without
+/// a scratch slot.
+pub fn fused_scalar_bin_f32(
+    bin: F32BinOp,
+    scalar: F32ScalarOp,
+    s: f32,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            let (ap, bp, op) = (a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            // SAFETY: AVX1 detected; the slices are live for n elements and
+            // `out` is exclusively borrowed so it cannot alias `a` or `b`.
+            let done = unsafe {
+                match bin {
+                    F32BinOp::Add => fused_scalar_bin_avx_add(scalar, s, ap, bp, op, n),
+                    F32BinOp::Sub => fused_scalar_bin_avx_sub(scalar, s, ap, bp, op, n),
+                    F32BinOp::Mul => fused_scalar_bin_avx_mul(scalar, s, ap, bp, op, n),
+                    F32BinOp::Div => fused_scalar_bin_avx_div(scalar, s, ap, bp, op, n),
+                }
+            };
+            if done {
+                return;
+            }
+        }
+    }
+    for i in 0..n {
+        let t = f32_scalar_op_scalar(scalar, b[i], s);
+        out[i] = f32_bin_scalar(bin, a[i], t);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! fused_u8_pair_loop {
+    ($f8:path, $s8:path, $f1:expr, $s1:expr, $xp:ident, $op:ident, $n:ident) => {{
+        let mut i = 0usize;
+        while i + 8 <= $n {
+            let v = std::arch::x86_64::_mm256_loadu_ps($xp.add(i));
+            let v = $f8(v);
+            let v = $s8(v);
+            std::arch::x86_64::_mm256_storeu_ps($op.add(i), v);
+            i += 8;
+        }
+        while i < $n {
+            let v = ($f1)(*$xp.add(i));
+            *$op.add(i) = ($s1)(v);
+            i += 1;
+        }
+        true
+    }};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn fused_unary_unary_avx(
+    first: F32UnaryOp,
+    second: F32UnaryOp,
+    xp: *const f32,
+    op: *mut f32,
+    n: usize,
+) -> bool {
+    use F32UnaryOp::*;
+    // Only pairs whose two operations both have an AVX1 eight-wide twin are
+    // dispatched here; unsupported pairs use the exact scalar loop in the
+    // caller.  Every twin has the same formula and rounding as its scalar
+    // lane helper, so the result is bit-identical to two unfused passes.
+    match (first, second) {
+        (Exp, Exp) => {
+            fused_u8_pair_loop!(exp_f32x8, exp_f32x8, exp_lane_f32, exp_lane_f32, xp, op, n)
+        }
+        (Exp, Tanh) => fused_u8_pair_loop!(
+            exp_f32x8,
+            tanh_f32x8,
+            exp_lane_f32,
+            tanh_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Exp, Sigmoid) => fused_u8_pair_loop!(
+            exp_f32x8,
+            sigmoid_f32x8,
+            exp_lane_f32,
+            sigmoid_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Exp, Relu) => fused_u8_pair_loop!(
+            exp_f32x8,
+            relu_f32x8,
+            exp_lane_f32,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            xp,
+            op,
+            n
+        ),
+        (Exp, Gelu) => fused_u8_pair_loop!(
+            exp_f32x8,
+            gelu_f32x8,
+            exp_lane_f32,
+            gelu_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Exp, Silu) => fused_u8_pair_loop!(
+            exp_f32x8,
+            silu_f32x8,
+            exp_lane_f32,
+            silu_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Tanh, Exp) => fused_u8_pair_loop!(
+            tanh_f32x8,
+            exp_f32x8,
+            tanh_lane_f32,
+            exp_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Tanh, Tanh) => fused_u8_pair_loop!(
+            tanh_f32x8,
+            tanh_f32x8,
+            tanh_lane_f32,
+            tanh_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Tanh, Sigmoid) => fused_u8_pair_loop!(
+            tanh_f32x8,
+            sigmoid_f32x8,
+            tanh_lane_f32,
+            sigmoid_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Tanh, Relu) => fused_u8_pair_loop!(
+            tanh_f32x8,
+            relu_f32x8,
+            tanh_lane_f32,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            xp,
+            op,
+            n
+        ),
+        (Tanh, Gelu) => fused_u8_pair_loop!(
+            tanh_f32x8,
+            gelu_f32x8,
+            tanh_lane_f32,
+            gelu_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Tanh, Silu) => fused_u8_pair_loop!(
+            tanh_f32x8,
+            silu_f32x8,
+            tanh_lane_f32,
+            silu_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Sigmoid, Exp) => fused_u8_pair_loop!(
+            sigmoid_f32x8,
+            exp_f32x8,
+            sigmoid_f32_scalar,
+            exp_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Sigmoid, Tanh) => fused_u8_pair_loop!(
+            sigmoid_f32x8,
+            tanh_f32x8,
+            sigmoid_f32_scalar,
+            tanh_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Sigmoid, Sigmoid) => fused_u8_pair_loop!(
+            sigmoid_f32x8,
+            sigmoid_f32x8,
+            sigmoid_f32_scalar,
+            sigmoid_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Sigmoid, Relu) => fused_u8_pair_loop!(
+            sigmoid_f32x8,
+            relu_f32x8,
+            sigmoid_f32_scalar,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            xp,
+            op,
+            n
+        ),
+        (Sigmoid, Gelu) => fused_u8_pair_loop!(
+            sigmoid_f32x8,
+            gelu_f32x8,
+            sigmoid_f32_scalar,
+            gelu_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Sigmoid, Silu) => fused_u8_pair_loop!(
+            sigmoid_f32x8,
+            silu_f32x8,
+            sigmoid_f32_scalar,
+            silu_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Relu, Exp) => fused_u8_pair_loop!(
+            relu_f32x8,
+            exp_f32x8,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            exp_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Relu, Tanh) => fused_u8_pair_loop!(
+            relu_f32x8,
+            tanh_f32x8,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            tanh_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Relu, Sigmoid) => fused_u8_pair_loop!(
+            relu_f32x8,
+            sigmoid_f32x8,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            sigmoid_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Relu, Relu) => fused_u8_pair_loop!(
+            relu_f32x8,
+            relu_f32x8,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            xp,
+            op,
+            n
+        ),
+        (Relu, Gelu) => fused_u8_pair_loop!(
+            relu_f32x8,
+            gelu_f32x8,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            gelu_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Relu, Silu) => fused_u8_pair_loop!(
+            relu_f32x8,
+            silu_f32x8,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            silu_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Gelu, Exp) => fused_u8_pair_loop!(
+            gelu_f32x8,
+            exp_f32x8,
+            gelu_lane_f32,
+            exp_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Gelu, Tanh) => fused_u8_pair_loop!(
+            gelu_f32x8,
+            tanh_f32x8,
+            gelu_lane_f32,
+            tanh_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Gelu, Sigmoid) => fused_u8_pair_loop!(
+            gelu_f32x8,
+            sigmoid_f32x8,
+            gelu_lane_f32,
+            sigmoid_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Gelu, Relu) => fused_u8_pair_loop!(
+            gelu_f32x8,
+            relu_f32x8,
+            gelu_lane_f32,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            xp,
+            op,
+            n
+        ),
+        (Gelu, Gelu) => fused_u8_pair_loop!(
+            gelu_f32x8,
+            gelu_f32x8,
+            gelu_lane_f32,
+            gelu_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Gelu, Silu) => fused_u8_pair_loop!(
+            gelu_f32x8,
+            silu_f32x8,
+            gelu_lane_f32,
+            silu_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Silu, Exp) => fused_u8_pair_loop!(
+            silu_f32x8,
+            exp_f32x8,
+            silu_f32_scalar,
+            exp_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Silu, Tanh) => fused_u8_pair_loop!(
+            silu_f32x8,
+            tanh_f32x8,
+            silu_f32_scalar,
+            tanh_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Silu, Sigmoid) => fused_u8_pair_loop!(
+            silu_f32x8,
+            sigmoid_f32x8,
+            silu_f32_scalar,
+            sigmoid_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        (Silu, Relu) => fused_u8_pair_loop!(
+            silu_f32x8,
+            relu_f32x8,
+            silu_f32_scalar,
+            |t: f32| if t > 0.0 { t } else { 0.0 },
+            xp,
+            op,
+            n
+        ),
+        (Silu, Gelu) => fused_u8_pair_loop!(
+            silu_f32x8,
+            gelu_f32x8,
+            silu_f32_scalar,
+            gelu_lane_f32,
+            xp,
+            op,
+            n
+        ),
+        (Silu, Silu) => fused_u8_pair_loop!(
+            silu_f32x8,
+            silu_f32x8,
+            silu_f32_scalar,
+            silu_f32_scalar,
+            xp,
+            op,
+            n
+        ),
+        _ => false,
+    }
+}
+
+/// Fused `second(first(x))` over contiguous f32 slices.  Results are
+/// bit-identical to applying the two unfused unary kernels in order; common
+/// activation pairs keep the intermediate in an AVX register, and every other
+/// pair uses the exact scalar formulas without a scratch slot.
+pub fn fused_unary_unary_f32(first: F32UnaryOp, second: F32UnaryOp, x: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    debug_assert!(x.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            let (xp, op) = (x.as_ptr(), out.as_mut_ptr());
+            // SAFETY: AVX1 detected; slices are live for n elements and `out`
+            // is exclusively borrowed so it cannot alias `x`.
+            if unsafe { fused_unary_unary_avx(first, second, xp, op, n) } {
+                return;
+            }
+        }
+    }
+    for i in 0..n {
+        let t = fused_unary_scalar(first, x[i]);
+        out[i] = fused_unary_scalar(second, t);
+    }
+}
+
 /// In-place ReLU backward matching `g * (x > 0 ? 1.0 : 0.0)` bit-for-bit:
 /// positive inputs pass the gradient through unchanged; non-positive inputs
 /// (including NaN) multiply by zero so signed zeros, infinities and NaNs
@@ -1192,89 +2426,145 @@ unsafe fn pow2_f32x8(kf: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256
     )
 }
 
-/// Eight-wide f32 exponential with Cody-Waite range reduction and a degree-7
-/// Taylor polynomial.  Matches [`fast_exp_f32`] closely (within a few ULP for
-/// normal outputs and identical saturation to 0/INFINITY outside
-/// [-103.97208, 88.72284]); NaN inputs propagate.  Only AVX1/SSE2 is used and
-/// no FMA contraction is requested.
+/// Eight-wide range reduction and Estrin degree-6 polynomial for `exp(zc)`
+/// where `zc` has already been clamped to [EXP_LO, EXP_HI].  Returns the
+/// normalized polynomial value `p = exp(r)`, the integer exponent `ki` and its
+/// f32 image `kf`.  Operation order matches [`exp_lane_f32`] exactly so each
+/// lane rounds identically to the scalar twin.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 #[target_feature(enable = "avx")]
-unsafe fn exp_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+unsafe fn exp_poly_estrin_f32x8(
+    zc: std::arch::x86_64::__m256,
+) -> (
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256i,
+    std::arch::x86_64::__m256,
+) {
     use std::arch::x86_64::*;
-    let zero = _mm256_setzero_ps();
-    let one = _mm256_set1_ps(1.0);
-    let inf = _mm256_set1_ps(f32::INFINITY);
-    let lo = _mm256_set1_ps(-103.972_08);
-    let hi = _mm256_set1_ps(88.722_84);
-    // NaN propagates because min/max return the second operand when unordered.
-    let xc = _mm256_min_ps(hi, _mm256_max_ps(lo, x));
-    let under = _mm256_cmp_ps::<_CMP_LE_OQ>(x, lo);
-    let over = _mm256_cmp_ps::<_CMP_GE_OQ>(x, hi);
-
-    // 1.5 * 2^23: adding/subtracting the magic constant rounds to nearest
-    // integer for |v| < 2^22 (all our arguments are < 150).
-    let magic = _mm256_set1_ps(12_582_912.0);
-    let kf = _mm256_sub_ps(
-        _mm256_add_ps(
-            _mm256_mul_ps(xc, _mm256_set1_ps(1.442_695_040_888_963_4)),
-            magic,
-        ),
-        magic,
-    );
+    let t = _mm256_mul_ps(zc, _mm256_set1_ps(EXP_L2E));
+    let ki = _mm256_cvtps_epi32(t);
+    let kf = _mm256_cvtepi32_ps(ki);
     let r = _mm256_sub_ps(
-        _mm256_sub_ps(xc, _mm256_mul_ps(kf, _mm256_set1_ps(0.693_145_751_953_125))),
-        _mm256_mul_ps(kf, _mm256_set1_ps(1.428_606_765_330_187e-6)),
+        _mm256_sub_ps(zc, _mm256_mul_ps(kf, _mm256_set1_ps(EXP_LN2_HI))),
+        _mm256_mul_ps(kf, _mm256_set1_ps(EXP_LN2_LO)),
     );
-    let mut p = _mm256_set1_ps(1.0 / 5040.0);
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 720.0));
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 120.0));
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 24.0));
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 6.0));
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(0.5));
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), one);
-    p = _mm256_add_ps(_mm256_mul_ps(p, r), one);
-
-    // Normal outputs: exponent k clamped to [-126, 127].
-    let kn = _mm256_min_ps(
-        _mm256_max_ps(kf, _mm256_set1_ps(-126.0)),
-        _mm256_set1_ps(127.0),
+    let r2 = _mm256_mul_ps(r, r);
+    let r4 = _mm256_mul_ps(r2, r2);
+    let q0 = _mm256_add_ps(_mm256_set1_ps(EXP_C0), r);
+    let q1 = _mm256_add_ps(
+        _mm256_set1_ps(EXP_C2),
+        _mm256_mul_ps(_mm256_set1_ps(EXP_C3), r),
     );
-    let y_normal = _mm256_mul_ps(p, pow2_f32x8(kn));
-    let is_sub = _mm256_cmp_ps::<_CMP_LT_OQ>(kf, _mm256_set1_ps(-126.0));
-    let mut y = y_normal;
-    // Computing the subnormal fixup on every vector made every exp issue a
-    // subnormal-producing multiply, which costs a microcode assist on x86 even
-    // when masked out later.  Only enter the subnormal path when a lane needs
-    // it (rows whose exponent span exceeds ~87).
-    if _mm256_movemask_ps(is_sub) != 0 {
-        let y_sub = exp_f32x8_subnormal(p, kf);
-        y = _mm256_blendv_ps(y, y_sub, is_sub);
-    }
-    y = _mm256_blendv_ps(y, zero, under);
-    y = _mm256_blendv_ps(y, inf, over);
-    y
+    let q2 = _mm256_add_ps(
+        _mm256_set1_ps(EXP_C4),
+        _mm256_mul_ps(_mm256_set1_ps(EXP_C5), r),
+    );
+    let q3 = _mm256_add_ps(q2, _mm256_mul_ps(_mm256_set1_ps(EXP_C6), r2));
+    let p = _mm256_add_ps(
+        _mm256_add_ps(q0, _mm256_mul_ps(r2, q1)),
+        _mm256_mul_ps(r4, q3),
+    );
+    (p, ki, kf)
 }
 
-/// Subnormal-output scaling for [`exp_f32x8`] (exponents k in [-150, -127]):
-/// `p * 2^(k+64) * 2^-64`, kept out of line so the common normal path never
-/// executes a subnormal-producing multiply.
+/// Multiply the normalized polynomial `p` by `2^ki` by adding `ki` to its
+/// exponent field.  AVX1 has no 256-bit integer shift/add, so the two 128-bit
+/// halves are scaled separately and reinserted.  Valid for `ki in [-125, 127]`
+/// (plus `ki == 128` with `p < 1` near the overflow boundary); subnormal and
+/// overflow lanes are replaced by the caller's blends.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn exp_add_scale_f32x8(
+    p: std::arch::x86_64::__m256,
+    ki: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let pbits = _mm256_castps_si256(p);
+    let plo = _mm256_castsi256_si128(pbits);
+    let phi = _mm256_extractf128_si256(pbits, 1);
+    let klo = _mm256_castsi256_si128(ki);
+    let khi = _mm256_extractf128_si256(ki, 1);
+    let lo = _mm_add_epi32(plo, _mm_slli_epi32(klo, 23));
+    let hi = _mm_add_epi32(phi, _mm_slli_epi32(khi, 23));
+    _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1))
+}
+
+/// Subnormal-output scaling for the vector exp kernels (exponents
+/// k in [-150, -126]): `(p * 2^(k+64)) * 2^-64`, kept out of line so the
+/// common normal path never executes a subnormal-producing multiply (which
+/// costs a microcode assist on x86 even when later masked out).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx")]
 #[cold]
 #[inline(never)]
-unsafe fn exp_f32x8_subnormal(
+unsafe fn exp_subnormal_f32x8(
     p: std::arch::x86_64::__m256,
     kf: std::arch::x86_64::__m256,
 ) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let ks = _mm256_min_ps(
-        _mm256_max_ps(kf, _mm256_set1_ps(-150.0)),
-        _mm256_set1_ps(-127.0),
+        _mm256_max_ps(kf, _mm256_set1_ps(EXP_SUB_MIN_K)),
+        _mm256_set1_ps(EXP_SUB_MAX_K),
     );
     let k1 = _mm256_add_ps(ks, _mm256_set1_ps(64.0));
-    let scale2 = _mm256_set1_ps(f32::from_bits((63u32) << 23)); // 2^-64
+    let scale2 = _mm256_set1_ps(f32::from_bits(63u32 << 23)); // 2^-64
     _mm256_mul_ps(_mm256_mul_ps(p, pow2_f32x8(k1)), scale2)
+}
+
+/// Eight-wide f32 exponential for non-positive inputs (or NaN): `z <= 0`
+/// puts the range-reduced exponent at or below zero, so the overflow and
+/// high-clamp paths are unnecessary.  Uses Estrin degree-6 minimax polynomial
+/// evaluation and exponent-field scaling, with a cold branchless fixup for
+/// subnormal outputs.  Matches [`exp_lane_f32`] bit-for-bit for `z <= 0` (and
+/// NaN in kind) and stays within 2 ULP of the correctly rounded f64 result.
+/// Only AVX1/SSE2 is used; no FMA contraction is requested.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn exp_neg_f32x8(z: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    // The second operand (z) propagates NaN out of max_ps.
+    let zc = _mm256_max_ps(_mm256_set1_ps(EXP_LO), z);
+    let (p, ki, kf) = exp_poly_estrin_f32x8(zc);
+    let fast = exp_add_scale_f32x8(p, ki);
+    let is_sub = _mm256_cmp_ps::<_CMP_LT_OQ>(kf, _mm256_set1_ps(EXP_FAST_MIN_K));
+    if _mm256_movemask_ps(is_sub) != 0 {
+        let sub = exp_subnormal_f32x8(p, kf);
+        _mm256_blendv_ps(fast, sub, is_sub)
+    } else {
+        fast
+    }
+}
+
+/// Eight-wide f32 exponential with Estrin degree-6 minimax polynomial and
+/// exponent-field scaling.  Matches [`exp_lane_f32`] bit-for-bit (within 2 ULP
+/// of the correctly rounded f64 result) and saturates to +0 for inputs
+/// <= -104 and +INFINITY for inputs >= 88.72284; NaN inputs propagate.  Only
+/// AVX1/SSE2 is used and no FMA contraction is requested.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn exp_f32x8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_set1_ps(EXP_LO);
+    let hi = _mm256_set1_ps(EXP_HI);
+    // NaN propagates because min/max return the second operand when unordered.
+    let xc = _mm256_min_ps(hi, _mm256_max_ps(lo, x));
+    let (p, ki, kf) = exp_poly_estrin_f32x8(xc);
+    let fast = exp_add_scale_f32x8(p, ki);
+    let is_sub = _mm256_cmp_ps::<_CMP_LT_OQ>(kf, _mm256_set1_ps(EXP_FAST_MIN_K));
+    let mut y = if _mm256_movemask_ps(is_sub) != 0 {
+        let sub = exp_subnormal_f32x8(p, kf);
+        _mm256_blendv_ps(fast, sub, is_sub)
+    } else {
+        fast
+    };
+    // Ordered compare leaves NaN inputs untouched by this blend.
+    let over = _mm256_cmp_ps::<_CMP_GE_OQ>(x, hi);
+    y = _mm256_blendv_ps(y, _mm256_set1_ps(f32::INFINITY), over);
+    y
 }
 
 /// Scalar fallback for the softmax exp/sum pass; matches the historical
@@ -1324,10 +2614,12 @@ unsafe fn softmax_exp_row_avx(x: &[f32], dst: &mut [f32], m: f32) -> f32 {
     let mut s3 = _mm256_setzero_ps();
     let mut i = 0usize;
     while i + 32 <= n {
-        let e0 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), mvec));
-        let e1 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), mvec));
-        let e2 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 16)), mvec));
-        let e3 = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 24)), mvec));
+        // Softmax rows are shifted by their maximum, so v = x - m <= 0 (or
+        // NaN): use the negative-only kernel that skips the high clamp.
+        let e0 = exp_neg_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), mvec));
+        let e1 = exp_neg_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), mvec));
+        let e2 = exp_neg_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 16)), mvec));
+        let e3 = exp_neg_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i + 24)), mvec));
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), e0);
         _mm256_storeu_ps(dst.as_mut_ptr().add(i + 8), e1);
         _mm256_storeu_ps(dst.as_mut_ptr().add(i + 16), e2);
@@ -1340,7 +2632,7 @@ unsafe fn softmax_exp_row_avx(x: &[f32], dst: &mut [f32], m: f32) -> f32 {
     }
     let mut sum = hsum_f32x8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
     while i + 8 <= n {
-        let e = exp_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), mvec));
+        let e = exp_neg_f32x8(_mm256_sub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), mvec));
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), e);
         sum += hsum_f32x8(e);
         i += 8;
@@ -1456,6 +2748,221 @@ pub fn softmax_exp_row_f32(x: &[f32], dst: &mut [f32], m: f32) -> f32 {
         }
     }
     softmax_exp_row_scalar(x, dst, m)
+}
+
+/// Scalar row maximum of `x[j] * scale`, matching `row_max_f32` applied to
+/// the elementwise f32 product `scalar_mul(x, scale)` bit-for-bit (NaN entries
+/// are ignored and the product is rounded to f32 before comparison).
+fn row_max_scaled_f32_scalar(x: &[f32], scale: f32) -> f32 {
+    let mut m0 = f32::NEG_INFINITY;
+    let mut m1 = f32::NEG_INFINITY;
+    let mut m2 = f32::NEG_INFINITY;
+    let mut m3 = f32::NEG_INFINITY;
+    let body = x.len() - x.len() % 4;
+    let mut j = 0usize;
+    while j < body {
+        m0 = m0.max(x[j] * scale);
+        m1 = m1.max(x[j + 1] * scale);
+        m2 = m2.max(x[j + 2] * scale);
+        m3 = m3.max(x[j + 3] * scale);
+        j += 4;
+    }
+    let mut m = (m0.max(m1)).max(m2.max(m3));
+    while j < x.len() {
+        m = m.max(x[j] * scale);
+        j += 1;
+    }
+    m
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn row_max_scaled_f32_avx(x: &[f32], scale: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let sv = _mm256_set1_ps(scale);
+    let mut m0 = neg_inf;
+    let mut m1 = neg_inf;
+    let mut m2 = neg_inf;
+    let mut m3 = neg_inf;
+    let n = x.len();
+    let p = x.as_ptr();
+    let mut i = 0usize;
+    // Each lane's product is rounded to f32 before the NaN-ignoring ordered
+    // comparison, matching `scalar_mul` followed by `row_max_f32_avx`.
+    while i + 32 <= n {
+        let v0 = _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), sv);
+        let v1 = _mm256_mul_ps(_mm256_loadu_ps(p.add(i + 8)), sv);
+        let v2 = _mm256_mul_ps(_mm256_loadu_ps(p.add(i + 16)), sv);
+        let v3 = _mm256_mul_ps(_mm256_loadu_ps(p.add(i + 24)), sv);
+        let o0 = _mm256_cmp_ps::<_CMP_ORD_Q>(v0, v0);
+        let o1 = _mm256_cmp_ps::<_CMP_ORD_Q>(v1, v1);
+        let o2 = _mm256_cmp_ps::<_CMP_ORD_Q>(v2, v2);
+        let o3 = _mm256_cmp_ps::<_CMP_ORD_Q>(v3, v3);
+        m0 = _mm256_blendv_ps(m0, _mm256_max_ps(m0, v0), o0);
+        m1 = _mm256_blendv_ps(m1, _mm256_max_ps(m1, v1), o1);
+        m2 = _mm256_blendv_ps(m2, _mm256_max_ps(m2, v2), o2);
+        m3 = _mm256_blendv_ps(m3, _mm256_max_ps(m3, v3), o3);
+        i += 32;
+    }
+    while i + 8 <= n {
+        let v = _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), sv);
+        let o = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
+        m0 = _mm256_blendv_ps(m0, _mm256_max_ps(m0, v), o);
+        i += 8;
+    }
+    let mm = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+    let hi = _mm256_extractf128_ps(mm, 1);
+    let lo = _mm256_castps256_ps128(mm);
+    let mut s = _mm_max_ps(lo, hi);
+    s = _mm_max_ps(s, _mm_shuffle_ps(s, s, 0x4E));
+    s = _mm_max_ps(s, _mm_shuffle_ps(s, s, 0xB1));
+    let mut m = _mm_cvtss_f32(s);
+    while i < n {
+        m = m.max(*p.add(i) * scale);
+        i += 1;
+    }
+    m
+}
+
+/// Maximum of `x[j] * scale` ignoring NaNs, matching
+/// `row_max_f32(&scalar_mul(x, scale))` element for element.
+pub fn row_max_scaled_f32(x: &[f32], scale: f32) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if x.len() >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected and `x` is a valid slice.
+            return unsafe { row_max_scaled_f32_avx(x, scale) };
+        }
+    }
+    row_max_scaled_f32_scalar(x, scale)
+}
+
+/// Scalar f32 product with the same NaN-payload propagation as the unfused
+/// `scalar_f32` multiply kernels on x86: when an operand is NaN, the first
+/// source (`x`) wins and is quieted, otherwise `s`; non-NaN products round
+/// normally.  Using an explicit rule keeps scalar tails bit-identical to the
+/// separate multiply pass regardless of how the compiler orders `mulss`.
+#[inline(always)]
+fn mul_scaled_f32(x: f32, s: f32) -> f32 {
+    if x.is_nan() {
+        f32::from_bits(x.to_bits() | 0x0040_0000)
+    } else if s.is_nan() {
+        f32::from_bits(s.to_bits() | 0x0040_0000)
+    } else {
+        x * s
+    }
+}
+
+/// Scalar fallback for the scaled softmax exp/sum pass; identical reduction
+/// order and scalar tail to `softmax_exp_row_scalar` after multiplying each
+/// input by `scale` in f32.
+fn softmax_exp_row_scaled_scalar(x: &[f32], dst: &mut [f32], m: f32, scale: f32) -> f32 {
+    let n = x.len();
+    let body = n - n % 4;
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut j = 0usize;
+    while j < body {
+        let e0 = fast_exp_f32(mul_scaled_f32(x[j], scale) - m);
+        let e1 = fast_exp_f32(mul_scaled_f32(x[j + 1], scale) - m);
+        let e2 = fast_exp_f32(mul_scaled_f32(x[j + 2], scale) - m);
+        let e3 = fast_exp_f32(mul_scaled_f32(x[j + 3], scale) - m);
+        dst[j] = e0;
+        dst[j + 1] = e1;
+        dst[j + 2] = e2;
+        dst[j + 3] = e3;
+        s0 += e0;
+        s1 += e1;
+        s2 += e2;
+        s3 += e3;
+        j += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while j < n {
+        let e = fast_exp_f32(mul_scaled_f32(x[j], scale) - m);
+        dst[j] = e;
+        sum += e;
+        j += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn softmax_exp_row_scaled_avx(x: &[f32], dst: &mut [f32], m: f32, scale: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let mvec = _mm256_set1_ps(m);
+    let sv = _mm256_set1_ps(scale);
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let e0 = exp_neg_f32x8(_mm256_sub_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i)), sv),
+            mvec,
+        ));
+        let e1 = exp_neg_f32x8(_mm256_sub_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), sv),
+            mvec,
+        ));
+        let e2 = exp_neg_f32x8(_mm256_sub_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i + 16)), sv),
+            mvec,
+        ));
+        let e3 = exp_neg_f32x8(_mm256_sub_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i + 24)), sv),
+            mvec,
+        ));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), e0);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i + 8), e1);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i + 16), e2);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i + 24), e3);
+        s0 = _mm256_add_ps(s0, e0);
+        s1 = _mm256_add_ps(s1, e1);
+        s2 = _mm256_add_ps(s2, e2);
+        s3 = _mm256_add_ps(s3, e3);
+        i += 32;
+    }
+    let mut sum = hsum_f32x8(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    while i + 8 <= n {
+        let e = exp_neg_f32x8(_mm256_sub_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i)), sv),
+            mvec,
+        ));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), e);
+        sum += hsum_f32x8(e);
+        i += 8;
+    }
+    while i < n {
+        let e = fast_exp_f32(mul_scaled_f32(x[i], scale) - m);
+        dst[i] = e;
+        sum += e;
+        i += 1;
+    }
+    sum
+}
+
+/// Compute `dst[j] = exp(x[j] * scale - m)` for one softmax row (where `m` is
+/// the row maximum of the rounded f32 products) and return the sum.  Matching
+/// `softmax_exp_row_f32` after an f32 scalar multiply keeps the fused scaled
+/// softmax bit-identical to the unfused multiply-then-softmax chain.
+pub fn softmax_exp_row_scaled_f32(x: &[f32], dst: &mut [f32], m: f32, scale: f32) -> f32 {
+    let n = x.len();
+    debug_assert!(dst.len() >= n);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; both slices have at least `n` elements.
+            return unsafe { softmax_exp_row_scaled_avx(x, dst, m, scale) };
+        }
+    }
+    softmax_exp_row_scaled_scalar(x, dst, m, scale)
 }
 
 fn layer_norm_row_scalar(
@@ -2178,13 +3685,13 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 /// Job slot written by the dispatcher before it publishes a new `epoch`
-/// (release) and read by selected workers after they acquire that epoch.
-/// It is only overwritten after `remaining` reaches zero, which happens after
-/// all helpers have returned from the job, so no lock is needed on the worker
-/// or dispatcher fast paths.
+/// (release) and read by selected workers after they acquire that epoch.  It is
+/// only overwritten after `remaining` reaches zero, which happens after all
+/// helpers have returned from the job, so no lock is needed on the worker or
+/// dispatcher fast paths.
 struct JobCell(UnsafeCell<Option<Job>>);
-// SAFETY: access is synchronized by `epoch` / `remaining` as described
-// on `JobCell` and in `dispatch_pool` / `worker_loop`.
+// SAFETY: access is synchronized by `epoch` / `remaining` as described on
+// `JobCell` and in `dispatch_pool` / `worker_loop`.
 unsafe impl Sync for JobCell {}
 
 struct ThreadPool {
@@ -2408,8 +3915,9 @@ fn pool() -> &'static Arc<ThreadPool> {
 /// for back-to-back dispatches inside a single op (GEMM pack + compute, batched
 /// matmul, attention) and across repeated calls; when idle for longer than the
 /// window they park and consume no CPU.  Workers that are not selected for a
-/// job park promptly instead of spinning, so a smaller-team dispatch never
-/// burns CPU on the remaining pool threads.
+/// job retain the remainder of that window, so a smaller-team dispatch followed
+/// quickly by a larger team does not force a fresh OS wake-up; workers stay
+/// idle-spinning only until the same deadline they would have had anyway.
 const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(100);
 /// The dispatching thread spins this long for its helpers, then parks on the
 /// condvar instead of burning CPU on the tail of long jobs.  This window must
@@ -2420,7 +3928,31 @@ const WORKER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros
 /// bimodal mode.
 const DISPATCHER_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(2_000);
 
+thread_local! {
+    /// True while this thread is executing a pool job (either as the
+    /// dispatching caller or as a helper).  A nested pool request runs its job
+    /// inline on this thread instead of waiting for the single dispatch slot
+    /// (deadlock if held by an ancestor) or for sibling participants.
+    static IN_POOL_JOB: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores [`IN_POOL_JOB`] when a pool job invocation finishes or unwinds.
+struct PoolJobGuard(bool);
+
+impl PoolJobGuard {
+    fn enter() -> Self {
+        PoolJobGuard(IN_POOL_JOB.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for PoolJobGuard {
+    fn drop(&mut self) {
+        IN_POOL_JOB.with(|c| c.set(self.0));
+    }
+}
+
 unsafe fn invoke_job<F: Fn(usize, usize) + Sync>(data: *const (), id: usize, team_size: usize) {
+    let _guard = PoolJobGuard::enter();
     // SAFETY: `data` points at the `F` owned by `dispatch_pool`'s stack frame,
     // which outlives every helper call because dispatch waits for `remaining`.
     let job = &*(data as *const F);
@@ -2445,8 +3977,8 @@ fn worker_loop(pool: Arc<ThreadPool>, id: usize) {
                 if id < p {
                     break p;
                 }
-                // Not selected for this job: park promptly for the next one.
-                deadline = std::time::Instant::now();
+                // Not selected for this job: keep the remaining spin window,
+                // then park for the next one.
             }
             if spins < 256 {
                 spins += 1;
@@ -2495,10 +4027,20 @@ fn dispatch_pool<F>(threads: usize, job: F)
 where
     F: Fn(usize, usize) + Sync,
 {
+    if IN_POOL_JOB.with(|c| c.get()) {
+        // Re-entrant pool request from a participant of an active job: run
+        // every task inline on this thread.  All `dispatch_pool` users claim
+        // work dynamically or partition by `(id, team)`, so `(0, 1)` covers
+        // the whole job.
+        let _guard = PoolJobGuard::enter();
+        job(0, 1);
+        return;
+    }
     let p = pool();
     let capacity = p.workers.load(Ordering::Relaxed).saturating_add(1);
     let participants = threads.min(capacity).min(u32::MAX as usize).max(1);
     if participants <= 1 {
+        let _guard = PoolJobGuard::enter();
         job(0, 1);
         return;
     }
@@ -2556,8 +4098,11 @@ where
         }
     }
 
-    let panicked =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(0, participants))).is_err();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = PoolJobGuard::enter();
+        job(0, participants);
+    }))
+    .is_err();
 
     // Spin on the atomic completion counter (no mutex on the hot path), then
     // park on the condvar only for genuinely long jobs so the caller's core is
@@ -2624,6 +4169,69 @@ pub fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, threads: usize, f: F) {
     });
 }
 
+/// Minimum element count before elementwise kernels (activations and math
+/// ops) dispatch to the persistent pool.  Below this size the work per call is
+/// smaller than the wake-up/dispatch latency of a 4-core team, so the caller
+/// runs the kernel serially on its own thread.
+pub(crate) const ELEMENTWISE_PARALLEL_MIN_ELEMS: usize = 4_096;
+
+/// Minimum elements each additional worker must receive before a team is
+/// sized up.  Keeps tiny 4096-element calls on fewer threads when the host has
+/// many physical cores.
+const ELEMENTWISE_MIN_ELEMS_PER_THREAD: usize = 1_024;
+
+/// Team size for a large elementwise slice: 1 below
+/// [`ELEMENTWISE_PARALLEL_MIN_ELEMS`], otherwise capped by physical cores and
+/// by one worker per `ELEMENTWISE_MIN_ELEMS_PER_THREAD` elements.
+pub(crate) fn elementwise_team(n: usize) -> usize {
+    if n < ELEMENTWISE_PARALLEL_MIN_ELEMS {
+        return 1;
+    }
+    physical_cores()
+        .min((n / ELEMENTWISE_MIN_ELEMS_PER_THREAD).max(1))
+        .max(1)
+}
+
+/// Split `0..n` into `align`-aligned chunks and deliver each chunk as
+/// `(start, end)` across up to `team` pool participants.  Chunks are claimed
+/// dynamically from one atomic counter so branchy transcendental kernels and
+/// preempted helpers balance automatically.  `f` is invoked once per chunk,
+/// never for an empty range, and every element of `0..n` is delivered exactly
+/// once.  When `team <= 1` (or only one chunk would be produced) the single
+/// chunk `(0, n)` runs inline on the caller's thread without touching the pool.
+pub(crate) fn parallel_chunks<F>(n: usize, team: usize, align: usize, f: F)
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if n == 0 {
+        return;
+    }
+    let align = align.max(1);
+    if team <= 1 {
+        f(0, n);
+        return;
+    }
+    // Aim for roughly eight chunks per participant for dynamic balance while
+    // never cutting below one vector of alignment.
+    let target = team.saturating_mul(8).max(1);
+    let raw = (n + target - 1) / target;
+    let chunk = raw.div_ceil(align).saturating_mul(align).max(align);
+    let chunks = (n + chunk - 1) / chunk;
+    let used = team.min(chunks);
+    if used <= 1 {
+        f(0, n);
+        return;
+    }
+    parallel_for(chunks, used, |ci| {
+        let start = ci * chunk;
+        if start >= n {
+            return;
+        }
+        let end = start.saturating_add(chunk).min(n);
+        f(start, end);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Native f32 GEMM: packed B panels + 4x16 AVX1 register-blocked microkernels
 // ---------------------------------------------------------------------------
@@ -2652,6 +4260,53 @@ impl SendMutF32 {
     }
 }
 
+/// Apply a fused unary activation to eight f32 lanes.  The AVX-capable
+/// activations use the same vector kernels as the unfused activation path;
+/// `Neg`/`Abs`/`Sqrt`/`Log` (which round-trip through f64 or call scalar
+/// `ln` in the unfused tensor ops) use the exact scalar lanes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn act_f32x8(op: F32UnaryOp, v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    match op {
+        F32UnaryOp::Relu => relu_f32x8(v),
+        F32UnaryOp::Sigmoid => sigmoid_f32x8(v),
+        F32UnaryOp::Tanh => tanh_f32x8(v),
+        F32UnaryOp::Exp => exp_f32x8(v),
+        F32UnaryOp::Gelu => gelu_f32x8(v),
+        F32UnaryOp::Silu => silu_f32x8(v),
+        other => {
+            let mut lanes = [0.0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+            for lane in lanes.iter_mut() {
+                *lane = fused_unary_scalar(other, *lane);
+            }
+            _mm256_loadu_ps(lanes.as_ptr())
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn storeu_act_f32x8(c: *mut f32, v: std::arch::x86_64::__m256, act: Option<F32UnaryOp>) {
+    use std::arch::x86_64::*;
+    let out = match act {
+        Some(op) => act_f32x8(op, v),
+        None => v,
+    };
+    _mm256_storeu_ps(c, out);
+}
+
+#[inline]
+unsafe fn store_act_scalar(c: *mut f32, v: f32, act: Option<F32UnaryOp>) {
+    *c = match act {
+        Some(op) => fused_unary_scalar(op, v),
+        None => v,
+    };
+}
+
 /// Multiply a 4-row by 16-column tile.  `b` points at a packed panel with row
 /// stride `bs` (16 for packed panels); `c` has row stride `cs`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2664,6 +4319,7 @@ unsafe fn micro_4x16_avx1(
     bs: usize,
     cs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     use std::arch::x86_64::*;
     let a1 = a.add(k);
@@ -2741,14 +4397,14 @@ unsafe fn micro_4x16_avx1(
         c30 = _mm256_add_ps(c30, b0);
         c31 = _mm256_add_ps(c31, b1);
     }
-    _mm256_storeu_ps(c, c00);
-    _mm256_storeu_ps(c.add(8), c01);
-    _mm256_storeu_ps(c.add(cs), c10);
-    _mm256_storeu_ps(c.add(cs + 8), c11);
-    _mm256_storeu_ps(c.add(2 * cs), c20);
-    _mm256_storeu_ps(c.add(2 * cs + 8), c21);
-    _mm256_storeu_ps(c.add(3 * cs), c30);
-    _mm256_storeu_ps(c.add(3 * cs + 8), c31);
+    storeu_act_f32x8(c, c00, act);
+    storeu_act_f32x8(c.add(8), c01, act);
+    storeu_act_f32x8(c.add(cs), c10, act);
+    storeu_act_f32x8(c.add(cs + 8), c11, act);
+    storeu_act_f32x8(c.add(2 * cs), c20, act);
+    storeu_act_f32x8(c.add(2 * cs + 8), c21, act);
+    storeu_act_f32x8(c.add(3 * cs), c30, act);
+    storeu_act_f32x8(c.add(3 * cs + 8), c31, act);
 }
 
 /// Multiply a 6-row by 16-column tile.  Twelve accumulator registers plus two
@@ -2765,6 +4421,7 @@ unsafe fn micro_6x16_avx1(
     bs: usize,
     cs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     use std::arch::x86_64::*;
     let a1 = a.add(k);
@@ -2874,18 +4531,84 @@ unsafe fn micro_6x16_avx1(
         c41 = _mm256_add_ps(c41, b1);
         c51 = _mm256_add_ps(c51, b1);
     }
-    _mm256_storeu_ps(c, c00);
-    _mm256_storeu_ps(c.add(8), c01);
-    _mm256_storeu_ps(c.add(cs), c10);
-    _mm256_storeu_ps(c.add(cs + 8), c11);
-    _mm256_storeu_ps(c.add(2 * cs), c20);
-    _mm256_storeu_ps(c.add(2 * cs + 8), c21);
-    _mm256_storeu_ps(c.add(3 * cs), c30);
-    _mm256_storeu_ps(c.add(3 * cs + 8), c31);
-    _mm256_storeu_ps(c.add(4 * cs), c40);
-    _mm256_storeu_ps(c.add(4 * cs + 8), c41);
-    _mm256_storeu_ps(c.add(5 * cs), c50);
-    _mm256_storeu_ps(c.add(5 * cs + 8), c51);
+    storeu_act_f32x8(c, c00, act);
+    storeu_act_f32x8(c.add(8), c01, act);
+    storeu_act_f32x8(c.add(cs), c10, act);
+    storeu_act_f32x8(c.add(cs + 8), c11, act);
+    storeu_act_f32x8(c.add(2 * cs), c20, act);
+    storeu_act_f32x8(c.add(2 * cs + 8), c21, act);
+    storeu_act_f32x8(c.add(3 * cs), c30, act);
+    storeu_act_f32x8(c.add(3 * cs + 8), c31, act);
+    storeu_act_f32x8(c.add(4 * cs), c40, act);
+    storeu_act_f32x8(c.add(4 * cs + 8), c41, act);
+    storeu_act_f32x8(c.add(5 * cs), c50, act);
+    storeu_act_f32x8(c.add(5 * cs + 8), c51, act);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn micro_2x16_avx1(
+    a: *const f32,
+    b: *const f32,
+    c: *mut f32,
+    k: usize,
+    bs: usize,
+    cs: usize,
+    bias: *const f32,
+    act: Option<F32UnaryOp>,
+) {
+    use std::arch::x86_64::*;
+    let a1 = a.add(k);
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut bp = b;
+    let mut p = 0usize;
+    while p + 2 <= k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let av0 = _mm256_broadcast_ss(&*a.add(p));
+        let av1 = _mm256_broadcast_ss(&*a1.add(p));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+        let bp1 = bp.add(bs);
+        let b0 = _mm256_loadu_ps(bp1);
+        let b1 = _mm256_loadu_ps(bp1.add(8));
+        let p1 = p + 1;
+        let av0 = _mm256_broadcast_ss(&*a.add(p1));
+        let av1 = _mm256_broadcast_ss(&*a1.add(p1));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+        bp = bp1.add(bs);
+        p += 2;
+    }
+    if p < k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let av0 = _mm256_broadcast_ss(&*a.add(p));
+        let av1 = _mm256_broadcast_ss(&*a1.add(p));
+        c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+        c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+        c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+        c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+    }
+    if !bias.is_null() {
+        let b0 = _mm256_loadu_ps(bias);
+        let b1 = _mm256_loadu_ps(bias.add(8));
+        c00 = _mm256_add_ps(c00, b0);
+        c10 = _mm256_add_ps(c10, b0);
+        c01 = _mm256_add_ps(c01, b1);
+        c11 = _mm256_add_ps(c11, b1);
+    }
+    storeu_act_f32x8(c, c00, act);
+    storeu_act_f32x8(c.add(8), c01, act);
+    storeu_act_f32x8(c.add(cs), c10, act);
+    storeu_act_f32x8(c.add(cs + 8), c11, act);
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2897,6 +4620,7 @@ unsafe fn micro_1x16_avx1(
     k: usize,
     bs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     use std::arch::x86_64::*;
     let mut c0 = _mm256_setzero_ps();
@@ -2914,8 +4638,8 @@ unsafe fn micro_1x16_avx1(
         c0 = _mm256_add_ps(c0, _mm256_loadu_ps(bias));
         c1 = _mm256_add_ps(c1, _mm256_loadu_ps(bias.add(8)));
     }
-    _mm256_storeu_ps(c, c0);
-    _mm256_storeu_ps(c.add(8), c1);
+    storeu_act_f32x8(c, c0, act);
+    storeu_act_f32x8(c.add(8), c1, act);
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2928,6 +4652,7 @@ unsafe fn micro_4x8_avx1(
     bs: usize,
     cs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     use std::arch::x86_64::*;
     let a1 = a.add(k);
@@ -2953,10 +4678,10 @@ unsafe fn micro_4x8_avx1(
         c2 = _mm256_add_ps(c2, bv);
         c3 = _mm256_add_ps(c3, bv);
     }
-    _mm256_storeu_ps(c, c0);
-    _mm256_storeu_ps(c.add(cs), c1);
-    _mm256_storeu_ps(c.add(2 * cs), c2);
-    _mm256_storeu_ps(c.add(3 * cs), c3);
+    storeu_act_f32x8(c, c0, act);
+    storeu_act_f32x8(c.add(cs), c1, act);
+    storeu_act_f32x8(c.add(2 * cs), c2, act);
+    storeu_act_f32x8(c.add(3 * cs), c3, act);
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2968,6 +4693,7 @@ unsafe fn micro_1x8_avx1(
     k: usize,
     bs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     use std::arch::x86_64::*;
     let mut c0 = _mm256_setzero_ps();
@@ -2980,7 +4706,7 @@ unsafe fn micro_1x8_avx1(
     if !bias.is_null() {
         c0 = _mm256_add_ps(c0, _mm256_loadu_ps(bias));
     }
-    _mm256_storeu_ps(c, c0);
+    storeu_act_f32x8(c, c0, act);
 }
 
 /// Scalar 4x16 microkernel preserving left-to-right k accumulation.  Used on
@@ -2994,6 +4720,7 @@ unsafe fn micro_4x16_scalar(
     bs: usize,
     cs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     let mut acc = [[0.0f32; 16]; 4];
     let mut bp = b;
@@ -3019,7 +4746,7 @@ unsafe fn micro_4x16_scalar(
             if !bias.is_null() {
                 v += *bias.add(j);
             }
-            *c.add(r * cs + j) = v;
+            store_act_scalar(c.add(r * cs + j), v, act);
         }
     }
 }
@@ -3031,6 +4758,7 @@ unsafe fn micro_1x16_scalar(
     k: usize,
     bs: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     let mut acc = [0.0f32; 16];
     let mut bp = b;
@@ -3046,7 +4774,7 @@ unsafe fn micro_1x16_scalar(
         if !bias.is_null() {
             v += *bias.add(j);
         }
-        *c.add(j) = v;
+        store_act_scalar(c.add(j), v, act);
     }
 }
 
@@ -3061,6 +4789,7 @@ unsafe fn gemm_f32_task(
     row_start: usize,
     row_end: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let use_avx = is_x86_feature_detected!("avx");
@@ -3078,25 +4807,29 @@ unsafe fn gemm_f32_task(
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if use_avx {
             while i + 6 <= row_end {
-                micro_6x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj);
+                micro_6x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj, act);
                 i += 6;
             }
             while i + 4 <= row_end {
-                micro_4x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj);
+                micro_4x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj, act);
                 i += 4;
             }
+            if i + 2 <= row_end {
+                micro_2x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj, act);
+                i += 2;
+            }
             while i < row_end {
-                micro_1x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, bj);
+                micro_1x16_avx1(a.add(i * k), bp, c.add(i * n + j0), k, 16, bj, act);
                 i += 1;
             }
         }
         if !use_avx || cfg!(not(any(target_arch = "x86", target_arch = "x86_64"))) {
             while i + 4 <= row_end {
-                micro_4x16_scalar(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj);
+                micro_4x16_scalar(a.add(i * k), bp, c.add(i * n + j0), k, 16, n, bj, act);
                 i += 4;
             }
             while i < row_end {
-                micro_1x16_scalar(a.add(i * k), bp, c.add(i * n + j0), k, 16, bj);
+                micro_1x16_scalar(a.add(i * k), bp, c.add(i * n + j0), k, 16, bj, act);
                 i += 1;
             }
         }
@@ -3110,11 +4843,11 @@ unsafe fn gemm_f32_task(
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if use_avx {
             while i + 4 <= row_end {
-                micro_4x8_avx1(a.add(i * k), bp, c.add(i * n + j0), k, n, n, bj);
+                micro_4x8_avx1(a.add(i * k), bp, c.add(i * n + j0), k, n, n, bj, act);
                 i += 4;
             }
             while i < row_end {
-                micro_1x8_avx1(a.add(i * k), bp, c.add(i * n + j0), k, n, bj);
+                micro_1x8_avx1(a.add(i * k), bp, c.add(i * n + j0), k, n, bj, act);
                 i += 1;
             }
         }
@@ -3128,7 +4861,7 @@ unsafe fn gemm_f32_task(
                     if !bias.is_null() {
                         s += *bias.add(j0 + j);
                     }
-                    *c.add(i * n + j0 + j) = s;
+                    store_act_scalar(c.add(i * n + j0 + j), s, act);
                 }
             }
         }
@@ -3144,7 +4877,7 @@ unsafe fn gemm_f32_task(
             if !bias.is_null() {
                 s += *bias.add(j0);
             }
-            *c.add(i * n + j0) = s;
+            store_act_scalar(c.add(i * n + j0), s, act);
         }
         j0 += 1;
     }
@@ -3294,6 +5027,46 @@ pub fn pack_b_panels_into(b: &[f32], k: usize, n: usize, packed: &mut Vec<f32>) 
 /// than the parallel speed-up (tiny layers and small attention heads).
 const GEMM_PARALLEL_MIN_WORK: usize = 100_000;
 
+/// Team size for a parallel GEMM: 1 below [`GEMM_PARALLEL_MIN_WORK`], otherwise
+/// the configured logical pool capped by the number of useful tasks.  Every
+/// selected helper joins the job before the dispatcher returns (the pool's
+/// packed-epoch handshake), and the full logical team keeps every physical core
+/// busy even when the OS would place a smaller team on SMT siblings of fewer
+/// cores.
+fn gemm_team(work: usize, max_useful: usize) -> usize {
+    if work < GEMM_PARALLEL_MIN_WORK {
+        return 1;
+    }
+    configured_threads().min(max_useful.max(1)).max(1)
+}
+
+/// Row-band height for a parallel GEMM with `m` rows and up to `threads`
+/// participants.  Bands start at 16 rows (or 4 for `m < 64`), which keeps the
+/// A band and one packed B panel inside a 32 KiB L1 while giving large GEMMs
+/// multiple bands per thread for load balance.  When `m` is too short to give
+/// every requested participant a band, the band is reduced to 12, 8 or 4 rows
+/// so that all participants have work; a shorter team would leave the rest of
+/// the pool unselected and cause repeated park/unpark transitions in mixed
+/// workloads.
+fn gemm_task_rows(m: usize, threads: usize) -> usize {
+    if m < 64 {
+        return 4;
+    }
+    let mut rows = 16usize;
+    while rows > 4 {
+        let tasks = (m + rows - 1) / rows;
+        if tasks >= threads.max(1) {
+            break;
+        }
+        rows = match rows {
+            16 => 12,
+            12 => 8,
+            _ => 4,
+        };
+    }
+    rows
+}
+
 pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     debug_assert!(a.len() >= m * k);
     debug_assert!(b.len() >= k * n);
@@ -3324,6 +5097,7 @@ pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, 
             0,
             m,
             std::ptr::null(),
+            None,
         );
     }
     give_f32_scratch(packed);
@@ -3334,7 +5108,7 @@ pub fn gemm_f32_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, 
 /// reusable thread pool with AVX1 4x16 register-blocked microkernels and
 /// dynamic row-band scheduling; small products stay on the calling thread.
 pub fn gemm_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
-    gemm_f32_impl(a, b, c, m, k, n, None);
+    gemm_f32_impl(a, b, c, m, k, n, None, None);
 }
 
 /// Native f32 matrix multiply with a per-column bias epilogue:
@@ -3351,7 +5125,24 @@ pub fn gemm_f32_bias(
     bias: &[f32],
 ) {
     debug_assert!(bias.len() >= n);
-    gemm_f32_impl(a, b, c, m, k, n, Some(bias));
+    gemm_f32_impl(a, b, c, m, k, n, Some(bias), None);
+}
+
+/// Native f32 matrix multiply with fused per-column bias and activation
+/// epilogue: `c[i, j] = act((a[i, :] . b[:, j]) + bias[j])`.  Bit-identical to
+/// [`gemm_f32_bias`] followed by the matching elementwise activation kernel.
+pub fn gemm_f32_bias_act(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: &[f32],
+    act: F32UnaryOp,
+) {
+    debug_assert!(bias.len() >= n);
+    gemm_f32_impl(a, b, c, m, k, n, Some(bias), Some(act));
 }
 
 fn gemm_f32_impl(
@@ -3362,6 +5153,7 @@ fn gemm_f32_impl(
     k: usize,
     n: usize,
     bias: Option<&[f32]>,
+    act: Option<F32UnaryOp>,
 ) {
     debug_assert!(a.len() >= m * k);
     debug_assert!(b.len() >= k * n);
@@ -3370,37 +5162,28 @@ fn gemm_f32_impl(
         return;
     }
     if k == 0 {
+        let apply = |v: f32| match act {
+            Some(op) => fused_unary_scalar(op, v),
+            None => v,
+        };
         if let Some(bv) = bias {
             for i in 0..m {
                 for j in 0..n {
                     // Preserve the rounding/sign of `0.0 + bias[j]` from the
                     // unfused matmul-then-add reference.
-                    c[i * n + j] = 0.0f32 + bv[j];
+                    c[i * n + j] = apply(0.0f32 + bv[j]);
                 }
             }
         } else {
             for v in c[..m * n].iter_mut() {
-                *v = 0.0;
+                *v = apply(0.0);
             }
         }
         return;
     }
     let work = m * n * k;
-    // Small shapes are latency-bound: on SMT hosts using every logical CPU
-    // adds dispatch/synchronisation cost and hyperthread contention.  Cap
-    // small GEMMs at 4 workers, matching the packed/transposed kernels; large
-    // GEMMs still use the full pool.
-    let cap = if work < 16_000_000 {
-        configured_threads().min(4)
-    } else {
-        configured_threads()
-    };
-    let threads = if work >= GEMM_PARALLEL_MIN_WORK {
-        cap.min((m + 3) / 4).max(1)
-    } else {
-        1
-    };
-    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let threads = gemm_team(work, (m + 3) / 4);
+    let task_rows: usize = gemm_task_rows(m, threads);
     let n_tasks = (m + task_rows - 1) / task_rows;
 
     // Pack B into 16-column panels (panel-major layout).  Only full panels are
@@ -3432,6 +5215,7 @@ fn gemm_f32_impl(
                     r0,
                     r1,
                     bias_ptr.get(),
+                    act,
                 );
             }
         }
@@ -3454,7 +5238,7 @@ pub fn gemm_f32_a_transposed_packed(
     k: usize,
     n: usize,
 ) {
-    gemm_f32_a_transposed_packed_impl(a, a_off, packed, c, m, k, n, None);
+    gemm_f32_a_transposed_packed_impl(a, a_off, packed, c, m, k, n, None, None);
 }
 
 /// Bias-epilogue variant of [`gemm_f32_a_transposed_packed`]; `bias` must
@@ -3470,7 +5254,23 @@ pub fn gemm_f32_a_transposed_packed_bias(
     bias: &[f32],
 ) {
     debug_assert!(bias.len() >= n);
-    gemm_f32_a_transposed_packed_impl(a, a_off, packed, c, m, k, n, Some(bias));
+    gemm_f32_a_transposed_packed_impl(a, a_off, packed, c, m, k, n, Some(bias), None);
+}
+
+/// Bias + activation epilogue variant of [`gemm_f32_a_transposed_packed`].
+pub fn gemm_f32_a_transposed_packed_bias_act(
+    a: &[f32],
+    a_off: usize,
+    packed: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: &[f32],
+    act: F32UnaryOp,
+) {
+    debug_assert!(bias.len() >= n);
+    gemm_f32_a_transposed_packed_impl(a, a_off, packed, c, m, k, n, Some(bias), Some(act));
 }
 
 fn gemm_f32_a_transposed_packed_impl(
@@ -3482,6 +5282,7 @@ fn gemm_f32_a_transposed_packed_impl(
     k: usize,
     n: usize,
     bias: Option<&[f32]>,
+    act: Option<F32UnaryOp>,
 ) {
     debug_assert!(a.len() >= a_off + m * k);
     debug_assert!(n % 16 == 0);
@@ -3491,31 +5292,26 @@ fn gemm_f32_a_transposed_packed_impl(
         return;
     }
     if k == 0 {
+        let apply = |v: f32| match act {
+            Some(op) => fused_unary_scalar(op, v),
+            None => v,
+        };
         if let Some(bv) = bias {
             for i in 0..m {
                 for j in 0..n {
-                    c[i * n + j] = 0.0f32 + bv[j];
+                    c[i * n + j] = apply(0.0f32 + bv[j]);
                 }
             }
         } else {
             for v in c[..m * n].iter_mut() {
-                *v = 0.0;
+                *v = apply(0.0);
             }
         }
         return;
     }
     let work = m * n * k;
-    let cap = if work < 16_000_000 {
-        configured_threads().min(4)
-    } else {
-        configured_threads()
-    };
-    let threads = if work >= GEMM_PARALLEL_MIN_WORK {
-        cap.min((m + 3) / 4).max(1)
-    } else {
-        1
-    };
-    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let threads = gemm_team(work, (m + 3) / 4);
+    let task_rows: usize = gemm_task_rows(m, threads);
     let n_tasks = (m + task_rows - 1) / task_rows;
     let a_ptr = SendConstF32(a.as_ptr());
     let pb_ptr = SendConstF32(packed.as_ptr());
@@ -3550,13 +5346,51 @@ fn gemm_f32_a_transposed_packed_impl(
             unsafe {
                 let src_base = a_ptr.get().add(a_off + r0);
                 let dst = abuf;
-                for p in 0..k {
-                    let src = src_base.add(p * m);
-                    let mut d = p;
-                    for li in 0..band {
-                        *dst.add(d) = *src.add(li);
-                        d += k;
+                let mut p = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use std::arch::x86_64::*;
+                    // Transpose 4x4 blocks with vector loads/stores so the
+                    // gather writes contiguous four-column chunks into each
+                    // destination row instead of scalar strided stores.
+                    while p + 4 <= k {
+                        let mut li = 0usize;
+                        while li + 4 <= band {
+                            let v0 = _mm_loadu_ps(src_base.add(p * m + li));
+                            let v1 = _mm_loadu_ps(src_base.add((p + 1) * m + li));
+                            let v2 = _mm_loadu_ps(src_base.add((p + 2) * m + li));
+                            let v3 = _mm_loadu_ps(src_base.add((p + 3) * m + li));
+                            let t0 = _mm_unpacklo_ps(v0, v1);
+                            let t1 = _mm_unpackhi_ps(v0, v1);
+                            let t2 = _mm_unpacklo_ps(v2, v3);
+                            let t3 = _mm_unpackhi_ps(v2, v3);
+                            let r0 = _mm_movelh_ps(t0, t2);
+                            let r1 = _mm_movehl_ps(t2, t0);
+                            let r2 = _mm_movelh_ps(t1, t3);
+                            let r3 = _mm_movehl_ps(t3, t1);
+                            _mm_storeu_ps(dst.add(li * k + p), r0);
+                            _mm_storeu_ps(dst.add((li + 1) * k + p), r1);
+                            _mm_storeu_ps(dst.add((li + 2) * k + p), r2);
+                            _mm_storeu_ps(dst.add((li + 3) * k + p), r3);
+                            li += 4;
+                        }
+                        while li < band {
+                            for q in 0..4 {
+                                *dst.add(li * k + p + q) = *src_base.add((p + q) * m + li);
+                            }
+                            li += 1;
+                        }
+                        p += 4;
                     }
+                }
+                while p < k {
+                    let src = src_base.add(p * m);
+                    let mut li = 0usize;
+                    while li < band {
+                        *dst.add(li * k + p) = *src.add(li);
+                        li += 1;
+                    }
+                    p += 1;
                 }
             }
             // SAFETY: abuf is row-major `band x k` and fully initialised by
@@ -3573,6 +5407,7 @@ fn gemm_f32_a_transposed_packed_impl(
                     0,
                     band,
                     bias_ptr.get(),
+                    act,
                 );
             }
         }
@@ -3597,7 +5432,7 @@ pub fn gemm_f32_packed_panels(
     n_pad: usize,
     n_out: usize,
 ) {
-    gemm_f32_packed_panels_impl(a, packed, c, m, k, n_pad, n_out, None);
+    gemm_f32_packed_panels_impl(a, packed, c, m, k, n_pad, n_out, None, None);
 }
 
 /// Bias-epilogue variant of [`gemm_f32_packed_panels`]: adds `bias[j]` to
@@ -3614,7 +5449,23 @@ pub fn gemm_f32_packed_panels_bias(
     bias: &[f32],
 ) {
     debug_assert!(bias.len() >= n_pad);
-    gemm_f32_packed_panels_impl(a, packed, c, m, k, n_pad, n_out, Some(bias));
+    gemm_f32_packed_panels_impl(a, packed, c, m, k, n_pad, n_out, Some(bias), None);
+}
+
+/// Bias + activation epilogue variant of [`gemm_f32_packed_panels`].
+pub fn gemm_f32_packed_panels_bias_act(
+    a: &[f32],
+    packed: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n_pad: usize,
+    n_out: usize,
+    bias: &[f32],
+    act: F32UnaryOp,
+) {
+    debug_assert!(bias.len() >= n_pad);
+    gemm_f32_packed_panels_impl(a, packed, c, m, k, n_pad, n_out, Some(bias), Some(act));
 }
 
 fn gemm_f32_packed_panels_impl(
@@ -3626,6 +5477,7 @@ fn gemm_f32_packed_panels_impl(
     n_pad: usize,
     n_out: usize,
     bias: Option<&[f32]>,
+    act: Option<F32UnaryOp>,
 ) {
     debug_assert!(a.len() >= m * k);
     debug_assert!(n_pad % 16 == 0);
@@ -3638,30 +5490,21 @@ fn gemm_f32_packed_panels_impl(
     if k == 0 {
         for i in 0..m {
             for j in 0..n_pad {
-                c[i * n_out + j] = match bias {
+                let v = match bias {
                     Some(bv) => 0.0f32 + bv[j],
                     None => 0.0,
+                };
+                c[i * n_out + j] = match act {
+                    Some(op) => fused_unary_scalar(op, v),
+                    None => v,
                 };
             }
         }
         return;
     }
     let work = m * n_pad * k;
-    let avail = configured_threads();
-    // Small shapes are latency-bound: on SMT hosts using every logical CPU
-    // adds dispatch/synchronisation cost and hyperthread contention.  Cap
-    // small GEMMs at 4 workers; large GEMMs still use the full pool.
-    let cap = if work < 16_000_000 {
-        avail.min(4)
-    } else {
-        avail
-    };
-    let threads = if work >= GEMM_PARALLEL_MIN_WORK {
-        cap.min((m + 3) / 4).max(1)
-    } else {
-        1
-    };
-    let task_rows: usize = if m >= 64 { 16 } else { 4 };
+    let threads = gemm_team(work, (m + 3) / 4);
+    let task_rows: usize = gemm_task_rows(m, threads);
     let n_tasks = (m + task_rows - 1) / task_rows;
     let a_ptr = SendConstF32(a.as_ptr());
     let pb_ptr = SendConstF32(packed.as_ptr());
@@ -3685,6 +5528,7 @@ fn gemm_f32_packed_panels_impl(
                     r0,
                     r1,
                     bias_ptr.get(),
+                    act,
                 );
             }
         }
@@ -3701,6 +5545,7 @@ unsafe fn gemm_f32_packed_task(
     row_start: usize,
     row_end: usize,
     bias: *const f32,
+    act: Option<F32UnaryOp>,
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let use_avx = is_x86_feature_detected!("avx");
@@ -3715,29 +5560,358 @@ unsafe fn gemm_f32_packed_task(
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if use_avx {
             while i + 6 <= row_end {
-                micro_6x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out, bj);
+                micro_6x16_avx1(
+                    a.add(i * k),
+                    bp,
+                    c.add(i * n_out + j0),
+                    k,
+                    16,
+                    n_out,
+                    bj,
+                    act,
+                );
                 i += 6;
             }
             while i + 4 <= row_end {
-                micro_4x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out, bj);
+                micro_4x16_avx1(
+                    a.add(i * k),
+                    bp,
+                    c.add(i * n_out + j0),
+                    k,
+                    16,
+                    n_out,
+                    bj,
+                    act,
+                );
                 i += 4;
             }
+            if i + 2 <= row_end {
+                micro_2x16_avx1(
+                    a.add(i * k),
+                    bp,
+                    c.add(i * n_out + j0),
+                    k,
+                    16,
+                    n_out,
+                    bj,
+                    act,
+                );
+                i += 2;
+            }
             while i < row_end {
-                micro_1x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, bj);
+                micro_1x16_avx1(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, bj, act);
                 i += 1;
             }
         }
         if !use_avx || cfg!(not(any(target_arch = "x86", target_arch = "x86_64"))) {
             while i + 4 <= row_end {
-                micro_4x16_scalar(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, n_out, bj);
+                micro_4x16_scalar(
+                    a.add(i * k),
+                    bp,
+                    c.add(i * n_out + j0),
+                    k,
+                    16,
+                    n_out,
+                    bj,
+                    act,
+                );
                 i += 4;
             }
             while i < row_end {
-                micro_1x16_scalar(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, bj);
+                micro_1x16_scalar(a.add(i * k), bp, c.add(i * n_out + j0), k, 16, bj, act);
                 i += 1;
             }
         }
     }
+}
+
+/// Transpose-pack `x[m, k]` into panels and multiply against a row-major
+/// weight `[n, k]` (`y = x @ weight^T`).  `packed_xt` holds the same panel
+/// layout as [`pack_b_panels_transposed_f32`] for `n = m`:
+/// `packed_xt[(i0/16)*k*16 + p*16 + lane] = x[i0+lane, p]`.
+///
+/// Vectorises over the `m` (row) dimension using AVX1 4-column tiles.  Every
+/// output element accumulates its products in the same ascending `p` order as
+/// the packed-B GEMM microkernels, so results are bit-for-bit identical to the
+/// generic path (including the post-reduction f32 bias add).
+pub fn linear_f32_packed_xt(
+    packed_xt: &[f32],
+    weight: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    linear_f32_packed_xt_impl(packed_xt, weight, c, m, k, n, None, None);
+}
+
+/// Bias-epilogue variant of [`linear_f32_packed_xt`].  `bias` must contain at
+/// least `n` elements and is added in f32 after the full k reduction, matching
+/// `add(linear(x, w, None), bias)` bit-for-bit.
+pub fn linear_f32_packed_xt_bias(
+    packed_xt: &[f32],
+    weight: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: &[f32],
+) {
+    debug_assert!(bias.len() >= n);
+    linear_f32_packed_xt_impl(packed_xt, weight, c, m, k, n, Some(bias), None);
+}
+
+/// Bias + activation epilogue variant of [`linear_f32_packed_xt`].
+pub fn linear_f32_packed_xt_bias_act(
+    packed_xt: &[f32],
+    weight: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: &[f32],
+    act: F32UnaryOp,
+) {
+    debug_assert!(bias.len() >= n);
+    linear_f32_packed_xt_impl(packed_xt, weight, c, m, k, n, Some(bias), Some(act));
+}
+
+fn linear_f32_packed_xt_impl(
+    packed_xt: &[f32],
+    weight: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: Option<&[f32]>,
+    act: Option<F32UnaryOp>,
+) {
+    debug_assert!(m % 16 == 0);
+    debug_assert!(n % 4 == 0);
+    debug_assert!(packed_xt.len() >= (m / 16) * k * 16);
+    debug_assert!(weight.len() >= n * k);
+    debug_assert!(c.len() >= m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for i in 0..m {
+            for j in 0..n {
+                // Preserve the rounding/sign of `0.0 + bias[j]` from the
+                // unfused matmul-then-add reference.
+                let v = match bias {
+                    Some(bv) => 0.0f32 + bv[j],
+                    None => 0.0,
+                };
+                c[i * n + j] = match act {
+                    Some(op) => fused_unary_scalar(op, v),
+                    None => v,
+                };
+            }
+        }
+        return;
+    }
+    let work = m * n * k;
+    let j_blocks = n / 4;
+    let threads = gemm_team(work, j_blocks);
+    let xt_ptr = SendConstF32(packed_xt.as_ptr());
+    let w_ptr = SendConstF32(weight.as_ptr());
+    let c_ptr = SendMutF32(c.as_mut_ptr());
+    let bias_ptr = SendConstF32(bias.map_or(std::ptr::null(), |bv| bv.as_ptr()));
+    parallel_for(j_blocks, threads, move |jb| {
+        // SAFETY: packed_xt, weight and optional bias are immutable inputs
+        // alive for the whole synchronous call; distinct j blocks write
+        // disjoint columns of `c`.
+        unsafe {
+            linear_f32_block4(
+                xt_ptr.get(),
+                w_ptr.get(),
+                c_ptr.get(),
+                m,
+                k,
+                n,
+                jb * 4,
+                bias_ptr.get(),
+                act,
+            );
+        }
+    });
+}
+
+unsafe fn linear_f32_block4(
+    xt: *const f32,
+    weight: *const f32,
+    c: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+    j0: usize,
+    bias: *const f32,
+    act: Option<F32UnaryOp>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if k >= 4 && is_x86_feature_detected!("avx") {
+            linear_f32_block4_avx(xt, weight, c, m, k, n, j0, bias, act);
+            return;
+        }
+    }
+    let panels = m / 16;
+    for panel in 0..panels {
+        let xp = xt.add(panel * k * 16);
+        let i0 = panel * 16;
+        for i in 0..16 {
+            let row = i0 + i;
+            for jj in 0..4 {
+                let j = j0 + jj;
+                let wp = weight.add(j * k);
+                let mut acc = 0.0f32;
+                for p in 0..k {
+                    acc = acc + *xp.add(p * 16 + i) * *wp.add(p);
+                }
+                if !bias.is_null() {
+                    acc = acc + *bias.add(j);
+                }
+                store_act_scalar(c.add(row * n + j), acc, act);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn linear_f32_block4_avx(
+    xt: *const f32,
+    weight: *const f32,
+    c: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+    j0: usize,
+    bias: *const f32,
+    act: Option<F32UnaryOp>,
+) {
+    use std::arch::x86_64::*;
+    let panels = m / 16;
+    let w0 = weight.add(j0 * k);
+    let w1 = weight.add((j0 + 1) * k);
+    let w2 = weight.add((j0 + 2) * k);
+    let w3 = weight.add((j0 + 3) * k);
+    for panel in 0..panels {
+        let xp = xt.add(panel * k * 16);
+        let i0 = panel * 16;
+        let mut a00 = _mm256_setzero_ps();
+        let mut a01 = _mm256_setzero_ps();
+        let mut a10 = _mm256_setzero_ps();
+        let mut a11 = _mm256_setzero_ps();
+        let mut a20 = _mm256_setzero_ps();
+        let mut a21 = _mm256_setzero_ps();
+        let mut a30 = _mm256_setzero_ps();
+        let mut a31 = _mm256_setzero_ps();
+        let mut p = 0usize;
+        while p < k {
+            let xlo = _mm256_loadu_ps(xp.add(p * 16));
+            let xhi = _mm256_loadu_ps(xp.add(p * 16 + 8));
+            let wv = _mm256_broadcast_ss(&*w0.add(p));
+            a00 = _mm256_add_ps(a00, _mm256_mul_ps(xlo, wv));
+            a01 = _mm256_add_ps(a01, _mm256_mul_ps(xhi, wv));
+            let wv = _mm256_broadcast_ss(&*w1.add(p));
+            a10 = _mm256_add_ps(a10, _mm256_mul_ps(xlo, wv));
+            a11 = _mm256_add_ps(a11, _mm256_mul_ps(xhi, wv));
+            let wv = _mm256_broadcast_ss(&*w2.add(p));
+            a20 = _mm256_add_ps(a20, _mm256_mul_ps(xlo, wv));
+            a21 = _mm256_add_ps(a21, _mm256_mul_ps(xhi, wv));
+            let wv = _mm256_broadcast_ss(&*w3.add(p));
+            a30 = _mm256_add_ps(a30, _mm256_mul_ps(xlo, wv));
+            a31 = _mm256_add_ps(a31, _mm256_mul_ps(xhi, wv));
+            p += 1;
+        }
+        if !bias.is_null() {
+            let b = _mm256_broadcast_ss(&*bias.add(j0));
+            a00 = _mm256_add_ps(a00, b);
+            a01 = _mm256_add_ps(a01, b);
+            let b = _mm256_broadcast_ss(&*bias.add(j0 + 1));
+            a10 = _mm256_add_ps(a10, b);
+            a11 = _mm256_add_ps(a11, b);
+            let b = _mm256_broadcast_ss(&*bias.add(j0 + 2));
+            a20 = _mm256_add_ps(a20, b);
+            a21 = _mm256_add_ps(a21, b);
+            let b = _mm256_broadcast_ss(&*bias.add(j0 + 3));
+            a30 = _mm256_add_ps(a30, b);
+            a31 = _mm256_add_ps(a31, b);
+        }
+        if let Some(op) = act {
+            a00 = act_f32x8(op, a00);
+            a01 = act_f32x8(op, a01);
+            a10 = act_f32x8(op, a10);
+            a11 = act_f32x8(op, a11);
+            a20 = act_f32x8(op, a20);
+            a21 = act_f32x8(op, a21);
+            a30 = act_f32x8(op, a30);
+            a31 = act_f32x8(op, a31);
+        }
+        // Transpose each 4-column x 4-row group so four adjacent output
+        // columns are written contiguously per row.
+        linear_store_4cols_8rows(c.add(i0 * n + j0), n, a00, a10, a20, a30);
+        linear_store_4cols_8rows(c.add((i0 + 8) * n + j0), n, a01, a11, a21, a31);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn linear_store_4cols_8rows(
+    c: *mut f32,
+    n: usize,
+    col0: std::arch::x86_64::__m256,
+    col1: std::arch::x86_64::__m256,
+    col2: std::arch::x86_64::__m256,
+    col3: std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+    let lo0 = _mm256_castps256_ps128(col0);
+    let lo1 = _mm256_castps256_ps128(col1);
+    let lo2 = _mm256_castps256_ps128(col2);
+    let lo3 = _mm256_castps256_ps128(col3);
+    let (r0, r1, r2, r3) = transpose4x4_ps(lo0, lo1, lo2, lo3);
+    _mm_storeu_ps(c, r0);
+    _mm_storeu_ps(c.add(n), r1);
+    _mm_storeu_ps(c.add(2 * n), r2);
+    _mm_storeu_ps(c.add(3 * n), r3);
+    let hi0 = _mm256_extractf128_ps(col0, 1);
+    let hi1 = _mm256_extractf128_ps(col1, 1);
+    let hi2 = _mm256_extractf128_ps(col2, 1);
+    let hi3 = _mm256_extractf128_ps(col3, 1);
+    let (r4, r5, r6, r7) = transpose4x4_ps(hi0, hi1, hi2, hi3);
+    _mm_storeu_ps(c.add(4 * n), r4);
+    _mm_storeu_ps(c.add(5 * n), r5);
+    _mm_storeu_ps(c.add(6 * n), r6);
+    _mm_storeu_ps(c.add(7 * n), r7);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn transpose4x4_ps(
+    a: std::arch::x86_64::__m128,
+    b: std::arch::x86_64::__m128,
+    c: std::arch::x86_64::__m128,
+    d: std::arch::x86_64::__m128,
+) -> (
+    std::arch::x86_64::__m128,
+    std::arch::x86_64::__m128,
+    std::arch::x86_64::__m128,
+    std::arch::x86_64::__m128,
+) {
+    use std::arch::x86_64::*;
+    let t0 = _mm_unpacklo_ps(a, b);
+    let t1 = _mm_unpackhi_ps(a, b);
+    let t2 = _mm_unpacklo_ps(c, d);
+    let t3 = _mm_unpackhi_ps(c, d);
+    let r0 = _mm_movelh_ps(t0, t2);
+    let r1 = _mm_movehl_ps(t2, t0);
+    let r2 = _mm_movelh_ps(t1, t3);
+    let r3 = _mm_movehl_ps(t3, t1);
+    (r0, r1, r2, r3)
 }
 
 /// Batched f32 matrix multiply: for each `bi`, `c[bi] = a[a_off[bi]] *
@@ -3778,11 +5952,7 @@ pub fn gemm_f32_batched(
         }
         return;
     }
-    let threads = if total_work >= GEMM_PARALLEL_MIN_WORK {
-        configured_threads().min(batch).max(1)
-    } else {
-        1
-    };
+    let threads = gemm_team(total_work, batch);
     if threads <= 1 {
         for bi in 0..batch {
             let ao = a_offsets[bi];
@@ -3908,5 +6078,43 @@ mod tests {
         assert_eq!(row_parallel_team(64, 63), 1);
         assert!(physical_cores() >= 1);
         assert!(physical_cores() <= configured_threads());
+    }
+
+    #[test]
+    fn gemm_team_respects_threshold_and_task_limit() {
+        let logical = configured_threads();
+        assert_eq!(gemm_team(0, 8), 1);
+        assert_eq!(gemm_team(GEMM_PARALLEL_MIN_WORK - 1, 8), 1);
+        // At the parallel threshold the team is bounded by the task count.
+        assert_eq!(gemm_team(GEMM_PARALLEL_MIN_WORK, 64), logical.min(64));
+        // A 32x64x64 training layer and a 64^3 attention GEMM use the pool
+        // up to their useful task counts.
+        assert_eq!(gemm_team(32 * 64 * 64, 8), logical.min(8));
+        assert_eq!(gemm_team(64 * 64 * 64, 16), logical.min(16));
+        // Large products (MLP 32x256x512, 256^3 matmul) use the full pool.
+        assert_eq!(gemm_team(32 * 256 * 512, 8), logical.min(8));
+        assert_eq!(gemm_team(256 * 256 * 256, 64), logical.min(64));
+        // Narrow shapes still bound the team by the number of useful tasks.
+        assert_eq!(gemm_team(256 * 256 * 256, 3), logical.min(3).max(1));
+    }
+
+    #[test]
+    fn gemm_task_rows_gives_requested_team_a_band_when_possible() {
+        for threads in 1..=8usize {
+            let rows = gemm_task_rows(64, threads);
+            let tasks = (64 + rows - 1) / rows;
+            assert!(
+                tasks >= threads.min(8),
+                "threads={} rows={} tasks={}",
+                threads,
+                rows,
+                tasks
+            );
+            assert!(rows >= 4 && rows <= 16);
+            // Larger row counts keep the 16-row L1-friendly band; short
+            // matrices keep the 4-row band.
+            assert_eq!(gemm_task_rows(256, threads), 16);
+            assert_eq!(gemm_task_rows(32, threads), 4);
+        }
     }
 }

@@ -98,6 +98,145 @@ fn grad_f32_layout(g: &Tensor) -> Option<GradF32<'_>> {
     None
 }
 
+/// Bit-exact fused `out[j] = data[j] - grad[j] * lr` for plain SGD.  AVX1
+/// processes eight lanes with separate multiply and subtract instructions
+/// (no FMA contraction), matching the scalar IEEE-754 rounding per element.
+fn sgd_plain_update_f32(data: &[f32], grad: &[f32], out: &mut [f32], lr: f32) {
+    debug_assert_eq!(data.len(), grad.len());
+    debug_assert_eq!(data.len(), out.len());
+    let n = data.len();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; the slices are live for `n` elements and
+            // `out` is exclusively borrowed (does not alias the inputs).
+            unsafe { sgd_plain_update_avx(data.as_ptr(), grad.as_ptr(), out.as_mut_ptr(), n, lr) };
+            return;
+        }
+    }
+    for j in 0..n {
+        out[j] = data[j] - grad[j] * lr;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn sgd_plain_update_avx(
+    data: *const f32,
+    grad: *const f32,
+    out: *mut f32,
+    n: usize,
+    lr: f32,
+) {
+    use std::arch::x86_64::*;
+    let vlr = _mm256_set1_ps(lr);
+    let mut j = 0usize;
+    while j + 8 <= n {
+        let p = _mm256_loadu_ps(data.add(j));
+        let g = _mm256_loadu_ps(grad.add(j));
+        let r = _mm256_sub_ps(p, _mm256_mul_ps(g, vlr));
+        _mm256_storeu_ps(out.add(j), r);
+        j += 8;
+    }
+    while j < n {
+        *out.add(j) = *data.add(j) - *grad.add(j) * lr;
+        j += 1;
+    }
+}
+
+/// In-place variant for dense plain SGD (`data[j] -= grad[j] * lr`).
+/// Reads and writes each element once, so the bit result matches the
+/// out-of-place kernel exactly.
+fn sgd_plain_update_inplace_f32(data: &mut [f32], grad: &[f32], lr: f32) {
+    debug_assert_eq!(data.len(), grad.len());
+    let n = data.len();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if n >= 8 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; `data` and `grad` are distinct live slices
+            // (mutable/exclusive and shared), and each lane is read before its
+            // own output is stored.
+            unsafe { sgd_plain_update_inplace_avx(data.as_mut_ptr(), grad.as_ptr(), n, lr) };
+            return;
+        }
+    }
+    for j in 0..n {
+        data[j] -= grad[j] * lr;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn sgd_plain_update_inplace_avx(data: *mut f32, grad: *const f32, n: usize, lr: f32) {
+    use std::arch::x86_64::*;
+    let vlr = _mm256_set1_ps(lr);
+    let mut j = 0usize;
+    while j + 8 <= n {
+        let p = _mm256_loadu_ps(data.add(j));
+        let g = _mm256_loadu_ps(grad.add(j));
+        let r = _mm256_sub_ps(p, _mm256_mul_ps(g, vlr));
+        _mm256_storeu_ps(data.add(j), r);
+        j += 8;
+    }
+    while j < n {
+        *data.add(j) = *data.add(j) - *grad.add(j) * lr;
+        j += 1;
+    }
+}
+
+/// In-place plain SGD for all layouts accepted by [`fused_sgd_f32`].
+/// Returns `false` without modifying `data` when the operands do not match
+/// the supported F32 layouts or element counts.
+fn fused_sgd_f32_plain_inplace(data: &mut Tensor, grad: &Tensor, lr: f64) -> bool {
+    if data.dtype() != DType::F32 || grad.dtype() != DType::F32 {
+        return false;
+    }
+    let n = data.numel();
+    if grad.numel() != n {
+        return false;
+    }
+    let Some(layout) = grad_f32_layout(grad) else {
+        return false;
+    };
+    let Some(ds) = data.as_f32_slice_mut() else {
+        return false;
+    };
+    if ds.len() != n {
+        return false;
+    }
+    let lr32 = lr as f32;
+    match &layout {
+        GradF32::Dense(gs) => sgd_plain_update_inplace_f32(ds, gs, lr32),
+        GradF32::Transposed2D {
+            src,
+            offset,
+            rows,
+            cols,
+        } => {
+            const TILE: usize = 16;
+            let (rows, cols, offset) = (*rows, *cols, *offset);
+            let mut rb = 0usize;
+            while rb < rows {
+                let r1 = (rb + TILE).min(rows);
+                let mut cb = 0usize;
+                while cb < cols {
+                    let c1 = (cb + TILE).min(cols);
+                    for c in cb..c1 {
+                        let col = offset + c * rows;
+                        for r in rb..r1 {
+                            let j = r * cols + c;
+                            ds[j] -= src[col + r] * lr32;
+                        }
+                    }
+                    cb += TILE;
+                }
+                rb += TILE;
+            }
+        }
+    }
+    true
+}
+
 /// Fused out-of-place SGD update for CPU F32 parameters and F32 gradients.
 /// Performs the same IEEE-754 f32 operation sequence as the generic tensor-op
 /// path, but writes the updated parameter in one pass without intermediate
@@ -142,7 +281,12 @@ fn fused_sgd_f32(
             GradF32::Dense(gs) => {
                 // Dense grads (including the fused linear path) write the
                 // result directly into a fresh buffer without zero-filling it.
-                return Some(Tensor::from_fn_f32(data.shape(), |j| ds[j] - gs[j] * lr32));
+                // SAFETY: `sgd_plain_update_f32` writes every element of `out`
+                // before the tensor is exposed.
+                let mut out = unsafe { Tensor::uninit_f32(data.shape()) };
+                let os = out.as_f32_slice_mut()?;
+                sgd_plain_update_f32(ds, gs, os, lr32);
+                return Some(out);
             }
             GradF32::Transposed2D { .. } => {}
         }
@@ -342,10 +486,16 @@ impl Optimizer for Sgd {
                 // Borrow the parameter and gradient directly for the fused
                 // update; cloning both Tensors here only duplicated their
                 // shape/stride vectors on every optimiser step.
-                let updated = var.with_data_grad(|data, grad| -> Result<Option<Tensor>> {
+                let updated = var.with_data_grad_mut(|data, grad| -> Result<Option<Tensor>> {
                     let Some(g) = grad else {
                         return Ok(None);
                     };
+                    if momentum == 0.0
+                        && weight_decay == 0.0
+                        && fused_sgd_f32_plain_inplace(data, g, lr)
+                    {
+                        return Ok(None);
+                    }
                     if data.dtype() == DType::F32 && g.dtype() == DType::F32 {
                         if let Some(updated) = fused_sgd_f32(
                             data,

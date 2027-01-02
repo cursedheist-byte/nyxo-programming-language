@@ -1352,6 +1352,27 @@ pub fn infer_inst_type(module: &Module, func: &Function, inst: &Inst) -> Result<
             let dtype = promote_dtype(mdtype, bias.dtype);
             Ok(Ty::Tensor(TensorTy::owned(dtype, shape, a.device)))
         }
+        Inst::MatMulBiasAct {
+            lhs,
+            rhs,
+            bias,
+            act,
+        } => {
+            let a = expect_tensor(func, *lhs, "MatMulBiasAct")?;
+            let b = expect_tensor(func, *rhs, "MatMulBiasAct")?;
+            let bias = expect_tensor(func, *bias, "MatMulBiasAct")?;
+            expect_same_device(a, b, "MatMulBiasAct")?;
+            expect_same_device(a, bias, "MatMulBiasAct")?;
+            expect_unquantized(a, "MatMulBiasAct")?;
+            expect_unquantized(b, "MatMulBiasAct")?;
+            expect_unquantized(bias, "MatMulBiasAct")?;
+            let (mshape, mdtype) = infer_matmul_shape_dtype(a, b, "MatMulBiasAct")?;
+            let shape = nyx_tensor::broadcast_shape(&mshape, &bias.shape)
+                .map_err(|e| UirError::ty(e.to_string()))?;
+            let bias_dtype = promote_dtype(mdtype, bias.dtype);
+            let dtype = unary_dtype(*act, bias_dtype);
+            Ok(Ty::Tensor(TensorTy::owned(dtype, shape, a.device)))
+        }
         Inst::Reshape { value, shape } => {
             let a = expect_tensor(func, *value, "Reshape")?;
             let numel = a.numel();
@@ -1613,7 +1634,9 @@ pub fn infer_inst_type(module: &Module, func: &Function, inst: &Inst) -> Result<
             };
             Ok(Ty::Tensor(TensorTy::owned(dtype, shape, a.device)))
         }
-        Inst::Softmax { value, axis } | Inst::LogSoftmax { value, axis } => {
+        Inst::Softmax { value, axis }
+        | Inst::SoftmaxScaled { value, axis, .. }
+        | Inst::LogSoftmax { value, axis } => {
             let a = expect_tensor(func, *value, "softmax")?;
             expect_unquantized(a, "softmax")?;
             if a.shape.is_empty() || *axis >= a.shape.len() {

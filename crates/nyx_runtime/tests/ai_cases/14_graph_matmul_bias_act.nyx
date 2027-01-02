@@ -1,0 +1,188 @@
+# AI graph IR: fused matmul + bias + activation (MatMulBiasAct) builder,
+# planning, fusion rules, parity, serialization and errors.
+from nyx_ai import Tensor, graph as G
+
+# --- A. Direct matmul_bias_act node: metadata, stats, execution, plan --------
+W = Tensor([[0.5, 0.2, 0.1, 0.3],
+            [0.1, 0.4, 0.2, 0.2],
+            [0.3, 0.1, 0.4, 0.1]])
+bias = Tensor([0.05, 0.1, 0.15, 0.2])
+xin = Tensor([[0.2, 0.4, 0.1],
+              [0.3, 0.1, 0.5]])
+base = xin @ W + bias
+
+g = G.Graph()
+x = g.input("x", [2, 3], "float32")
+cw = g.constant(W)
+cb = g.constant(bias)
+y = g.matmul_bias_act(x, cw, cb, "relu")
+g.set_outputs([y])
+info = g.node_info(y)
+print("builder:", info["op"], info["category"], info["shape"], info["dtype"], len(info["inputs"]))
+st = g.stats()
+print("stats:", st["matmul_biases"], st["matmuls"], st["elementwise"], st["nodes"])
+print("validate:", g.validate() is None)
+ref_relu = base.relu()
+out_direct = G.run_graph(g, [xin])[0]
+print("direct parity:", out_direct.allclose(ref_relu, 0.0, 0.0))
+
+compiled = G.compile(g)
+plan = compiled.kernel_plan()
+knames = [c["class"] for c in plan["class_counts"]]
+sel = plan["selected"][0]
+print("plan:", plan["len"], any("matmul_bias_act" in n for n in knames), sel["shape"], sel["dtype"])
+print("implementation:", "activation epilogue" in sel["implementation"])
+o1 = compiled.run([xin])[0]
+o2 = compiled.run([xin])[0]
+print("compiled parity:", o1.allclose(ref_relu, 0.0, 0.0), o2.allclose(ref_relu, 0.0, 0.0))
+print("compiled stats:", compiled.last_stats()["nodes_executed"] > 0, len(compiled.graph()["nodes"]) == compiled.stats()["nodes"], len(g))
+rep_direct = compiled.report()
+print("compiled report:", rep_direct["matmul_bias_act_fused"], rep_direct["matmul_bias_fused"], rep_direct["nodes_before"], rep_direct["nodes_after"])
+
+# --- B. All ten unary epilogues execute bit-identically to unfused ops -------
+def check_act(name, ref, xv, wv, bv):
+    ag = G.Graph()
+    ax = ag.input("x", [2, 3], "float32")
+    aw = ag.constant(wv)
+    ab = ag.constant(bv)
+    ay = ag.matmul_bias_act(ax, aw, ab, name)
+    ag.set_outputs([ay])
+    got = G.run_graph(ag, [xv])[0]
+    ni = ag.node_info(ay)
+    print("act " + name + ":", got.allclose(ref, 0.0, 0.0), got.shape == ref.shape, got.dtype == ref.dtype, ni["op"] == "matmul_bias_act")
+
+print("all acts:")
+check_act("neg", -base, xin, W, bias)
+check_act("abs", base.abs(), xin, W, bias)
+check_act("sqrt", base.sqrt(), xin, W, bias)
+check_act("exp", base.exp(), xin, W, bias)
+check_act("log", base.log(), xin, W, bias)
+check_act("tanh", base.tanh(), xin, W, bias)
+check_act("sigmoid", base.sigmoid(), xin, W, bias)
+check_act("relu", base.relu(), xin, W, bias)
+check_act("gelu", base.gelu(), xin, W, bias)
+check_act("silu", base.silu(), xin, W, bias)
+
+# --- C. Negative pre-activations clip to zero under relu ---------------------
+W2 = Tensor([[1.0, 0.5], [-0.5, 1.0]])
+b2 = Tensor([0.25, -0.25])
+x2 = Tensor([[1.0, -2.0], [3.0, -4.0]])
+gn = G.Graph()
+nx = gn.input("x", [2, 2], "float32")
+nw = gn.constant(W2)
+nb = gn.constant(b2)
+ny = gn.matmul_bias_act(nx, nw, nb, "relu")
+gn.set_outputs([ny])
+nref = (x2 @ W2 + b2).relu()
+nout = G.run_graph(gn, [x2])[0]
+print("relu clip:", nout.allclose(nref, 0.0, 0.0), nout.tolist())
+
+# --- D. Optimizer fuses relu(add(matmul, bias)) into matmul_bias_act --------
+W13 = Tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+b13 = Tensor([0.5, -0.5])
+x13 = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+
+gf = G.Graph()
+fx = gf.input("x", [2, 3], "float32")
+fw = gf.constant(W13)
+fb = gf.constant(b13)
+fy = gf.relu(gf.add(gf.matmul(fx, fw), fb))
+gf.set_outputs([fy])
+rep = G.optimize(gf)
+print("fusion:", rep["matmul_bias_act_fused"], rep["matmul_bias_fused"], rep["fused"], rep["nodes_before"], rep["nodes_after"])
+print("fused stats:", gf.stats()["matmul_biases"], gf.stats()["fused"], len(gf), gf.node_info(gf.outputs()[0])["op"])
+fout = G.run_graph(gf, [x13])[0]
+fref = (x13 @ W13 + b13).relu()
+print("fusion parity:", fout.allclose(fref, 0.0, 0.0), fout.tolist())
+
+# --- E. Raw unary over matmul_bias also fuses (tanh) -------------------------
+gr = G.Graph()
+rx = gr.input("x", [2, 3], "float32")
+rw = gr.constant(W13)
+rb = gr.constant(Tensor([0.25, -0.25]))
+ry = gr.tanh(gr.matmul_bias(rx, rw, rb))
+gr.set_outputs([ry])
+rep_raw = G.optimize(gr)
+print("raw fusion:", rep_raw["matmul_bias_act_fused"], rep_raw["matmul_bias_fused"], rep_raw["fused"], rep_raw["nodes_before"], rep_raw["nodes_after"])
+print("raw stats:", gr.stats()["matmul_biases"], gr.stats()["fused"], gr.node_info(gr.outputs()[0])["op"])
+rout = G.run_graph(gr, [x13])[0]
+rref = (x13 @ W13 + Tensor([0.25, -0.25])).tanh()
+print("raw parity:", rout.allclose(rref, 0.0, 0.0))
+
+# --- F. Swapped add(bias, matmul) is not fused into matmul_bias_act ----------
+gs = G.Graph()
+sx = gs.input("x", [2, 3], "float32")
+sw = gs.constant(W13)
+sb = gs.constant(b13)
+sy = gs.relu(gs.add(sb, gs.matmul(sx, sw)))
+gs.set_outputs([sy])
+rep_sw = G.optimize(gs)
+print("swapped unfused:", rep_sw["matmul_bias_act_fused"], rep_sw["matmul_bias_fused"], gs.stats()["matmul_biases"], gs.stats()["fused"], gs.node_info(gs.outputs()[0])["op"])
+sout = G.run_graph(gs, [x13])[0]
+sref = (b13 + (x13 @ W13)).relu()
+print("swapped parity:", sout.allclose(sref, 0.0, 0.0))
+
+# --- G. A shared bias fan-out allows both layers to fuse ---------------------
+gb = G.Graph()
+bx = gb.input("x", [2, 3], "float32")
+bw1 = gb.constant(W13)
+bw2 = gb.constant(Tensor([[0.5, 0.25], [0.25, 0.5], [0.5, 0.5]]))
+bb = gb.constant(Tensor([0.1, -0.1]))
+by1 = gb.relu(gb.add(gb.matmul(bx, bw1), bb))
+by2 = gb.tanh(gb.add(gb.matmul(bx, bw2), bb))
+gb.set_outputs([by1, by2])
+rep_b = G.optimize(gb)
+print("bias fanout:", rep_b["matmul_bias_act_fused"], rep_b["matmul_bias_fused"], gb.stats()["matmul_biases"], len(gb))
+outs_b = G.run_graph(gb, [x13])
+ref_b1 = (x13 @ W13 + Tensor([0.1, -0.1])).relu()
+ref_b2 = (x13 @ Tensor([[0.5, 0.25], [0.25, 0.5], [0.5, 0.5]]) + Tensor([0.1, -0.1])).tanh()
+print("fanout parity:", outs_b[0].allclose(ref_b1, 0.0, 0.0), outs_b[1].allclose(ref_b2, 0.0, 0.0))
+
+# --- H. Same-shape (non-column) bias falls back to matmul + add + act --------
+gsb = G.Graph()
+sbx = gsb.input("x", [2, 3], "float32")
+sbw = gsb.constant(W)
+sbb = gsb.constant(Tensor([[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]]))
+sby = gsb.matmul_bias_act(sbx, sbw, sbb, "silu")
+gsb.set_outputs([sby])
+sbout = G.run_graph(gsb, [xin])[0]
+sbref = (xin @ W + Tensor([[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]])).silu()
+print("same-shape bias:", sbout.allclose(sbref, 0.0, 0.0), sbout.shape)
+
+# --- I. Float64 matmul_bias_act executes the scalar/generic fallback ---------
+gd = G.Graph()
+dx = gd.input("x", [2, 2], "float64")
+dw = gd.constant(Tensor([[1.0, 2.0], [3.0, 4.0]], "float64"))
+db = gd.constant(Tensor([0.5, -0.5], "float64"))
+dy = gd.matmul_bias_act(dx, dw, db, "sigmoid")
+gd.set_outputs([dy])
+dxin = Tensor([[0.25, -1.0], [2.0, 0.5]], "float64")
+dout = G.run_graph(gd, [dxin])[0]
+dref = (dxin @ Tensor([[1.0, 2.0], [3.0, 4.0]], "float64") + Tensor([0.5, -0.5], "float64")).sigmoid()
+print("float64:", dout.allclose(dref, 0.0, 0.0), dout.dtype, dout.shape)
+
+# --- J. Serialization preserves the activation and fused node ----------------
+rt = G.graph_from_json(G.graph_to_json(g))
+rt_out = G.run_graph(rt, [xin])[0]
+rt_info = rt.node_info(rt.outputs()[0])
+print("roundtrip:", rt.stats()["matmul_biases"], rt_info["op"], rt_out.allclose(ref_relu, 0.0, 0.0))
+rt2 = G.graph_from_json(G.graph_to_json(gr))
+print("roundtrip act:", rt2.node_info(rt2.outputs()[0])["op"], G.run_graph(rt2, [x13])[0].allclose(rref, 0.0, 0.0))
+
+# --- K. Invalid activation and bias shape errors -----------------------------
+try:
+    bad = G.Graph()
+    ux = bad.input("x", [2, 3], "float32")
+    uw = bad.input("w", [3, 4], "float32")
+    ub = bad.input("b", [4], "float32")
+    bad.matmul_bias_act(ux, uw, ub, "bogus")
+except ValueError as e:
+    print("bad act:", "unknown unary op" in str(e))
+try:
+    bad2 = G.Graph()
+    qx = bad2.input("x", [2, 3], "float32")
+    qw = bad2.input("w", [3, 4], "float32")
+    qb = bad2.input("b", [3], "float32")
+    bad2.matmul_bias_act(qx, qw, qb, "relu")
+except Exception as e:
+    print("bad bias:", type(e).__name__)

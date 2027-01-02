@@ -1,8 +1,7 @@
 //! Memory planning, CPU kernel selection and the kernel cache.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use nyx_tensor::{CpuInfo, DType, Device, Tensor};
@@ -28,6 +27,9 @@ pub enum KernelClass {
     MatMulBiasF32Avx,
     MatMulBiasF64,
     MatMulBiasGeneric,
+    MatMulBiasActF32Avx,
+    MatMulBiasActF64,
+    MatMulBiasActGeneric,
     ShapeView,
     Concat,
     Reduce,
@@ -49,6 +51,9 @@ impl KernelClass {
             KernelClass::MatMulBiasF32Avx => "cpu.matmul_bias.f32.avx1",
             KernelClass::MatMulBiasF64 => "cpu.matmul_bias.f64.scalar",
             KernelClass::MatMulBiasGeneric => "cpu.matmul_bias.generic",
+            KernelClass::MatMulBiasActF32Avx => "cpu.matmul_bias_act.f32.avx1",
+            KernelClass::MatMulBiasActF64 => "cpu.matmul_bias_act.f64.scalar",
+            KernelClass::MatMulBiasActGeneric => "cpu.matmul_bias_act.generic",
             KernelClass::ShapeView => "cpu.shape.view-or-copy",
             KernelClass::Concat => "cpu.concat.copy",
             KernelClass::Reduce => "cpu.reduce.axis",
@@ -126,6 +131,7 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
             let two_d = a.shape.len() == 2
                 && b.shape.len() == 2
                 && (bias.shape.len() == 1 || bias.shape.len() == 2);
+            let is_act = matches!(node.op, Op::MatMulBiasAct { .. });
             if node.dtype == DType::F32
                 && a.dtype == DType::F32
                 && b.dtype == DType::F32
@@ -133,7 +139,13 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
                 && two_d
             {
                 if cpu.features.avx {
-                    KernelClass::MatMulBiasF32Avx
+                    if is_act {
+                        KernelClass::MatMulBiasActF32Avx
+                    } else {
+                        KernelClass::MatMulBiasF32Avx
+                    }
+                } else if is_act {
+                    KernelClass::MatMulBiasActGeneric
                 } else {
                     KernelClass::MatMulBiasGeneric
                 }
@@ -143,7 +155,13 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
                 && bias.dtype == DType::F64
                 && two_d
             {
-                KernelClass::MatMulBiasF64
+                if is_act {
+                    KernelClass::MatMulBiasActF64
+                } else {
+                    KernelClass::MatMulBiasF64
+                }
+            } else if is_act {
+                KernelClass::MatMulBiasActGeneric
             } else {
                 KernelClass::MatMulBiasGeneric
             }
@@ -176,6 +194,9 @@ pub fn select_kernel(graph: &Graph, id: NodeId, cpu: &CpuInfo) -> Option<KernelK
             let variant = match class {
                 KernelClass::MatMulBiasF32Avx => "avx1-gemm+epilogue-bias",
                 KernelClass::MatMulBiasF64 => "f64-fallback-matmul+add",
+                KernelClass::MatMulBiasActF32Avx => "avx1-gemm+epilogue-bias-act",
+                KernelClass::MatMulBiasActF64 => "f64-fallback-matmul+bias+act",
+                KernelClass::MatMulBiasActGeneric => "generic-fallback-matmul+bias+act",
                 _ => "generic-fallback-matmul+add",
             };
             (Some(a.dtype), Some(b.dtype), variant)
@@ -213,13 +234,24 @@ fn implementation_of(class: KernelClass) -> &'static str {
         KernelClass::MatMulBiasGeneric => {
             "nyx_tensor::ops::matmul_bias (matmul + broadcast add fallback for non-fused layouts/dtypes/ranks)"
         }
+        KernelClass::MatMulBiasActF32Avx => {
+            "nyx_tensor::ops::matmul_bias_act -> cpu::gemm_f32*_bias (fused per-column bias + activation epilogue, AVX1/scalar)"
+        }
+        KernelClass::MatMulBiasActF64 => {
+            "nyx_tensor::ops::matmul_bias_act (f64 matmul + broadcast add + activation fallback)"
+        }
+        KernelClass::MatMulBiasActGeneric => {
+            "nyx_tensor::ops::matmul_bias_act (fallback matmul + broadcast add + activation for non-fused layouts/dtypes/ranks)"
+        }
         KernelClass::ShapeView => {
             "nyx_tensor::Tensor view ops (reshape/transpose/permute/broadcast)"
         }
         KernelClass::Concat => "nyx_tensor::concat",
         KernelClass::Reduce => "nyx_tensor::sum_axis/mean_axis/max_axis/min_axis",
         KernelClass::ReduceAll => "nyx_tensor::sum_all/mean_all/max_all/min_all",
-        KernelClass::Softmax => "nyx_tensor::softmax/log_softmax (max-subtracted, f64 scratch)",
+        KernelClass::Softmax => {
+            "nyx_tensor::softmax/log_softmax/softmax_scaled (max-subtracted row kernels)"
+        }
         KernelClass::Normalization => "nyx_tensor::layer_norm/rms_norm (f64 statistics)",
         KernelClass::Embedding => "nyx_tensor::embedding (row gather)",
     }
@@ -264,6 +296,90 @@ impl KernelPlan {
     }
 }
 
+/// Small deterministic non-cryptographic hasher for structural graph
+/// fingerprints and kernel-cache keys.  SipHash's collision resistance buys
+/// little for internal, caller-built graph structures and costs measurable
+/// time on every compiled-graph invocation.
+#[derive(Clone, Default)]
+struct FastHasher {
+    hash: u64,
+}
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.hash;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_le_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            let v = u64::from_le_bytes(buf) ^ ((rem.len() as u64) << 56);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K);
+        }
+        self.hash = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_i8(&mut self, i: i8) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_i16(&mut self, i: i16) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.mix(i as u64);
+    }
+}
+
 /// Persistent cache of kernel selections shared across graph runs.
 ///
 /// The cache does not compile machine code at runtime; it memoises the
@@ -272,7 +388,7 @@ impl KernelPlan {
 /// shapes avoids re-selecting, and it drives the runtime dispatch table.
 #[derive(Clone, Debug, Default)]
 pub struct KernelCache {
-    uses: HashMap<KernelKey, usize>,
+    uses: HashMap<KernelKey, usize, BuildHasherDefault<FastHasher>>,
     order: Vec<KernelKey>,
     hits: usize,
     misses: usize,
@@ -525,6 +641,10 @@ pub struct CompiledGraph {
     /// is skipped while the fingerprint still matches; any mutation (including
     /// a device change) produces a new fingerprint and forces revalidation.
     validated_fingerprint: Option<u64>,
+    /// Reusable per-node output storage for legacy execution.  `Tensor` owns
+    /// its buffers, so the vector can outlive a call; entries are cleared
+    /// before every run and after it returns or errors.
+    legacy_slots: Vec<Option<Tensor>>,
 }
 
 /// Structural fingerprint of a graph's execution-relevant contents: node
@@ -533,7 +653,7 @@ pub struct CompiledGraph {
 /// per-graph execution plans and lowered modules against the public mutable
 /// `CompiledGraph::graph` field.
 pub(crate) fn graph_fingerprint(graph: &Graph) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FastHasher::default();
     0x9e37_79b9_7f4a_7c15u64.hash(&mut h);
     graph.nodes.len().hash(&mut h);
     graph.outputs.hash(&mut h);
@@ -610,6 +730,7 @@ impl CompiledGraph {
             uir_fingerprint: None,
             legacy_plan: Some(legacy_plan),
             validated_fingerprint: None,
+            legacy_slots: Vec::new(),
         })
     }
 
@@ -683,9 +804,15 @@ impl CompiledGraph {
             self.last_stats = Some(self.exec_stats.clone());
             return Ok(outputs);
         }
-        let plan = self.legacy_plan.as_ref().unwrap();
         let mut ex = Executor::new();
-        let outs = ex.run_prepared(&self.graph, plan, inputs)?;
+        let result = {
+            let plan = self.legacy_plan.as_ref().unwrap();
+            ex.run_prepared_with_slots(&self.graph, plan, inputs, &mut self.legacy_slots)
+        };
+        // Drop any retained intermediates (including after an error) while
+        // keeping the vector's capacity for the next call.
+        self.legacy_slots.clear();
+        let outs = result?;
         self.last_stats = Some(ex.stats);
         Ok(outs)
     }

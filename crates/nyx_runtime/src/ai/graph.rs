@@ -268,6 +268,14 @@ fn pass_report_to_value(p: &PassReport) -> Value {
         ("simplified", Value::Int(p.simplified as i64)),
         ("cse", Value::Int(p.cse as i64)),
         ("matmul_bias_fused", Value::Int(p.matmul_bias_fused as i64)),
+        (
+            "matmul_bias_act_fused",
+            Value::Int(p.matmul_bias_act_fused as i64),
+        ),
+        (
+            "softmax_scaled_fused",
+            Value::Int(p.softmax_scaled_fused as i64),
+        ),
         ("fused", Value::Int(p.fused as i64)),
         ("dead", Value::Int(p.dead as i64)),
     ])
@@ -285,6 +293,14 @@ fn opt_report_to_value(r: &OptReport) -> Value {
         (
             "matmul_bias_fused",
             Value::Int(r.passes.matmul_bias_fused as i64),
+        ),
+        (
+            "matmul_bias_act_fused",
+            Value::Int(r.passes.matmul_bias_act_fused as i64),
+        ),
+        (
+            "softmax_scaled_fused",
+            Value::Int(r.passes.softmax_scaled_fused as i64),
         ),
         ("fused", Value::Int(r.passes.fused as i64)),
         ("dead", Value::Int(r.passes.dead as i64)),
@@ -564,6 +580,15 @@ fn graph_method(
             let b = node_id_arg(args, 2, "matmul_bias")?;
             let bias = node_id_arg(args, 3, "matmul_bias")?;
             Value::Int(g.matmul_bias(a, b, bias).map_err(gerr)? as i64)
+        }
+        "matmul_bias_act" => {
+            let a = node_id_arg(args, 1, "matmul_bias_act")?;
+            let b = node_id_arg(args, 2, "matmul_bias_act")?;
+            let bias = node_id_arg(args, 3, "matmul_bias_act")?;
+            let act_name =
+                super::as_string(req_arg(args, kwargs, 4, "act", "matmul_bias_act")?, "act")?;
+            let act = parse_elem_unary(&act_name)?;
+            Value::Int(g.matmul_bias_act(a, b, bias, act).map_err(gerr)? as i64)
         }
         "reshape" => {
             let a = node_id_arg(args, 1, "reshape")?;

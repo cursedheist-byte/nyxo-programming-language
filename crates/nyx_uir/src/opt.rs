@@ -11,6 +11,13 @@
 //! * dtype-homogeneous F32/F64 elementwise region fusion into
 //!   `FusedElementwise` (F32 fusion is bit-identical to the unfused F32 chain;
 //!   F64 fusion evaluates in f64 and rounds once to the output dtype),
+//! * `MatMul` + broadcast `Add` fusion into `MatMulBias`, and a following
+//!   elementwise unary activation (or elementwise-fused `act(add(matmul, bias))`
+//!   expression) into `MatMulBiasAct`, bit-identical to the unfused chain and
+//!   letting the CPU GEMM apply bias and activation in the epilogue,
+//! * `TensorScalar Mul` + `Softmax` fusion into `SoftmaxScaled`, which is
+//!   bit-identical to the unfused multiply-then-softmax chain and fuses the
+//!   multiply into the contiguous f32 last-axis softmax row kernels,
 //! * dominance-aware in-block common subexpression elimination,
 //! * dead-code elimination and liveness/interference-based buffer-slot reuse.
 
@@ -46,6 +53,12 @@ pub struct OptReport {
     /// `matmul` results folded into a following broadcast `add` as
     /// `Inst::MatMulBias`.
     pub matmul_bias_fused: usize,
+    /// `matmul + bias` chains folded together with a following elementwise
+    /// unary activation into `Inst::MatMulBiasAct`.
+    pub matmul_bias_act_fused: usize,
+    /// `TensorScalar Mul` results folded into a following `Softmax` as
+    /// `Inst::SoftmaxScaled`.
+    pub softmax_scaled_fused: usize,
     pub memory_slots_reused: usize,
     pub memory_allocatable_values: usize,
     pub memory_peak_bytes: usize,
@@ -71,6 +84,8 @@ impl OptReport {
             + self.fused_regions_created
             + self.elementwise_ops_fused
             + self.matmul_bias_fused
+            + self.matmul_bias_act_fused
+            + self.softmax_scaled_fused
     }
 }
 
@@ -125,6 +140,10 @@ impl<'a, 'r> FnOpt<'a, 'r> {
             self.pass_fuse()?;
             self.canonicalize();
             self.pass_fuse_matmul_bias()?;
+            self.canonicalize();
+            self.pass_fuse_matmul_bias_act()?;
+            self.canonicalize();
+            self.pass_fuse_softmax_scaled()?;
             self.canonicalize();
             self.pass_cse();
             self.canonicalize();
@@ -1160,6 +1179,338 @@ impl<'a, 'r> FnOpt<'a, 'r> {
         Ok(())
     }
 
+    // -----------------------------------------------------------------
+    // MatMulBias + elementwise unary -> MatMulBiasAct fusion
+    // -----------------------------------------------------------------
+
+    /// Fuse `TensorUnary(act, MatMulBias(a, b, bias))`, a raw
+    /// `TensorUnary(act, TensorBin Add(MatMul(a, b), bias))` chain, or an
+    /// elementwise-fused `FusedElementwise(Unary(act, Bin(Add, Input(i),
+    /// Input(j))))` whose left leaf is a single-use `MatMul` into
+    /// `Inst::MatMulBiasAct`.
+    ///
+    /// The matmul (and raw add) must be defined earlier in the same block,
+    /// have exactly one use (this chain), and the add operand order must be
+    /// exactly `matmul_result, bias`: reversing it is not equivalent for NaN
+    /// payload or signed-zero propagation.  Candidate validity is checked by
+    /// ordinary type inference so broadcasting, dtype promotion, device and
+    /// quantization rules match the unfused chain exactly.
+    fn pass_fuse_matmul_bias_act(&mut self) -> Result<()> {
+        let nvals = self.func.values.len();
+        let mut use_counts = vec![0usize; nvals];
+        for v in 0..nvals {
+            if self.deleted[v] {
+                continue;
+            }
+            for u in self.func.values[v].inst.uses() {
+                let r = self.resolve(u) as usize;
+                if r < nvals {
+                    use_counts[r] += 1;
+                }
+            }
+        }
+        for b in &self.func.blocks {
+            let mut term = b.term.clone();
+            term.map_uses(&mut |u| {
+                let r = self.resolve(*u) as usize;
+                if r < nvals {
+                    use_counts[r] += 1;
+                }
+            });
+        }
+        for a in &self.func.assumptions {
+            match a {
+                Assumption::IntRange { value, .. }
+                | Assumption::Device { value, .. }
+                | Assumption::Aligned { value, .. } => {
+                    let r = self.resolve(*value) as usize;
+                    if r < nvals {
+                        use_counts[r] += 1;
+                    }
+                }
+                Assumption::PureFunction { .. } => {}
+            }
+        }
+
+        let blocks = self.func.blocks.len();
+        for bi in 0..blocks {
+            let ids: Vec<ValueId> = self.func.blocks[bi].insts.clone();
+            for (pos, &v) in ids.iter().enumerate() {
+                if self.deleted[v as usize] || use_counts[v as usize] == 0 {
+                    continue;
+                }
+                // Elementwise-fused whole chain: act(add(matmul, bias)).
+                let fused_leaves = match &self.func.values[v as usize].inst {
+                    Inst::FusedElementwise { inputs, expr, .. } => match expr {
+                        ElemExpr::Unary(act, inner) => match inner.as_ref() {
+                            ElemExpr::Bin(TensorBinOp::Add, left, right) => {
+                                match (left.as_ref(), right.as_ref()) {
+                                    (ElemExpr::Input(i), ElemExpr::Input(j)) if i != j => {
+                                        let (i, j) = (*i as usize, *j as usize);
+                                        if i < inputs.len() && j < inputs.len() {
+                                            Some((*act, inputs[i], inputs[j]))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((act, mat_in, bias_in)) = fused_leaves {
+                    let mat = self.resolve(mat_in);
+                    let bias = self.resolve(bias_in);
+                    if mat as usize >= nvals || bias as usize >= nvals {
+                        continue;
+                    }
+                    if mat == v || bias == v || mat == bias {
+                        continue;
+                    }
+                    if self.deleted[mat as usize] || use_counts[mat as usize] != 1 {
+                        continue;
+                    }
+                    if self.func.values[mat as usize].block != Some(bi as BlockId) {
+                        continue;
+                    }
+                    let Some(mpos) = ids.iter().position(|&x| x == mat) else {
+                        continue;
+                    };
+                    if mpos >= pos {
+                        continue;
+                    }
+                    let (ma, mb) = match &self.func.values[mat as usize].inst {
+                        Inst::MatMul { lhs, rhs } => (self.resolve(*lhs), self.resolve(*rhs)),
+                        _ => continue,
+                    };
+                    if ma == v || mb == v || ma == bias || mb == bias {
+                        continue;
+                    }
+                    let cand = Inst::MatMulBiasAct {
+                        lhs: ma,
+                        rhs: mb,
+                        bias,
+                        act,
+                    };
+                    let cur_ty = self.func.values[v as usize].ty.clone();
+                    if let Ok(cty) = infer_inst_type(self.module, &self.func, &cand) {
+                        if cty == cur_ty {
+                            self.func.values[v as usize].inst = cand;
+                            self.replace(mat, v);
+                            self.report.matmul_bias_act_fused += 1;
+                        }
+                    }
+                    continue;
+                }
+                // Raw unary over MatMulBias or add(matmul, bias).
+                let (act, inner_in) = match &self.func.values[v as usize].inst {
+                    Inst::TensorUnary { op, value } => (*op, *value),
+                    _ => continue,
+                };
+                let inner = self.resolve(inner_in);
+                if inner as usize >= nvals || inner == v {
+                    continue;
+                }
+                if self.deleted[inner as usize] || use_counts[inner as usize] != 1 {
+                    continue;
+                }
+                if self.func.values[inner as usize].block != Some(bi as BlockId) {
+                    continue;
+                }
+                let Some(ipos) = ids.iter().position(|&x| x == inner) else {
+                    continue;
+                };
+                if ipos >= pos {
+                    continue;
+                }
+                let (ma, mb, bias, replace_mat) = match &self.func.values[inner as usize].inst {
+                    Inst::MatMulBias { lhs, rhs, bias } => {
+                        let ma = self.resolve(*lhs);
+                        let mb = self.resolve(*rhs);
+                        let bias = self.resolve(*bias);
+                        (ma, mb, bias, None)
+                    }
+                    Inst::TensorBin {
+                        op: TensorBinOp::Add,
+                        lhs,
+                        rhs,
+                    } => {
+                        let mat = self.resolve(*lhs);
+                        let bias = self.resolve(*rhs);
+                        if mat as usize >= nvals || bias as usize >= nvals {
+                            continue;
+                        }
+                        if mat == v || bias == v || mat == inner || bias == inner || mat == bias {
+                            continue;
+                        }
+                        if self.deleted[mat as usize] || use_counts[mat as usize] != 1 {
+                            continue;
+                        }
+                        if self.func.values[mat as usize].block != Some(bi as BlockId) {
+                            continue;
+                        }
+                        let Some(mpos) = ids.iter().position(|&x| x == mat) else {
+                            continue;
+                        };
+                        if mpos >= ipos {
+                            continue;
+                        }
+                        match &self.func.values[mat as usize].inst {
+                            Inst::MatMul { lhs, rhs } => {
+                                let ma = self.resolve(*lhs);
+                                let mb = self.resolve(*rhs);
+                                (ma, mb, bias, Some(mat))
+                            }
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                if ma == v
+                    || mb == v
+                    || bias == v
+                    || ma == inner
+                    || mb == inner
+                    || bias == inner
+                    || ma == bias
+                    || mb == bias
+                {
+                    continue;
+                }
+                let cand = Inst::MatMulBiasAct {
+                    lhs: ma,
+                    rhs: mb,
+                    bias,
+                    act,
+                };
+                let cur_ty = self.func.values[v as usize].ty.clone();
+                if let Ok(cty) = infer_inst_type(self.module, &self.func, &cand) {
+                    if cty == cur_ty {
+                        self.func.values[v as usize].inst = cand;
+                        if let Some(mat) = replace_mat {
+                            self.replace(mat, v);
+                        }
+                        self.replace(inner, v);
+                        self.report.matmul_bias_act_fused += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // TensorScalar Mul + Softmax -> SoftmaxScaled fusion
+    // -----------------------------------------------------------------
+
+    /// Fuse `Softmax(TensorScalar Mul(x, scale), axis)` into
+    /// `Inst::SoftmaxScaled { value: x, axis, scale }` when the scalar multiply
+    /// is in the same block before the softmax, has exactly one use (the
+    /// softmax), and is live.  Type inference of the fused instruction must
+    /// equal the old softmax type, preserving dtype promotion and axis checks.
+    /// The fused op is bit-identical to the unfused chain: contiguous f32
+    /// last-axis rows round each `x * scale` product inside the fused row
+    /// kernels, and all other shapes/axes/dtypes use the exact unfused
+    /// multiply-then-softmax fallback.
+    fn pass_fuse_softmax_scaled(&mut self) -> Result<()> {
+        let nvals = self.func.values.len();
+        let mut use_counts = vec![0usize; nvals];
+        for v in 0..nvals {
+            if self.deleted[v] {
+                continue;
+            }
+            for u in self.func.values[v].inst.uses() {
+                let r = self.resolve(u) as usize;
+                if r < nvals {
+                    use_counts[r] += 1;
+                }
+            }
+        }
+        for b in &self.func.blocks {
+            let mut term = b.term.clone();
+            term.map_uses(&mut |u| {
+                let r = self.resolve(*u) as usize;
+                if r < nvals {
+                    use_counts[r] += 1;
+                }
+            });
+        }
+        for a in &self.func.assumptions {
+            match a {
+                Assumption::IntRange { value, .. }
+                | Assumption::Device { value, .. }
+                | Assumption::Aligned { value, .. } => {
+                    let r = self.resolve(*value) as usize;
+                    if r < nvals {
+                        use_counts[r] += 1;
+                    }
+                }
+                Assumption::PureFunction { .. } => {}
+            }
+        }
+        let blocks = self.func.blocks.len();
+        for bi in 0..blocks {
+            let ids: Vec<ValueId> = self.func.blocks[bi].insts.clone();
+            for (pos, &v) in ids.iter().enumerate() {
+                if self.deleted[v as usize] || use_counts[v as usize] == 0 {
+                    continue;
+                }
+                let (soft_in, axis) = match &self.func.values[v as usize].inst {
+                    Inst::Softmax { value, axis } => (*value, *axis),
+                    _ => continue,
+                };
+                let s = self.resolve(soft_in);
+                if s == v || s as usize >= nvals {
+                    continue;
+                }
+                if self.deleted[s as usize] || use_counts[s as usize] != 1 {
+                    continue;
+                }
+                if self.func.values[v as usize].block != Some(bi as BlockId)
+                    || self.func.values[s as usize].block != Some(bi as BlockId)
+                {
+                    continue;
+                }
+                let Some(spos) = ids.iter().position(|&x| x == s) else {
+                    continue;
+                };
+                if spos >= pos {
+                    continue;
+                }
+                let (x, scale) = match &self.func.values[s as usize].inst {
+                    Inst::TensorScalar {
+                        op: TensorScalarOp::Mul,
+                        value,
+                        scalar,
+                    } => (self.resolve(*value), *scalar),
+                    _ => continue,
+                };
+                if x == v || x == s || x as usize >= nvals {
+                    continue;
+                }
+                let cand = Inst::SoftmaxScaled {
+                    value: x,
+                    axis,
+                    scale,
+                };
+                let cur_ty = self.func.values[v as usize].ty.clone();
+                match infer_inst_type(self.module, &self.func, &cand) {
+                    Ok(cty) if cty == cur_ty => {
+                        self.func.values[v as usize].inst = cand;
+                        self.replace(s, v);
+                        self.report.softmax_scaled_fused += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lower the single-use elementwise chain rooted at `v` into an
     /// [`ElemExpr`].  Every inlined node and every leaf input must have the
     /// root's `dtype` and be unquantized, so the fused expression stays
@@ -1628,6 +1979,7 @@ fn is_foldable_tensor_op(inst: &Inst) -> bool {
             | Inst::FusedElementwise { .. }
             | Inst::MatMul { .. }
             | Inst::MatMulBias { .. }
+            | Inst::MatMulBiasAct { .. }
             | Inst::Reshape { .. }
             | Inst::Transpose { .. }
             | Inst::Permute { .. }
@@ -1636,6 +1988,7 @@ fn is_foldable_tensor_op(inst: &Inst) -> bool {
             | Inst::Concat { .. }
             | Inst::Reduce { .. }
             | Inst::Softmax { .. }
+            | Inst::SoftmaxScaled { .. }
             | Inst::LogSoftmax { .. }
             | Inst::LayerNorm { .. }
             | Inst::RmsNorm { .. }

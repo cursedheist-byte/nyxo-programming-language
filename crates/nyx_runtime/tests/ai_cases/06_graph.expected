@@ -4,17 +4,17 @@ stats: 11 1 4 3 2 1 0
 node_info y: softmax softmax [2, 2] float32 cpu True
 node_info const: const const [4]
 validate: True
-compiled: CompiledGraph(inputs=1, kernels=4, peak_bytes=168)
+compiled: CompiledGraph(inputs=1, kernels=3, peak_bytes=152)
 mlp run: True True True
 mlp values: [[0.461, 0.539], [0.996, 0.004]]
-run stats: True True True True 1
+run stats: True True True True 0
 validate compiled: True cpu_only: True
 inputs: [{'name': 'x', 'shape': [2, 3], 'dtype': 'float32'}]
 memory: True True True True True
 kernel plan: True True True True True 2
 first kernel keys: ['class', 'dtype', 'implementation', 'label', 'node', 'shape']
 first kernel shape: [2, 4] float32 True
-report keys: ['cse', 'dead', 'folded', 'fused', 'fused_groups', 'iterations', 'matmul_bias_fused', 'nodes_after', 'nodes_before', 'simplified', 'total_changes'] nodes: True True
+report keys: ['cse', 'dead', 'folded', 'fused', 'fused_groups', 'iterations', 'matmul_bias_act_fused', 'matmul_bias_fused', 'nodes_after', 'nodes_before', 'simplified', 'softmax_scaled_fused', 'total_changes'] nodes: True True
 compiled graph optimized: True True True
 run_named: True True True
 run positional var: True

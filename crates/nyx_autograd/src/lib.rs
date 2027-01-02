@@ -133,7 +133,6 @@ pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> VResult<Vec<Option<Tensor>>>
 pub(crate) struct Node {
     pub op: &'static str,
     pub inputs: Vec<Var>,
-    pub out_shape: Vec<usize>,
     pub backward: BackwardFn,
 }
 
@@ -258,6 +257,15 @@ impl Var {
     pub fn with_data_grad<R>(&self, f: impl FnOnce(&Tensor, Option<&Tensor>) -> R) -> R {
         let i = self.inner.borrow();
         f(&i.data, i.grad.as_ref())
+    }
+
+    /// Mutably borrow the underlying data and shared-borrow the current
+    /// gradient.  Uses `Tensor`'s copy-on-write semantics, so any other alias
+    /// of the old data keeps its previous values, matching `set_data`.
+    pub fn with_data_grad_mut<R>(&self, f: impl FnOnce(&mut Tensor, Option<&Tensor>) -> R) -> R {
+        let mut i = self.inner.borrow_mut();
+        let VarInner { data, grad, .. } = &mut *i;
+        f(data, grad.as_ref())
     }
 
     pub fn shape(&self) -> Vec<usize> {
@@ -387,10 +395,11 @@ impl Var {
     }
 
     pub fn node_info(&self) -> Option<NodeInfo> {
-        self.inner.borrow().node.as_ref().map(|n| NodeInfo {
+        let i = self.inner.borrow();
+        i.node.as_ref().map(|n| NodeInfo {
             op: n.op,
             inputs: n.inputs.clone(),
-            out_shape: n.out_shape.clone(),
+            out_shape: i.data.shape().to_vec(),
         })
     }
 
@@ -669,11 +678,9 @@ where
     if !requires_grad {
         return Var::new(out, false);
     }
-    let out_shape = out.shape().to_vec();
     let node = Rc::new(Node {
         op: name,
         inputs,
-        out_shape,
         backward: Box::new(bwd),
     });
     Var {

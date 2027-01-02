@@ -9,8 +9,8 @@ use std::cell::RefCell;
 
 use nyx_tensor::vecmath::{self, MathBinary, MathScalar, MathUnary};
 use nyx_tensor::{
-    clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, matmul_bias, rms_norm,
-    scalar_op, sigmoid, silu, softmax, tanh, DType, Tensor,
+    clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, matmul_bias, matmul_bias_act,
+    rms_norm, scalar_op, sigmoid, silu, softmax, softmax_scaled, tanh, DType, Tensor,
 };
 
 use num_bigint::BigInt;
@@ -419,8 +419,21 @@ pub fn eval_matmul_bias(a: &Tensor, b: &Tensor, bias: &Tensor) -> Result<Tensor>
     matmul_bias(a, b, bias).map_err(terr)
 }
 
+pub fn eval_matmul_bias_act(
+    a: &Tensor,
+    b: &Tensor,
+    bias: &Tensor,
+    act: TensorUnaryOp,
+) -> Result<Tensor> {
+    matmul_bias_act(a, b, bias, f32_cpu_unary(act)).map_err(terr)
+}
+
 pub fn eval_softmax(a: &Tensor, axis: usize) -> Result<Tensor> {
     softmax(a, axis as isize).map_err(terr)
+}
+
+pub fn eval_softmax_scaled(a: &Tensor, scale: f64, axis: usize) -> Result<Tensor> {
+    softmax_scaled(a, scale, axis as isize).map_err(terr)
 }
 
 pub fn eval_log_softmax(a: &Tensor, axis: usize) -> Result<Tensor> {
@@ -1253,6 +1266,45 @@ enum F32Pass {
         rhs: u32,
         dst: usize,
     },
+    /// Fused `Unary(Bin(lhs, rhs))` written directly to the output tensor in a
+    /// single pass (e.g. `Relu(Add(x, bias))`), with the intermediate kept in
+    /// registers.
+    BinLeafLeafUnaryToOut {
+        bin: TensorBinOp,
+        unary: TensorUnaryOp,
+        lhs: u32,
+        rhs: u32,
+    },
+    /// Fused `Scalar(Bin(lhs, rhs), s)` written directly to the output.
+    BinLeafLeafScalarToOut {
+        bin: TensorBinOp,
+        scalar: TensorScalarOp,
+        s: f32,
+        lhs: u32,
+        rhs: u32,
+    },
+    /// Fused `Clamp(Bin(lhs, rhs), lo, hi)` written directly to the output.
+    BinLeafLeafClampToOut {
+        bin: TensorBinOp,
+        lhs: u32,
+        rhs: u32,
+        lo: f64,
+        hi: f64,
+    },
+    /// Fused `second(first(input))` written directly to the output.
+    UnaryLeafUnaryToOut {
+        first: TensorUnaryOp,
+        second: TensorUnaryOp,
+        input: u32,
+    },
+    /// Fused `bin(slot, scalar(leaf, s))` written directly to the output.
+    BinSlotScalarLeafToOut {
+        bin: TensorBinOp,
+        scalar: TensorScalarOp,
+        s: f32,
+        slot: usize,
+        leaf: u32,
+    },
     UnarySlotToSlot {
         op: TensorUnaryOp,
         src: usize,
@@ -1397,10 +1449,96 @@ impl F32PassProgram {
                 F32Plan::Tree(expr.clone())
             };
         }
+        let mut passes = c.passes;
+        fuse_final_f32_passes(&mut passes);
         F32Plan::Program(F32PassProgram {
-            passes: c.passes,
+            passes,
             max_slots: c.next_slot,
         })
+    }
+}
+
+/// Merge a final slot-producing binary pass with a root unary pass consuming
+/// exactly that slot (for example `Relu(Add(x, bias))`).  Both operations run
+/// in one register pass with the same f32 rounding after the binary op and the
+/// same per-op kernels as the unfused chain.  Binary ops outside the four
+/// AVX1 arithmetic ops keep their general two-pass lowering.
+fn fuse_final_f32_passes(passes: &mut Vec<F32Pass>) {
+    let n = passes.len();
+    if n < 2 {
+        return;
+    }
+    let last = passes[n - 1];
+    let prev = passes[n - 2];
+    let fused = match (prev, last) {
+        (
+            F32Pass::BinLeafLeafToSlot { op, lhs, rhs, dst },
+            F32Pass::UnarySlotToOut { op: uop, src },
+        ) if dst == src
+            && matches!(
+                op,
+                TensorBinOp::Add | TensorBinOp::Sub | TensorBinOp::Mul | TensorBinOp::Div
+            ) =>
+        {
+            Some(F32Pass::BinLeafLeafUnaryToOut {
+                bin: op,
+                unary: uop,
+                lhs,
+                rhs,
+            })
+        }
+        (
+            F32Pass::BinLeafLeafToSlot { op, lhs, rhs, dst },
+            F32Pass::ScalarSlotToOut { op: sop, s, src },
+        ) if dst == src => Some(F32Pass::BinLeafLeafScalarToOut {
+            bin: op,
+            scalar: sop,
+            s,
+            lhs,
+            rhs,
+        }),
+        (
+            F32Pass::BinLeafLeafToSlot { op, lhs, rhs, dst },
+            F32Pass::ClampSlotToOut { lo, hi, src },
+        ) if dst == src => Some(F32Pass::BinLeafLeafClampToOut {
+            bin: op,
+            lhs,
+            rhs,
+            lo,
+            hi,
+        }),
+        (
+            F32Pass::UnaryLeafToSlot {
+                op: first,
+                input,
+                dst,
+            },
+            F32Pass::UnarySlotToOut { op: second, src },
+        ) if dst == src => Some(F32Pass::UnaryLeafUnaryToOut {
+            first,
+            second,
+            input,
+        }),
+        (
+            F32Pass::ScalarLeafToSlot {
+                op: scalar,
+                s,
+                input,
+                dst,
+            },
+            F32Pass::BinSlotSlotToOut { op: bin, lhs, rhs },
+        ) if dst == rhs && dst != lhs => Some(F32Pass::BinSlotScalarLeafToOut {
+            bin,
+            scalar,
+            s,
+            slot: lhs,
+            leaf: input,
+        }),
+        _ => None,
+    };
+    if let Some(p) = fused {
+        passes.truncate(n - 2);
+        passes.push(p);
     }
 }
 
@@ -1720,6 +1858,148 @@ impl ChainProgram {
             }
         }
     }
+}
+
+/// Minimum estimated serial work (`elements * per-element cost units`) before
+/// the fused evaluators split their tile loop across the tensor pool.  The
+/// weights below are relative serial costs (a cheap arithmetic pass is 1; the
+/// transcendental/`powf`/scalar-libm kernels are ~12-16x more expensive).
+/// Calibrated so a 16384-element tanh chain parallelizes while a 16384-element
+/// add/mul chain stays on the calling thread and pays no dispatch latency.
+const FUSED_PARALLEL_MIN_WORK: usize = 96_000;
+
+#[inline]
+fn unary_work(op: TensorUnaryOp) -> usize {
+    match op {
+        TensorUnaryOp::Neg | TensorUnaryOp::Abs | TensorUnaryOp::Relu => 1,
+        TensorUnaryOp::Sqrt => 2,
+        TensorUnaryOp::Exp
+        | TensorUnaryOp::Log
+        | TensorUnaryOp::Tanh
+        | TensorUnaryOp::Sigmoid
+        | TensorUnaryOp::Gelu
+        | TensorUnaryOp::Silu => 12,
+    }
+}
+
+#[inline]
+fn binary_work(op: TensorBinOp) -> usize {
+    match op {
+        TensorBinOp::Pow => 16,
+        TensorBinOp::Add
+        | TensorBinOp::Sub
+        | TensorBinOp::Mul
+        | TensorBinOp::Div
+        | TensorBinOp::Max
+        | TensorBinOp::Min => 1,
+    }
+}
+
+#[inline]
+fn scalar_work(op: TensorScalarOp) -> usize {
+    match op {
+        TensorScalarOp::Pow => 16,
+        TensorScalarOp::Add | TensorScalarOp::Sub | TensorScalarOp::Mul | TensorScalarOp::Div => 1,
+    }
+}
+
+#[inline]
+fn clamp_work() -> usize {
+    2
+}
+
+fn f32_pass_work(pass: F32Pass) -> usize {
+    match pass {
+        F32Pass::UnaryLeafToSlot { op, .. }
+        | F32Pass::UnarySlotToSlot { op, .. }
+        | F32Pass::UnaryLeafToOut { op, .. }
+        | F32Pass::UnarySlotToOut { op, .. } => unary_work(op),
+        F32Pass::ScalarLeafToSlot { op, .. }
+        | F32Pass::ScalarSlotToSlot { op, .. }
+        | F32Pass::ScalarLeafToOut { op, .. }
+        | F32Pass::ScalarSlotToOut { op, .. } => scalar_work(op),
+        F32Pass::ClampLeafToSlot { .. }
+        | F32Pass::ClampSlotToSlot { .. }
+        | F32Pass::ClampLeafToOut { .. }
+        | F32Pass::ClampSlotToOut { .. } => clamp_work(),
+        F32Pass::BinLeafLeafToSlot { op, .. }
+        | F32Pass::BinSlotLeafToSlot { op, .. }
+        | F32Pass::BinLeafSlotToSlot { op, .. }
+        | F32Pass::BinSlotSlotToSlot { op, .. }
+        | F32Pass::BinLeafLeafToOut { op, .. }
+        | F32Pass::BinSlotLeafToOut { op, .. }
+        | F32Pass::BinLeafSlotToOut { op, .. }
+        | F32Pass::BinSlotSlotToOut { op, .. } => binary_work(op),
+        F32Pass::BinLeafLeafUnaryToOut { bin, unary, .. } => binary_work(bin) + unary_work(unary),
+        F32Pass::BinLeafLeafScalarToOut { bin, scalar, .. }
+        | F32Pass::BinSlotScalarLeafToOut { bin, scalar, .. } => {
+            binary_work(bin) + scalar_work(scalar)
+        }
+        F32Pass::BinLeafLeafClampToOut { bin, .. } => binary_work(bin) + clamp_work(),
+        F32Pass::UnaryLeafUnaryToOut { first, second, .. } => {
+            unary_work(first) + unary_work(second)
+        }
+        F32Pass::CopyLeafToOut { .. } => 1,
+    }
+}
+
+fn f64_pass_work(pass: FusedPass) -> usize {
+    match pass {
+        FusedPass::UnaryLeafToSlot { op, .. }
+        | FusedPass::UnarySlot { op, .. }
+        | FusedPass::UnaryLeafToOut { op, .. }
+        | FusedPass::UnarySlotToOut { op, .. } => unary_work(op),
+        FusedPass::ScalarLeafToSlot { op, .. }
+        | FusedPass::ScalarSlot { op, .. }
+        | FusedPass::ScalarLeafToOut { op, .. }
+        | FusedPass::ScalarSlotToOut { op, .. } => scalar_work(op),
+        FusedPass::ClampLeafToSlot { .. }
+        | FusedPass::ClampSlot { .. }
+        | FusedPass::ClampLeafToOut { .. }
+        | FusedPass::ClampSlotToOut { .. } => clamp_work(),
+        FusedPass::BinLeafLeafToSlot { op, .. }
+        | FusedPass::BinLeafLeafToOut { op, .. }
+        | FusedPass::BinSlotLeaf { op, .. }
+        | FusedPass::BinLeafSlot { op, .. }
+        | FusedPass::BinSlotSlot { op, .. }
+        | FusedPass::BinSlotLeafToOut { op, .. }
+        | FusedPass::BinLeafSlotToOut { op, .. }
+        | FusedPass::BinSlotSlotToOut { op, .. } => binary_work(op),
+        FusedPass::BinLeafLeafUnaryToOut { bin, unary, .. } => binary_work(bin) + unary_work(unary),
+        FusedPass::BinLeafLeafScalarToOut { bin, scalar, .. } => {
+            binary_work(bin) + scalar_work(scalar)
+        }
+        FusedPass::BinLeafLeafClampToOut { bin, .. } => binary_work(bin) + clamp_work(),
+        FusedPass::UnaryLeafUnaryToOut { first, second, .. } => {
+            unary_work(first) + unary_work(second)
+        }
+        FusedPass::BinSlotScalarLeafToOut { bin, scalar, .. } => {
+            binary_work(bin) + scalar_work(scalar)
+        }
+        FusedPass::CopyLeafToOut { .. } => 1,
+    }
+}
+
+fn chain_step_work(step: ChainStep) -> usize {
+    match step {
+        ChainStep::Unary(op) => unary_work(op),
+        ChainStep::Scalar(op, _) => scalar_work(op),
+        ChainStep::Clamp(_, _) => clamp_work(),
+    }
+}
+
+/// Team size for a compiled fused expression.  Returns 1 (serial) below the
+/// work threshold or when there is only one tile; otherwise up to
+/// [`nyx_tensor::cpu::physical_cores`] participants bounded by tile count.
+fn fused_tile_team(n: usize, tile: usize, work: usize) -> usize {
+    if n == 0 || tile == 0 || work < FUSED_PARALLEL_MIN_WORK {
+        return 1;
+    }
+    let tiles = (n + tile - 1) / tile;
+    if tiles < 2 {
+        return 1;
+    }
+    nyx_tensor::cpu::physical_cores().min(tiles).max(1)
 }
 
 /// Precompiled vector-slot program for the tiled fused evaluator.
@@ -4093,32 +4373,29 @@ mod fused_avx {
         need_slots: usize,
     ) -> Result<Tensor> {
         let tile = choose_tile_len(access);
-        let mut scratch = take_fused_scratch(need_slots * FUSED_TILE);
-        let base = scratch.as_mut_ptr();
-        // Common fused expressions have <= 16 operands; keep their resolved
-        // leaf descriptors on the stack and only allocate for wider inputs.
-        let mut raw_stack = [LeafRaw::splat(0.0); 16];
-        let mut raw_heap: Vec<LeafRaw> = Vec::new();
-        let raw_leaves: &mut [LeafRaw] = if leaves.len() <= raw_stack.len() {
-            &mut raw_stack[..leaves.len()]
-        } else {
-            raw_heap.resize(leaves.len(), LeafRaw::splat(0.0));
-            &mut raw_heap[..]
+        let work_per_elem: usize = match chain {
+            Some(chain) => chain.steps.iter().map(|s| chain_step_work(*s)).sum(),
+            None => passes.passes.iter().map(|p| f64_pass_work(*p)).sum(),
         };
+        let team = fused_tile_team(n, tile, n.saturating_mul(work_per_elem));
+        let tile_count = if n == 0 { 0 } else { (n + tile - 1) / tile };
 
         // Resolve all leaves for one tile, then either run the compiled
         // single-leaf chain in one pass or run every general pass over it.
+        // The closure captures only Sync references plus the output pointer as
+        // a usize so each tile can run on any pool participant.
         macro_rules! run_tiles {
             ($out_ptr:expr, $out_ty:ty, $out_kind:expr) => {{
-                let out_base: *mut $out_ty = $out_ptr;
-                let mut flat = 0usize;
-                while flat < n {
+                let out_addr = $out_ptr as usize;
+                let run_one = |ti: usize, base: *mut f64, raw_leaves: &mut [LeafRaw]| {
+                    let flat = ti * tile;
                     let len = (n - flat).min(tile);
                     debug_assert!(len <= FUSED_TILE);
                     for (i, leaf) in leaves.iter().enumerate() {
                         let buf = base.add((slot_count + i) * FUSED_TILE);
                         raw_leaves[i] = resolve_leaf(leaf, &access[i], flat, len, buf);
                     }
+                    let out_base = out_addr as *mut $out_ty;
                     let out_raw = OutRaw {
                         kind: $out_kind,
                         p64: if $out_kind == OUT_F64 {
@@ -4143,7 +4420,40 @@ mod fused_avx {
                             run_pass_avx(pass, base, &raw_leaves[..], len, out_raw);
                         }
                     }
-                    flat += len;
+                };
+                if team <= 1 {
+                    let mut scratch = take_fused_scratch(need_slots * FUSED_TILE);
+                    let base = scratch.as_mut_ptr();
+                    // Common fused expressions have <= 16 operands; keep their
+                    // resolved leaf descriptors on the stack and only allocate
+                    // for wider inputs.
+                    let mut raw_stack = [LeafRaw::splat(0.0); 16];
+                    let mut raw_heap: Vec<LeafRaw> = Vec::new();
+                    let raw_leaves: &mut [LeafRaw] = if leaves.len() <= raw_stack.len() {
+                        &mut raw_stack[..leaves.len()]
+                    } else {
+                        raw_heap.resize(leaves.len(), LeafRaw::splat(0.0));
+                        &mut raw_heap[..]
+                    };
+                    for ti in 0..tile_count {
+                        run_one(ti, base, raw_leaves);
+                    }
+                    release_fused_scratch(scratch);
+                } else {
+                    nyx_tensor::cpu::parallel_for(tile_count, team, |ti| {
+                        let mut scratch = take_fused_scratch(need_slots * FUSED_TILE);
+                        let base = scratch.as_mut_ptr();
+                        let mut raw_stack = [LeafRaw::splat(0.0); 16];
+                        let mut raw_heap: Vec<LeafRaw> = Vec::new();
+                        let raw_leaves: &mut [LeafRaw] = if leaves.len() <= raw_stack.len() {
+                            &mut raw_stack[..leaves.len()]
+                        } else {
+                            raw_heap.resize(leaves.len(), LeafRaw::splat(0.0));
+                            &mut raw_heap[..]
+                        };
+                        run_one(ti, base, raw_leaves);
+                        release_fused_scratch(scratch);
+                    });
                 }
             }};
         }
@@ -4171,7 +4481,6 @@ mod fused_avx {
             }
             _ => unreachable!("try_eval_tiled only admits F32/F64 outputs"),
         };
-        release_fused_scratch(scratch);
         result
     }
 }
@@ -4465,9 +4774,153 @@ fn apply_f32_scalar(op: TensorScalarOp, s: f32, x: &[f32], out: &mut [f32]) {
 /// f64, computes `x.max(min).min(max)` there, and narrows once to f32.
 fn apply_f32_clamp(x: &[f32], lo: f64, hi: f64, out: &mut [f32]) {
     debug_assert_eq!(x.len(), out.len());
-    for i in 0..x.len() {
-        out[i] = ((x[i] as f64).max(lo).min(hi)) as f32;
+    nyx_tensor::cpu::clamp_f32(x, lo, hi, out);
+}
+
+#[inline]
+fn f32_cpu_bin(op: TensorBinOp) -> Option<nyx_tensor::cpu::F32BinOp> {
+    match op {
+        TensorBinOp::Add => Some(nyx_tensor::cpu::F32BinOp::Add),
+        TensorBinOp::Sub => Some(nyx_tensor::cpu::F32BinOp::Sub),
+        TensorBinOp::Mul => Some(nyx_tensor::cpu::F32BinOp::Mul),
+        TensorBinOp::Div => Some(nyx_tensor::cpu::F32BinOp::Div),
+        _ => None,
     }
+}
+
+#[inline]
+fn f32_cpu_unary(op: TensorUnaryOp) -> nyx_tensor::cpu::F32UnaryOp {
+    use nyx_tensor::cpu::F32UnaryOp as C;
+    match op {
+        TensorUnaryOp::Neg => C::Neg,
+        TensorUnaryOp::Abs => C::Abs,
+        TensorUnaryOp::Sqrt => C::Sqrt,
+        TensorUnaryOp::Exp => C::Exp,
+        TensorUnaryOp::Log => C::Log,
+        TensorUnaryOp::Tanh => C::Tanh,
+        TensorUnaryOp::Sigmoid => C::Sigmoid,
+        TensorUnaryOp::Relu => C::Relu,
+        TensorUnaryOp::Gelu => C::Gelu,
+        TensorUnaryOp::Silu => C::Silu,
+    }
+}
+
+/// Apply fused `unary(a[i] op b[i])` with the exact per-op semantics of the
+/// unfused F32 binary and unary kernels.
+fn apply_f32_bin_unary(
+    bin: TensorBinOp,
+    unary: TensorUnaryOp,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(a.len(), out.len());
+    debug_assert_eq!(b.len(), out.len());
+    let cb = f32_cpu_bin(bin).expect("fused F32 binary op is limited to arithmetic ops");
+    nyx_tensor::cpu::fused_bin_unary_f32(cb, f32_cpu_unary(unary), a, b, out);
+}
+
+#[inline]
+fn f32_bin_elem(op: TensorBinOp, a: f32, b: f32) -> f32 {
+    match op {
+        TensorBinOp::Add => a + b,
+        TensorBinOp::Sub => a - b,
+        TensorBinOp::Mul => a * b,
+        TensorBinOp::Div => a / b,
+        TensorBinOp::Pow => a.powf(b),
+        TensorBinOp::Max => a.max(b),
+        TensorBinOp::Min => a.min(b),
+    }
+}
+
+#[inline]
+fn f32_scalar_elem(op: TensorScalarOp, x: f32, s: f32) -> f32 {
+    match op {
+        TensorScalarOp::Add => x + s,
+        TensorScalarOp::Sub => x - s,
+        TensorScalarOp::Mul => x * s,
+        TensorScalarOp::Div => x / s,
+        TensorScalarOp::Pow => x.powf(s),
+    }
+}
+
+#[inline]
+fn f32_cpu_scalar(op: TensorScalarOp) -> nyx_tensor::cpu::F32ScalarOp {
+    use nyx_tensor::cpu::F32ScalarOp as C;
+    match op {
+        TensorScalarOp::Add => C::Add,
+        TensorScalarOp::Sub => C::Sub,
+        TensorScalarOp::Mul => C::Mul,
+        TensorScalarOp::Div => C::Div,
+        TensorScalarOp::Pow => C::Pow,
+    }
+}
+
+/// Apply fused `scalar(a[i] op b[i], s)` with the exact per-op semantics of
+/// the unfused F32 kernels.
+fn apply_f32_bin_scalar(
+    bin: TensorBinOp,
+    scalar: TensorScalarOp,
+    s: f32,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(a.len(), out.len());
+    debug_assert_eq!(b.len(), out.len());
+    if let Some(cb) = f32_cpu_bin(bin) {
+        nyx_tensor::cpu::fused_bin_scalar_f32(cb, f32_cpu_scalar(scalar), s, a, b, out);
+        return;
+    }
+    for i in 0..out.len() {
+        let t = f32_bin_elem(bin, a[i], b[i]);
+        out[i] = f32_scalar_elem(scalar, t, s);
+    }
+}
+
+/// Apply fused `a[i] op scalar(b[i], s)` with the exact per-op semantics of
+/// the unfused F32 kernels.
+fn apply_f32_scalar_bin(
+    bin: TensorBinOp,
+    scalar: TensorScalarOp,
+    s: f32,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(a.len(), out.len());
+    debug_assert_eq!(b.len(), out.len());
+    if let Some(cb) = f32_cpu_bin(bin) {
+        nyx_tensor::cpu::fused_scalar_bin_f32(cb, f32_cpu_scalar(scalar), s, a, b, out);
+        return;
+    }
+    for i in 0..out.len() {
+        let t = f32_scalar_elem(scalar, b[i], s);
+        out[i] = f32_bin_elem(bin, a[i], t);
+    }
+}
+
+/// Apply fused `clamp(a[i] op b[i], lo, hi)` with the exact f64 clamp
+/// round-trip semantics of [`apply_f32_clamp`].
+fn apply_f32_bin_clamp(bin: TensorBinOp, a: &[f32], b: &[f32], lo: f64, hi: f64, out: &mut [f32]) {
+    debug_assert_eq!(a.len(), out.len());
+    debug_assert_eq!(b.len(), out.len());
+    if let Some(cb) = f32_cpu_bin(bin) {
+        nyx_tensor::cpu::bin_clamp_f32(cb, a, b, lo, hi, out);
+        return;
+    }
+    // Pow/Max/Min are scalar-only in the fused F32 binary path.
+    for i in 0..out.len() {
+        let t = f32_bin_elem(bin, a[i], b[i]);
+        out[i] = ((t as f64).max(lo).min(hi)) as f32;
+    }
+}
+
+/// Apply fused `second(first(x))` with the exact per-op semantics of the two
+/// unfused F32 unary kernels.
+fn apply_f32_unary_unary(first: TensorUnaryOp, second: TensorUnaryOp, x: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(x.len(), out.len());
+    nyx_tensor::cpu::fused_unary_unary_f32(f32_cpu_unary(first), f32_cpu_unary(second), x, out);
 }
 
 /// Resolve one F32 leaf for the tile at `flat` of length `len`.  `buf` is a
@@ -4606,6 +5059,62 @@ unsafe fn run_f32_passes(
                 let o = unsafe { f32_mut(slot(dst), len) };
                 apply_f32_binary(op, a, b, o);
             }
+            F32Pass::BinLeafLeafUnaryToOut {
+                bin,
+                unary,
+                lhs,
+                rhs,
+            } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_bin_unary(bin, unary, a, b, o);
+            }
+            F32Pass::BinLeafLeafScalarToOut {
+                bin,
+                scalar,
+                s,
+                lhs,
+                rhs,
+            } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_bin_scalar(bin, scalar, s, a, b, o);
+            }
+            F32Pass::BinLeafLeafClampToOut {
+                bin,
+                lhs,
+                rhs,
+                lo,
+                hi,
+            } => {
+                let a = unsafe { f32_imm(leaves[lhs as usize], len) };
+                let b = unsafe { f32_imm(leaves[rhs as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_bin_clamp(bin, a, b, lo, hi, o);
+            }
+            F32Pass::UnaryLeafUnaryToOut {
+                first,
+                second,
+                input,
+            } => {
+                let x = unsafe { f32_imm(leaves[input as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_unary_unary(first, second, x, o);
+            }
+            F32Pass::BinSlotScalarLeafToOut {
+                bin,
+                scalar,
+                s,
+                slot: sl,
+                leaf,
+            } => {
+                let a = unsafe { f32_imm(slot(sl) as *const f32, len) };
+                let b = unsafe { f32_imm(leaves[leaf as usize], len) };
+                let o = unsafe { f32_mut(out, len) };
+                apply_f32_scalar_bin(bin, scalar, s, a, b, o);
+            }
             F32Pass::UnarySlotToSlot { op, src, dst } => {
                 let x = unsafe { f32_imm(slot(src) as *const f32, len) };
                 let o = unsafe { f32_mut(slot(dst), len) };
@@ -4716,24 +5225,20 @@ fn eval_fused_f32_tiled(
     let tile = choose_tile_len(access);
     let slot_count = program.max_slots;
     let need_slots = slot_count + leaves.len();
-    let mut scratch = take_fused_f32_scratch(need_slots * FUSED_TILE);
-    // SAFETY: the tile loop below writes every element of the contiguous
-    // output before the tensor is returned.
+    let work_per_elem: usize = program.passes.iter().map(|p| f32_pass_work(*p)).sum();
+    let team = fused_tile_team(n, tile, n.saturating_mul(work_per_elem));
+    let tile_count = if n == 0 { 0 } else { (n + tile - 1) / tile };
+    // SAFETY: every tile writes its disjoint range of the contiguous output
+    // before the tensor is returned; `team > 1` joins all participants.
     let mut out = unsafe { Tensor::uninit_f32(out_shape) };
     {
         let dst = out.as_f32_slice_mut().expect("contiguous F32 output");
-        let out_ptr = dst.as_mut_ptr();
-        let base = scratch.as_mut_ptr();
-        let mut leaf_stack = [std::ptr::null::<f32>(); 16];
-        let mut leaf_heap: Vec<*const f32> = Vec::new();
-        let leaf_ptrs: &mut [*const f32] = if leaves.len() <= leaf_stack.len() {
-            &mut leaf_stack[..leaves.len()]
-        } else {
-            leaf_heap.resize(leaves.len(), std::ptr::null());
-            &mut leaf_heap[..]
-        };
-        let mut flat = 0usize;
-        while flat < n {
+        let out_addr = dst.as_mut_ptr() as usize;
+        // Per-tile body: uses only Sync references and the output address as
+        // usize, so it can be invoked on any pool participant.  Each tile
+        // receives its own scratch buffer and leaf pointer table.
+        let run_one = |ti: usize, base: *mut f32, leaf_ptrs: &mut [*const f32]| {
+            let flat = ti * tile;
             let len = (n - flat).min(tile);
             debug_assert!(len <= FUSED_TILE);
             for (i, leaf) in leaves.iter().enumerate() {
@@ -4749,14 +5254,43 @@ fn eval_fused_f32_tiled(
                     &program.passes,
                     base,
                     &leaf_ptrs[..],
-                    out_ptr.add(flat),
+                    (out_addr as *mut f32).add(flat),
                     len,
                 );
             }
-            flat += len;
+        };
+        if team <= 1 {
+            let mut scratch = take_fused_f32_scratch(need_slots * FUSED_TILE);
+            let base = scratch.as_mut_ptr();
+            let mut leaf_stack = [std::ptr::null::<f32>(); 16];
+            let mut leaf_heap: Vec<*const f32> = Vec::new();
+            let leaf_ptrs: &mut [*const f32] = if leaves.len() <= leaf_stack.len() {
+                &mut leaf_stack[..leaves.len()]
+            } else {
+                leaf_heap.resize(leaves.len(), std::ptr::null());
+                &mut leaf_heap[..]
+            };
+            for ti in 0..tile_count {
+                run_one(ti, base, leaf_ptrs);
+            }
+            release_fused_f32_scratch(scratch);
+        } else {
+            nyx_tensor::cpu::parallel_for(tile_count, team, |ti| {
+                let mut scratch = take_fused_f32_scratch(need_slots * FUSED_TILE);
+                let base = scratch.as_mut_ptr();
+                let mut leaf_stack = [std::ptr::null::<f32>(); 16];
+                let mut leaf_heap: Vec<*const f32> = Vec::new();
+                let leaf_ptrs: &mut [*const f32] = if leaves.len() <= leaf_stack.len() {
+                    &mut leaf_stack[..leaves.len()]
+                } else {
+                    leaf_heap.resize(leaves.len(), std::ptr::null());
+                    &mut leaf_heap[..]
+                };
+                run_one(ti, base, leaf_ptrs);
+                release_fused_f32_scratch(scratch);
+            });
         }
     }
-    release_fused_f32_scratch(scratch);
     Ok(out)
 }
 
@@ -5201,6 +5735,7 @@ pub fn execute_tensor_inst(
         Inst::FusedElementwise { expr, .. } => eval_fused_refs(expr, args, out_shape, out_dtype)?,
         Inst::MatMul { .. } => eval_matmul(args[0], args[1])?,
         Inst::MatMulBias { .. } => eval_matmul_bias(args[0], args[1], args[2])?,
+        Inst::MatMulBiasAct { act, .. } => eval_matmul_bias_act(args[0], args[1], args[2], *act)?,
         Inst::Reshape { shape, .. } => args[0].reshape(shape).map_err(terr)?,
         Inst::Transpose { dim0, dim1, .. } => args[0].transpose(*dim0, *dim1).map_err(terr)?,
         Inst::Permute { axes, .. } => args[0].permute(axes).map_err(terr)?,
@@ -5217,6 +5752,7 @@ pub fn execute_tensor_inst(
             op, axis, keepdim, ..
         } => eval_reduce(*op, args[0], *axis, *keepdim, out_shape, out_dtype)?,
         Inst::Softmax { axis, .. } => eval_softmax(args[0], *axis)?,
+        Inst::SoftmaxScaled { axis, scale, .. } => eval_softmax_scaled(args[0], *scale, *axis)?,
         Inst::LogSoftmax { axis, .. } => eval_log_softmax(args[0], *axis)?,
         Inst::LayerNorm {
             normalized_shape,

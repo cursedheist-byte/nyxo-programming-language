@@ -291,3 +291,86 @@ fn helper_panics_propagate_in_every_round() {
         assert_eq!(slot.load(Ordering::Relaxed), i + 1);
     }
 }
+
+#[test]
+fn nested_pool_requests_run_inline_without_deadlock() {
+    let threads = configured_threads().max(2);
+    let n = 20_003usize;
+    let xs: Vec<f32> = (0..n)
+        .map(|i| ((i as f32) * 0.013).sin() * 5.0 + (i as f32) * 0.0001)
+        .collect();
+    let mut want = vec![0f32; n];
+    cpu::tanh_f32(&xs, &mut want);
+    let ys: Vec<f64> = xs.iter().map(|&v| v as f64 * 0.25).collect();
+    let mut want64 = ys.clone();
+    nyx_tensor::vecmath::unary_f64(nyx_tensor::vecmath::MathUnary::Tanh, &mut want64);
+
+    // Each outer job task requests a full elementwise team.  Because the
+    // caller is already a pool participant, the nested dispatch must run its
+    // chunks inline on that thread instead of waiting for the single dispatch
+    // slot it is itself occupying.
+    let tasks = threads.min(4);
+    let mut nested32: Vec<Vec<f32>> = (0..tasks).map(|_| vec![0f32; n]).collect();
+    let mut nested64: Vec<Vec<f64>> = (0..tasks).map(|_| ys.clone()).collect();
+    let ptrs32: Vec<usize> = nested32
+        .iter_mut()
+        .map(|v| v.as_mut_ptr() as usize)
+        .collect();
+    let ptrs64: Vec<usize> = nested64
+        .iter_mut()
+        .map(|v| v.as_mut_ptr() as usize)
+        .collect();
+    let xs_addr = xs.as_ptr() as usize;
+    let want_addr = want.as_ptr() as usize;
+    let want64_addr = want64.as_ptr() as usize;
+    cpu::parallel_for(tasks, threads, |ti| {
+        // SAFETY: task `ti` exclusively owns `nested32[ti]`/`nested64[ti]`, `xs`
+        // and the expected vectors are immutable for the synchronous call.
+        let out = unsafe { std::slice::from_raw_parts_mut(ptrs32[ti] as *mut f32, n) };
+        let x = unsafe { std::slice::from_raw_parts(xs_addr as *const f32, n) };
+        cpu::tanh_f32(x, out);
+        let buf = unsafe { std::slice::from_raw_parts_mut(ptrs64[ti] as *mut f64, n) };
+        nyx_tensor::vecmath::unary_f64(nyx_tensor::vecmath::MathUnary::Tanh, buf);
+        let want_s = unsafe { std::slice::from_raw_parts(want_addr as *const f32, n) };
+        let want64_s = unsafe { std::slice::from_raw_parts(want64_addr as *const f64, n) };
+        for i in 0..n {
+            assert_eq!(out[i].to_bits(), want_s[i].to_bits());
+            assert_eq!(buf[i].to_bits(), want64_s[i].to_bits());
+        }
+    });
+    for ti in 0..tasks {
+        for i in 0..n {
+            assert_eq!(nested32[ti][i].to_bits(), want[i].to_bits());
+            assert_eq!(nested64[ti][i].to_bits(), want64[i].to_bits());
+        }
+    }
+}
+
+#[test]
+fn concurrent_callers_of_parallel_elementwise_match_serial_bits() {
+    let n = 16_389usize;
+    let base: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.0071).sin() * 9.0).collect();
+    let mut want = vec![0f32; n];
+    cpu::sigmoid_f32(&base, &mut want);
+    let mut handles = Vec::new();
+    for t in 0..4usize {
+        let base = base.clone();
+        let want = want.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..10usize {
+                let mut out = vec![f32::NAN; n];
+                cpu::sigmoid_f32(&base, &mut out);
+                for i in 0..n {
+                    assert_eq!(
+                        out[i].to_bits(),
+                        want[i].to_bits(),
+                        "thread={t} round={round} i={i}"
+                    );
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("concurrent elementwise caller panicked");
+    }
+}

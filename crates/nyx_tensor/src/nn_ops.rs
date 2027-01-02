@@ -429,6 +429,73 @@ pub fn softmax(a: &Tensor, axis: isize) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Contiguous last-axis f32 softmax with a fused pre-scale: equivalent to
+/// `softmax(scalar_op(a, scale, Mul), axis)` bit-for-bit, without writing the
+/// scaled intermediate tensor.
+fn softmax_last_axis_scaled_f32(src: &Tensor, axis_len: usize, outer: usize, scale: f32) -> Tensor {
+    let n = src.numel();
+    // SAFETY: the row closure below writes every element of every row (each
+    // branch fills the whole destination row).
+    let mut st = Storage::F32(unsafe { AlignedVec::uninit(n) });
+    if n > 0 {
+        let xs = src.storage.as_f32_slice().expect("F32 storage");
+        let base = src.offset;
+        let out = st.as_f32_slice_mut().expect("F32 output storage");
+        crate::cpu::parallel_rows_f32(out, outer, axis_len, |r, dst| {
+            let x = &xs[base + r * axis_len..base + (r + 1) * axis_len];
+            // The maximum of the rounded f32 products `x * scale` matches
+            // `row_max_f32` applied to an unfused scalar multiply.
+            let m = crate::cpu::row_max_scaled_f32(x, scale);
+            let sum = if m == f32::NEG_INFINITY {
+                // All -inf (or empty) scaled slice: exp gives 0; the final
+                // normalization step yields NaN, exactly like unfused softmax.
+                for d in dst.iter_mut() {
+                    *d = 0.0;
+                }
+                0.0f32
+            } else {
+                crate::cpu::softmax_exp_row_scaled_f32(x, dst, m, scale)
+            };
+            crate::cpu::scale_f32_inplace(dst, 1.0 / sum);
+        });
+    }
+    Tensor::from_storage(
+        st,
+        src.shape.clone(),
+        contiguous_strides(&src.shape),
+        0,
+        Device::Cpu,
+    )
+}
+
+/// Softmax of `a * scale` along `axis` (negative axes allowed).
+///
+/// Bit-for-bit equivalent to
+/// `softmax(scalar_op(a, scale, BinaryOp::Mul)?, axis)`: each elementwise f32
+/// product is rounded before the row maximum and subtraction.  Contiguous f32
+/// inputs normalized along the last axis fuse the multiply into the max and
+/// exp/sum passes and never materialize the scaled intermediate; all other
+/// shapes and dtypes use the exact unfused fallback.
+pub fn softmax_scaled(a: &Tensor, scale: f64, axis: isize) -> Result<Tensor> {
+    let axis = normalize_axis(axis, a.ndim())?;
+    if a.dtype() == DType::F32 {
+        let axis_len = a.shape[axis];
+        let outer: usize = a.shape[..axis].iter().product();
+        let inner: usize = a.shape[axis + 1..].iter().product();
+        if inner == 1 {
+            let src = a.compact_cow();
+            return Ok(softmax_last_axis_scaled_f32(
+                &src,
+                axis_len,
+                outer,
+                scale as f32,
+            ));
+        }
+    }
+    let scaled = crate::ops::scalar_op(a, scale, BinaryOp::Mul)?;
+    softmax(&scaled, axis as isize)
+}
+
 /// Numerically stable log-softmax along `axis`.
 pub fn log_softmax(a: &Tensor, axis: isize) -> Result<Tensor> {
     let axis = normalize_axis(axis, a.ndim())?;
@@ -842,8 +909,10 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
         &w_owned
     };
     let n = indices.numel();
-    let mut out_shape = indices.shape.clone();
-    out_shape.extend_from_slice(&weight.shape[1..]);
+    let tail = &weight.shape[1..];
+    let mut out_shape = Vec::with_capacity(indices.ndim() + tail.len());
+    out_shape.extend_from_slice(&indices.shape);
+    out_shape.extend_from_slice(tail);
     let idx_dense = indices.is_contiguous()
         && indices
             .offset
@@ -911,29 +980,57 @@ pub fn embedding(weight: &Tensor, indices: &Tensor) -> Result<Tensor> {
             unsafe impl Sync for MutF32 {}
             let ws_ptr = ConstF32(unsafe { ws.as_ptr().add(base) });
             let out_ptr = MutF32(out.as_mut_ptr());
-            let threads = if n * row >= 32_768 {
-                crate::cpu::configured_threads().min(n).max(1)
+            // A 16 KiB-row gather already benefits from two workers on this
+            // pool; larger gathers scale with output size while staying capped
+            // at the configured/physical core count.  Very small gathers stay
+            // serial to avoid dispatch latency.
+            let elems = n.saturating_mul(row);
+            let threads = if elems >= 16_384 && n > 1 {
+                let by_work = (elems / 8_192).max(2);
+                crate::cpu::configured_threads()
+                    .min(crate::cpu::physical_cores())
+                    .min(n)
+                    .min(by_work)
+                    .max(1)
             } else {
                 1
             };
-            let tasks = if threads > 1 { (threads * 4).min(n) } else { 1 };
             let wsrc = ws_ptr.0 as usize;
             let odst = out_ptr.0 as usize;
-            crate::cpu::parallel_for(tasks, threads.min(tasks), move |t| {
-                let k0 = t * n / tasks;
-                let k1 = (t + 1) * n / tasks;
-                let src_base = wsrc as *const f32;
-                let dst_base = odst as *mut f32;
-                // SAFETY: row ranges are disjoint per task, every index was
-                // bounds-checked above, and both allocations outlive the call.
-                unsafe {
-                    for k in k0..k1 {
-                        let src = src_base.add(ids.get(k) as usize * row);
-                        let dst = dst_base.add(k * row);
-                        std::ptr::copy_nonoverlapping(src, dst, row);
+            // Dispatch on the concrete index slice type once instead of
+            // matching an enum inside every row copy.
+            fn gather_rows<T: Copy + Sync + Into<i64>>(
+                ids_slice: &[T],
+                wsrc: usize,
+                odst: usize,
+                n: usize,
+                row: usize,
+                threads: usize,
+            ) {
+                let tasks = if threads > 1 { (threads * 4).min(n) } else { 1 };
+                crate::cpu::parallel_for(tasks, threads.min(tasks), move |t| {
+                    let k0 = t * n / tasks;
+                    let k1 = (t + 1) * n / tasks;
+                    let src_base = wsrc as *const f32;
+                    let dst_base = odst as *mut f32;
+                    // SAFETY: row ranges are disjoint per task, every index was
+                    // bounds-checked above, and both allocations outlive the
+                    // synchronous call.
+                    unsafe {
+                        for k in k0..k1 {
+                            let id: i64 = ids_slice[k].into();
+                            let src = src_base.add(id as usize * row);
+                            let dst = dst_base.add(k * row);
+                            std::ptr::copy_nonoverlapping(src, dst, row);
+                        }
                     }
-                }
-            });
+                });
+            }
+            match &ids {
+                Ids::I64(s) => gather_rows(*s, wsrc, odst, n, row, threads),
+                Ids::I32(s) => gather_rows(*s, wsrc, odst, n, row, threads),
+                Ids::Owned(s) => gather_rows(s.as_slice(), wsrc, odst, n, row, threads),
+            }
         }
         let strides = contiguous_strides(&out_shape);
         return Ok(Tensor::from_storage(st, out_shape, strides, 0, Device::Cpu));

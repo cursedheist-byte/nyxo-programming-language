@@ -10,7 +10,7 @@
 
 use nyx_tensor::{
     clamp, concat, embedding, gelu, layer_norm, log_softmax, matmul, rms_norm, scalar_op, sigmoid,
-    silu, softmax, tanh, DType, Device, Tensor,
+    silu, softmax, softmax_scaled, tanh, DType, Device, F32UnaryOp, Tensor,
 };
 
 use crate::ir::{ElemExpr, ElemUnary, Graph, Op, ReduceOp};
@@ -40,6 +40,15 @@ struct NodeMeta {
     releases: Vec<ReleaseInfo>,
 }
 
+/// Where an operand value comes from during prepared execution: a caller
+/// input, a constant embedded in the graph, or a produced intermediate slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueSource {
+    Input(usize),
+    Const,
+    Value,
+}
+
 /// Precomputed structural metadata for repeated legacy runs of a compiled
 /// graph: live/input order, input contract, liveness-based release lists and
 /// lowered fused elementwise expressions.  Constant tensor values are always
@@ -54,6 +63,8 @@ pub(crate) struct PreparedLegacyPlan {
     fused_exprs: Vec<Option<nyx_uir::eval::CompiledFusedExpr>>,
     node_meta: Vec<Option<NodeMeta>>,
     outputs: Vec<usize>,
+    /// Fast per-node operand source classification.
+    sources: Vec<ValueSource>,
 }
 
 impl PreparedLegacyPlan {
@@ -78,6 +89,15 @@ impl PreparedLegacyPlan {
                 }
             })
             .collect();
+        let mut sources = vec![ValueSource::Value; nnodes];
+        for (pos, &id) in input_ids.iter().enumerate() {
+            sources[id] = ValueSource::Input(pos);
+        }
+        for &id in &live_ids {
+            if matches!(graph.node(id).unwrap().op, Op::Const(_)) {
+                sources[id] = ValueSource::Const;
+            }
+        }
         let mut last_use = vec![0usize; nnodes];
         for &id in &live_ids {
             let node = graph.node(id).unwrap();
@@ -146,24 +166,7 @@ impl PreparedLegacyPlan {
             fused_exprs,
             node_meta,
             outputs,
-        }
-    }
-}
-
-/// A value slot during prepared execution.  Inputs and constants are borrowed
-/// from the caller/graph instead of cloning `Tensor` structs (shape/strides
-/// `Vec`s) on every run; intermediates are owned until released.
-enum ExecSlot<'a> {
-    Borrowed(&'a Tensor),
-    Owned(Tensor),
-}
-
-impl ExecSlot<'_> {
-    #[inline]
-    fn as_tensor(&self) -> &Tensor {
-        match self {
-            ExecSlot::Borrowed(t) => t,
-            ExecSlot::Owned(t) => t,
+            sources,
         }
     }
 }
@@ -347,21 +350,27 @@ impl Executor {
         Ok(outs)
     }
 
-    /// Execute `graph` using precomputed metadata from `plan`.
+    /// Execute `graph` using precomputed metadata from `plan` and caller
+    /// supplied intermediate storage `slots`.  Inputs and constants are read
+    /// directly from `inputs`/`graph` (no per-call borrow-slot table);
+    /// intermediates live in `slots` and outputs move out.  `slots` is
+    /// cleared on entry and may be reused across calls, keeping its capacity.
     ///
     /// Semantically identical to [`Executor::run`] (same validation errors,
     /// statistics and release semantics) but avoids re-deriving liveness,
     /// release lists, input metadata and lowered fused expressions on every
-    /// call, and borrows input/constant tensors instead of cloning them.
+    /// call, skipping the per-op device walk after the caller's entry
+    /// validation, and avoiding per-call slot allocation.
     ///
     /// The caller must have validated the graph's devices and guaranteed that
     /// `plan` was built for the current contents of `graph` (matching
     /// fingerprint).
-    pub(crate) fn run_prepared(
+    pub(crate) fn run_prepared_with_slots(
         &mut self,
         graph: &Graph,
         plan: &PreparedLegacyPlan,
         inputs: &[Tensor],
+        slots: &mut Vec<Option<Tensor>>,
     ) -> Result<Vec<Tensor>> {
         if plan.input_specs.len() != inputs.len() {
             let names: Vec<&str> = plan.input_specs.iter().map(|s| s.name.as_str()).collect();
@@ -373,12 +382,14 @@ impl Executor {
             )));
         }
         let nnodes = graph.nodes.len();
-        let mut values: Vec<Option<ExecSlot<'_>>> = (0..nnodes).map(|_| None).collect();
+        slots.clear();
+        slots.resize(nnodes, None);
         for (&id, (spec, t)) in plan
             .input_ids
             .iter()
             .zip(plan.input_specs.iter().zip(inputs.iter()))
         {
+            let _ = id;
             if t.shape() != spec.shape.as_slice() || t.dtype() != spec.dtype {
                 return Err(AigError::InputMismatch(format!(
                     "input '{}' expects shape {:?} dtype {}, got shape {:?} dtype {}",
@@ -396,7 +407,6 @@ impl Executor {
                     t.device().name()
                 )));
             }
-            values[id] = Some(ExecSlot::Borrowed(t));
         }
 
         self.stats = ExecutionStats::default();
@@ -405,39 +415,42 @@ impl Executor {
         for &id in &plan.live_ids {
             let node = graph.node(id).unwrap();
             match &node.op {
-                Op::Input { .. } => {}
-                Op::Const(t) => {
-                    values[id] = Some(ExecSlot::Borrowed(t));
-                }
+                Op::Input { .. } | Op::Const(_) => {}
                 op => {
                     let n_args = node.inputs.len();
                     let fused = plan.fused_exprs[id].as_ref();
-                    let out = if n_args <= 4 {
-                        // Stack-allocate the operand slice for the common small
-                        // arities; every non-input/non-constant op has >= 1
-                        // input in a validated graph.
-                        let first_src = node.inputs[0];
-                        let first = match values[first_src].as_ref() {
-                            Some(v) => v.as_tensor(),
-                            None => return Err(released_before_use(first_src, id)),
-                        };
-                        let mut refs: [&Tensor; 4] = [first, first, first, first];
-                        for (k, &src) in node.inputs.iter().enumerate().skip(1) {
-                            match values[src].as_ref() {
-                                Some(v) => refs[k] = v.as_tensor(),
-                                None => return Err(released_before_use(src, id)),
+                    let out = {
+                        let slots_ref: &[Option<Tensor>] = slots;
+                        if n_args <= 4 {
+                            // Stack-allocate the operand slice for the common small
+                            // arities; every non-input/non-constant op has >= 1
+                            // input in a validated graph.
+                            let first_src = node.inputs[0];
+                            let first = source_ref(graph, plan, inputs, slots_ref, first_src, id)?;
+                            let mut refs: [&Tensor; 4] = [first, first, first, first];
+                            for (k, &src) in node.inputs.iter().enumerate().skip(1) {
+                                refs[k] = source_ref(graph, plan, inputs, slots_ref, src, id)?;
                             }
-                        }
-                        execute_checked_refs(op, &refs[..n_args], &node.shape, node.dtype, fused)?
-                    } else {
-                        let mut refs: Vec<&Tensor> = Vec::with_capacity(n_args);
-                        for &src in &node.inputs {
-                            match values[src].as_ref() {
-                                Some(v) => refs.push(v.as_tensor()),
-                                None => return Err(released_before_use(src, id)),
+                            execute_checked_refs_prepared(
+                                op,
+                                &refs[..n_args],
+                                &node.shape,
+                                node.dtype,
+                                fused,
+                            )?
+                        } else {
+                            let mut refs: Vec<&Tensor> = Vec::with_capacity(n_args);
+                            for &src in &node.inputs {
+                                refs.push(source_ref(graph, plan, inputs, slots_ref, src, id)?);
                             }
+                            execute_checked_refs_prepared(
+                                op,
+                                &refs,
+                                &node.shape,
+                                node.dtype,
+                                fused,
+                            )?
                         }
-                        execute_checked_refs(op, &refs, &node.shape, node.dtype, fused)?
                     };
                     let meta = plan.node_meta[id].as_ref().unwrap();
                     self.stats.nodes_executed += 1;
@@ -449,15 +462,19 @@ impl Executor {
                     if live_bytes > self.stats.peak_live_bytes {
                         self.stats.peak_live_bytes = live_bytes;
                     }
-                    values[id] = Some(ExecSlot::Owned(out));
+                    slots[id] = Some(out);
                     if self.release_dead {
                         for rel in &meta.releases {
-                            if values[rel.src].is_some() {
-                                values[rel.src] = None;
-                                self.stats.values_released += 1;
-                                if rel.intermediate {
+                            if rel.intermediate {
+                                if slots[rel.src].is_some() {
+                                    slots[rel.src] = None;
+                                    self.stats.values_released += 1;
                                     live_bytes = live_bytes.saturating_sub(rel.bytes);
                                 }
+                            } else {
+                                // Inputs are never stored in `slots`; the release
+                                // list contains each released input exactly once.
+                                self.stats.values_released += 1;
                             }
                         }
                     }
@@ -467,23 +484,55 @@ impl Executor {
 
         let mut outs = Vec::with_capacity(plan.outputs.len());
         for &o in &plan.outputs {
-            match values[o].as_ref() {
-                Some(ExecSlot::Borrowed(t)) => outs.push((*t).clone()),
-                Some(ExecSlot::Owned(_)) => match values[o].take() {
-                    // Move the final intermediate out instead of cloning its
-                    // header (shape/strides Vecs + Arc bump) on every call.
-                    Some(ExecSlot::Owned(t)) => outs.push(t),
-                    _ => unreachable!("checked Owned output slot above"),
+            match plan.sources[o] {
+                ValueSource::Input(i) => match inputs.get(i) {
+                    Some(t) => outs.push(t.clone()),
+                    None => return Err(released_before_use(o, o)),
                 },
-                None => {
-                    return Err(AigError::Invalid(format!(
-                        "output node {} was released before returning",
-                        o
-                    )))
-                }
+                ValueSource::Const => match graph.node(o).map(|n| &n.op) {
+                    Some(Op::Const(t)) => outs.push(t.clone()),
+                    _ => return Err(released_before_use(o, o)),
+                },
+                ValueSource::Value => match slots[o].take() {
+                    Some(t) => outs.push(t),
+                    None => {
+                        return Err(AigError::Invalid(format!(
+                            "output node {} was released before returning",
+                            o
+                        )))
+                    }
+                },
             }
         }
         Ok(outs)
+    }
+}
+
+/// Resolve one operand of node `consumer` from its input/constant/slot source.
+#[inline]
+fn source_ref<'a>(
+    graph: &'a Graph,
+    plan: &PreparedLegacyPlan,
+    inputs: &'a [Tensor],
+    slots: &'a [Option<Tensor>],
+    src: usize,
+    consumer: usize,
+) -> Result<&'a Tensor> {
+    match plan.sources.get(src).copied().unwrap_or(ValueSource::Value) {
+        ValueSource::Input(i) => inputs
+            .get(i)
+            .ok_or_else(|| released_before_use(src, consumer)),
+        ValueSource::Const => match graph.nodes.get(src).and_then(|n| n.as_ref()) {
+            Some(node) => match &node.op {
+                Op::Const(t) => Ok(t),
+                _ => Err(released_before_use(src, consumer)),
+            },
+            None => Err(released_before_use(src, consumer)),
+        },
+        ValueSource::Value => slots
+            .get(src)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| released_before_use(src, consumer)),
     }
 }
 
@@ -549,7 +598,38 @@ fn execute_checked_refs(
     out_dtype: DType,
     compiled_fused: Option<&nyx_uir::eval::CompiledFusedExpr>,
 ) -> Result<Tensor> {
-    let out = execute_with_refs(op, args, out_shape, out_dtype, compiled_fused)?;
+    execute_checked_refs_impl(op, args, out_shape, out_dtype, compiled_fused, true)
+}
+
+/// Prepared-plan variant: the caller already validated that the graph, all
+/// constants and all inputs live on the CPU, so per-op device walks are
+/// redundant.
+fn execute_checked_refs_prepared(
+    op: &Op,
+    args: &[&Tensor],
+    out_shape: &[usize],
+    out_dtype: DType,
+    compiled_fused: Option<&nyx_uir::eval::CompiledFusedExpr>,
+) -> Result<Tensor> {
+    execute_checked_refs_impl(op, args, out_shape, out_dtype, compiled_fused, false)
+}
+
+fn execute_checked_refs_impl(
+    op: &Op,
+    args: &[&Tensor],
+    out_shape: &[usize],
+    out_dtype: DType,
+    compiled_fused: Option<&nyx_uir::eval::CompiledFusedExpr>,
+    check_devices: bool,
+) -> Result<Tensor> {
+    let out = execute_with_refs(
+        op,
+        args,
+        out_shape,
+        out_dtype,
+        compiled_fused,
+        check_devices,
+    )?;
     if out.shape() != out_shape || out.dtype() != out_dtype {
         return Err(AigError::Invalid(format!(
             "kernel for {} produced shape {:?} dtype {} but the graph inferred shape {:?} dtype {}",
@@ -572,7 +652,23 @@ pub(crate) fn execute(
     out_dtype: DType,
 ) -> Result<Tensor> {
     let refs: Vec<&Tensor> = args.iter().collect();
-    execute_with_refs(op, &refs, out_shape, out_dtype, None)
+    execute_with_refs(op, &refs, out_shape, out_dtype, None, true)
+}
+
+/// Map a graph unary op to the matching fused activation epilogue op.
+fn f32_unary_op(act: ElemUnary) -> F32UnaryOp {
+    match act {
+        ElemUnary::Neg => F32UnaryOp::Neg,
+        ElemUnary::Abs => F32UnaryOp::Abs,
+        ElemUnary::Sqrt => F32UnaryOp::Sqrt,
+        ElemUnary::Exp => F32UnaryOp::Exp,
+        ElemUnary::Log => F32UnaryOp::Log,
+        ElemUnary::Tanh => F32UnaryOp::Tanh,
+        ElemUnary::Sigmoid => F32UnaryOp::Sigmoid,
+        ElemUnary::Relu => F32UnaryOp::Relu,
+        ElemUnary::Gelu => F32UnaryOp::Gelu,
+        ElemUnary::Silu => F32UnaryOp::Silu,
+    }
 }
 
 /// Shared op dispatcher over borrowed operands.  `compiled_fused` optionally
@@ -583,12 +679,15 @@ fn execute_with_refs(
     out_shape: &[usize],
     out_dtype: DType,
     compiled_fused: Option<&nyx_uir::eval::CompiledFusedExpr>,
+    check_devices: bool,
 ) -> Result<Tensor> {
-    if let Some(bad) = args.iter().find(|t| t.device() != Device::Cpu) {
-        return Err(AigError::DeviceUnavailable(format!(
-            "operand lives on {}; this nyx_aig build executes on CPU only",
-            bad.device().name()
-        )));
+    if check_devices {
+        if let Some(bad) = args.iter().find(|t| t.device() != Device::Cpu) {
+            return Err(AigError::DeviceUnavailable(format!(
+                "operand lives on {}; this nyx_aig build executes on CPU only",
+                bad.device().name()
+            )));
+        }
     }
     let t = match op {
         Op::Input { name } => return Err(AigError::MissingInput(name.clone())),
@@ -619,6 +718,9 @@ fn execute_with_refs(
         },
         Op::MatMul => matmul(args[0], args[1])?,
         Op::MatMulBias => nyx_tensor::matmul_bias(args[0], args[1], args[2])?,
+        Op::MatMulBiasAct { act } => {
+            nyx_tensor::matmul_bias_act(args[0], args[1], args[2], f32_unary_op(*act))?
+        }
         Op::Reshape(shape) => args[0].reshape(shape)?,
         Op::Transpose(d0, d1) => args[0].transpose(*d0, *d1)?,
         Op::Permute(axes) => args[0].permute(axes)?,
@@ -644,6 +746,7 @@ fn execute_with_refs(
             ReduceOp::Min => Tensor::scalar(nyx_tensor::min_all(args[0])?, out_dtype),
         },
         Op::Softmax { axis } => softmax(args[0], *axis as isize)?,
+        Op::SoftmaxScaled { axis, scale } => softmax_scaled(args[0], *scale, *axis as isize)?,
         Op::LogSoftmax { axis } => log_softmax(args[0], *axis as isize)?,
         Op::LayerNorm {
             normalized_shape,

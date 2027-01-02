@@ -830,3 +830,142 @@ fn matmul_bias_is_gpu_candidate_with_honest_cpu_fallback() {
         other => panic!("expected tensor, got {:?}", other),
     }
 }
+
+fn mmba_backend_module(name: &str) -> Module {
+    let out_ty = Ty::Tensor(TensorTy::owned(DType::F64, vec![2, 2], UDevice::Cpu));
+    let mut m = Module::new(name);
+    let mut f = Function::new("mmba", &[], out_ty.clone());
+    let a = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2, 2], &[1.0, -2.0, 3.0, -4.0]).unwrap()),
+        Ty::Tensor(TensorTy::owned(DType::F64, vec![2, 2], UDevice::Cpu)),
+    );
+    let b = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2, 2], &[5.0, 6.0, 7.0, 8.0]).unwrap()),
+        Ty::Tensor(TensorTy::owned(DType::F64, vec![2, 2], UDevice::Cpu)),
+    );
+    let bias = f.emit(
+        0,
+        Inst::TensorConst(Tensor::from_slice_f64(&[2], &[10.0, 10.5]).unwrap()),
+        Ty::Tensor(TensorTy::owned(DType::F64, vec![2], UDevice::Cpu)),
+    );
+    let y = f.emit(
+        0,
+        Inst::MatMulBiasAct {
+            lhs: a,
+            rhs: b,
+            bias,
+            act: TensorUnaryOp::Relu,
+        },
+        out_ty,
+    );
+    f.set_term(0, Term::Return(Some(y)));
+    m.add_function(f);
+    m.entry = Some("mmba".into());
+    finish(&mut m);
+    m
+}
+
+#[test]
+fn matmul_bias_act_is_gpu_candidate_with_honest_cpu_fallback() {
+    let want = [1.0, 0.5, 0.0, 0.0];
+    let m = mmba_backend_module("mmba_plan");
+    verify(&m).unwrap();
+    let mut engine = StrategyEngine::new(
+        m,
+        StrategyConfig {
+            preferred: StrategyOverride::Gpu,
+            ..StrategyConfig::default()
+        },
+    );
+    let plan = engine.plan.function("mmba").unwrap();
+    assert_eq!(plan.gpu_candidates, vec!["matmul_bias_act".to_string()]);
+    assert!(plan.notes.iter().any(|n| n.contains("falling back to CPU")));
+    let run = engine.run_function("mmba", &[]).unwrap();
+    match run.value {
+        Value::Tensor(t) => {
+            let got = t.to_vec_f64();
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!((g - w).abs() < 1e-12, "got {:?} want {:?}", got, want);
+            }
+            let direct = nyx_tensor::matmul_bias_act(
+                &Tensor::from_slice_f64(&[2, 2], &[1.0, -2.0, 3.0, -4.0]).unwrap(),
+                &Tensor::from_slice_f64(&[2, 2], &[5.0, 6.0, 7.0, 8.0]).unwrap(),
+                &Tensor::from_slice_f64(&[2], &[10.0, 10.5]).unwrap(),
+                nyx_tensor::F32UnaryOp::Relu,
+            )
+            .unwrap();
+            assert_eq!(t.to_raw_bytes(), direct.to_raw_bytes());
+        }
+        other => panic!("expected tensor, got {:?}", other),
+    }
+}
+
+#[test]
+fn matmul_bias_act_jit_and_masm_backends_fall_back_honestly() {
+    // JIT rejects the tensor op with a recorded reason and keeps interpreting.
+    if asm_x64::toolchain_available() {
+        let m = mmba_backend_module("mmba_jit");
+        let mut engine = JitEngine::new(
+            m,
+            JitConfig {
+                hot_threshold: 2,
+                ..JitConfig::default()
+            },
+        );
+        let r1 = engine.run_function("mmba", &[]).unwrap();
+        assert!(matches!(r1.decision, JitDecision::Interpreted));
+        assert!(matches!(r1.value, Value::Tensor(_)));
+        let r2 = engine.run_function("mmba", &[]).unwrap();
+        match &r2.decision {
+            JitDecision::Fallback { reason } => {
+                assert!(
+                    reason.contains("return type")
+                        && reason.contains("tensor")
+                        && reason.contains("outside the native JIT subset"),
+                    "reason={}",
+                    reason
+                );
+            }
+            other => panic!("expected fallback, got {:?}", other),
+        }
+        match r2.value {
+            Value::Tensor(t) => {
+                let got = t.to_vec_f64();
+                for (g, w) in got.iter().zip([1.0, 0.5, 0.0, 0.0].iter()) {
+                    assert!((g - w).abs() < 1e-12, "got {:?}", got);
+                }
+            }
+            other => panic!("expected tensor, got {:?}", other),
+        }
+        let recorded = engine
+            .profile("mmba")
+            .unwrap()
+            .unsupported_reason
+            .clone()
+            .unwrap();
+        assert!(
+            recorded.contains("return type")
+                && recorded.contains("tensor")
+                && recorded.contains("outside the native JIT subset"),
+            "recorded={}",
+            recorded
+        );
+        assert!(!engine.is_compiled("mmba"));
+    } else {
+        eprintln!("skipping: JIT needs ml64 + ld");
+    }
+
+    // AOT MASM lowering rejects the tensor op explicitly (no silent scalar
+    // codegen): the caller must fall back to the interpreter.
+    let m = mmba_backend_module("mmba_masm");
+    let err = asm_x64::emit_masm(&m).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("tensor") && msg.contains("native MASM backend") && msg.contains("mmba"),
+        "unexpected MASM error: {}",
+        msg
+    );
+}

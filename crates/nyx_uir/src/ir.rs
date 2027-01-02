@@ -137,6 +137,15 @@ pub enum Inst {
         rhs: ValueId,
         bias: ValueId,
     },
+    /// Fused `act(matmul_bias(lhs, rhs, bias))`; bit-identical to applying
+    /// `TensorUnary` `act` to the result of `MatMulBias`, and lets the CPU
+    /// GEMM apply bias and activation in one epilogue.
+    MatMulBiasAct {
+        lhs: ValueId,
+        rhs: ValueId,
+        bias: ValueId,
+        act: TensorUnaryOp,
+    },
     Reshape {
         value: ValueId,
         shape: Vec<usize>,
@@ -170,6 +179,14 @@ pub enum Inst {
     Softmax {
         value: ValueId,
         axis: usize,
+    },
+    /// Softmax of `value * scale` along `axis`; bit-identical to
+    /// `TensorScalar Mul(scale)` followed by `Softmax`, without materialising
+    /// the scaled intermediate on the contiguous f32 last-axis fast path.
+    SoftmaxScaled {
+        value: ValueId,
+        axis: usize,
+        scale: f64,
     },
     LogSoftmax {
         value: ValueId,
@@ -229,6 +246,7 @@ impl Inst {
             | Inst::Flatten { value: v }
             | Inst::Broadcast { value: v, .. }
             | Inst::Softmax { value: v, .. }
+            | Inst::SoftmaxScaled { value: v, .. }
             | Inst::LogSoftmax { value: v, .. }
             | Inst::TensorCast { value: v, .. }
             | Inst::Quantize { value: v, .. }
@@ -308,7 +326,7 @@ impl Inst {
                 visit(*lhs);
                 visit(*rhs);
             }
-            Inst::MatMulBias { lhs, rhs, bias } => {
+            Inst::MatMulBias { lhs, rhs, bias } | Inst::MatMulBiasAct { lhs, rhs, bias, .. } => {
                 visit(*lhs);
                 visit(*rhs);
                 visit(*bias);
@@ -368,6 +386,7 @@ impl Inst {
             | Inst::Flatten { value: v }
             | Inst::Broadcast { value: v, .. }
             | Inst::Softmax { value: v, .. }
+            | Inst::SoftmaxScaled { value: v, .. }
             | Inst::LogSoftmax { value: v, .. }
             | Inst::TensorCast { value: v, .. }
             | Inst::Quantize { value: v, .. }
@@ -385,7 +404,7 @@ impl Inst {
                 f(lhs);
                 f(rhs);
             }
-            Inst::MatMulBias { lhs, rhs, bias } => {
+            Inst::MatMulBias { lhs, rhs, bias } | Inst::MatMulBiasAct { lhs, rhs, bias, .. } => {
                 f(lhs);
                 f(rhs);
                 f(bias);
@@ -504,6 +523,7 @@ impl Inst {
             Inst::FusedElementwise { .. } => "fused_elementwise",
             Inst::MatMul { .. } => "matmul",
             Inst::MatMulBias { .. } => "matmul_bias",
+            Inst::MatMulBiasAct { .. } => "matmul_bias_act",
             Inst::Reshape { .. } => "reshape",
             Inst::Transpose { .. } => "transpose",
             Inst::Permute { .. } => "permute",
@@ -512,6 +532,7 @@ impl Inst {
             Inst::Concat { .. } => "concat",
             Inst::Reduce { .. } => "reduce",
             Inst::Softmax { .. } => "softmax",
+            Inst::SoftmaxScaled { .. } => "softmax_scaled",
             Inst::LogSoftmax { .. } => "log_softmax",
             Inst::LayerNorm { .. } => "layer_norm",
             Inst::RmsNorm { .. } => "rms_norm",
@@ -624,9 +645,11 @@ impl Inst {
             | Inst::FusedElementwise { .. }
             | Inst::MatMul { .. }
             | Inst::MatMulBias { .. }
+            | Inst::MatMulBiasAct { .. }
             | Inst::Concat { .. }
             | Inst::Reduce { .. }
             | Inst::Softmax { .. }
+            | Inst::SoftmaxScaled { .. }
             | Inst::LogSoftmax { .. }
             | Inst::LayerNorm { .. }
             | Inst::RmsNorm { .. }

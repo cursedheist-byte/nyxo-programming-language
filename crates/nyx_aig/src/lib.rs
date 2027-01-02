@@ -44,8 +44,8 @@ pub use ir::{
     ScalarOp,
 };
 pub use opt::{
-    cse, eliminate_dead, fold_constants, fuse_elementwise, optimize, simplify, specialize,
-    OptReport, PassReport,
+    cse, eliminate_dead, fold_constants, fuse_elementwise, fuse_matmul_bias, fuse_matmul_bias_act,
+    fuse_softmax_scaled, optimize, simplify, specialize, OptReport, PassReport,
 };
 pub use plan::{
     plan_memory, select_kernel, BufferSlot, CompiledGraph, InputSpec, KernelCache, KernelClass,

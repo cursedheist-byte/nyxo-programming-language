@@ -331,6 +331,24 @@ fn gpu_unsupported_ops_fail_explicitly_at_compile() {
     g.set_outputs(&[z]).unwrap();
     expect_unsupported(&g, &["matmul_bias", "no OpenCL kernel"]);
 
+    // Fused MatMulBiasAct has no OpenCL kernel yet and is rejected explicitly
+    // for every activation, never silently unfused.
+    for act in [
+        ElemUnary::Relu,
+        ElemUnary::Gelu,
+        ElemUnary::Tanh,
+        ElemUnary::Sigmoid,
+        ElemUnary::Silu,
+    ] {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 3], DType::F32).unwrap();
+        let w = g.constant(seeded(&[3, 4], 7));
+        let b = g.constant(seeded(&[4], 8));
+        let z = g.matmul_bias_act(x, w, b, act).unwrap();
+        g.set_outputs(&[z]).unwrap();
+        expect_unsupported(&g, &["matmul_bias_act", "no OpenCL kernel"]);
+    }
+
     // Non-float32 graphs are rejected explicitly.
     let mut g = Graph::new();
     let x = g.input("x", &[4], DType::F64).unwrap();

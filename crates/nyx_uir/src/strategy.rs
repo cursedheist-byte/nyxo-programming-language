@@ -187,6 +187,7 @@ fn classify(f: &Function) -> (usize, usize, usize, usize, bool, Vec<String>) {
             | Inst::Clamp { .. }
             | Inst::MatMul { .. }
             | Inst::MatMulBias { .. }
+            | Inst::MatMulBiasAct { .. }
             | Inst::Reshape { .. }
             | Inst::Transpose { .. }
             | Inst::Permute { .. }
@@ -195,6 +196,7 @@ fn classify(f: &Function) -> (usize, usize, usize, usize, bool, Vec<String>) {
             | Inst::Concat { .. }
             | Inst::Reduce { .. }
             | Inst::Softmax { .. }
+            | Inst::SoftmaxScaled { .. }
             | Inst::LogSoftmax { .. }
             | Inst::LayerNorm { .. }
             | Inst::RmsNorm { .. }
@@ -228,10 +230,12 @@ fn classify(f: &Function) -> (usize, usize, usize, usize, bool, Vec<String>) {
         match &v.inst {
             Inst::MatMul { .. } => gpu_candidates.push("matmul".to_string()),
             Inst::MatMulBias { .. } => gpu_candidates.push("matmul_bias".to_string()),
+            Inst::MatMulBiasAct { .. } => gpu_candidates.push("matmul_bias_act".to_string()),
             Inst::FusedElementwise { .. } => gpu_candidates.push("fused_elementwise".to_string()),
             Inst::Softmax { .. } | Inst::LogSoftmax { .. } => {
                 gpu_candidates.push("softmax".to_string())
             }
+            Inst::SoftmaxScaled { .. } => gpu_candidates.push("softmax_scaled".to_string()),
             Inst::LayerNorm { .. } | Inst::RmsNorm { .. } => {
                 gpu_candidates.push("norm".to_string())
             }
@@ -426,7 +430,7 @@ impl StrategyEngine {
                     });
                 }
                 let mut interp = self.jit.new_interpreter();
-                let value = interp.call_index(idx, args)?;
+                let value = interp.call_index_after_fast_typed(idx, args)?;
                 let output = std::mem::take(&mut interp.output);
                 let steps = interp.steps;
                 return Ok(StrategyRun {

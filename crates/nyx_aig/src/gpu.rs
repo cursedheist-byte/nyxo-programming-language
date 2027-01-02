@@ -453,6 +453,11 @@ fn check_node(graph: &Graph, id: NodeId, node: &Node) -> Result<()> {
             node,
             "matmul_bias has no OpenCL kernel yet; execute it on the CPU backend (fused bias epilogue) or unfuse to matmul + add",
         )),
+        Op::MatMulBiasAct { .. } => Err(unsupported(
+            id,
+            node,
+            "matmul_bias_act has no OpenCL kernel yet; execute it on the CPU backend (fused bias+activation epilogue) or unfuse to matmul + add + activation",
+        )),
         Op::ReduceAll(r) => match r {
             ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Max => Ok(()),
             ReduceOp::Min => Err(unsupported(
@@ -461,6 +466,11 @@ fn check_node(graph: &Graph, id: NodeId, node: &Node) -> Result<()> {
                 "reduce-all 'min' has no OpenCL kernel (supported: sum, mean, max)",
             )),
         },
+        Op::SoftmaxScaled { .. } => Err(unsupported(
+            id,
+            node,
+            "softmax_scaled has no OpenCL kernel (run the unfused scalar multiply + softmax on the GPU path, or execute on the CPU backend)",
+        )),
         Op::Softmax { axis } | Op::LogSoftmax { axis } => {
             let rank = node.shape.len();
             if rank == 0 || *axis + 1 != rank {
@@ -638,6 +648,11 @@ fn eval_node(
             id,
             node,
             "matmul_bias has no OpenCL kernel yet",
+        )),
+        Op::MatMulBiasAct { .. } => Err(unsupported(
+            id,
+            node,
+            "matmul_bias_act has no OpenCL kernel yet",
         )),
         Op::ReduceAll(r) => {
             need(1)?;

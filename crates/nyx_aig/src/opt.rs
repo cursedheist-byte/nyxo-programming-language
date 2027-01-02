@@ -19,6 +19,15 @@
 //!   single use into one [`Op::MatMulBias`] node, which is bit-identical to
 //!   the unfused composition and lets the CPU GEMM add a per-column f32 bias
 //!   in the microkernel epilogue;
+//! * matmul-bias-activation fusion rewrites a single-use activation applied to
+//!   `add(matmul(a, b), bias)` (including the fused elementwise expression
+//!   produced by elementwise fusion) or to a single-use [`Op::MatMulBias`]
+//!   into [`Op::MatMulBiasAct`], bit-identical to the unfused composition and
+//!   letting the CPU GEMM apply both the bias and activation in the epilogue;
+//! * softmax-scale fusion rewrites `softmax(scalar_mul(x, scale), axis)` whose
+//!   scalar multiply has a single use into one [`Op::SoftmaxScaled`] node,
+//!   which is bit-identical to the unfused chain and lets contiguous f32
+//!   last-axis rows fuse the multiply into the max/exp/sum passes;
 //! * elementwise fusion merges single-use floating-point elementwise chains
 //!   into one [`Op::FusedElem`] node.  The shared evaluator runs all-F32
 //!   expressions (all operands and result F32, no embedded `Const`) in F32
@@ -32,7 +41,7 @@ use std::collections::HashMap;
 use nyx_tensor::{DType, Device, Tensor};
 
 use crate::exec;
-use crate::ir::{ElemBinary, ElemExpr, Graph, NodeId, Op};
+use crate::ir::{ElemBinary, ElemExpr, ElemUnary, Graph, NodeId, Op, ScalarOp};
 use crate::{AigError, Result};
 
 /// Per-pass change counters.
@@ -42,6 +51,8 @@ pub struct PassReport {
     pub simplified: usize,
     pub cse: usize,
     pub matmul_bias_fused: usize,
+    pub matmul_bias_act_fused: usize,
+    pub softmax_scaled_fused: usize,
     pub fused: usize,
     pub dead: usize,
 }
@@ -62,6 +73,8 @@ impl OptReport {
             + self.passes.simplified
             + self.passes.cse
             + self.passes.matmul_bias_fused
+            + self.passes.matmul_bias_act_fused
+            + self.passes.softmax_scaled_fused
             + self.passes.fused
             + self.passes.dead
     }
@@ -541,6 +554,226 @@ pub fn fuse_matmul_bias(graph: &mut Graph) -> usize {
     fused
 }
 
+/// Operand triple `(matmul_lhs, matmul_rhs, bias)` for a single-use
+/// `matmul(a, b) + bias` chain rooted at `add_id`, or `None` when the chain is
+/// shared, an output, out of order, or has the reversed `bias + matmul`
+/// operand order.  The exact operand order is kept so NaN payloads and signed
+/// zero results match the original `add` bit for bit.
+fn single_use_add_matmul_operands(
+    graph: &Graph,
+    add_id: NodeId,
+    use_limit: NodeId,
+    uses: &[usize],
+    is_output: &[bool],
+    n: usize,
+) -> Option<(NodeId, NodeId, NodeId)> {
+    if add_id >= n || add_id >= use_limit || is_output[add_id] || uses[add_id] != 1 {
+        return None;
+    }
+    let add = graph.node(add_id)?;
+    let (lhs, rhs) = match (&add.op, add.inputs.as_slice()) {
+        (Op::Binary(ElemBinary::Add), [l, r]) if l != r => (*l, *r),
+        _ => return None,
+    };
+    if lhs >= n || rhs >= n || lhs >= use_limit || rhs >= use_limit {
+        return None;
+    }
+    if is_output[lhs] || uses[lhs] != 1 {
+        return None;
+    }
+    let mat = graph.node(lhs)?;
+    let (ma, mb) = match (&mat.op, mat.inputs.as_slice()) {
+        (Op::MatMul, [a, b]) => (*a, *b),
+        _ => return None,
+    };
+    if ma >= n || mb >= n || ma >= use_limit || mb >= use_limit {
+        return None;
+    }
+    Some((ma, mb, rhs))
+}
+
+/// Fuse a single-use unary activation over `matmul(a, b) + bias` or a
+/// single-use [`Op::MatMulBias`] into [`Op::MatMulBiasAct`].  Handles both the
+/// raw unary node (when elementwise fusion did not rewrite it) and the
+/// `FusedElem` expression `Unary(act, Binary(Add, Input(i), Input(j)))`
+/// produced by elementwise fusion for chains such as `relu(add(matmul, b))`.
+/// The `add` operand order must be exactly `matmul_result + bias`; reversed
+/// operands and shared intermediates are left untouched.  Bit-identical to
+/// the unfused composition for every rank, dtype and broadcastable bias shape.
+/// Returns the number of nodes rewritten.
+pub fn fuse_matmul_bias_act(graph: &mut Graph) -> usize {
+    let n = graph.nodes.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut uses = vec![0usize; n];
+    for id in graph.live_ids() {
+        for &src in &graph.node(id).unwrap().inputs {
+            if src < n {
+                uses[src] += 1;
+            }
+        }
+    }
+    let mut is_output = vec![false; n];
+    for &o in graph.outputs() {
+        if o < n {
+            is_output[o] = true;
+        }
+    }
+    let mut fused = 0usize;
+    for id in graph.live_ids() {
+        let rewrite: Option<(ElemUnary, NodeId, NodeId, NodeId)> = {
+            let node = match graph.node(id) {
+                Some(node) => node,
+                None => continue,
+            };
+            match (&node.op, node.inputs.as_slice()) {
+                (Op::FusedElem(expr), inputs) => match expr {
+                    ElemExpr::Unary(act, inner) => match inner.as_ref() {
+                        ElemExpr::Binary(ElemBinary::Add, left, right) => {
+                            match (left.as_ref(), right.as_ref()) {
+                                (ElemExpr::Input(i), ElemExpr::Input(j)) if i != j => {
+                                    let matmul_id = inputs.get(*i).copied();
+                                    let bias_id = inputs.get(*j).copied();
+                                    match (matmul_id, bias_id) {
+                                        (Some(matmul_id), Some(bias_id))
+                                            if matmul_id < n
+                                                && bias_id < n
+                                                && matmul_id < id
+                                                && bias_id < id
+                                                && matmul_id != bias_id
+                                                && uses[matmul_id] == 1
+                                                && !is_output[matmul_id] =>
+                                        {
+                                            let matmul = graph.node(matmul_id);
+                                            match matmul {
+                                                Some(mat)
+                                                    if matches!(mat.op, Op::MatMul)
+                                                        && mat.inputs.len() == 2 =>
+                                                {
+                                                    let (ma, mb) = (mat.inputs[0], mat.inputs[1]);
+                                                    if ma < n && mb < n && ma < id && mb < id {
+                                                        Some((*act, ma, mb, bias_id))
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                (Op::Unary(act), [input]) => {
+                    if *input >= n || *input >= id {
+                        None
+                    } else if matches!(graph.node(*input).map(|n| &n.op), Some(Op::MatMulBias)) {
+                        let inner = graph.node(*input).unwrap();
+                        if inner.inputs.len() != 3 {
+                            None
+                        } else if is_output[*input] || uses[*input] != 1 {
+                            None
+                        } else {
+                            let (ma, mb, bias) =
+                                (inner.inputs[0], inner.inputs[1], inner.inputs[2]);
+                            if ma < n && mb < n && bias < n && ma < id && mb < id && bias < id {
+                                Some((*act, ma, mb, bias))
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        match single_use_add_matmul_operands(
+                            graph, *input, id, &uses, &is_output, n,
+                        ) {
+                            Some((ma, mb, bias)) => Some((*act, ma, mb, bias)),
+                            None => None,
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((act, ma, mb, bias)) = rewrite {
+            let node = graph.node_mut(id).unwrap();
+            node.op = Op::MatMulBiasAct { act };
+            node.inputs = vec![ma, mb, bias];
+            fused += 1;
+        }
+    }
+    fused
+}
+
+/// Fuse `softmax(scalar_mul(x, scale), axis)` into [`Op::SoftmaxScaled`] when
+/// the scalar multiply has exactly one use (the softmax), is not itself a graph
+/// output, and both the multiply input and scalar node are defined before the
+/// softmax.  The fused node is bit-identical to the unfused pair for every
+/// dtype, rank and layout: contiguous f32 last-axis rows round `x * scale` per
+/// element inside the fused max/exp/sum row kernels, while all other cases
+/// take the exact unfused multiply-then-softmax fallback path.
+/// Returns the number of softmax nodes rewritten.
+pub fn fuse_softmax_scaled(graph: &mut Graph) -> usize {
+    let n = graph.nodes.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut uses = vec![0usize; n];
+    for id in graph.live_ids() {
+        for &src in &graph.node(id).unwrap().inputs {
+            if src < n {
+                uses[src] += 1;
+            }
+        }
+    }
+    let mut is_output = vec![false; n];
+    for &o in graph.outputs() {
+        if o < n {
+            is_output[o] = true;
+        }
+    }
+    let mut fused = 0usize;
+    for id in graph.live_ids() {
+        let (is_softmax, axis, input) = {
+            let node = graph.node(id).unwrap();
+            match (&node.op, node.inputs.as_slice()) {
+                (Op::Softmax { axis }, [input]) => (true, *axis, *input),
+                _ => (false, 0, 0),
+            }
+        };
+        if !is_softmax || input >= n || input >= id {
+            continue;
+        }
+        if uses[input] != 1 || is_output[input] {
+            continue;
+        }
+        let (scale, src) = {
+            let scalar = match graph.node(input) {
+                Some(m) => m,
+                None => continue,
+            };
+            match (&scalar.op, scalar.inputs.as_slice()) {
+                (Op::Scalar(ScalarOp::Mul, scale), [src]) => (*scale, *src),
+                _ => continue,
+            }
+        };
+        if src >= input || src >= id || src == id {
+            continue;
+        }
+        let node = graph.node_mut(id).unwrap();
+        node.op = Op::SoftmaxScaled { axis, scale };
+        node.inputs = vec![src];
+        fused += 1;
+    }
+    fused
+}
+
 /// Fuse chains of single-use floating-point elementwise operations into one
 /// [`Op::FusedElem`] node.  Returns the number of nodes eliminated.
 ///
@@ -676,15 +909,29 @@ pub fn optimize(graph: &mut Graph) -> OptReport {
         // into the GEMM epilogue as `MatMulBias`.
         let fused = fuse_elementwise(graph);
         let matmul_bias_fused = fuse_matmul_bias(graph);
+        let matmul_bias_act_fused = fuse_matmul_bias_act(graph);
+        let softmax_scaled_fused = fuse_softmax_scaled(graph);
         let dead = eliminate_dead(graph);
         report.passes.folded += folded + folded2;
         report.passes.simplified += simplified;
         report.passes.cse += cse_count;
         report.passes.matmul_bias_fused += matmul_bias_fused;
+        report.passes.matmul_bias_act_fused += matmul_bias_act_fused;
+        report.passes.softmax_scaled_fused += softmax_scaled_fused;
         report.passes.fused += fused;
         report.passes.dead += dead;
         report.iterations += 1;
-        if folded + folded2 + simplified + cse_count + matmul_bias_fused + fused + dead == 0 {
+        if folded
+            + folded2
+            + simplified
+            + cse_count
+            + matmul_bias_fused
+            + matmul_bias_act_fused
+            + softmax_scaled_fused
+            + fused
+            + dead
+            == 0
+        {
             break;
         }
     }

@@ -835,3 +835,608 @@ fn f32_softmax_and_log_softmax_views_match_contiguous_path() {
     assert_eq!(ye.shape(), &[0, 32]);
     assert_eq!(ye.dtype(), DType::F32);
 }
+
+#[test]
+fn scaled_softmax_cpu_row_kernels_match_multiply_then_unfused_bit_for_bit() {
+    let mut base = specials();
+    base.extend_from_slice(&[
+        f32::from_bits(0x7fc00001),
+        f32::from_bits(0xffc00001),
+        f32::from_bits(0x7fffffff),
+        f32::from_bits(0xffffffff),
+        f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x80000001),
+    ]);
+    let scales = [
+        0.125f32,
+        -0.125,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.0,
+        0.5,
+        -3.7,
+        1e30,
+        1e-30,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for &n in &[
+        0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 129,
+    ] {
+        let x: Vec<f32> = (0..n).map(|i| base[(i * 5 + 2) % base.len()]).collect();
+        for &scale in &scales {
+            let mut y = vec![0.0f32; n];
+            cpu::scalar_f32(cpu::F32BinOp::Mul, &x, scale, &mut y);
+            let want_m = cpu::row_max_f32(&y);
+            let got_m = cpu::row_max_scaled_f32(&x, scale);
+            assert_eq!(
+                got_m.to_bits(),
+                want_m.to_bits(),
+                "row_max_scaled n={n} scale={scale}"
+            );
+            let mut want_dst = vec![0.0f32; n];
+            let want_sum = cpu::softmax_exp_row_f32(&y, &mut want_dst, want_m);
+            let mut got_dst = vec![0.0f32; n];
+            let got_sum = cpu::softmax_exp_row_scaled_f32(&x, &mut got_dst, got_m, scale);
+            assert_eq!(
+                got_sum.to_bits(),
+                want_sum.to_bits(),
+                "softmax_exp_row_scaled sum n={n} scale={scale}"
+            );
+            assert_f32_vec_bits(
+                &format!("softmax_exp_row_scaled n={n} scale={scale}"),
+                &got_dst,
+                &want_dst,
+            );
+        }
+    }
+}
+
+#[test]
+fn softmax_scaled_matches_unfused_scalar_mul_then_softmax_bit_for_bit() {
+    use nyx_tensor::{scalar_op, softmax, softmax_scaled, BinaryOp};
+    let mut vals = specials();
+    vals.extend_from_slice(&[
+        f32::from_bits(0x7fc00001),
+        f32::from_bits(0xffc00001),
+        f32::from_bits(0x7fffffff),
+        f32::from_bits(0xffffffff),
+        f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+    ]);
+    let scales = [
+        0.125f64,
+        -0.125,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.5,
+        -3.7,
+        1e30,
+        -1e30,
+        1e-30,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let check = |a: &Tensor, scale: f64, axis: isize, label: &str| {
+        let unfused = scalar_op(a, scale, BinaryOp::Mul).unwrap();
+        let want = softmax(&unfused, axis).unwrap();
+        let got = softmax_scaled(a, scale, axis).unwrap();
+        assert_eq!(got.shape(), want.shape(), "{label}: shape");
+        assert_eq!(got.dtype(), want.dtype(), "{label}: dtype");
+        let wb: Vec<u32> = want.to_vec_f32().iter().map(|x| x.to_bits()).collect();
+        let gb: Vec<u32> = got.to_vec_f32().iter().map(|x| x.to_bits()).collect();
+        assert_eq!(gb, wb, "{label}: bits");
+    };
+    for &cols in &[1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        let rows = 3usize;
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| {
+                if i % 7 == 0 {
+                    vals[i % vals.len()]
+                } else {
+                    (((i * 37) % 101) as f32 - 50.0) * 0.17
+                }
+            })
+            .collect();
+        let a = Tensor::from_slice_f32(&[rows, cols], &data).unwrap();
+        for &scale in &scales {
+            check(
+                &a,
+                scale,
+                -1,
+                &format!("f32 last-axis [3,{cols}] scale={scale}"),
+            );
+        }
+    }
+    // All -inf scaled rows (including negative scale, where -inf * -s = +inf).
+    let neg_inf_row = Tensor::from_slice_f32(&[2, 3], &[f32::NEG_INFINITY; 6]).unwrap();
+    for &scale in &[0.125, -0.125, 0.0, -0.0, f64::NAN, f64::INFINITY] {
+        check(&neg_inf_row, scale, -1, &format!("all -inf scale={scale}"));
+    }
+    // Non-last-axis f32 (exact unfused fallback) and negative axes.
+    let data3: Vec<f32> = (0..3 * 4 * 5)
+        .map(|i| (((i * 13) % 29) as f32 - 14.0) * 0.3)
+        .collect();
+    let a3 = Tensor::from_slice_f32(&[3, 4, 5], &data3).unwrap();
+    for axis in [0isize, 1, 2, -1, -2, -3] {
+        for &scale in &[0.37, -0.37, 0.0, f64::NAN] {
+            check(
+                &a3,
+                scale,
+                axis,
+                &format!("f32 non-last axis={axis} scale={scale}"),
+            );
+        }
+    }
+    // Non-contiguous transposed view matches the unfused reference view path.
+    let base_data: Vec<f32> = (0..8 * 40)
+        .map(|i| (((i * 23) % 67) as f32 - 33.0) * 0.11)
+        .collect();
+    let base = Tensor::from_slice_f32(&[8, 40], &base_data).unwrap();
+    let view = base.transpose(0, 1).unwrap();
+    for axis in [0isize, 1, -1] {
+        for &scale in &[0.125, -0.75, 3.0] {
+            check(&view, scale, axis, &format!("f32 view axis={axis}"));
+        }
+    }
+    // F64 fallback is exact.
+    let f64_data: Vec<f64> = (0..4 * 5)
+        .map(|i| (((i * 17) % 31) as f64 - 15.0) * 0.21)
+        .collect();
+    let a64 = Tensor::from_slice_f64(&[4, 5], &f64_data).unwrap();
+    for axis in [0isize, -1] {
+        for &scale in &[0.125, -0.5, 0.0] {
+            let unfused = scalar_op(&a64, scale, BinaryOp::Mul).unwrap();
+            let want = softmax(&unfused, axis).unwrap().to_vec_f64();
+            let got = softmax_scaled(&a64, scale, axis).unwrap().to_vec_f64();
+            let wb: Vec<u64> = want.iter().map(|x| x.to_bits()).collect();
+            let gb: Vec<u64> = got.iter().map(|x| x.to_bits()).collect();
+            assert_eq!(gb, wb, "f64 axis={axis} scale={scale}");
+        }
+    }
+    // Empty leading dimension keeps shape/dtype on the fused path.
+    let empty = Tensor::zeros(&[0, 32], DType::F32);
+    let ye = softmax_scaled(&empty, 0.125, 1).unwrap();
+    assert_eq!(ye.shape(), &[0, 32]);
+    assert_eq!(ye.dtype(), DType::F32);
+    // Error messages match the unfused chain for invalid axis/rank.
+    let scalar0 = Tensor::from_slice_f32(&[], &[1.5]).unwrap();
+    for axis in [0isize, 1, -1, -2] {
+        let want_err = softmax(&scalar_op(&scalar0, 0.5, BinaryOp::Mul).unwrap(), axis)
+            .unwrap_err()
+            .to_string();
+        let got_err = softmax_scaled(&scalar0, 0.5, axis).unwrap_err().to_string();
+        assert_eq!(got_err, want_err, "0-d error axis={axis}");
+    }
+    let a_bad = Tensor::from_slice_f32(&[2, 3], &[0.0; 6]).unwrap();
+    for axis in [2isize, -3] {
+        let want_err = softmax(&scalar_op(&a_bad, 0.5, BinaryOp::Mul).unwrap(), axis)
+            .unwrap_err()
+            .to_string();
+        let got_err = softmax_scaled(&a_bad, 0.5, axis).unwrap_err().to_string();
+        assert_eq!(got_err, want_err, "bad-axis error axis={axis}");
+    }
+}
+
+#[test]
+fn large_f32_activations_are_bit_identical_across_parallel_chunks() {
+    // Sizes straddling `ELEMENTWISE_PARALLEL_MIN_ELEMS` (4096) and several
+    // chunk boundaries.  Every element in the parallel path must match the
+    // same vector lane / scalar tail produced by an 8-aligned serial split.
+    let kernels: [(&str, fn(&[f32], &mut [f32])); 6] = [
+        ("sigmoid", cpu::sigmoid_f32),
+        ("tanh", cpu::tanh_f32),
+        ("silu", cpu::silu_f32),
+        ("exp", cpu::exp_f32),
+        ("gelu_tanh", cpu::gelu_tanh_f32),
+        ("gelu", cpu::gelu_f32),
+    ];
+    let base = grid();
+    for &n in &[4096usize, 4097, 4103, 8191, 8192, 12_289, 16_384, 20_003] {
+        let mut xs = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = base[(i * 37 + 11) % base.len()];
+            xs.push(if i % 613 == 0 { -100.0 } else { x });
+        }
+        for (name, f) in kernels {
+            let mut got = vec![f32::NAN; n];
+            f(&xs, &mut got);
+            let mut want = vec![f32::NAN; n];
+            let mut off = 0usize;
+            while off < n {
+                let end = (off + 8).min(n);
+                f(&xs[off..end], &mut want[off..end]);
+                off = end;
+            }
+            for i in 0..n {
+                assert_eq!(
+                    got[i].to_bits(),
+                    want[i].to_bits(),
+                    "{name} n={n} i={i} x={}",
+                    xs[i]
+                );
+            }
+            // A second call must be identical (no shared scratch corruption).
+            let mut again = vec![f32::NAN; n];
+            f(&xs, &mut again);
+            for i in 0..n {
+                assert_eq!(
+                    got[i].to_bits(),
+                    again[i].to_bits(),
+                    "{name} n={n} repeat i={i}"
+                );
+            }
+            if name == "gelu" {
+                let mut inplace = xs.clone();
+                cpu::gelu_f32_inplace(&mut inplace);
+                for i in 0..n {
+                    assert_eq!(
+                        inplace[i].to_bits(),
+                        got[i].to_bits(),
+                        "gelu in-place n={n} i={i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_bin_unary_f32_matches_unfused_kernels_bit_for_bit() {
+    use cpu::{F32BinOp, F32UnaryOp};
+    let bins = [F32BinOp::Add, F32BinOp::Sub, F32BinOp::Mul, F32BinOp::Div];
+    let unaries = [
+        F32UnaryOp::Neg,
+        F32UnaryOp::Abs,
+        F32UnaryOp::Sqrt,
+        F32UnaryOp::Exp,
+        F32UnaryOp::Log,
+        F32UnaryOp::Tanh,
+        F32UnaryOp::Sigmoid,
+        F32UnaryOp::Relu,
+        F32UnaryOp::Gelu,
+        F32UnaryOp::Silu,
+    ];
+    let base = specials();
+    let lengths = [
+        0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 65, 129, 2051,
+    ];
+    for &n in &lengths {
+        let a: Vec<f32> = (0..n).map(|i| base[i % base.len()]).collect();
+        let b: Vec<f32> = (0..n).map(|i| base[(i * 7 + 3) % base.len()]).collect();
+        for &bin in &bins {
+            for &unary in &unaries {
+                let mut mid = vec![0.0f32; n];
+                cpu::binary_f32(bin, &a, &b, &mut mid);
+                let mut want = vec![0.0f32; n];
+                match unary {
+                    F32UnaryOp::Neg => {
+                        for i in 0..n {
+                            want[i] = (-(mid[i] as f64)) as f32;
+                        }
+                    }
+                    F32UnaryOp::Abs => {
+                        for i in 0..n {
+                            want[i] = ((mid[i] as f64).abs()) as f32;
+                        }
+                    }
+                    F32UnaryOp::Sqrt => {
+                        for i in 0..n {
+                            want[i] = ((mid[i] as f64).sqrt()) as f32;
+                        }
+                    }
+                    F32UnaryOp::Exp => cpu::exp_f32(&mid, &mut want),
+                    F32UnaryOp::Log => {
+                        for i in 0..n {
+                            want[i] = mid[i].ln();
+                        }
+                    }
+                    F32UnaryOp::Tanh => cpu::tanh_f32(&mid, &mut want),
+                    F32UnaryOp::Sigmoid => cpu::sigmoid_f32(&mid, &mut want),
+                    F32UnaryOp::Relu => cpu::relu_f32(&mid, &mut want),
+                    F32UnaryOp::Gelu => cpu::gelu_f32(&mid, &mut want),
+                    F32UnaryOp::Silu => cpu::silu_f32(&mid, &mut want),
+                }
+                let mut got = vec![f32::NAN; n];
+                cpu::fused_bin_unary_f32(bin, unary, &a, &b, &mut got);
+                for i in 0..n {
+                    if want[i].is_nan() {
+                        assert!(
+                            got[i].is_nan(),
+                            "bin={bin:?} unary={unary:?} n={n} i={i}: want NaN got {}",
+                            got[i]
+                        );
+                    } else {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want[i].to_bits(),
+                            "bin={bin:?} unary={unary:?} n={n} i={i}: got {} want {}",
+                            got[i],
+                            want[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_unfused_unary_f32(op: cpu::F32UnaryOp, x: &[f32], out: &mut [f32]) {
+    use cpu::F32UnaryOp as U;
+    match op {
+        U::Neg => {
+            for i in 0..x.len() {
+                out[i] = (-(x[i] as f64)) as f32;
+            }
+        }
+        U::Abs => {
+            for i in 0..x.len() {
+                out[i] = ((x[i] as f64).abs()) as f32;
+            }
+        }
+        U::Sqrt => {
+            for i in 0..x.len() {
+                out[i] = ((x[i] as f64).sqrt()) as f32;
+            }
+        }
+        U::Exp => cpu::exp_f32(x, out),
+        U::Log => {
+            for i in 0..x.len() {
+                out[i] = x[i].ln();
+            }
+        }
+        U::Tanh => cpu::tanh_f32(x, out),
+        U::Sigmoid => cpu::sigmoid_f32(x, out),
+        U::Relu => cpu::relu_f32(x, out),
+        U::Gelu => cpu::gelu_f32(x, out),
+        U::Silu => cpu::silu_f32(x, out),
+    }
+}
+
+fn apply_unfused_scalar_f32(op: cpu::F32ScalarOp, x: &[f32], s: f32, out: &mut [f32]) {
+    use cpu::F32ScalarOp as S;
+    match op {
+        S::Add => cpu::scalar_f32(cpu::F32BinOp::Add, x, s, out),
+        S::Sub => cpu::scalar_f32(cpu::F32BinOp::Sub, x, s, out),
+        S::Mul => cpu::scalar_f32(cpu::F32BinOp::Mul, x, s, out),
+        S::Div => cpu::scalar_f32(cpu::F32BinOp::Div, x, s, out),
+        S::Pow => {
+            for i in 0..x.len() {
+                out[i] = x[i].powf(s);
+            }
+        }
+    }
+}
+
+fn assert_f32_vec_bits(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{label}: length");
+    for i in 0..got.len() {
+        assert_eq!(
+            got[i].to_bits(),
+            want[i].to_bits(),
+            "{label} i={i}: got {:?} ({:08x}) want {:?} ({:08x})",
+            got[i],
+            got[i].to_bits(),
+            want[i],
+            want[i].to_bits()
+        );
+    }
+}
+
+#[test]
+fn fused_bin_scalar_and_scalar_bin_f32_match_unfused_kernels_bit_for_bit() {
+    use cpu::{F32BinOp, F32ScalarOp};
+    let bins = [F32BinOp::Add, F32BinOp::Sub, F32BinOp::Mul, F32BinOp::Div];
+    let scalar_ops = [
+        F32ScalarOp::Add,
+        F32ScalarOp::Sub,
+        F32ScalarOp::Mul,
+        F32ScalarOp::Div,
+        F32ScalarOp::Pow,
+    ];
+    let scalars = [
+        0.0f32,
+        -0.0,
+        0.5,
+        -0.5,
+        2.0,
+        -2.0,
+        1.0,
+        3.0,
+        0.3,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let base = specials();
+    let lengths = [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 33, 65, 129, 2051];
+    for &n in &lengths {
+        let a: Vec<f32> = (0..n).map(|i| base[i % base.len()]).collect();
+        let b: Vec<f32> = (0..n).map(|i| base[(i * 7 + 3) % base.len()]).collect();
+        for &bin in &bins {
+            for &scalar in &scalar_ops {
+                for &s in &scalars {
+                    // scalar(binary(a, b), s)
+                    let mut mid = vec![0.0f32; n];
+                    cpu::binary_f32(bin, &a, &b, &mut mid);
+                    let mut want = vec![0.0f32; n];
+                    apply_unfused_scalar_f32(scalar, &mid, s, &mut want);
+                    let mut got = vec![f32::NAN; n];
+                    cpu::fused_bin_scalar_f32(bin, scalar, s, &a, &b, &mut got);
+                    assert_f32_vec_bits(
+                        &format!("bin-scalar bin={bin:?} scalar={scalar:?} s={s} n={n}"),
+                        &got,
+                        &want,
+                    );
+
+                    // binary(a, scalar(b, s))
+                    let mut t = vec![0.0f32; n];
+                    apply_unfused_scalar_f32(scalar, &b, s, &mut t);
+                    let mut want = vec![0.0f32; n];
+                    cpu::binary_f32(bin, &a, &t, &mut want);
+                    let mut got = vec![f32::NAN; n];
+                    cpu::fused_scalar_bin_f32(bin, scalar, s, &a, &b, &mut got);
+                    assert_f32_vec_bits(
+                        &format!("scalar-bin bin={bin:?} scalar={scalar:?} s={s} n={n}"),
+                        &got,
+                        &want,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_unary_unary_f32_matches_unfused_kernels_bit_for_bit() {
+    use cpu::F32UnaryOp;
+    let ops = [
+        F32UnaryOp::Neg,
+        F32UnaryOp::Abs,
+        F32UnaryOp::Sqrt,
+        F32UnaryOp::Exp,
+        F32UnaryOp::Log,
+        F32UnaryOp::Tanh,
+        F32UnaryOp::Sigmoid,
+        F32UnaryOp::Relu,
+        F32UnaryOp::Gelu,
+        F32UnaryOp::Silu,
+    ];
+    let base = specials();
+    let lengths = [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 33, 65, 129, 2051];
+    for &n in &lengths {
+        let a: Vec<f32> = (0..n).map(|i| base[(i * 5 + 1) % base.len()]).collect();
+        for &first in &ops {
+            let mut mid = vec![0.0f32; n];
+            apply_unfused_unary_f32(first, &a, &mut mid);
+            for &second in &ops {
+                let mut want = vec![0.0f32; n];
+                apply_unfused_unary_f32(second, &mid, &mut want);
+                let mut got = vec![f32::NAN; n];
+                cpu::fused_unary_unary_f32(first, second, &a, &mut got);
+                assert_f32_vec_bits(
+                    &format!("unary-unary first={first:?} second={second:?} n={n}"),
+                    &got,
+                    &want,
+                );
+            }
+        }
+    }
+}
+
+fn clamp_test_values() -> Vec<f32> {
+    let mut v = grid();
+    v.extend([
+        f32::from_bits(0x7f80_0001), // signaling NaN
+        f32::from_bits(0x7fc0_0001),
+        f32::from_bits(0x7fc0_0002),
+        f32::from_bits(0xffc0_0003),
+        f32::from_bits(0xff80_0005),
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::MAX,
+        f32::MIN,
+    ]);
+    v
+}
+
+fn clamp_test_bounds() -> Vec<(f64, f64)> {
+    vec![
+        (-0.25, 0.25),
+        (-1.0, 1.5),
+        (0.0, 0.0),
+        (-0.0, -0.0),
+        (-0.0, 0.0),
+        (0.0, -0.0),
+        (-1.0, -0.0),
+        (0.0, 1.0),
+        (1.0, -1.0),
+        (f64::NEG_INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, 0.0),
+        (0.0, f64::INFINITY),
+        (0.1, 0.3),
+        (0.1 + 1e-12, 0.3 - 1e-12),
+        (1e300, f64::INFINITY),
+        (f64::NEG_INFINITY, -1e300),
+        (f64::NAN, 1.0),
+        (-1.0, f64::NAN),
+        (f64::NAN, f64::NAN),
+        (f64::from_bits(0x7ff8_0000_0000_0001), 1.0),
+        (-1.0, f64::from_bits(0xfff8_0000_0000_0003)),
+        (
+            f64::from_bits(0x7ff8_0000_0000_0005),
+            f64::from_bits(0xfff8_0000_0000_0002),
+        ),
+    ]
+}
+
+#[test]
+fn clamp_f32_matches_f64_roundtrip_bit_for_bit() {
+    let base = clamp_test_values();
+    let bounds = clamp_test_bounds();
+    let lengths = [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 31, 33, 63, 65, 129, 4099,
+    ];
+    for &n in &lengths {
+        let x: Vec<f32> = (0..n).map(|i| base[(i * 11 + 5) % base.len()]).collect();
+        for &(lo, hi) in &bounds {
+            let want: Vec<f32> = x
+                .iter()
+                .map(|&v| ((v as f64).max(lo).min(hi)) as f32)
+                .collect();
+            let mut got = vec![f32::NAN; n];
+            cpu::clamp_f32(&x, lo, hi, &mut got);
+            assert_f32_vec_bits(&format!("clamp_f32 lo={lo:?} hi={hi:?} n={n}"), &got, &want);
+        }
+    }
+}
+
+#[test]
+fn bin_clamp_f32_matches_binary_then_f64_clamp_bit_for_bit() {
+    use cpu::F32BinOp;
+    let base = clamp_test_values();
+    let bounds = clamp_test_bounds();
+    let bins = [F32BinOp::Add, F32BinOp::Sub, F32BinOp::Mul, F32BinOp::Div];
+    let lengths = [
+        0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33, 65, 129, 4099,
+    ];
+    for &n in &lengths {
+        let a: Vec<f32> = (0..n).map(|i| base[(i * 11 + 5) % base.len()]).collect();
+        let b: Vec<f32> = (0..n).map(|i| base[(i * 7 + 17) % base.len()]).collect();
+        for &bin in &bins {
+            for &(lo, hi) in &bounds {
+                let mut mid = vec![0.0f32; n];
+                cpu::binary_f32(bin, &a, &b, &mut mid);
+                let want: Vec<f32> = mid
+                    .iter()
+                    .map(|&t| ((t as f64).max(lo).min(hi)) as f32)
+                    .collect();
+                let mut got = vec![f32::NAN; n];
+                cpu::bin_clamp_f32(bin, &a, &b, lo, hi, &mut got);
+                assert_f32_vec_bits(
+                    &format!("bin_clamp bin={bin:?} lo={lo:?} hi={hi:?} n={n}"),
+                    &got,
+                    &want,
+                );
+            }
+        }
+    }
+}

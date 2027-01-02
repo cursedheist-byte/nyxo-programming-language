@@ -7,7 +7,7 @@ use nyx_aig::{
     run_graph_via_uir, AigError, CompiledGraph, ElemBinary, ElemExpr, ElemUnary, Executor, Graph,
     Op, ReduceOp, ScalarOp,
 };
-use nyx_tensor::{DType, Tensor};
+use nyx_tensor::{DType, Device, Tensor};
 
 fn f32t(shape: &[usize], data: &[f32]) -> Tensor {
     Tensor::from_slice_f32(shape, data).unwrap()
@@ -245,4 +245,147 @@ fn compiled_graph_detects_in_place_constant_mutation() {
     assert_eq!(y1[0].to_vec_f64(), vec![15.0, 22.0]);
     let u1 = cg.run_uir(&[xv.clone()]).unwrap();
     assert_eq!(u1[0].to_vec_f64(), vec![15.0, 22.0]);
+}
+
+#[test]
+fn prepared_plan_error_clears_slots_and_recovers() {
+    // x -> sum_all (s) -> neg (out).  After the first run the prepared plan
+    // has cached slots; force a runtime failure in the last node after the
+    // reduction node produced an intermediate, then verify recovery and stats.
+    let mut g = Graph::new();
+    let x = g.input("x", &[2], DType::F64).unwrap();
+    let s = g.reduce_all(ReduceOp::Sum, x).unwrap();
+    let out = g.unary(ElemUnary::Neg, s).unwrap();
+    g.set_outputs(&[out]).unwrap();
+    let xv = Tensor::from_slice_f64(&[2], &[10.0, -20.0]).unwrap();
+    let mut c = CompiledGraph::compile(&g).unwrap();
+    let good0 = c.run_legacy(&[xv.clone()]).unwrap();
+    assert_eq!(good0[0].to_vec_f64(), vec![10.0]);
+    let stats_good = c.last_stats().unwrap().clone();
+
+    let out_id = c.graph.outputs()[0];
+    let x_id = c.graph.input_ids()[0];
+    let sum_id = c
+        .graph
+        .live_ids()
+        .into_iter()
+        .find(|&id| {
+            id != x_id
+                && id != out_id
+                && matches!(c.graph.node(id).unwrap().op, Op::ReduceAll(ReduceOp::Sum))
+        })
+        .expect("compiled graph must retain the reduction node");
+
+    // Replace the scalar output node with a broadcast add: the reduction node
+    // still executes and fills its slot, then the output node produces a
+    // [2]-shaped tensor and fails the graph's inferred scalar shape check.
+    {
+        let node = c.graph.node_mut(out_id).unwrap();
+        node.op = Op::Binary(ElemBinary::Add);
+        node.inputs = vec![sum_id, x_id];
+    }
+    let err = c.run_legacy(&[xv.clone()]).unwrap_err();
+    match err {
+        AigError::Invalid(msg) => {
+            assert!(msg.contains("kernel for add produced shape"), "{msg}");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+    // A second failing run behaves the same (no stale slots leak through).
+    let err2 = c.run_legacy(&[xv.clone()]).unwrap_err();
+    match err2 {
+        AigError::Invalid(msg) => {
+            assert!(msg.contains("kernel for add produced shape"), "{msg}");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+
+    // Restore the original node; the next runs must match the reference and
+    // restore the same statistics.
+    {
+        let node = c.graph.node_mut(out_id).unwrap();
+        node.op = Op::Unary(ElemUnary::Neg);
+        node.inputs = vec![sum_id];
+    }
+    for _ in 0..3 {
+        let good = c.run_legacy(&[xv.clone()]).unwrap();
+        assert_eq!(good[0].to_vec_f64(), vec![10.0]);
+        assert_eq!(c.last_stats().unwrap(), &stats_good);
+    }
+    // The UIR path after the same error/mutation cycle also recovers.
+    let good_uir = c.run_uir(&[xv.clone()]).unwrap();
+    assert_eq!(good_uir[0].to_vec_f64(), vec![10.0]);
+}
+
+#[test]
+fn prepared_plan_returned_outputs_are_independent_of_slots() {
+    let g = two_output_graph();
+    let xv = f32t(
+        &[4, 3],
+        &[
+            1.0, -2.0, 0.5, 0.25, 3.0, -1.5, 0.0, 0.75, -0.5, 2.0, 1.5, 0.25,
+        ],
+    );
+    let mut ref_ex = Executor::new();
+    let reference = ref_ex.run(&g, &[xv.clone()]).unwrap();
+    let mut c = CompiledGraph::compile(&g).unwrap();
+    let out1 = c.run_legacy(&[xv.clone()]).unwrap();
+    for (a, b) in out1.iter().zip(reference.iter()) {
+        close(a, b, 1e-5);
+    }
+    // Mutate the returned intermediate output in place; the next run must
+    // build fresh values rather than reuse storage from the previous output.
+    let mut first = out1[0].clone();
+    {
+        let s = first.as_f32_slice_mut().unwrap();
+        for v in s.iter_mut() {
+            *v = 1234.0;
+        }
+    }
+    let out2 = c.run_legacy(&[xv.clone()]).unwrap();
+    for (a, b) in out2.iter().zip(reference.iter()) {
+        close(a, b, 1e-5);
+    }
+    // Distinct calls do not alias each other's intermediate storage.
+    assert!(!out2[0].shares_storage_with(&first));
+}
+
+#[test]
+fn prepared_plan_revalidates_device_after_graph_mutation() {
+    let mut g = Graph::new();
+    let x = g.input("x", &[2], DType::F64).unwrap();
+    let y = g.unary(ElemUnary::Neg, x).unwrap();
+    g.set_outputs(&[y]).unwrap();
+    let xv = Tensor::from_slice_f64(&[2], &[3.0, -4.0]).unwrap();
+    let mut c = CompiledGraph::compile(&g).unwrap();
+    assert_eq!(
+        c.run_legacy(&[xv.clone()]).unwrap()[0].to_vec_f64(),
+        vec![-3.0, 4.0]
+    );
+    assert_eq!(
+        c.run_uir(&[xv.clone()]).unwrap()[0].to_vec_f64(),
+        vec![-3.0, 4.0]
+    );
+
+    // Device mutation changes the graph fingerprint and must bypass the
+    // cached validation result.
+    c.graph.set_device(Device::Cuda(0));
+    let e = c.run_legacy(&[xv.clone()]).unwrap_err();
+    match e {
+        AigError::DeviceUnavailable(msg) => assert!(msg.contains("cuda:0"), "{msg}"),
+        other => panic!("unexpected error {other:?}"),
+    }
+    let e_uir = c.run_uir(&[xv.clone()]).unwrap_err();
+    assert!(matches!(e_uir, AigError::DeviceUnavailable(_)), "{e_uir:?}");
+
+    // Restoring CPU clears the error and cached plans still execute correctly.
+    c.graph.set_device(Device::Cpu);
+    assert_eq!(
+        c.run_legacy(&[xv.clone()]).unwrap()[0].to_vec_f64(),
+        vec![-3.0, 4.0]
+    );
+    assert_eq!(
+        c.run_uir(&[xv.clone()]).unwrap()[0].to_vec_f64(),
+        vec![-3.0, 4.0]
+    );
 }

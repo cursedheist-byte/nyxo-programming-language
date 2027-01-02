@@ -1,0 +1,37 @@
+builder: matmul_bias_act matmul_bias [2, 4] float32 3
+stats: 1 0 0 4
+validate: True
+direct parity: True
+plan: 1 True [2, 4] float32
+implementation: True
+compiled parity: True True
+compiled stats: True True 4
+compiled report: 0 0 4 4
+all acts:
+act neg: True True True True
+act abs: True True True True
+act sqrt: True True True True
+act exp: True True True True
+act log: True True True True
+act tanh: True True True True
+act sigmoid: True True True True
+act relu: True True True True
+act gelu: True True True True
+act silu: True True True True
+relu clip: True [[2.25, 0.0], [5.25, 0.0]]
+fusion: 1 0 1 6 4
+fused stats: 1 0 4 matmul_bias_act
+fusion parity: True [[4.5, 4.5], [10.5, 10.5]]
+raw fusion: 1 0 0 5 4
+raw stats: 1 0 matmul_bias_act
+raw parity: True
+swapped unfused: 0 0 0 1 fused
+swapped parity: True
+bias fanout: 2 0 2 6
+fanout parity: True True
+same-shape bias: True (2, 4)
+float64: True float64 (2, 2)
+roundtrip: 1 matmul_bias_act True
+roundtrip act: matmul_bias_act True
+bad act: True
+bad bias: ValueError

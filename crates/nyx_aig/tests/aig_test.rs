@@ -713,7 +713,9 @@ fn optimize_mlp_end_to_end() {
             "dead relu branch survived: {}",
             g
         );
-        assert!(report.fused_groups >= 1);
+        assert_eq!(report.passes.matmul_bias_fused, 1, "{:?}", report);
+        assert_eq!(report.passes.matmul_bias_act_fused, 1, "{:?}", report);
+        assert_eq!(report.fused_groups, 0, "{:?}", report);
         assert!(report.nodes_after < report.nodes_before);
         // Softmax rows sum to 1.
         let row_sums = nyx_tensor::sum_axis(&after[0], 1, false).unwrap();
@@ -1018,7 +1020,9 @@ fn compiled_graph_runs_optimizes_and_caches_kernels() {
 
     let mut c = CompiledGraph::compile(&g).unwrap();
     c.validate().unwrap();
-    assert!(c.report.fused_groups >= 1);
+    assert_eq!(c.report.passes.matmul_bias_fused, 0);
+    assert_eq!(c.report.passes.matmul_bias_act_fused, 1);
+    assert_eq!(c.report.fused_groups, 0);
     assert_eq!(c.inputs.len(), 1);
     assert_eq!(c.inputs[0].name, "x");
     assert_eq!(c.inputs[0].shape, vec![2, 3]);
@@ -1038,10 +1042,14 @@ fn compiled_graph_runs_optimizes_and_caches_kernels() {
     assert_eq!(c.kernel_plan.len(), expected_exec);
     let classes = c.kernel_plan.class_counts();
     assert!(
-        classes.contains_key(&KernelClass::MatMulF32Avx)
-            || classes.contains_key(&KernelClass::MatMulF32Scalar)
+        classes.contains_key(&KernelClass::MatMulBiasActF32Avx)
+            || classes.contains_key(&KernelClass::MatMulBiasActGeneric)
+            || classes.contains_key(&KernelClass::MatMulBiasActF64),
+        "{:?}",
+        classes
     );
-    assert!(classes.contains_key(&KernelClass::FusedElementwise));
+    assert!(classes.contains_key(&KernelClass::Softmax));
+    assert!(classes.contains_key(&KernelClass::ElementwiseGeneric));
 
     // First run: every kernel key is a miss; second run: every key hits.
     let xv = seeded(&[2, 3], 8);
@@ -1058,7 +1066,8 @@ fn compiled_graph_runs_optimizes_and_caches_kernels() {
         assert_eq!(c.cache.uses_of(k), 2);
     }
     let stats = c.last_stats().unwrap();
-    assert!(stats.fused_nodes >= 1);
+    assert_eq!(stats.fused_nodes, 0);
+    assert_eq!(stats.nodes_executed, n);
     assert!(stats.values_released >= 1);
 
     // Named feed works and reports unknown / missing inputs.
@@ -1911,7 +1920,9 @@ fn matmul_bias_fusion_rules_and_mlp_order() {
         assert_bit_equal(a, b);
     }
 
-    // Elementwise fusion runs first: add+relu stays one FusedElem group.
+    // Elementwise fusion runs first and produces one FusedElem group; the
+    // single-use matmul feeding its add+relu expression is then folded into
+    // MatMulBiasAct, consuming the group.
     let mut ge = Graph::new();
     let ex = ge.input("x", &[2, 3], DType::F32).unwrap();
     let ew = ge.constant(seeded(&[3, 4], 5));
@@ -1923,14 +1934,24 @@ fn matmul_bias_fusion_rules_and_mlp_order() {
     let e_before = run_graph(&ge, &[xv.clone()]).unwrap();
     let erep = optimize(&mut ge);
     assert_eq!(erep.passes.matmul_bias_fused, 0, "{:?}", erep);
-    assert!(erep.fused_groups >= 1, "{:?}", erep);
-    assert_eq!(ge.stats().fused, 1);
-    assert_eq!(ge.stats().matmul_biases, 0);
+    assert_eq!(erep.passes.matmul_bias_act_fused, 1, "{:?}", erep);
+    assert_eq!(erep.passes.fused, 1, "{:?}", erep);
+    assert_eq!(erep.fused_groups, 0, "{:?}", erep);
+    assert!(matches!(
+        ge.node(erelu).unwrap().op,
+        Op::MatMulBiasAct {
+            act: ElemUnary::Relu
+        }
+    ));
+    assert_eq!(ge.node(erelu).unwrap().inputs, vec![ex, ew, eb]);
+    assert_eq!(ge.stats().fused, 0);
+    assert_eq!(ge.stats().matmul_biases, 1);
+    assert_eq!(ge.stats().matmuls, 0);
     let e_after = run_graph(&ge, &[xv.clone()]).unwrap();
-    assert_close(&e_before[0], &e_after[0], 1e-4, 1e-5);
+    assert_bit_equal(&e_before[0], &e_after[0]);
 
-    // Two-layer MLP: first add+relu becomes FusedElem, terminal bias add
-    // becomes MatMulBias; results match the unoptimized graph.
+    // Two-layer MLP: first add+relu becomes MatMulBiasAct(Relu), terminal bias
+    // add becomes MatMulBias; results are bit-identical to the unfused graph.
     let mut g = Graph::new();
     let x = g.input("x", &[4, 8], DType::F32).unwrap();
     let w1 = g.constant(seeded(&[8, 12], 21));
@@ -1947,17 +1968,22 @@ fn matmul_bias_fusion_rules_and_mlp_order() {
     let before = run_graph(&g, &[xv.clone()]).unwrap();
     let rep = optimize(&mut g);
     assert_eq!(rep.passes.matmul_bias_fused, 1, "{:?}", rep);
-    assert_eq!(rep.fused_groups, 1, "{:?}", rep);
+    assert_eq!(rep.passes.matmul_bias_act_fused, 1, "{:?}", rep);
     assert_eq!(rep.passes.fused, 1, "{:?}", rep);
+    assert_eq!(rep.fused_groups, 0, "{:?}", rep);
     let st = g.stats();
-    assert_eq!(st.matmul_biases, 1);
-    assert_eq!(st.fused, 1);
-    assert_eq!(
-        st.matmuls, 1,
-        "the first-layer matmul stays a leaf of the fused group"
-    );
+    assert_eq!(st.matmul_biases, 2);
+    assert_eq!(st.fused, 0);
+    assert_eq!(st.matmuls, 0);
+    assert!(matches!(
+        g.node(h).unwrap().op,
+        Op::MatMulBiasAct {
+            act: ElemUnary::Relu
+        }
+    ));
+    assert!(matches!(g.node(y).unwrap().op, Op::MatMulBias));
     let after = run_graph(&g, &[xv.clone()]).unwrap();
-    assert_close(&before[0], &after[0], 1e-4, 1e-5);
+    assert_bit_equal(&before[0], &after[0]);
 }
 
 #[test]
@@ -2066,4 +2092,1118 @@ fn matmul_bias_kernel_plan_backends_and_json() {
     let out2 = run_graph(&g2, &[xv.clone()]).unwrap();
     assert_bit_equal(&outs_legacy[0], &out2[0]);
     assert_eq!(graph_to_json(&g2), j);
+}
+
+#[test]
+fn softmax_scaled_fusion_rules_and_bit_exact_parity() {
+    // --- Single-use scalar multiply feeding softmax fuses -------------------
+    let mut g = Graph::new();
+    let x = g.input("x", &[2, 4], DType::F32).unwrap();
+    let s = g.scalar(ScalarOp::Mul, x, 0.125).unwrap();
+    let y = g.softmax(s, 1).unwrap();
+    g.set_outputs(&[y]).unwrap();
+    g.validate().unwrap();
+    let xv = seeded(&[2, 4], 91);
+    let before = run_graph(&g, &[xv.clone()]).unwrap();
+
+    let mut gu = Graph::new();
+    let ux = gu.input("x", &[2, 4], DType::F32).unwrap();
+    let us = gu.scalar(ScalarOp::Mul, ux, 0.125).unwrap();
+    let uy = gu.softmax(us, 1).unwrap();
+    gu.set_outputs(&[uy]).unwrap();
+    let rep = optimize(&mut gu);
+    assert_eq!(rep.passes.softmax_scaled_fused, 1, "{:?}", rep);
+    assert_eq!(rep.fused_groups, 0, "{:?}", rep);
+    assert!(rep.total_changes() >= 1, "{:?}", rep);
+    assert!(matches!(
+        gu.node(uy).unwrap().op,
+        Op::SoftmaxScaled { axis: 1, scale } if scale.to_bits() == 0.125f64.to_bits()
+    ));
+    assert_eq!(gu.node(uy).unwrap().inputs, vec![ux]);
+    assert_eq!(gu.stats().softmax, 1);
+    assert_eq!(gu.stats().elementwise, 0);
+    gu.validate().unwrap();
+    let after = run_graph(&gu, &[xv.clone()]).unwrap();
+    assert_bit_equal(&before[0], &after[0]);
+    let rep2 = optimize(&mut gu);
+    assert_eq!(rep2.passes.softmax_scaled_fused, 0, "{:?}", rep2);
+
+    // Op equality uses bit-exact scale identity, so 0.0 != -0.0.
+    assert_ne!(
+        Op::SoftmaxScaled {
+            axis: 1,
+            scale: 0.0
+        },
+        Op::SoftmaxScaled {
+            axis: 1,
+            scale: -0.0
+        }
+    );
+
+    // JSON roundtrip preserves SoftmaxScaled and exact execution.
+    let j = graph_to_json(&gu);
+    let text = j.stringify();
+    assert!(text.contains("\"softmax_scaled\""), "{}", text);
+    let g2 = graph_from_json(&j).unwrap();
+    g2.validate().unwrap();
+    assert!(matches!(
+        g2.node(g2.outputs()[0]).unwrap().op,
+        Op::SoftmaxScaled { axis: 1, scale } if scale.to_bits() == 0.125f64.to_bits()
+    ));
+    let out2 = run_graph(&g2, &[xv.clone()]).unwrap();
+    assert_bit_equal(&after[0], &out2[0]);
+    assert_eq!(graph_to_json(&g2), j);
+
+    // CompiledGraph legacy + UIR dispatch, kernel class, and OpenCL rejection.
+    let mut c = CompiledGraph::compile(&g).unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.report.passes.softmax_scaled_fused, 1);
+    assert!(matches!(
+        c.graph.node(c.graph.outputs()[0]).unwrap().op,
+        Op::SoftmaxScaled { axis: 1, scale } if scale.to_bits() == 0.125f64.to_bits()
+    ));
+    let legacy = c.run_legacy(&[xv.clone()]).unwrap();
+    assert_bit_equal(&before[0], &legacy[0]);
+    let uir = c.run_uir(&[xv.clone()]).unwrap();
+    assert_bit_equal(&before[0], &uir[0]);
+    let (module, opt) = compile_graph_to_uir(&c.graph).unwrap();
+    nyx_uir::verify(&module).unwrap();
+    assert!(module.funcs[0]
+        .values
+        .iter()
+        .any(|v| matches!(v.inst, nyx_uir::Inst::SoftmaxScaled { .. })));
+    assert_eq!(opt.functions_processed, 1);
+    let cpu = detect_cpu();
+    let key = select_kernel(&c.graph, c.graph.outputs()[0], &cpu).unwrap();
+    assert_eq!(key.class, KernelClass::Softmax);
+    assert!(matches!(
+        check_gpu_supported(&c.graph),
+        Err(AigError::UnsupportedOp(msg)) if msg.contains("softmax_scaled")
+    ));
+    // Different input values across repeated compiled runs stay bit-exact.
+    let xv2 = seeded(&[2, 4], 92);
+    let ref2 = run_graph(&g, &[xv2.clone()]).unwrap();
+    assert_bit_equal(&ref2[0], &c.run_legacy(&[xv2.clone()]).unwrap()[0]);
+    assert_bit_equal(&ref2[0], &c.run_uir(&[xv2.clone()]).unwrap()[0]);
+
+    // --- Dtype / axis / non-multiple-of-vector widths parity ----------------
+    let cases: Vec<(DType, Vec<usize>, usize, f64, Tensor)> = vec![
+        (
+            DType::F32,
+            vec![3, 4],
+            0,
+            -2.5,
+            seeded_dtype(&[3, 4], 101, DType::F32),
+        ),
+        (
+            DType::F64,
+            vec![2, 4],
+            1,
+            0.5,
+            seeded_dtype(&[2, 4], 102, DType::F64),
+        ),
+        (
+            DType::F64,
+            vec![2, 3, 4],
+            1,
+            -0.75,
+            seeded_dtype(&[2, 3, 4], 103, DType::F64),
+        ),
+        (
+            DType::I64,
+            vec![2, 4],
+            1,
+            2.0,
+            i64t(&[2, 4], &[1, -2, 3, 4, 5, 6, -7, 8]),
+        ),
+        (
+            DType::I64,
+            vec![3, 4],
+            0,
+            0.5,
+            i64t(&[3, 4], &[1, 2, 3, 4, -5, -6, 7, 8, 9, -10, 11, 12]),
+        ),
+        (
+            DType::F32,
+            vec![2, 37],
+            1,
+            0.75,
+            seeded_dtype(&[2, 37], 104, DType::F32),
+        ),
+    ];
+    for (idx, (dtype, shape, axis, scale, input)) in cases.into_iter().enumerate() {
+        let mut g = Graph::new();
+        let x = g.input("x", &shape, dtype).unwrap();
+        let s = g.scalar(ScalarOp::Mul, x, scale).unwrap();
+        let y = g.softmax(s, axis).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        g.validate().unwrap();
+        let before = run_graph(&g, &[input.clone()]).unwrap();
+        let rep = optimize(&mut g);
+        assert_eq!(rep.passes.softmax_scaled_fused, 1, "case {idx}: {:?}", rep);
+        assert!(matches!(
+            g.node(y).unwrap().op,
+            Op::SoftmaxScaled { axis: a, .. } if a == axis
+        ));
+        g.validate().unwrap();
+        let after = run_graph(&g, &[input.clone()]).unwrap();
+        assert_eq!(after[0].shape(), before[0].shape(), "case {idx}");
+        assert_eq!(after[0].dtype(), before[0].dtype(), "case {idx}");
+        assert_bit_equal(&before[0], &after[0]);
+    }
+
+    // Edge values and scales on the contiguous F32 fast path.
+    let edge_f32 = f32t(
+        &[2, 5],
+        &[
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            3.0e38,
+            f32::from_bits(0x7fa0_1234),
+            -1.0e-38,
+            0.0,
+            -4.0,
+            1.0e-44,
+        ],
+    );
+    for &scale in &[
+        0.0f64,
+        -0.0,
+        1.0,
+        -1.0,
+        0.125,
+        -2.5,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1e-40,
+        3.4e38,
+    ] {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 5], DType::F32).unwrap();
+        let s = g.scalar(ScalarOp::Mul, x, scale).unwrap();
+        let y = g.softmax(s, 1).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let before = run_graph(&g, &[edge_f32.clone()]).unwrap();
+        let rep = optimize(&mut g);
+        if scale.to_bits() == 1.0f64.to_bits() {
+            // `x * 1` is simplified to `x` before scaled-softmax fusion.
+            assert_eq!(
+                rep.passes.softmax_scaled_fused, 0,
+                "scale {scale}: {:?}",
+                rep
+            );
+            assert!(matches!(g.node(y).unwrap().op, Op::Softmax { axis: 1 }));
+        } else {
+            assert_eq!(
+                rep.passes.softmax_scaled_fused, 1,
+                "scale {scale}: {:?}",
+                rep
+            );
+            assert!(matches!(
+                g.node(y).unwrap().op,
+                Op::SoftmaxScaled { axis: 1, scale: got } if got.to_bits() == scale.to_bits()
+            ));
+        }
+        let after = run_graph(&g, &[edge_f32.clone()]).unwrap();
+        assert_bit_equal(&before[0], &after[0]);
+    }
+
+    // Edge values and scales on the F64 fallback path.
+    let edge_f64 = f64t(
+        &[2, 5],
+        &[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            1.0e300,
+            f64::from_bits(0x7ff8_1234_5678_9abc),
+            -1.0,
+            0.0,
+            -2.5,
+            1.0e-300,
+        ],
+    );
+    for &scale in &[
+        0.0f64,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -2.5,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 5], DType::F64).unwrap();
+        let s = g.scalar(ScalarOp::Mul, x, scale).unwrap();
+        let y = g.softmax(s, 1).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let before = run_graph(&g, &[edge_f64.clone()]).unwrap();
+        let rep = optimize(&mut g);
+        let expect_fused = if scale.to_bits() == 1.0f64.to_bits() {
+            0
+        } else {
+            1
+        };
+        assert_eq!(
+            rep.passes.softmax_scaled_fused, expect_fused,
+            "scale {scale}: {:?}",
+            rep
+        );
+        let after = run_graph(&g, &[edge_f64.clone()]).unwrap();
+        assert_bit_equal(&before[0], &after[0]);
+    }
+
+    // Non-contiguous view (transpose) feeding the fused last-axis path.
+    let mut gt = Graph::new();
+    let xt = gt.input("x", &[4, 3], DType::F32).unwrap();
+    let tr = gt.transpose(xt, 0, 1).unwrap();
+    let sm = gt.scalar(ScalarOp::Mul, tr, 0.125).unwrap();
+    let yt = gt.softmax(sm, 1).unwrap();
+    gt.set_outputs(&[yt]).unwrap();
+    let xv_trans = seeded(&[4, 3], 123);
+    let before = run_graph(&gt, &[xv_trans.clone()]).unwrap();
+    let rep = optimize(&mut gt);
+    assert_eq!(rep.passes.softmax_scaled_fused, 1, "{:?}", rep);
+    assert!(matches!(gt.node(yt).unwrap().op, Op::SoftmaxScaled { .. }));
+    let after = run_graph(&gt, &[xv_trans.clone()]).unwrap();
+    assert_bit_equal(&before[0], &after[0]);
+
+    // Constant input folds SoftmaxScaled to a constant bit-exactly.
+    let mut gc = Graph::new();
+    let cc = gc.constant(seeded(&[2, 4], 125));
+    let yc = gc.softmax_scaled(cc, 1, 0.125).unwrap();
+    gc.set_outputs(&[yc]).unwrap();
+    let before = run_graph(&gc, &[]).unwrap();
+    let rep = optimize(&mut gc);
+    assert!(rep.passes.folded >= 1, "{:?}", rep);
+    assert!(matches!(gc.node(yc).unwrap().op, Op::Const(_)));
+    let after = run_graph(&gc, &[]).unwrap();
+    assert_bit_equal(&before[0], &after[0]);
+
+    // --- Fusion rules --------------------------------------------------------
+    // Fan-out: scalar multiply used by softmax and another op is not fused.
+    let mut gf = Graph::new();
+    let fx = gf.input("x", &[2, 4], DType::F32).unwrap();
+    let fs = gf.scalar(ScalarOp::Mul, fx, 0.5).unwrap();
+    let fy = gf.softmax(fs, 1).unwrap();
+    let fz = gf.mul_op(fs, fy).unwrap();
+    gf.set_outputs(&[fz]).unwrap();
+    let fxiv = seeded(&[2, 4], 130);
+    let fbefore = run_graph(&gf, &[fxiv.clone()]).unwrap();
+    let frep = optimize(&mut gf);
+    assert_eq!(frep.passes.softmax_scaled_fused, 0, "{:?}", frep);
+    assert!(matches!(gf.node(fy).unwrap().op, Op::Softmax { axis: 1 }));
+    let fafter = run_graph(&gf, &[fxiv.clone()]).unwrap();
+    assert_bit_equal(&fbefore[0], &fafter[0]);
+
+    // Scalar multiply that is itself a graph output is not fused.
+    let mut go = Graph::new();
+    let ox = go.input("x", &[2, 4], DType::F32).unwrap();
+    let os = go.scalar(ScalarOp::Mul, ox, 0.5).unwrap();
+    let oy = go.softmax(os, 1).unwrap();
+    go.set_outputs(&[oy, os]).unwrap();
+    let obefore = run_graph(&go, &[fxiv.clone()]).unwrap();
+    let orep = optimize(&mut go);
+    assert_eq!(orep.passes.softmax_scaled_fused, 0, "{:?}", orep);
+    assert!(matches!(go.node(oy).unwrap().op, Op::Softmax { axis: 1 }));
+    let oafter = run_graph(&go, &[fxiv.clone()]).unwrap();
+    for (a, b) in obefore.iter().zip(oafter.iter()) {
+        assert_bit_equal(a, b);
+    }
+
+    // Other scalar operations feeding softmax are not fused.
+    for (i, op) in [ScalarOp::Add, ScalarOp::Sub, ScalarOp::Div]
+        .into_iter()
+        .enumerate()
+    {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 4], DType::F32).unwrap();
+        let s = g.scalar(op, x, 0.5).unwrap();
+        let y = g.softmax(s, 1).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let xv = seeded(&[2, 4], 140 + i as u64);
+        let before = run_graph(&g, &[xv.clone()]).unwrap();
+        let rep = optimize(&mut g);
+        assert_eq!(rep.passes.softmax_scaled_fused, 0, "{:?}", rep);
+        assert!(matches!(g.node(y).unwrap().op, Op::Softmax { axis: 1 }));
+        let after = run_graph(&g, &[xv]).unwrap();
+        assert_bit_equal(&before[0], &after[0]);
+    }
+
+    // Multiplication after softmax is not fused.
+    let mut gsw = Graph::new();
+    let swx = gsw.input("x", &[2, 4], DType::F32).unwrap();
+    let swsm = gsw.softmax(swx, 1).unwrap();
+    let swy = gsw.scalar(ScalarOp::Mul, swsm, 0.5).unwrap();
+    gsw.set_outputs(&[swy]).unwrap();
+    let sw_before = run_graph(&gsw, &[fxiv.clone()]).unwrap();
+    let sw_rep = optimize(&mut gsw);
+    assert_eq!(sw_rep.passes.softmax_scaled_fused, 0, "{:?}", sw_rep);
+    assert!(matches!(
+        gsw.node(swy).unwrap().op,
+        Op::Scalar(ScalarOp::Mul, _)
+    ));
+    let sw_after = run_graph(&gsw, &[fxiv.clone()]).unwrap();
+    assert_bit_equal(&sw_before[0], &sw_after[0]);
+
+    // Inference rejects out-of-range axes and promotes integer inputs to F32.
+    let mut gi = Graph::new();
+    let ix = gi.input("x", &[2, 3], DType::F32).unwrap();
+    assert!(gi.softmax_scaled(ix, 2, 0.5).is_err());
+    let xi = gi.input("i", &[2, 3], DType::I64).unwrap();
+    let si = gi.softmax_scaled(xi, 1, 0.5).unwrap();
+    assert_eq!(gi.node(si).unwrap().dtype, DType::F32);
+    let x64 = gi.input("f", &[2, 3], DType::F64).unwrap();
+    let s64 = gi.softmax_scaled(x64, 1, 0.5).unwrap();
+    assert_eq!(gi.node(s64).unwrap().dtype, DType::F64);
+}
+
+// ---------------------------------------------------------------------------
+// MatMulBiasAct: inference, bit-exact parity, fusion rules, planning, JSON
+// ---------------------------------------------------------------------------
+
+fn all_elem_unary() -> [ElemUnary; 10] {
+    [
+        ElemUnary::Neg,
+        ElemUnary::Abs,
+        ElemUnary::Sqrt,
+        ElemUnary::Exp,
+        ElemUnary::Log,
+        ElemUnary::Tanh,
+        ElemUnary::Sigmoid,
+        ElemUnary::Relu,
+        ElemUnary::Gelu,
+        ElemUnary::Silu,
+    ]
+}
+
+fn f32_unary_kind(act: ElemUnary) -> nyx_tensor::F32UnaryOp {
+    match act {
+        ElemUnary::Neg => nyx_tensor::F32UnaryOp::Neg,
+        ElemUnary::Abs => nyx_tensor::F32UnaryOp::Abs,
+        ElemUnary::Sqrt => nyx_tensor::F32UnaryOp::Sqrt,
+        ElemUnary::Exp => nyx_tensor::F32UnaryOp::Exp,
+        ElemUnary::Log => nyx_tensor::F32UnaryOp::Log,
+        ElemUnary::Tanh => nyx_tensor::F32UnaryOp::Tanh,
+        ElemUnary::Sigmoid => nyx_tensor::F32UnaryOp::Sigmoid,
+        ElemUnary::Relu => nyx_tensor::F32UnaryOp::Relu,
+        ElemUnary::Gelu => nyx_tensor::F32UnaryOp::Gelu,
+        ElemUnary::Silu => nyx_tensor::F32UnaryOp::Silu,
+    }
+}
+
+fn any_matmul_bias_act(g: &Graph) -> bool {
+    g.live_ids()
+        .into_iter()
+        .any(|id| matches!(g.node(id).unwrap().op, Op::MatMulBiasAct { .. }))
+}
+
+fn matmul_bias_act_pair(
+    dtype: DType,
+    a_shape: &[usize],
+    b_shape: &[usize],
+    bias_shape: &[usize],
+    act: ElemUnary,
+) -> (Graph, Graph) {
+    let mut gm = Graph::new();
+    let a = gm.input("a", a_shape, dtype).unwrap();
+    let b = gm.input("b", b_shape, dtype).unwrap();
+    let bias = gm.input("bias", bias_shape, dtype).unwrap();
+    let y = gm.matmul_bias_act(a, b, bias, act).unwrap();
+    gm.set_outputs(&[y]).unwrap();
+    gm.validate().unwrap();
+
+    let mut gu = Graph::new();
+    let ua = gu.input("a", a_shape, dtype).unwrap();
+    let ub = gu.input("b", b_shape, dtype).unwrap();
+    let ubias = gu.input("bias", bias_shape, dtype).unwrap();
+    let umm = gu.matmul_bias(ua, ub, ubias).unwrap();
+    let uy = gu.unary(act, umm).unwrap();
+    gu.set_outputs(&[uy]).unwrap();
+    gu.validate().unwrap();
+    (gm, gu)
+}
+
+#[test]
+fn matmul_bias_act_inference_execution_and_errors() {
+    // Builder node metadata for every unary act.
+    for act in all_elem_unary() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 3], DType::F32).unwrap();
+        let w = g.input("w", &[3, 4], DType::F32).unwrap();
+        let b = g.input("b", &[4], DType::F32).unwrap();
+        let y = g.matmul_bias_act(x, w, b, act).unwrap();
+        let node = g.node(y).unwrap();
+        assert_eq!(node.shape, vec![2, 4]);
+        assert_eq!(node.dtype, DType::F32);
+        assert_eq!(node.inputs, vec![x, w, b]);
+        assert_eq!(node.op.op_name(), "matmul_bias_act");
+        assert_eq!(node.op.category(), OpCategory::MatMulBias);
+        assert!(matches!(node.op, Op::MatMulBiasAct { act: a } if a == act));
+        let st = g.stats();
+        assert_eq!(st.matmul_biases, 1);
+        assert_eq!(st.matmuls, 0);
+        assert_eq!(st.elementwise, 0);
+    }
+
+    // Broadcast bias, F64, mixed dtype promotion, batched and 1-D contraction.
+    let mut g = Graph::new();
+    let x = g.input("x", &[2, 3], DType::F32).unwrap();
+    let w = g.input("w", &[3, 4], DType::F32).unwrap();
+    let b2 = g.input("b2", &[1, 4], DType::F32).unwrap();
+    let y2 = g.matmul_bias_act(x, w, b2, ElemUnary::Relu).unwrap();
+    assert_eq!(g.node(y2).unwrap().shape, vec![2, 4]);
+
+    let mut g64 = Graph::new();
+    let a64 = g64.input("a", &[2, 3], DType::F64).unwrap();
+    let w64 = g64.constant(seeded_dtype(&[3, 4], 41, DType::F64));
+    let b64 = g64.constant(seeded_dtype(&[4], 42, DType::F64));
+    let y64 = g64.matmul_bias_act(a64, w64, b64, ElemUnary::Gelu).unwrap();
+    assert_eq!(g64.node(y64).unwrap().shape, vec![2, 4]);
+    assert_eq!(g64.node(y64).unwrap().dtype, DType::F64);
+
+    let mut gmix = Graph::new();
+    let am = gmix.input("a", &[2, 3], DType::F32).unwrap();
+    let wm = gmix.input("w", &[3, 4], DType::F32).unwrap();
+    let bm = gmix.input("b", &[4], DType::F64).unwrap();
+    let ym = gmix.matmul_bias_act(am, wm, bm, ElemUnary::Tanh).unwrap();
+    assert_eq!(gmix.node(ym).unwrap().shape, vec![2, 4]);
+    assert_eq!(gmix.node(ym).unwrap().dtype, DType::F64);
+
+    let mut gb = Graph::new();
+    let a3 = gb.input("a", &[2, 2, 3], DType::F32).unwrap();
+    let b3 = gb.input("b", &[3, 5], DType::F32).unwrap();
+    let bias5 = gb.input("bias", &[5], DType::F32).unwrap();
+    let yb = gb
+        .matmul_bias_act(a3, b3, bias5, ElemUnary::Sigmoid)
+        .unwrap();
+    assert_eq!(gb.node(yb).unwrap().shape, vec![2, 2, 5]);
+
+    let mut gv = Graph::new();
+    let v = gv.input("v", &[4], DType::F32).unwrap();
+    let sb = gv.constant(scalar_f32(2.25));
+    let yv = gv.matmul_bias_act(v, v, sb, ElemUnary::Silu).unwrap();
+    assert_eq!(gv.node(yv).unwrap().shape, Vec::<usize>::new());
+    assert_eq!(gv.node(yv).unwrap().dtype, DType::F32);
+
+    // Errors: inner-dimension mismatch, unbroadcastable bias, wrong arity.
+    let mut ge = Graph::new();
+    let ex = ge.input("x", &[2, 3], DType::F32).unwrap();
+    let ew = ge.input("w", &[3, 4], DType::F32).unwrap();
+    let eb = ge.input("b", &[4], DType::F32).unwrap();
+    let bad_k = ge.input("bad_k", &[2, 4], DType::F32).unwrap();
+    let bad_b = ge.input("bad_b", &[3], DType::F32).unwrap();
+    assert!(ge.matmul_bias_act(ex, bad_k, eb, ElemUnary::Relu).is_err());
+    assert!(ge.matmul_bias_act(ex, ew, bad_b, ElemUnary::Relu).is_err());
+    assert!(ge
+        .add(
+            Op::MatMulBiasAct {
+                act: ElemUnary::Relu
+            },
+            &[ex, ew]
+        )
+        .is_err());
+    assert!(ge
+        .add(
+            Op::MatMulBiasAct {
+                act: ElemUnary::Relu
+            },
+            &[ex, ew, eb, ex]
+        )
+        .is_err());
+    assert!(ge.matmul_bias_act(ex, ew, eb, ElemUnary::Relu).is_ok());
+
+    // Bit-exact parity with act(matmul_bias(a, b, bias)) across every act,
+    // both dtypes, broadcast bias, batched and 1-D contraction.
+    let cases: [(DType, Vec<usize>, Vec<usize>, Vec<usize>, u64); 5] = [
+        (DType::F32, vec![2, 3], vec![3, 4], vec![4], 100),
+        (DType::F32, vec![2, 3], vec![3, 4], vec![1, 4], 110),
+        (DType::F64, vec![2, 3], vec![3, 4], vec![4], 120),
+        (DType::F32, vec![2, 2, 3], vec![3, 4], vec![4], 130),
+        (DType::F32, vec![4], vec![4], vec![], 140),
+    ];
+    for act in all_elem_unary() {
+        for (dtype, a_shape, b_shape, bias_shape, seed) in &cases {
+            let (gm, gu) = matmul_bias_act_pair(*dtype, a_shape, b_shape, bias_shape, act);
+            let av = if a_shape.is_empty() {
+                Tensor::scalar(1.5, *dtype)
+            } else {
+                seeded_dtype(a_shape, *seed, *dtype)
+            };
+            let bv = if b_shape.is_empty() {
+                Tensor::scalar(-0.5, *dtype)
+            } else {
+                seeded_dtype(b_shape, *seed + 1, *dtype)
+            };
+            let cv = if bias_shape.is_empty() {
+                Tensor::scalar(2.25, *dtype)
+            } else {
+                seeded_dtype(bias_shape, *seed + 2, *dtype)
+            };
+            let inputs = [av.clone(), bv.clone(), cv.clone()];
+            let got = run_graph(&gm, &inputs).unwrap();
+            let want = run_graph(&gu, &inputs).unwrap();
+            assert_eq!(got[0].shape(), want[0].shape());
+            assert_eq!(got[0].dtype(), want[0].dtype());
+            assert_bit_equal(&got[0], &want[0]);
+            if *dtype == DType::F32 {
+                let direct =
+                    nyx_tensor::matmul_bias_act(&av, &bv, &cv, f32_unary_kind(act)).unwrap();
+                assert_eq!(
+                    got[0].to_raw_bytes(),
+                    direct.to_raw_bytes(),
+                    "direct tensor mismatch for {:?} {:?}",
+                    act,
+                    (a_shape, b_shape, bias_shape)
+                );
+            }
+        }
+    }
+
+    // Mixed F32 x F32 with F64 bias promotes to F64 and matches unfused.
+    let mut gm = Graph::new();
+    let ma = gm.input("a", &[2, 3], DType::F32).unwrap();
+    let mb = gm.input("b", &[3, 4], DType::F32).unwrap();
+    let mc = gm.input("bias", &[4], DType::F64).unwrap();
+    let my = gm.matmul_bias_act(ma, mb, mc, ElemUnary::Relu).unwrap();
+    gm.set_outputs(&[my]).unwrap();
+    let mut gu = Graph::new();
+    let ua = gu.input("a", &[2, 3], DType::F32).unwrap();
+    let ub = gu.input("b", &[3, 4], DType::F32).unwrap();
+    let uc = gu.input("bias", &[4], DType::F64).unwrap();
+    let um = gu.matmul(ua, ub).unwrap();
+    let up = gu.add_op(um, uc).unwrap();
+    let uy = gu.unary(ElemUnary::Relu, up).unwrap();
+    gu.set_outputs(&[uy]).unwrap();
+    let ins = [
+        seeded_dtype(&[2, 3], 150, DType::F32),
+        seeded_dtype(&[3, 4], 151, DType::F32),
+        seeded_dtype(&[4], 152, DType::F64),
+    ];
+    let got = run_graph(&gm, &ins).unwrap();
+    let want = run_graph(&gu, &ins).unwrap();
+    assert_eq!(got[0].dtype(), DType::F64);
+    assert_bit_equal(&got[0], &want[0]);
+
+    // Edge values (NaN, infinities, signed zeros) stay bit-identical between
+    // the fused epilogue and the standalone activation for every act.
+    let a_edge = Tensor::from_slice_f32(
+        &[2, 3],
+        &[
+            f32::NAN,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0e-30,
+            7.5,
+        ],
+    )
+    .unwrap();
+    let b_edge = Tensor::from_slice_f32(
+        &[3, 4],
+        &[
+            1.0,
+            -1.0,
+            0.0,
+            0.5,
+            f32::INFINITY,
+            2.0,
+            -3.0,
+            0.0,
+            -0.0,
+            1.0e-20,
+            1.0,
+            -1.0,
+        ],
+    )
+    .unwrap();
+    let c_edge = Tensor::from_slice_f32(&[4], &[f32::NAN, -0.0, 0.0, f32::NEG_INFINITY]).unwrap();
+    for act in all_elem_unary() {
+        let (gm, gu) = matmul_bias_act_pair(DType::F32, &[2, 3], &[3, 4], &[4], act);
+        let inputs = [a_edge.clone(), b_edge.clone(), c_edge.clone()];
+        let got = run_graph(&gm, &inputs).unwrap();
+        let want = run_graph(&gu, &inputs).unwrap();
+        assert_eq!(
+            got[0].to_raw_bytes(),
+            want[0].to_raw_bytes(),
+            "edge parity failed for {:?}",
+            act
+        );
+    }
+}
+
+#[test]
+fn matmul_bias_act_fusion_rules_and_mlp_order() {
+    // A builder-created MatMulBiasAct is stable under optimization.
+    let mut gd = Graph::new();
+    let dx = gd.input("x", &[2, 3], DType::F32).unwrap();
+    let dw = gd.constant(seeded(&[3, 4], 5));
+    let db = gd.constant(seeded(&[4], 6));
+    let dy = gd.matmul_bias_act(dx, dw, db, ElemUnary::Silu).unwrap();
+    gd.set_outputs(&[dy]).unwrap();
+    let dxv = seeded(&[2, 3], 7);
+    let d_before = run_graph(&gd, &[dxv.clone()]).unwrap();
+    let drep = optimize(&mut gd);
+    assert_eq!(drep.passes.matmul_bias_act_fused, 0, "{:?}", drep);
+    assert!(matches!(
+        gd.node(dy).unwrap().op,
+        Op::MatMulBiasAct {
+            act: ElemUnary::Silu
+        }
+    ));
+    let d_after = run_graph(&gd, &[dxv.clone()]).unwrap();
+    assert_bit_equal(&d_before[0], &d_after[0]);
+
+    // Raw Unary(act, MatMulBias) fuses for every act and is bit-exact.
+    for act in all_elem_unary() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 3], DType::F32).unwrap();
+        let w = g.constant(seeded(&[3, 4], 5));
+        let b = g.constant(seeded(&[4], 6));
+        let mm = g.matmul_bias(x, w, b).unwrap();
+        let y = g.unary(act, mm).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let xv = seeded(&[2, 3], 7);
+        let before = run_graph(&g, &[xv.clone()]).unwrap();
+        let rep = optimize(&mut g);
+        assert_eq!(rep.passes.matmul_bias_act_fused, 1, "{:?} {:?}", act, rep);
+        assert_eq!(rep.passes.matmul_bias_fused, 0, "{:?} {:?}", act, rep);
+        assert_eq!(rep.passes.fused, 0, "{:?} {:?}", act, rep);
+        assert!(matches!(g.node(y).unwrap().op, Op::MatMulBiasAct { act: a } if a == act));
+        assert_eq!(g.node(y).unwrap().inputs, vec![x, w, b]);
+        let after = run_graph(&g, &[xv.clone()]).unwrap();
+        assert_bit_equal(&before[0], &after[0]);
+        let rep2 = optimize(&mut g);
+        assert_eq!(rep2.passes.matmul_bias_act_fused, 0, "{:?}", rep2);
+    }
+
+    // Raw unary over add(matmul, bias) handled directly by the pass.
+    for act in all_elem_unary() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 3], DType::F32).unwrap();
+        let w = g.constant(seeded(&[3, 4], 5));
+        let b = g.constant(seeded(&[4], 6));
+        let mm = g.matmul(x, w).unwrap();
+        let add = g.add_op(mm, b).unwrap();
+        let y = g.unary(act, add).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let xv = seeded(&[2, 3], 7);
+        let before = run_graph(&g, &[xv.clone()]).unwrap();
+        assert_eq!(fuse_matmul_bias_act(&mut g), 1, "{:?}", act);
+        assert!(matches!(g.node(y).unwrap().op, Op::MatMulBiasAct { act: a } if a == act));
+        assert_eq!(g.node(y).unwrap().inputs, vec![x, w, b]);
+        eliminate_dead(&mut g);
+        g.validate().unwrap();
+        let after = run_graph(&g, &[xv.clone()]).unwrap();
+        assert_bit_equal(&before[0], &after[0]);
+    }
+
+    // Fused-elementwise chain act(add(matmul, bias)) through optimize: all acts
+    // take the FusedElem path and end as MatMulBiasAct with bit-exact output.
+    for act in all_elem_unary() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 3], DType::F32).unwrap();
+        let w = g.constant(seeded(&[3, 4], 5));
+        let b = g.constant(seeded(&[4], 6));
+        let mm = g.matmul(x, w).unwrap();
+        let add = g.add_op(mm, b).unwrap();
+        let y = g.unary(act, add).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let xv = seeded(&[2, 3], 7);
+        let before = run_graph(&g, &[xv.clone()]).unwrap();
+        let rep = optimize(&mut g);
+        assert_eq!(rep.passes.matmul_bias_act_fused, 1, "{:?} {:?}", act, rep);
+        assert_eq!(rep.passes.matmul_bias_fused, 0, "{:?} {:?}", act, rep);
+        assert_eq!(rep.passes.fused, 1, "{:?} {:?}", act, rep);
+        assert_eq!(rep.fused_groups, 0, "{:?} {:?}", act, rep);
+        assert!(matches!(g.node(y).unwrap().op, Op::MatMulBiasAct { act: a } if a == act));
+        assert_eq!(g.node(y).unwrap().inputs, vec![x, w, b]);
+        let st = g.stats();
+        assert_eq!(st.matmul_biases, 1);
+        assert_eq!(st.fused, 0);
+        assert_eq!(st.matmuls, 0);
+        let after = run_graph(&g, &[xv.clone()]).unwrap();
+        assert_bit_equal(&before[0], &after[0]);
+        let rep2 = optimize(&mut g);
+        assert_eq!(rep2.passes.matmul_bias_act_fused, 0, "{:?}", rep2);
+    }
+
+    // Same-shape bias chain also fuses from the FusedElem pattern.
+    let mut gs = Graph::new();
+    let sx = gs.input("x", &[2, 4], DType::F64).unwrap();
+    let sw = gs.constant(seeded_dtype(&[4, 4], 15, DType::F64));
+    let sb = gs.constant(seeded_dtype(&[2, 4], 16, DType::F64));
+    let smm = gs.matmul(sx, sw).unwrap();
+    let sadd = gs.add_op(smm, sb).unwrap();
+    let sy = gs.unary(ElemUnary::Tanh, sadd).unwrap();
+    gs.set_outputs(&[sy]).unwrap();
+    let sxv = seeded_dtype(&[2, 4], 17, DType::F64);
+    let s_before = run_graph(&gs, &[sxv.clone()]).unwrap();
+    let srep = optimize(&mut gs);
+    assert_eq!(srep.passes.matmul_bias_act_fused, 1, "{:?}", srep);
+    assert_eq!(srep.passes.matmul_bias_fused, 0, "{:?}", srep);
+    assert!(matches!(
+        gs.node(sy).unwrap().op,
+        Op::MatMulBiasAct {
+            act: ElemUnary::Tanh
+        }
+    ));
+    let s_after = run_graph(&gs, &[sxv]).unwrap();
+    assert_bit_equal(&s_before[0], &s_after[0]);
+
+    // Skip: matmul with another consumer (fan-out).
+    let mut gf = Graph::new();
+    let fx = gf.input("x", &[2, 3], DType::F32).unwrap();
+    let fw = gf.constant(seeded(&[3, 4], 5));
+    let fb = gf.constant(seeded(&[4], 6));
+    let fmm = gf.matmul(fx, fw).unwrap();
+    let fadd = gf.add_op(fmm, fb).unwrap();
+    let fy = gf.unary(ElemUnary::Relu, fadd).unwrap();
+    let fz = gf.scalar(ScalarOp::Mul, fmm, 2.0).unwrap();
+    gf.set_outputs(&[fy, fz]).unwrap();
+    let f_before = run_graph(&gf, &[dxv.clone()]).unwrap();
+    let frep = optimize(&mut gf);
+    assert_eq!(frep.passes.matmul_bias_act_fused, 0, "{:?}", frep);
+    assert!(!any_matmul_bias_act(&gf));
+    let f_after = run_graph(&gf, &[dxv.clone()]).unwrap();
+    for (a, b) in f_before.iter().zip(f_after.iter()) {
+        assert_bit_equal(a, b);
+    }
+
+    // Skip: add with another consumer (fan-out).
+    let mut ga = Graph::new();
+    let ax = ga.input("x", &[2, 3], DType::F32).unwrap();
+    let aw = ga.constant(seeded(&[3, 4], 5));
+    let ab = ga.constant(seeded(&[4], 6));
+    let amm = ga.matmul(ax, aw).unwrap();
+    let aadd = ga.add_op(amm, ab).unwrap();
+    let ay = ga.unary(ElemUnary::Relu, aadd).unwrap();
+    let az = ga.scalar(ScalarOp::Mul, aadd, 2.0).unwrap();
+    ga.set_outputs(&[ay, az]).unwrap();
+    let a_before = run_graph(&ga, &[dxv.clone()]).unwrap();
+    let arep = optimize(&mut ga);
+    assert_eq!(arep.passes.matmul_bias_act_fused, 0, "{:?}", arep);
+    assert!(!any_matmul_bias_act(&ga));
+    let a_after = run_graph(&ga, &[dxv.clone()]).unwrap();
+    for (a, b) in a_before.iter().zip(a_after.iter()) {
+        assert_bit_equal(a, b);
+    }
+
+    // Skip: matmul itself is also a graph output.
+    let mut go = Graph::new();
+    let ox = go.input("x", &[2, 3], DType::F32).unwrap();
+    let ow = go.constant(seeded(&[3, 4], 5));
+    let ob = go.constant(seeded(&[4], 6));
+    let omm = go.matmul(ox, ow).unwrap();
+    let oadd = go.add_op(omm, ob).unwrap();
+    let oy = go.unary(ElemUnary::Relu, oadd).unwrap();
+    go.set_outputs(&[omm, oy]).unwrap();
+    let o_before = run_graph(&go, &[dxv.clone()]).unwrap();
+    let orep = optimize(&mut go);
+    assert_eq!(orep.passes.matmul_bias_act_fused, 0, "{:?}", orep);
+    assert!(!any_matmul_bias_act(&go));
+    let o_after = run_graph(&go, &[dxv.clone()]).unwrap();
+    for (a, b) in o_before.iter().zip(o_after.iter()) {
+        assert_bit_equal(a, b);
+    }
+
+    // Skip: reversed add(bias, matmul) operand order.
+    let mut gr = Graph::new();
+    let rx = gr.input("x", &[2, 3], DType::F32).unwrap();
+    let rw = gr.constant(seeded(&[3, 4], 5));
+    let rb = gr.constant(seeded(&[4], 6));
+    let rmm = gr.matmul(rx, rw).unwrap();
+    let radd = gr.add_op(rb, rmm).unwrap();
+    let ry = gr.unary(ElemUnary::Relu, radd).unwrap();
+    gr.set_outputs(&[ry]).unwrap();
+    let r_before = run_graph(&gr, &[dxv.clone()]).unwrap();
+    let rrep = optimize(&mut gr);
+    assert_eq!(rrep.passes.matmul_bias_act_fused, 0, "{:?}", rrep);
+    assert!(!any_matmul_bias_act(&gr));
+    let r_after = run_graph(&gr, &[dxv.clone()]).unwrap();
+    assert_bit_equal(&r_before[0], &r_after[0]);
+
+    // Skip: unary over matmul without a bias, and non-add binary inner.
+    let mut gn = Graph::new();
+    let nx = gn.input("x", &[2, 3], DType::F32).unwrap();
+    let nw = gn.constant(seeded(&[3, 4], 5));
+    let nmm = gn.matmul(nx, nw).unwrap();
+    let ny = gn.unary(ElemUnary::Relu, nmm).unwrap();
+    gn.set_outputs(&[ny]).unwrap();
+    let n_before = run_graph(&gn, &[dxv.clone()]).unwrap();
+    let nrep = optimize(&mut gn);
+    assert_eq!(nrep.passes.matmul_bias_act_fused, 0, "{:?}", nrep);
+    assert!(!any_matmul_bias_act(&gn));
+    let n_after = run_graph(&gn, &[dxv.clone()]).unwrap();
+    assert_bit_equal(&n_before[0], &n_after[0]);
+
+    let mut gsub = Graph::new();
+    let ux = gsub.input("x", &[2, 3], DType::F32).unwrap();
+    let uw = gsub.constant(seeded(&[3, 4], 5));
+    let ub = gsub.constant(seeded(&[4], 6));
+    let umm = gsub.matmul(ux, uw).unwrap();
+    let usub = gsub.sub_op(umm, ub).unwrap();
+    let uy = gsub.unary(ElemUnary::Relu, usub).unwrap();
+    gsub.set_outputs(&[uy]).unwrap();
+    let u_before = run_graph(&gsub, &[dxv.clone()]).unwrap();
+    let urep = optimize(&mut gsub);
+    assert_eq!(urep.passes.matmul_bias_act_fused, 0, "{:?}", urep);
+    assert!(!any_matmul_bias_act(&gsub));
+    let u_after = run_graph(&gsub, &[dxv.clone()]).unwrap();
+    assert_bit_equal(&u_before[0], &u_after[0]);
+
+    // Bias fan-out is allowed: two layers sharing one bias both fuse.
+    let mut gb = Graph::new();
+    let bx = gb.input("x", &[2, 3], DType::F32).unwrap();
+    let bw1 = gb.constant(seeded(&[3, 4], 5));
+    let bw2 = gb.constant(seeded(&[3, 4], 9));
+    let bb = gb.constant(seeded(&[4], 6));
+    let bmm1 = gb.matmul(bx, bw1).unwrap();
+    let badd1 = gb.add_op(bmm1, bb).unwrap();
+    let by1 = gb.unary(ElemUnary::Relu, badd1).unwrap();
+    let bmm2 = gb.matmul(bx, bw2).unwrap();
+    let badd2 = gb.add_op(bmm2, bb).unwrap();
+    let by2 = gb.unary(ElemUnary::Tanh, badd2).unwrap();
+    gb.set_outputs(&[by1, by2]).unwrap();
+    let b_before = run_graph(&gb, &[dxv.clone()]).unwrap();
+    let brep = optimize(&mut gb);
+    assert_eq!(brep.passes.matmul_bias_act_fused, 2, "{:?}", brep);
+    assert_eq!(gb.stats().matmul_biases, 2);
+    let b_after = run_graph(&gb, &[dxv.clone()]).unwrap();
+    for (a, b) in b_before.iter().zip(b_after.iter()) {
+        assert_bit_equal(a, b);
+    }
+
+    // Two-layer MLP with two distinct activations: both layers fuse into
+    // MatMulBiasAct, zero elementwise/fused nodes remain, outputs bit-exact.
+    let mut g = Graph::new();
+    let x = g.input("x", &[4, 8], DType::F32).unwrap();
+    let w1 = g.constant(seeded(&[8, 12], 21));
+    let b1 = g.constant(seeded(&[12], 22));
+    let w2 = g.constant(seeded(&[12, 6], 23));
+    let b2 = g.constant(seeded(&[6], 24));
+    let mm1 = g.matmul(x, w1).unwrap();
+    let a1 = g.add_op(mm1, b1).unwrap();
+    let h = g.unary(ElemUnary::Gelu, a1).unwrap();
+    let mm2 = g.matmul(h, w2).unwrap();
+    let a2 = g.add_op(mm2, b2).unwrap();
+    let y = g.unary(ElemUnary::Tanh, a2).unwrap();
+    g.set_outputs(&[y]).unwrap();
+    let xv = seeded(&[4, 8], 25);
+    let before = run_graph(&g, &[xv.clone()]).unwrap();
+    let rep = optimize(&mut g);
+    assert_eq!(rep.passes.matmul_bias_fused, 0, "{:?}", rep);
+    assert_eq!(rep.passes.matmul_bias_act_fused, 2, "{:?}", rep);
+    assert_eq!(rep.passes.fused, 2, "{:?}", rep);
+    assert_eq!(rep.fused_groups, 0, "{:?}", rep);
+    let st = g.stats();
+    assert_eq!(st.matmul_biases, 2);
+    assert_eq!(st.fused, 0);
+    assert_eq!(st.matmuls, 0);
+    assert_eq!(st.elementwise, 0);
+    assert!(matches!(
+        g.node(h).unwrap().op,
+        Op::MatMulBiasAct {
+            act: ElemUnary::Gelu
+        }
+    ));
+    assert!(matches!(
+        g.node(y).unwrap().op,
+        Op::MatMulBiasAct {
+            act: ElemUnary::Tanh
+        }
+    ));
+    let after = run_graph(&g, &[xv]).unwrap();
+    assert_bit_equal(&before[0], &after[0]);
+}
+
+#[test]
+fn matmul_bias_act_serialization_roundtrip_and_errors() {
+    for act in all_elem_unary() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2, 3], DType::F32).unwrap();
+        let w = g.constant(seeded(&[3, 4], 31));
+        let b = g.constant(seeded(&[4], 32));
+        let y = g.matmul_bias_act(x, w, b, act).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let j = graph_to_json(&g);
+        let text = j.stringify();
+        assert!(
+            text.contains("\"matmul_bias_act\""),
+            "missing op name in {}",
+            text
+        );
+        assert!(
+            text.contains(act.name()),
+            "missing activation name in {}",
+            text
+        );
+        let g2 = graph_from_json(&j).unwrap();
+        g2.validate().unwrap();
+        assert!(matches!(g2.node(y).unwrap().op, Op::MatMulBiasAct { act: a } if a == act));
+        assert_eq!(graph_to_json(&g2), j);
+        let xv = seeded(&[2, 3], 33);
+        let o1 = run_graph(&g, &[xv.clone()]).unwrap();
+        let o2 = run_graph(&g2, &[xv]).unwrap();
+        assert_bit_equal(&o1[0], &o2[0]);
+
+        // Unknown activation name fails parsing with the exact error.
+        let mut bad = j.clone();
+        if let Some(Json::Array(nodes)) = bad.get_mut("nodes") {
+            for node in nodes.iter_mut() {
+                if let Json::Object(entries) = node {
+                    let is_op = entries.iter().any(|(k, v)| {
+                        k == "op" && matches!(v, Json::Str(s) if s == "matmul_bias_act")
+                    });
+                    if is_op {
+                        for (k, v) in entries.iter_mut() {
+                            if k == "act" {
+                                *v = Json::str("bogus");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let err = graph_from_json(&bad).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown matmul_bias_act activation 'bogus'"),
+            "unexpected error: {}",
+            err
+        );
+    }
+}
+
+#[test]
+fn matmul_bias_act_kernel_plan_backends_and_uir_lowering() {
+    let cpu = detect_cpu();
+
+    // Direct F32 2-D selects the fused epilogue kernel on AVX hosts.
+    let mut g = Graph::new();
+    let x = g.input("x", &[2, 3], DType::F32).unwrap();
+    let w = g.constant(seeded(&[3, 4], 11));
+    let b = g.constant(seeded(&[4], 12));
+    let y = g.matmul_bias_act(x, w, b, ElemUnary::Relu).unwrap();
+    g.set_outputs(&[y]).unwrap();
+    let key = select_kernel(&g, y, &cpu).unwrap();
+    assert_eq!(key.dtype, DType::F32);
+    assert_eq!(key.lhs_dtype, Some(DType::F32));
+    assert_eq!(key.rhs_dtype, Some(DType::F32));
+    assert_eq!(key.shape, vec![2, 4]);
+    if cpu.features.avx {
+        assert_eq!(key.class, KernelClass::MatMulBiasActF32Avx);
+        assert_eq!(key.variant, "avx1-gemm+epilogue-bias-act");
+    } else {
+        assert_eq!(key.class, KernelClass::MatMulBiasActGeneric);
+        assert_eq!(key.variant, "generic-fallback-matmul+bias+act");
+    }
+    let plan = KernelPlan::build(&g, &cpu);
+    let sel = plan.selected.iter().find(|s| s.node == y).unwrap();
+    assert!(
+        sel.implementation.contains("matmul_bias_act")
+            && sel.implementation.contains("activation epilogue"),
+        "{}",
+        sel.implementation
+    );
+
+    // F64 2-D, batched F32 and mixed-dtype bias select their fallback classes.
+    let mut g64 = Graph::new();
+    let a64 = g64.input("a", &[2, 2], DType::F64).unwrap();
+    let b64 = g64.input("b", &[2, 2], DType::F64).unwrap();
+    let bias64 = g64.input("bias", &[2], DType::F64).unwrap();
+    let y64 = g64
+        .matmul_bias_act(a64, b64, bias64, ElemUnary::Sigmoid)
+        .unwrap();
+    g64.set_outputs(&[y64]).unwrap();
+    let k64 = select_kernel(&g64, y64, &cpu).unwrap();
+    assert_eq!(k64.class, KernelClass::MatMulBiasActF64);
+    assert_eq!(k64.variant, "f64-fallback-matmul+bias+act");
+    let p64 = KernelPlan::build(&g64, &cpu);
+    assert!(p64.selected[0].implementation.contains("matmul_bias_act"));
+
+    let mut gb = Graph::new();
+    let a3 = gb.input("a", &[2, 2, 3], DType::F32).unwrap();
+    let b3 = gb.input("b", &[3, 4], DType::F32).unwrap();
+    let bias = gb.input("bias", &[4], DType::F32).unwrap();
+    let yb = gb.matmul_bias_act(a3, b3, bias, ElemUnary::Gelu).unwrap();
+    gb.set_outputs(&[yb]).unwrap();
+    let kb = select_kernel(&gb, yb, &cpu).unwrap();
+    assert_eq!(kb.class, KernelClass::MatMulBiasActGeneric);
+    assert_eq!(kb.variant, "generic-fallback-matmul+bias+act");
+
+    let mut gmix = Graph::new();
+    let am = gmix.input("a", &[2, 3], DType::F32).unwrap();
+    let wm = gmix.input("w", &[3, 4], DType::F32).unwrap();
+    let bm = gmix.input("bias", &[4], DType::F64).unwrap();
+    let ym = gmix.matmul_bias_act(am, wm, bm, ElemUnary::Relu).unwrap();
+    gmix.set_outputs(&[ym]).unwrap();
+    let km = select_kernel(&gmix, ym, &cpu).unwrap();
+    assert_eq!(km.dtype, DType::F64);
+    assert_eq!(km.lhs_dtype, Some(DType::F32));
+    assert_eq!(km.rhs_dtype, Some(DType::F32));
+    assert_eq!(km.class, KernelClass::MatMulBiasActGeneric);
+    assert_eq!(km.variant, "generic-fallback-matmul+bias+act");
+
+    // CompiledGraph optimizes act(add(matmul, bias)) into MatMulBiasAct;
+    // legacy and UIR backends agree bit for bit with direct execution.
+    let mut gu = Graph::new();
+    let ux = gu.input("x", &[2, 3], DType::F32).unwrap();
+    let uw = gu.constant(seeded(&[3, 4], 11));
+    let ub = gu.constant(seeded(&[4], 12));
+    let um = gu.matmul(ux, uw).unwrap();
+    let ua = gu.add_op(um, ub).unwrap();
+    let uy = gu.unary(ElemUnary::Relu, ua).unwrap();
+    gu.set_outputs(&[uy]).unwrap();
+    let xv = seeded(&[2, 3], 13);
+    let reference = run_graph(&gu, &[xv.clone()]).unwrap();
+
+    let mut c = CompiledGraph::compile(&gu).unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.report.passes.matmul_bias_act_fused, 1);
+    assert_eq!(c.report.passes.matmul_bias_fused, 0);
+    assert_eq!(c.graph.stats().matmul_biases, 1);
+    assert_eq!(c.graph.stats().matmuls, 0);
+    let classes = c.kernel_plan.class_counts();
+    assert!(
+        classes.contains_key(&KernelClass::MatMulBiasActF32Avx)
+            || classes.contains_key(&KernelClass::MatMulBiasActGeneric),
+        "{:?}",
+        classes
+    );
+    assert_eq!(c.kernel_plan.len(), 1);
+    let outs_legacy = c.run_legacy(&[xv.clone()]).unwrap();
+    assert_bit_equal(&outs_legacy[0], &reference[0]);
+    let stats_legacy = c.last_stats().unwrap().clone();
+    let misses = c.cache.misses();
+    let hits = c.cache.hits();
+    let outs_uir = c.run_uir(&[xv.clone()]).unwrap();
+    assert_bit_equal(&outs_legacy[0], &outs_uir[0]);
+    assert_eq!(stats_legacy, *c.last_stats().unwrap());
+    assert_eq!(c.cache.misses(), misses);
+    assert_eq!(c.cache.hits(), hits + c.kernel_plan.len());
+    let outs_again = c.run_legacy(&[xv.clone()]).unwrap();
+    assert_bit_equal(&outs_legacy[0], &outs_again[0]);
+    assert_eq!(c.cache.misses(), misses);
+
+    // UIR lowered from the compiled graph carries Inst::MatMulBiasAct.
+    let (module, opt) = compile_graph_to_uir(&c.graph).unwrap();
+    nyx_uir::verify(&module).unwrap();
+    assert!(
+        module.funcs[0].values.iter().any(|v| matches!(
+            v.inst,
+            nyx_uir::Inst::MatMulBiasAct {
+                act: nyx_uir::TensorUnaryOp::Relu,
+                ..
+            }
+        )),
+        "expected MatMulBiasAct in lowered UIR"
+    );
+    assert_eq!(opt.functions_processed, 1);
 }

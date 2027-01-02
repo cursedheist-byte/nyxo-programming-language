@@ -602,4 +602,105 @@ fn fused_f32_linear_mse_sgd_step_matches_composite_reference() {
         "sgd bias update",
     );
     assert_eq!(opt.step_count(), 1);
+
+    // The forward above populated the packed-B cache for the weight storage.
+    // The in-place plain SGD step must invalidate those panels: the next
+    // forward has to use the updated weights and match an independent fresh
+    // module built from a deep copy of them.
+    let updated_w = layer.weight.data();
+    let updated_b = layer.bias.as_ref().unwrap().data();
+    let fresh_w = Tensor::from_slice_f32(&[dout, din], &updated_w.to_vec_f32()).unwrap();
+    let fresh_b = Tensor::from_slice_f32(&[dout], &updated_b.to_vec_f32()).unwrap();
+    let fresh_layer = Linear::from_tensors(fresh_w, Some(fresh_b)).unwrap();
+    let x_after = Var::new(x_data.clone(), true);
+    let y_fresh = fresh_layer.forward(&x_after).unwrap();
+    let y_after = layer.forward(&x).unwrap();
+    bits_eq(
+        &y_after.data().to_vec_f32(),
+        &y_fresh.data().to_vec_f32(),
+        "linear forward after in-place sgd",
+    );
+}
+
+#[test]
+fn plain_f32_sgd_in_place_is_bit_exact_and_preserves_aliases() {
+    // Dense gradient layouts with lengths covering the AVX body and scalar tail.
+    for &n in &[1usize, 7, 8, 31, 64] {
+        let pvals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 1.5).collect();
+        let gvals: Vec<f32> = (0..n)
+            .map(|i| ((i * 7) % 11) as f32 * 0.125 - 0.5)
+            .collect();
+        let p = Parameter::new(
+            "p",
+            Var::leaf_requires_grad(Tensor::from_slice_f32(&[n], &pvals).unwrap()).unwrap(),
+        );
+        let alias = p.var.data();
+        let lr = 0.1f64;
+        let lr32 = lr as f32;
+        p.var
+            .set_grad(Some(Tensor::from_slice_f32(&[n], &gvals).unwrap()))
+            .unwrap();
+        let mut opt = Sgd::new(vec![p.clone()], lr).unwrap();
+        opt.step();
+        let got = p.data().to_vec_f32();
+        for i in 0..n {
+            let want = pvals[i] - gvals[i] * lr32;
+            assert_eq!(got[i].to_bits(), want.to_bits(), "dense n={n} elem {i}");
+        }
+        // A previously borrowed tensor alias must keep the pre-step values
+        // (copy-on-write) exactly like the old replace-tensor path.
+        let old = alias.to_vec_f32();
+        for i in 0..n {
+            assert_eq!(old[i].to_bits(), pvals[i].to_bits(), "alias n={n} elem {i}");
+        }
+        // The gradient tensor itself is untouched.
+        assert_eq!(
+            p.var.grad().unwrap().to_vec_f32(),
+            gvals,
+            "gradient mutated for n={n}"
+        );
+        assert_eq!(opt.step_count(), 1);
+    }
+
+    // Transposed 2-D gradient layout: logical shape [rows, cols], strides
+    // [1, rows] (the layout produced by Linear weight backward).
+    let rows = 5usize;
+    let cols = 7usize;
+    let pvals: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 5) % 17) as f32 * 0.1875 - 1.25)
+        .collect();
+    let base: Vec<f32> = (0..cols * rows)
+        .map(|i| ((i * 11) % 23) as f32 * 0.0625 - 0.75)
+        .collect();
+    let base_t = Tensor::from_slice_f32(&[cols, rows], &base).unwrap();
+    let g = base_t.transpose(0, 1).unwrap();
+    assert_eq!(g.shape(), &[rows, cols]);
+    assert_eq!(g.strides(), &[1, rows]);
+    assert!(!g.is_contiguous());
+    let logical_g = g.to_vec_f32();
+    let p = Parameter::new(
+        "w",
+        Var::leaf_requires_grad(Tensor::from_slice_f32(&[rows, cols], &pvals).unwrap()).unwrap(),
+    );
+    let alias = p.var.data();
+    let lr = 0.25f64;
+    let lr32 = lr as f32;
+    p.var.set_grad(Some(g)).unwrap();
+    let mut opt = Sgd::new(vec![p.clone()], lr).unwrap();
+    opt.step();
+    let got = p.data().to_vec_f32();
+    for j in 0..rows * cols {
+        let want = pvals[j] - logical_g[j] * lr32;
+        assert_eq!(
+            got[j].to_bits(),
+            want.to_bits(),
+            "transposed grad elem {j}: got {} want {}",
+            got[j],
+            want
+        );
+    }
+    let old = alias.to_vec_f32();
+    for j in 0..rows * cols {
+        assert_eq!(old[j].to_bits(), pvals[j].to_bits(), "transposed alias {j}");
+    }
 }

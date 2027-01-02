@@ -1137,3 +1137,485 @@ fn codegen_float_arithmetic_bit_parity() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Numeric builtin / cast parity (Iteration 8)
+// ---------------------------------------------------------------------------
+
+fn build_pair_builtin_fn(name: &str, op: Builtin, ty: Ty) -> Function {
+    let mut f = Function::new(name, &[("a", ty.clone()), ("b", ty.clone())], ty.clone());
+    let a = f.params[0];
+    let b = f.params[1];
+    let r = f.emit(
+        0,
+        Inst::Builtin {
+            op,
+            args: vec![a, b],
+        },
+        ty,
+    );
+    f.set_term(0, Term::Return(Some(r)));
+    f
+}
+
+fn build_unary_builtin_fn(name: &str, op: Builtin, ty: Ty) -> Function {
+    let mut f = Function::new(name, &[("x", ty.clone())], ty.clone());
+    let x = f.params[0];
+    let r = f.emit(0, Inst::Builtin { op, args: vec![x] }, ty);
+    f.set_term(0, Term::Return(Some(r)));
+    f
+}
+
+fn build_cast_fn(name: &str, from: Ty, to: Ty) -> Function {
+    let mut f = Function::new(name, &[("x", from)], to.clone());
+    let x = f.params[0];
+    let r = f.emit(
+        0,
+        Inst::Cast {
+            value: x,
+            to: to.clone(),
+        },
+        to,
+    );
+    f.set_term(0, Term::Return(Some(r)));
+    f
+}
+
+fn accumulate_int_call(
+    main: &mut Function,
+    b: BlockId,
+    acc: ValueId,
+    name: &str,
+    args: Vec<ValueId>,
+) -> ValueId {
+    let r = call(main, b, name, args, Ty::Int);
+    bin(main, b, BinOp::BitXor, acc, r, Ty::Int)
+}
+
+fn accumulate_float_call(
+    main: &mut Function,
+    b: BlockId,
+    acc: ValueId,
+    name: &str,
+    args: Vec<ValueId>,
+    ty: Ty,
+) -> ValueId {
+    let r = call(main, b, name, args, ty);
+    let ri = main.emit(
+        b,
+        Inst::Cast {
+            value: r,
+            to: Ty::Int,
+        },
+        Ty::Int,
+    );
+    bin(main, b, BinOp::BitXor, acc, ri, Ty::Int)
+}
+
+fn build_numeric_parity_module() -> Module {
+    let mut m = Module::new("numeric_parity");
+    for is64 in [true, false] {
+        let ty = if is64 { Ty::Float64 } else { Ty::Float32 };
+        let p = if is64 { "f64" } else { "f32" };
+        m.add_function(build_pair_builtin_fn(
+            &format!("{p}_min"),
+            Builtin::Min,
+            ty.clone(),
+        ));
+        m.add_function(build_pair_builtin_fn(
+            &format!("{p}_max"),
+            Builtin::Max,
+            ty.clone(),
+        ));
+        m.add_function(build_unary_builtin_fn(
+            &format!("{p}_abs"),
+            Builtin::Abs,
+            ty.clone(),
+        ));
+        m.add_function(build_unary_builtin_fn(
+            &format!("{p}_sqrt"),
+            Builtin::Sqrt,
+            ty.clone(),
+        ));
+        m.add_function(build_cast_fn(&format!("{p}_to_int"), ty.clone(), Ty::Int));
+        m.add_function(build_cast_fn(&format!("{p}_to_bool"), ty.clone(), Ty::Bool));
+        m.add_function(build_cast_fn(&format!("int_to_{p}"), Ty::Int, ty.clone()));
+        m.add_function(build_cast_fn(&format!("bool_to_{p}"), Ty::Bool, ty.clone()));
+    }
+    m.add_function(build_unary_builtin_fn("abs_i64", Builtin::Abs, Ty::Int));
+    m.add_function(build_cast_fn("f64_to_f32", Ty::Float64, Ty::Float32));
+    m.add_function(build_cast_fn("f32_to_f64", Ty::Float32, Ty::Float64));
+    m.add_function(build_cast_fn("int_to_bool", Ty::Int, Ty::Bool));
+    m.add_function(build_cast_fn("bool_to_int", Ty::Bool, Ty::Int));
+
+    // Whole-module AOT driver: exercises min/max, casts at NaN/saturation
+    // boundaries, abs and sqrt through real calls. Results are combined with
+    // XOR so the checksum is deterministic and never overflows.
+    let mut main = Function::new("main", &[], Ty::Int);
+    let b = 0;
+    let mut acc = int_const(&mut main, b, 0);
+
+    let a = f64_const(&mut main, b, 1.5);
+    let c = f64_const(&mut main, b, 2.5);
+    acc = accumulate_float_call(&mut main, b, acc, "f64_min", vec![a, c], Ty::Float64);
+    let a = f64_const(&mut main, b, 1.5);
+    let c = f64_const(&mut main, b, 2.5);
+    acc = accumulate_float_call(&mut main, b, acc, "f64_max", vec![a, c], Ty::Float64);
+    let qn = f64_const(&mut main, b, f64::from_bits(0x7ff8_0000_0000_0002));
+    let one = f64_const(&mut main, b, 1.0);
+    acc = accumulate_float_call(&mut main, b, acc, "f64_min", vec![qn, one], Ty::Float64);
+    let two = f64_const(&mut main, b, 2.5);
+    let qn2 = f64_const(&mut main, b, f64::from_bits(0x7ff8_0000_0000_0001));
+    acc = accumulate_float_call(&mut main, b, acc, "f64_max", vec![two, qn2], Ty::Float64);
+    let a32 = f32_const(&mut main, b, 3.75);
+    let b32 = f32_const(&mut main, b, -2.5);
+    acc = accumulate_float_call(&mut main, b, acc, "f32_min", vec![a32, b32], Ty::Float32);
+    let a32 = f32_const(&mut main, b, 3.75);
+    let b32 = f32_const(&mut main, b, -2.5);
+    acc = accumulate_float_call(&mut main, b, acc, "f32_max", vec![a32, b32], Ty::Float32);
+
+    for bits in [
+        0x7ff8_0000_0000_0001u64,
+        0x7ff0_0000_0000_0000u64,
+        0xfff0_0000_0000_0000u64,
+        0x43e0_0000_0000_0000u64, // 2^63 exactly
+        0x43df_ffff_ffff_ffffu64, // largest f64 below 2^63
+        0xc3e0_0000_0000_0000u64, // -2^63
+        0xc3e0_0000_0000_0001u64, // just below -2^63
+        0x8000_0000_0000_0000u64, // -0.0
+    ] {
+        let x = f64_const(&mut main, b, f64::from_bits(bits));
+        acc = accumulate_float_call(&mut main, b, acc, "f64_to_int", vec![x], Ty::Int);
+    }
+    for bits in [
+        0x7fc0_0001u32,
+        0x7f80_0000u32,
+        0xff80_0000u32,
+        0x5f00_0000u32, // 2^63 exactly in f32
+        0x5eff_ffffu32, // largest f32 below 2^63
+        0xdf00_0000u32, // -2^63 in f32
+        0xdf00_0001u32, // just below -2^63 in f32
+        0x8000_0000u32, // -0.0
+    ] {
+        let x = f32_const(&mut main, b, f32::from_bits(bits));
+        acc = accumulate_float_call(&mut main, b, acc, "f32_to_int", vec![x], Ty::Int);
+    }
+    let mn_int = int_const(&mut main, b, i64::MIN);
+    acc = accumulate_int_call(&mut main, b, acc, "abs_i64", vec![mn_int]);
+    let two_f = f64_const(&mut main, b, 2.0);
+    acc = accumulate_float_call(&mut main, b, acc, "f64_sqrt", vec![two_f], Ty::Float64);
+    let neg = f32_const(&mut main, b, -4.0);
+    let bv = call(&mut main, b, "f32_to_bool", vec![neg], Ty::Bool);
+    let bi = main.emit(
+        b,
+        Inst::Cast {
+            value: bv,
+            to: Ty::Int,
+        },
+        Ty::Int,
+    );
+    acc = bin(&mut main, b, BinOp::BitXor, acc, bi, Ty::Int);
+    let xf = int_const(&mut main, b, i64::MIN);
+    let xd = call(&mut main, b, "int_to_f64", vec![xf], Ty::Float64);
+    let xi = main.emit(
+        b,
+        Inst::Cast {
+            value: xd,
+            to: Ty::Int,
+        },
+        Ty::Int,
+    );
+    acc = bin(&mut main, b, BinOp::BitXor, acc, xi, Ty::Int);
+    main.set_term(b, Term::Return(Some(acc)));
+    m.add_function(main);
+    m.entry = Some("main".into());
+    finish(&mut m);
+    m
+}
+
+fn value_bits(v: &Value) -> Option<u64> {
+    match v {
+        Value::Float64(x) => Some(x.to_bits()),
+        Value::Float32(x) => Some(u64::from(x.to_bits())),
+        _ => None,
+    }
+}
+
+#[test]
+fn codegen_float_minmax_cast_and_builtin_parity() {
+    if !asm_x64::toolchain_available() {
+        eprintln!("skipping: ml64/ld toolchain not available on this host");
+        return;
+    }
+    let m = build_numeric_parity_module();
+    verify(&m).unwrap();
+    let mut opt = m.clone();
+    optimize(&mut opt).unwrap();
+    verify(&opt).unwrap();
+
+    let mut v64 = float_test_values64();
+    v64.extend([
+        9223372036854775808.0f64,
+        9223372036854774784.0f64,
+        -9223372036854775808.0f64,
+        -9223372036854777856.0f64,
+        2147483648.0f64,
+        -2147483649.0f64,
+        127.9f64,
+        -128.9f64,
+    ]);
+    let mut v32 = float_test_values32();
+    v32.extend([
+        f32::from_bits(0x5f00_0000),
+        f32::from_bits(0x5eff_ffff),
+        f32::from_bits(0xdf00_0000),
+        f32::from_bits(0xdf00_0001),
+        2147483648.0f32,
+        -2147483649.0f32,
+        127.9f32,
+        -128.9f32,
+    ]);
+
+    // Explicit expected bit patterns pin the Rust f64/f32 min/max semantics:
+    // lhs returned when rhs is NaN; rhs returned when lhs is NaN; lhs returned
+    // bitwise when both are NaN; rhs returned for equal values including +/-0.
+    let c64 = |s: &str| match s {
+        "q1" => 0x7ff8_0000_0000_0001u64,
+        "q2" => 0x7ff8_0000_0000_0002u64,
+        "snan" => 0x7ff0_0000_0000_0001u64,
+        "negq" => 0xfff8_0000_0000_0003u64,
+        "one" => 1.0f64.to_bits(),
+        "two" => 2.0f64.to_bits(),
+        "pz" => 0.0f64.to_bits(),
+        "nz" => (-0.0f64).to_bits(),
+        "inf" => f64::INFINITY.to_bits(),
+        "ninf" => f64::NEG_INFINITY.to_bits(),
+        _ => unreachable!(),
+    };
+    let minmax64: [(&str, u64, u64, u64, u64); 15] = [
+        ("q1_q2", c64("q1"), c64("q2"), c64("q1"), c64("q1")),
+        ("q2_q1", c64("q2"), c64("q1"), c64("q2"), c64("q2")),
+        ("snan_q1", c64("snan"), c64("q1"), c64("snan"), c64("snan")),
+        ("q1_snan", c64("q1"), c64("snan"), c64("q1"), c64("q1")),
+        ("negq_one", c64("negq"), c64("one"), c64("one"), c64("one")),
+        ("one_negq", c64("one"), c64("negq"), c64("one"), c64("one")),
+        ("pz_nz", c64("pz"), c64("nz"), c64("nz"), c64("nz")),
+        ("nz_pz", c64("nz"), c64("pz"), c64("pz"), c64("pz")),
+        ("pz_q1", c64("pz"), c64("q1"), c64("pz"), c64("pz")),
+        ("q1_pz", c64("q1"), c64("pz"), c64("pz"), c64("pz")),
+        ("one_two", c64("one"), c64("two"), c64("one"), c64("two")),
+        ("two_one", c64("two"), c64("one"), c64("one"), c64("two")),
+        ("inf_ninf", c64("inf"), c64("ninf"), c64("ninf"), c64("inf")),
+        ("ninf_inf", c64("ninf"), c64("inf"), c64("ninf"), c64("inf")),
+        ("q1_q1", c64("q1"), c64("q1"), c64("q1"), c64("q1")),
+    ];
+    let minmax32: [(&str, u32, u32, u32); 8] = [
+        ("q1_q2", 0x7fc0_0001, 0x7fc0_0002, 0x7fc0_0001),
+        ("q2_q1", 0x7fc0_0002, 0x7fc0_0001, 0x7fc0_0002),
+        ("snan_one", 0x7f80_0001, 1.0f32.to_bits(), 1.0f32.to_bits()),
+        ("one_snan", 1.0f32.to_bits(), 0x7f80_0001, 1.0f32.to_bits()),
+        (
+            "pz_nz",
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            (-0.0f32).to_bits(),
+        ),
+        (
+            "nz_pz",
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+        ),
+        ("negq_pz", 0xffc0_0003, 0.0f32.to_bits(), 0.0f32.to_bits()),
+        ("pz_negq", 0.0f32.to_bits(), 0xffc0_0003, 0.0f32.to_bits()),
+    ];
+
+    for (label, module) in [("raw", &m), ("opt", &opt)] {
+        let dir = temp_dir(&format!("numeric_{label}"));
+        let mut jit = jit_engine(module, &dir);
+        let mut interp = Interpreter::new(module);
+        for &op in &[Builtin::Min, Builtin::Max] {
+            let name64 = if op == Builtin::Min {
+                "f64_min"
+            } else {
+                "f64_max"
+            };
+            for &a in &v64 {
+                for &b in &v64 {
+                    let args = [Value::Float64(a), Value::Float64(b)];
+                    let ctx = format!(
+                        "{label} {name64}({:#018x}, {:#018x})",
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                    let want = interp.call(name64, &args).unwrap();
+                    let got = run_native(&mut jit, name64, &args);
+                    assert_same_value(&got, &want, &ctx);
+                    let expect = if op == Builtin::Min {
+                        a.min(b)
+                    } else {
+                        a.max(b)
+                    };
+                    assert_same_value(&want, &Value::Float64(expect), &format!("{ctx} expected"));
+                }
+            }
+            let name32 = if op == Builtin::Min {
+                "f32_min"
+            } else {
+                "f32_max"
+            };
+            for &a in &v32 {
+                for &b in &v32 {
+                    let args = [Value::Float32(a), Value::Float32(b)];
+                    let ctx = format!(
+                        "{label} {name32}({:#010x}, {:#010x})",
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                    let want = interp.call(name32, &args).unwrap();
+                    let got = run_native(&mut jit, name32, &args);
+                    assert_same_value(&got, &want, &ctx);
+                    let expect = if op == Builtin::Min {
+                        a.min(b)
+                    } else {
+                        a.max(b)
+                    };
+                    assert_same_value(&want, &Value::Float32(expect), &format!("{ctx} expected"));
+                }
+            }
+        }
+        for op_name in ["f64_min", "f64_max"] {
+            for &(tag, ab, bb, exp_min, exp_max) in &minmax64 {
+                let expected = if op_name == "f64_min" {
+                    exp_min
+                } else {
+                    exp_max
+                };
+                let args = [
+                    Value::Float64(f64::from_bits(ab)),
+                    Value::Float64(f64::from_bits(bb)),
+                ];
+                let want = interp.call(op_name, &args).unwrap();
+                let got = run_native(&mut jit, op_name, &args);
+                assert_eq!(
+                    value_bits(&want),
+                    Some(expected),
+                    "{label} {op_name} {tag} interpreter bits"
+                );
+                assert_eq!(
+                    value_bits(&got),
+                    Some(expected),
+                    "{label} {op_name} {tag} native bits"
+                );
+            }
+        }
+        for op_name in ["f32_min", "f32_max"] {
+            for &(tag, ab, bb, expected) in &minmax32 {
+                let args = [
+                    Value::Float32(f32::from_bits(ab)),
+                    Value::Float32(f32::from_bits(bb)),
+                ];
+                let want = interp.call(op_name, &args).unwrap();
+                let got = run_native(&mut jit, op_name, &args);
+                assert_eq!(
+                    value_bits(&want),
+                    Some(u64::from(expected)),
+                    "{label} {op_name} {tag} interpreter bits"
+                );
+                assert_eq!(
+                    value_bits(&got),
+                    Some(u64::from(expected)),
+                    "{label} {op_name} {tag} native bits"
+                );
+            }
+        }
+
+        for &x in &v64 {
+            for (name, want) in [
+                ("f64_abs", Value::Float64(x.abs())),
+                ("f64_sqrt", Value::Float64(x.sqrt())),
+                ("f64_to_int", Value::Int(x as i64)),
+                ("f64_to_bool", Value::Bool(x != 0.0)),
+                ("f64_to_f32", Value::Float32(x as f32)),
+            ] {
+                let args = [Value::Float64(x)];
+                let ctx = format!("{label} {name}({:#018x})", x.to_bits());
+                let interp_res = interp.call(name, &args).unwrap();
+                assert_same_value(&interp_res, &want, &format!("{ctx} interpreter expected"));
+                let got = run_native(&mut jit, name, &args);
+                assert_same_value(&got, &interp_res, &ctx);
+            }
+        }
+        for &x in &v32 {
+            for (name, want) in [
+                ("f32_abs", Value::Float32(x.abs())),
+                ("f32_sqrt", Value::Float32(x.sqrt())),
+                ("f32_to_int", Value::Int(x as i64)),
+                ("f32_to_bool", Value::Bool(x != 0.0)),
+                ("f32_to_f64", Value::Float64(x as f64)),
+            ] {
+                let args = [Value::Float32(x)];
+                let ctx = format!("{label} {name}({:#010x})", x.to_bits());
+                let interp_res = interp.call(name, &args).unwrap();
+                assert_same_value(&interp_res, &want, &format!("{ctx} interpreter expected"));
+                let got = run_native(&mut jit, name, &args);
+                assert_same_value(&got, &interp_res, &ctx);
+            }
+        }
+        let ints = [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1i64 << 53) - 1,
+            -(1i64 << 53),
+            -1_000_000_001,
+            -1,
+            0,
+            1,
+            1_000_000_001,
+            (1i64 << 53),
+            (1i64 << 53) + 1,
+            i64::MAX,
+        ];
+        for &x in &ints {
+            for (name, want) in [
+                ("int_to_f64", Value::Float64(x as f64)),
+                ("int_to_f32", Value::Float32(x as f32)),
+                ("int_to_bool", Value::Bool(x != 0)),
+                ("abs_i64", Value::Int(x.wrapping_abs())),
+            ] {
+                let args = [Value::Int(x)];
+                let ctx = format!("{label} {name}({x})");
+                let want_interp = interp.call(name, &args).unwrap();
+                assert_same_value(&want_interp, &want, &format!("{ctx} interpreter expected"));
+                let got = run_native(&mut jit, name, &args);
+                assert_same_value(&got, &want_interp, &ctx);
+            }
+        }
+        for b in [false, true] {
+            for (name, want) in [
+                ("bool_to_f64", Value::Float64(if b { 1.0 } else { 0.0 })),
+                ("bool_to_f32", Value::Float32(if b { 1.0 } else { 0.0 })),
+                ("bool_to_int", Value::Int(if b { 1 } else { 0 })),
+            ] {
+                let args = [Value::Bool(b)];
+                let ctx = format!("{label} {name}({b})");
+                let want_interp = interp.call(name, &args).unwrap();
+                assert_same_value(&want_interp, &want, &format!("{ctx} interpreter expected"));
+                let got = run_native(&mut jit, name, &args);
+                assert_same_value(&got, &want_interp, &ctx);
+            }
+        }
+        let entry = interp.run_entry(&[]).unwrap();
+        let expected_entry = match entry {
+            Value::Int(v) => v,
+            other => panic!("unexpected entry value {other:?}"),
+        };
+        let out = run_aot(module, &dir);
+        assert_eq!(
+            out,
+            expected_entry.to_string(),
+            "{label} AOT numeric entry output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

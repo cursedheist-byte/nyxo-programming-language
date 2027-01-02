@@ -26,13 +26,13 @@ pub mod vecmath;
 pub use nn_ops::{
     allclose, batch_norm, concat, conv2d, dot_flat, embedding, erf_approx, exp, gelu, layer_norm,
     leaky_relu, log, log_softmax, max_abs_diff, pool2d, relu, rms_norm, sigmoid, silu, softmax,
-    split, stack, tanh,
+    softmax_scaled, split, stack, tanh,
 };
 pub use ops::{
     abs, add, add_scalar, arange, argmax, clamp, compare_scalar, div, div_scalar, dot, equal, eye,
-    matmul, matmul_bias, max_all, max_axis, maximum, mean_all, mean_axis, min_all, min_axis,
-    minimum, mul, mul_scalar, neg, pow, pow_scalar, rand, randn, scalar_op, sqrt, sub, sub_scalar,
-    sum_all, sum_axis, unary_map, BinaryOp, CompareKind, Rng,
+    matmul, matmul_bias, matmul_bias_act, max_all, max_axis, maximum, mean_all, mean_axis, min_all,
+    min_axis, minimum, mul, mul_scalar, neg, pow, pow_scalar, rand, randn, scalar_op, sqrt, sub,
+    sub_scalar, sum_all, sum_axis, unary_map, BinaryOp, CompareKind, Rng,
 };
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
@@ -43,8 +43,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub use cpu::{
     configured_threads, detect_cpu, dot_f32, dot_f32_scalar, physical_cores, pool_stats,
-    probe_cuda, reset_pool_stats, CpuFeatures, CpuInfo, CudaDeviceInfo, CudaProbe, PoolStats,
-    ROW_PARALLEL_MIN_ELEMS,
+    probe_cuda, reset_pool_stats, CpuFeatures, CpuInfo, CudaDeviceInfo, CudaProbe, F32UnaryOp,
+    PoolStats, ROW_PARALLEL_MIN_ELEMS,
 };
 
 /// Alignment of every owned tensor buffer, in bytes.
@@ -1266,6 +1266,12 @@ impl Tensor {
     }
 
     pub(crate) fn storage_mut(&mut self) -> &mut Storage {
+        if Arc::strong_count(&self.storage) > 1 {
+            // A packed-panel cache entry may be the only extra owner; drop it
+            // first so the mutation can proceed in place, and so no cached
+            // panels can describe the old contents afterwards.
+            crate::ops::invalidate_packed_b_for_storage(Arc::as_ptr(&self.storage) as usize);
+        }
         Arc::make_mut(&mut self.storage)
     }
 
@@ -1385,6 +1391,19 @@ impl Tensor {
         out
     }
 
+    /// First logical element as f64, or `None` when the tensor is empty.
+    ///
+    /// The first row-major logical index is all zeros, so its storage location
+    /// is always `self.offset` regardless of strides or view layout.
+    #[inline]
+    pub fn first_f64(&self) -> Option<f64> {
+        if self.numel() == 0 {
+            None
+        } else {
+            Some(self.storage.get_f64(self.offset))
+        }
+    }
+
     /// Read all logical elements in row-major order as f64.
     pub fn to_vec_f64(&self) -> Vec<f64> {
         let n = self.numel();
@@ -1460,6 +1479,9 @@ impl Tensor {
         if !(self.is_contiguous() && self.offset == 0 && self.storage.len() == n) {
             *self = self.contiguous();
         }
+        if Arc::strong_count(&self.storage) > 1 {
+            crate::ops::invalidate_packed_b_for_storage(Arc::as_ptr(&self.storage) as usize);
+        }
         let st = Arc::make_mut(&mut self.storage);
         st.as_f32_slice_mut().map(|s| &mut s[..n])
     }
@@ -1473,6 +1495,9 @@ impl Tensor {
         let n = self.numel();
         if !(self.is_contiguous() && self.offset == 0 && self.storage.len() == n) {
             *self = self.contiguous();
+        }
+        if Arc::strong_count(&self.storage) > 1 {
+            crate::ops::invalidate_packed_b_for_storage(Arc::as_ptr(&self.storage) as usize);
         }
         let st = Arc::make_mut(&mut self.storage);
         st.as_f64_slice_mut().map(|s| &mut s[..n])

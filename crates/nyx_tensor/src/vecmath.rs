@@ -189,8 +189,8 @@ fn scalar_scalar(op: MathScalar, x: f64, s: f64) -> f64 {
     }
 }
 
-/// Apply `op` in place to every element of `buf` (f64).
-pub fn unary_f64(op: MathUnary, buf: &mut [f64]) {
+/// Serial reference kernel for [`unary_f64`] over one contiguous slice.
+fn unary_f64_slice(op: MathUnary, buf: &mut [f64]) {
     if buf.is_empty() {
         return;
     }
@@ -212,23 +212,39 @@ pub fn unary_f64(op: MathUnary, buf: &mut [f64]) {
     unary_f64_scalar(op, buf);
 }
 
+/// Apply `op` in place to every element of `buf` (f64).  Large slices are split
+/// into four-lane aligned chunks across the tensor pool; every element runs the
+/// same kernel and scalar tail as the serial path, so results are bit-identical
+/// for every length and team size.
+pub fn unary_f64(op: MathUnary, buf: &mut [f64]) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    let team = crate::cpu::elementwise_team(n);
+    if team <= 1 {
+        unary_f64_slice(op, buf);
+        return;
+    }
+    let ptr = buf.as_mut_ptr() as usize;
+    crate::cpu::parallel_chunks(n, team, 4, |start, end| {
+        // SAFETY: chunks are disjoint sub-ranges of the live mutable slice;
+        // `parallel_chunks` joins every worker before returning.
+        let part =
+            unsafe { std::slice::from_raw_parts_mut((ptr as *mut f64).add(start), end - start) };
+        unary_f64_slice(op, part);
+    });
+}
+
 fn unary_f64_scalar(op: MathUnary, buf: &mut [f64]) {
     for x in buf.iter_mut() {
         *x = unary_scalar(op, *x);
     }
 }
 
-/// `dst[i] = op(dst[i], rhs[i])` for equal-length f64 slices.
-pub fn binary_f64(op: MathBinary, dst: &mut [f64], rhs: &[f64]) {
+/// Serial reference kernel for [`binary_f64`] over one contiguous slice.
+fn binary_f64_slice(op: MathBinary, dst: &mut [f64], rhs: &[f64]) {
     let n = dst.len();
-    // Safe public API: the AVX kernels write `dst` and read `rhs` by pointer,
-    // so a short `rhs` must panic rather than cause out-of-bounds reads.
-    assert!(
-        rhs.len() >= n,
-        "binary_f64 requires rhs.len() >= dst.len() (got {} < {})",
-        rhs.len(),
-        n
-    );
     if n == 0 {
         return;
     }
@@ -254,8 +270,41 @@ pub fn binary_f64(op: MathBinary, dst: &mut [f64], rhs: &[f64]) {
     }
 }
 
-/// `buf[i] = op(buf[i], s)` for f64.
-pub fn scalar_f64(op: MathScalar, s: f64, buf: &mut [f64]) {
+/// `dst[i] = op(dst[i], rhs[i])` for equal-length f64 slices.  Large slices are
+/// split into four-lane aligned chunks across the tensor pool with identical
+/// per-element results.
+pub fn binary_f64(op: MathBinary, dst: &mut [f64], rhs: &[f64]) {
+    let n = dst.len();
+    // Safe public API: the AVX kernels write `dst` and read `rhs` by pointer,
+    // so a short `rhs` must panic rather than cause out-of-bounds reads.
+    assert!(
+        rhs.len() >= n,
+        "binary_f64 requires rhs.len() >= dst.len() (got {} < {})",
+        rhs.len(),
+        n
+    );
+    if n == 0 {
+        return;
+    }
+    let team = crate::cpu::elementwise_team(n);
+    if team <= 1 {
+        binary_f64_slice(op, dst, rhs);
+        return;
+    }
+    let dptr = dst.as_mut_ptr() as usize;
+    let rptr = rhs.as_ptr() as usize;
+    crate::cpu::parallel_chunks(n, team, 4, |start, end| {
+        let len = end - start;
+        // SAFETY: chunks are disjoint sub-ranges of the live slices; `dst` is
+        // exclusively borrowed and `rhs` is a shared borrow for the sync call.
+        let d = unsafe { std::slice::from_raw_parts_mut((dptr as *mut f64).add(start), len) };
+        let r = unsafe { std::slice::from_raw_parts((rptr as *const f64).add(start), len) };
+        binary_f64_slice(op, d, r);
+    });
+}
+
+/// Serial reference kernel for [`scalar_f64`] over one contiguous slice.
+fn scalar_f64_slice(op: MathScalar, s: f64, buf: &mut [f64]) {
     let n = buf.len();
     if n == 0 {
         return;
@@ -281,8 +330,29 @@ pub fn scalar_f64(op: MathScalar, s: f64, buf: &mut [f64]) {
     }
 }
 
-/// Clamp every element with the reference expression `x.max(lo).min(hi)`.
-pub fn clamp_f64(buf: &mut [f64], lo: f64, hi: f64) {
+/// `buf[i] = op(buf[i], s)` for f64.  Large slices are split into four-lane
+/// aligned chunks across the tensor pool with identical per-element results.
+pub fn scalar_f64(op: MathScalar, s: f64, buf: &mut [f64]) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    let team = crate::cpu::elementwise_team(n);
+    if team <= 1 {
+        scalar_f64_slice(op, s, buf);
+        return;
+    }
+    let ptr = buf.as_mut_ptr() as usize;
+    crate::cpu::parallel_chunks(n, team, 4, |start, end| {
+        // SAFETY: chunks are disjoint sub-ranges of the live mutable slice.
+        let part =
+            unsafe { std::slice::from_raw_parts_mut((ptr as *mut f64).add(start), end - start) };
+        scalar_f64_slice(op, s, part);
+    });
+}
+
+/// Serial reference kernel for [`clamp_f64`] over one contiguous slice.
+fn clamp_f64_slice(buf: &mut [f64], lo: f64, hi: f64) {
     let n = buf.len();
     if n == 0 {
         return;
@@ -305,6 +375,28 @@ pub fn clamp_f64(buf: &mut [f64], lo: f64, hi: f64) {
     for x in buf.iter_mut() {
         *x = clamp_scalar_f64(*x, lo, hi);
     }
+}
+
+/// Clamp every element with the reference expression `x.max(lo).min(hi)`.
+/// Large slices are split into four-lane aligned chunks across the tensor pool
+/// with identical per-element results.
+pub fn clamp_f64(buf: &mut [f64], lo: f64, hi: f64) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    let team = crate::cpu::elementwise_team(n);
+    if team <= 1 {
+        clamp_f64_slice(buf, lo, hi);
+        return;
+    }
+    let ptr = buf.as_mut_ptr() as usize;
+    crate::cpu::parallel_chunks(n, team, 4, |start, end| {
+        // SAFETY: chunks are disjoint sub-ranges of the live mutable slice.
+        let part =
+            unsafe { std::slice::from_raw_parts_mut((ptr as *mut f64).add(start), end - start) };
+        clamp_f64_slice(part, lo, hi);
+    });
 }
 
 /// Scalar reference for [`unary_f64`]: identical semantics to the slice
@@ -1621,6 +1713,151 @@ mod tests {
             f64_to_f32(&[1.0f64, 2.0], &mut [0.0f32]);
         }))
         .is_err());
+    }
+
+    fn parallel_sample(n: usize) -> Vec<f64> {
+        let specials = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            1.0e-300,
+            -1.0e-300,
+            700.0,
+            -700.0,
+            -745.0,
+            1.0e-9,
+            -1.0e-9,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+        ];
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            if i % 257 == 0 {
+                out.push(specials[(i / 257) % specials.len()]);
+            } else if i % 257 == 1 && n > 1 {
+                out.push((i as f64) * 0.37 - 3.0);
+            } else {
+                out.push(((i as f64) * 0.001_37).sin() * 12.0);
+            }
+        }
+        if n >= 4098 {
+            out[4095] = -0.0;
+            out[4096] = f64::NAN;
+            out[4097] = 1.0e-310;
+            out[n - 1] = -700.0;
+        }
+        out
+    }
+
+    #[test]
+    fn parallel_elementwise_is_bit_identical_to_serial_reference() {
+        if crate::cpu::physical_cores() > 1 {
+            assert!(crate::cpu::elementwise_team(16_384) > 1);
+        }
+        let sizes = [
+            0usize, 1, 3, 4, 5, 4095, 4096, 4097, 4103, 8191, 8192, 16_387, 20_003,
+        ];
+        let unary_ops = [
+            MathUnary::Neg,
+            MathUnary::Abs,
+            MathUnary::Sqrt,
+            MathUnary::Exp,
+            MathUnary::Log,
+            MathUnary::Tanh,
+            MathUnary::Sigmoid,
+            MathUnary::Relu,
+            MathUnary::Gelu,
+            MathUnary::Silu,
+        ];
+        let binary_ops = [
+            MathBinary::Add,
+            MathBinary::Sub,
+            MathBinary::Mul,
+            MathBinary::Div,
+            MathBinary::Pow,
+            MathBinary::Max,
+            MathBinary::Min,
+        ];
+        let scalar_ops = [
+            MathScalar::Add,
+            MathScalar::Sub,
+            MathScalar::Mul,
+            MathScalar::Div,
+            MathScalar::Pow,
+        ];
+        for &n in &sizes {
+            let base = parallel_sample(n);
+            for op in unary_ops {
+                let mut got = base.clone();
+                unary_f64(op, &mut got);
+                let mut want = base.clone();
+                unary_f64_slice(op, &mut want);
+                for i in 0..n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "unary {op:?} n={n} i={i} x={}",
+                        base[i]
+                    );
+                }
+            }
+            let rhs = parallel_sample(n).into_iter().rev().collect::<Vec<_>>();
+            for op in binary_ops {
+                let mut got = base.clone();
+                binary_f64(op, &mut got, &rhs);
+                let mut want = base.clone();
+                binary_f64_slice(op, &mut want, &rhs);
+                for i in 0..n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "binary {op:?} n={n} i={i} a={} b={}",
+                        base[i],
+                        rhs[i]
+                    );
+                }
+            }
+            for op in scalar_ops {
+                for &s in &[1.25, -0.375, 0.0, -2.0, 3.0] {
+                    let mut got = base.clone();
+                    scalar_f64(op, s, &mut got);
+                    let mut want = base.clone();
+                    scalar_f64_slice(op, s, &mut want);
+                    for i in 0..n {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want[i].to_bits(),
+                            "scalar {op:?} s={s} n={n} i={i} x={}",
+                            base[i]
+                        );
+                    }
+                }
+            }
+            for &(lo, hi) in &[
+                (-1.0, 1.5),
+                (0.0, f64::INFINITY),
+                (f64::NEG_INFINITY, 0.0),
+                (f64::NAN, 1.0),
+                (-1.0, f64::NAN),
+            ] {
+                let mut got = base.clone();
+                clamp_f64(&mut got, lo, hi);
+                let mut want = base.clone();
+                clamp_f64_slice(&mut want, lo, hi);
+                for i in 0..n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "clamp lo={lo} hi={hi} n={n} i={i} x={}",
+                        base[i]
+                    );
+                }
+            }
+        }
     }
 
     #[test]

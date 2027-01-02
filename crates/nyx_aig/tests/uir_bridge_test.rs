@@ -546,3 +546,194 @@ fn matmul_bias_lowers_and_matches_legacy_on_both_backends() {
         assert_eq!(u[0].to_raw_bytes(), legacy[0].to_raw_bytes());
     }
 }
+
+#[test]
+fn matmul_bias_act_lowers_and_matches_legacy_on_both_backends() {
+    let take = |shape: &[usize], seed: u64, dtype: DType| -> Tensor {
+        let t = seeded_f64(shape, seed);
+        match dtype {
+            DType::F32 => {
+                let vals: Vec<f32> = t.to_vec_f64().iter().map(|v| *v as f32).collect();
+                Tensor::from_slice_f32(shape, &vals).unwrap()
+            }
+            DType::F64 => t,
+            _ => panic!("unsupported test dtype"),
+        }
+    };
+    let uir_act = |a: ElemUnary| match a {
+        ElemUnary::Neg => nyx_uir::TensorUnaryOp::Neg,
+        ElemUnary::Abs => nyx_uir::TensorUnaryOp::Abs,
+        ElemUnary::Sqrt => nyx_uir::TensorUnaryOp::Sqrt,
+        ElemUnary::Exp => nyx_uir::TensorUnaryOp::Exp,
+        ElemUnary::Log => nyx_uir::TensorUnaryOp::Log,
+        ElemUnary::Tanh => nyx_uir::TensorUnaryOp::Tanh,
+        ElemUnary::Sigmoid => nyx_uir::TensorUnaryOp::Sigmoid,
+        ElemUnary::Relu => nyx_uir::TensorUnaryOp::Relu,
+        ElemUnary::Gelu => nyx_uir::TensorUnaryOp::Gelu,
+        ElemUnary::Silu => nyx_uir::TensorUnaryOp::Silu,
+    };
+    let all_acts = [
+        ElemUnary::Neg,
+        ElemUnary::Abs,
+        ElemUnary::Sqrt,
+        ElemUnary::Exp,
+        ElemUnary::Log,
+        ElemUnary::Tanh,
+        ElemUnary::Sigmoid,
+        ElemUnary::Relu,
+        ElemUnary::Gelu,
+        ElemUnary::Silu,
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        for act in all_acts {
+            // Direct MatMulBiasAct graph: raw lowering emits
+            // Inst::MatMulBiasAct and both backends match bit for bit.
+            let mut g = Graph::new();
+            let x = g.input("x", &[3, 4], dtype).unwrap();
+            let w = g.input("w", &[4, 5], dtype).unwrap();
+            let b = g.input("b", &[5], dtype).unwrap();
+            let y = g.matmul_bias_act(x, w, b, act).unwrap();
+            g.set_outputs(&[y]).unwrap();
+            let raw = graph_to_uir(&g).unwrap();
+            nyx_uir::verify(&raw).unwrap();
+            let want_act = uir_act(act);
+            assert!(
+                raw.funcs[0].values.iter().any(|v| matches!(
+                    v.inst,
+                    nyx_uir::Inst::MatMulBiasAct { act: a, .. } if a == want_act
+                )),
+                "MatMulBiasAct must lower to Inst::MatMulBiasAct ({:?} {:?})",
+                dtype,
+                act
+            );
+            let (module, _) = compile_graph_to_uir(&g).unwrap();
+            nyx_uir::verify(&module).unwrap();
+            assert!(
+                module.funcs[0].values.iter().any(|v| matches!(
+                    v.inst,
+                    nyx_uir::Inst::MatMulBiasAct { act: a, .. } if a == want_act
+                )),
+                "optimized UIR must preserve Inst::MatMulBiasAct ({:?} {:?})",
+                dtype,
+                act
+            );
+            let inputs = vec![
+                take(&[3, 4], 71, dtype),
+                take(&[4, 5], 72, dtype),
+                take(&[5], 73, dtype),
+            ];
+            let legacy = run_graph(&g, &inputs).unwrap();
+            let via_uir = run_graph_via_uir(&g, &inputs).unwrap();
+            assert_eq!(legacy[0].shape(), via_uir[0].shape());
+            assert_eq!(legacy[0].dtype(), via_uir[0].dtype());
+            assert_eq!(
+                legacy[0].to_raw_bytes(),
+                via_uir[0].to_raw_bytes(),
+                "MatMulBiasAct legacy/UIR mismatch for {:?} {:?}",
+                dtype,
+                act
+            );
+            let direct = nyx_tensor::matmul_bias_act(
+                &inputs[0],
+                &inputs[1],
+                &inputs[2],
+                match act {
+                    ElemUnary::Neg => nyx_tensor::F32UnaryOp::Neg,
+                    ElemUnary::Abs => nyx_tensor::F32UnaryOp::Abs,
+                    ElemUnary::Sqrt => nyx_tensor::F32UnaryOp::Sqrt,
+                    ElemUnary::Exp => nyx_tensor::F32UnaryOp::Exp,
+                    ElemUnary::Log => nyx_tensor::F32UnaryOp::Log,
+                    ElemUnary::Tanh => nyx_tensor::F32UnaryOp::Tanh,
+                    ElemUnary::Sigmoid => nyx_tensor::F32UnaryOp::Sigmoid,
+                    ElemUnary::Relu => nyx_tensor::F32UnaryOp::Relu,
+                    ElemUnary::Gelu => nyx_tensor::F32UnaryOp::Gelu,
+                    ElemUnary::Silu => nyx_tensor::F32UnaryOp::Silu,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                legacy[0].to_raw_bytes(),
+                direct.to_raw_bytes(),
+                "MatMulBiasAct tensor reference mismatch for {:?} {:?}",
+                dtype,
+                act
+            );
+
+            // Compiled unfused graph optimizes into MatMulBiasAct; both
+            // backends agree bit for bit with the direct node.
+            let mut gu = Graph::new();
+            let ux = gu.input("x", &[3, 4], dtype).unwrap();
+            let uw = gu.input("w", &[4, 5], dtype).unwrap();
+            let ub = gu.input("b", &[5], dtype).unwrap();
+            let um = gu.matmul(ux, uw).unwrap();
+            let ua = gu.add_op(um, ub).unwrap();
+            let uy = gu.unary(act, ua).unwrap();
+            gu.set_outputs(&[uy]).unwrap();
+            let mut compiled = CompiledGraph::compile(&gu).unwrap();
+            assert_eq!(
+                compiled.report.passes.matmul_bias_act_fused, 1,
+                "{:?} {:?}",
+                dtype, act
+            );
+            assert_eq!(compiled.graph.stats().matmul_biases, 1);
+            assert_eq!(compiled.graph.stats().matmuls, 0);
+            let l = compiled.run_legacy(&inputs).unwrap();
+            let u = compiled.run_uir(&inputs).unwrap();
+            assert_eq!(
+                l[0].to_raw_bytes(),
+                legacy[0].to_raw_bytes(),
+                "compiled legacy mismatch for {:?} {:?}",
+                dtype,
+                act
+            );
+            assert_eq!(
+                u[0].to_raw_bytes(),
+                legacy[0].to_raw_bytes(),
+                "compiled UIR mismatch for {:?} {:?}",
+                dtype,
+                act
+            );
+        }
+    }
+
+    // Broadcast [1, n] bias, same-shape bias, batched matmul and 1-D
+    // contraction all lower and stay bit-exact across backends.
+    let shapes: [(&[usize], &[usize], &[usize], ElemUnary); 4] = [
+        (&[3, 4], &[4, 5], &[1, 5], ElemUnary::Relu),
+        (&[3, 4], &[4, 5], &[3, 5], ElemUnary::Gelu),
+        (&[2, 3, 4], &[4, 5], &[5], ElemUnary::Tanh),
+        (&[4], &[4], &[], ElemUnary::Sigmoid),
+    ];
+    for (a_shape, b_shape, bias_shape, act) in shapes {
+        let mut g = Graph::new();
+        let x = g.input("x", a_shape, DType::F32).unwrap();
+        let w = g.input("w", b_shape, DType::F32).unwrap();
+        let b = g.input("b", bias_shape, DType::F32).unwrap();
+        let y = g.matmul_bias_act(x, w, b, act).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let raw = graph_to_uir(&g).unwrap();
+        nyx_uir::verify(&raw).unwrap();
+        assert!(
+            raw.funcs[0].values.iter().any(|v| matches!(
+                v.inst,
+                nyx_uir::Inst::MatMulBiasAct { act: a, .. } if a == uir_act(act)
+            )),
+            "lowering lost MatMulBiasAct for {:?}",
+            (a_shape, b_shape, bias_shape, act)
+        );
+        let mut inputs = vec![take(a_shape, 91, DType::F32), take(b_shape, 92, DType::F32)];
+        inputs.push(if bias_shape.is_empty() {
+            Tensor::scalar(2.25, DType::F32)
+        } else {
+            take(bias_shape, 93, DType::F32)
+        });
+        let legacy = run_graph(&g, &inputs).unwrap();
+        let via_uir = run_graph_via_uir(&g, &inputs).unwrap();
+        assert_eq!(
+            legacy[0].to_raw_bytes(),
+            via_uir[0].to_raw_bytes(),
+            "shape-case legacy/UIR mismatch for {:?}",
+            (a_shape, b_shape, bias_shape, act)
+        );
+    }
+}

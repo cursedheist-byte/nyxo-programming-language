@@ -702,6 +702,101 @@ pub fn mean_all(a: &Var) -> VResult<Var> {
     }))
 }
 
+/// Materialise the MSE input gradients in one pass.  Each element performs
+/// the same IEEE-754 f32 sequence as the per-input closures
+/// (`d = pred - target; t = scale * d; grad = t + t`, negated for `target`),
+/// without allocating a closure-backed tensor per operand when both operands
+/// require gradients.
+fn fill_mse_grads(
+    shape: &[usize],
+    ps: &[f32],
+    ts: &[f32],
+    scalar_s: Option<f32>,
+    gs: &[f32],
+    need_p: bool,
+    need_t: bool,
+) -> VResult<(Option<Tensor>, Option<Tensor>)> {
+    let n = ps.len();
+    debug_assert_eq!(ts.len(), n);
+    // SAFETY: the loops below write every element of each allocated buffer
+    // before it is wrapped in a returned Tensor.
+    let mut pgrad = if need_p {
+        Some(unsafe { Tensor::uninit_f32(shape) })
+    } else {
+        None
+    };
+    let mut tgrad = if need_t {
+        Some(unsafe { Tensor::uninit_f32(shape) })
+    } else {
+        None
+    };
+    match (pgrad.as_mut(), tgrad.as_mut()) {
+        (Some(pg), Some(tg)) => {
+            let po = pg
+                .as_f32_slice_mut()
+                .ok_or_else(|| AutogradError::Invalid("internal: F32 gradient buffer".into()))?;
+            let to = tg
+                .as_f32_slice_mut()
+                .ok_or_else(|| AutogradError::Invalid("internal: F32 gradient buffer".into()))?;
+            if let Some(s) = scalar_s {
+                for i in 0..n {
+                    let d = ps[i] - ts[i];
+                    let t = s * d;
+                    let v = t + t;
+                    po[i] = v;
+                    to[i] = -v;
+                }
+            } else {
+                for i in 0..n {
+                    let d = ps[i] - ts[i];
+                    let t = gs[i] * d;
+                    let v = t + t;
+                    po[i] = v;
+                    to[i] = -v;
+                }
+            }
+        }
+        (Some(pg), None) => {
+            let po = pg
+                .as_f32_slice_mut()
+                .ok_or_else(|| AutogradError::Invalid("internal: F32 gradient buffer".into()))?;
+            if let Some(s) = scalar_s {
+                for i in 0..n {
+                    let d = ps[i] - ts[i];
+                    let t = s * d;
+                    po[i] = t + t;
+                }
+            } else {
+                for i in 0..n {
+                    let d = ps[i] - ts[i];
+                    let t = gs[i] * d;
+                    po[i] = t + t;
+                }
+            }
+        }
+        (None, Some(tg)) => {
+            let to = tg
+                .as_f32_slice_mut()
+                .ok_or_else(|| AutogradError::Invalid("internal: F32 gradient buffer".into()))?;
+            if let Some(s) = scalar_s {
+                for i in 0..n {
+                    let d = ps[i] - ts[i];
+                    let t = s * d;
+                    to[i] = -(t + t);
+                }
+            } else {
+                for i in 0..n {
+                    let d = ps[i] - ts[i];
+                    let t = gs[i] * d;
+                    to[i] = -(t + t);
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    Ok((pgrad, tgrad))
+}
+
 /// Mean squared error between same-shape predictions and targets.
 ///
 /// Contiguous CPU F32 tensors take a fused single-node path: the forward
@@ -821,7 +916,7 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                     "internal: contiguous F32 target slice unavailable".to_string(),
                 )
             })?;
-            if scalar_loss {
+            let (scalar_s, gs_for_elem) = if scalar_loss {
                 if gs.len() != 1 {
                     return Err(AutogradError::Shape(format!(
                         "mse_loss scalar gradient has {} elements",
@@ -829,27 +924,7 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                     )));
                 }
                 let g0 = gs[0];
-                let s = if mean { g0 / count_f32 } else { g0 };
-                let mut grads = Vec::with_capacity(2);
-                if need_p {
-                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
-                        let d = ps[i] - ts[i];
-                        let t = s * d;
-                        t + t
-                    })));
-                } else {
-                    grads.push(None);
-                }
-                if need_t {
-                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
-                        let d = ps[i] - ts[i];
-                        let t = s * d;
-                        -(t + t)
-                    })));
-                } else {
-                    grads.push(None);
-                }
-                Ok(grads)
+                (Some(if mean { g0 / count_f32 } else { g0 }), &[][..])
             } else {
                 if gs.len() != count {
                     return Err(AutogradError::Shape(format!(
@@ -858,27 +933,14 @@ pub fn mse_loss(pred: &Var, target: &Var, reduction: &str) -> VResult<Var> {
                         count
                     )));
                 }
-                let mut grads = Vec::with_capacity(2);
-                if need_p {
-                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
-                        let d = ps[i] - ts[i];
-                        let t = gs[i] * d;
-                        t + t
-                    })));
-                } else {
-                    grads.push(None);
-                }
-                if need_t {
-                    grads.push(Some(Tensor::from_fn_f32(pd.shape(), |i| {
-                        let d = ps[i] - ts[i];
-                        let t = gs[i] * d;
-                        -(t + t)
-                    })));
-                } else {
-                    grads.push(None);
-                }
-                Ok(grads)
-            }
+                (None, gs)
+            };
+            let (gp, gt) =
+                fill_mse_grads(pd.shape(), ps, ts, scalar_s, gs_for_elem, need_p, need_t)?;
+            let mut grads = Vec::with_capacity(2);
+            grads.push(gp);
+            grads.push(gt);
+            Ok(grads)
         },
     ))
 }

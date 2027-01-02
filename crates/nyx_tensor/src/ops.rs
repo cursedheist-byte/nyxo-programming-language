@@ -1,5 +1,6 @@
 //! Elementwise kernels, reductions, matrix multiplication and random fills.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cpu;
@@ -864,6 +865,8 @@ fn matmul_generic_2d(
 // ---------------------------------------------------------------------------
 
 struct PackedBEntry {
+    /// `Arc::as_ptr` identity of the source storage allocation.
+    storage_id: usize,
     ptr: usize,
     elems: usize,
     k: usize,
@@ -871,9 +874,10 @@ struct PackedBEntry {
     transposed: bool,
     packed: Arc<Vec<f32>>,
     /// Pins the source allocation so its address cannot be reused while the
-    /// cache entry is alive.  Copy-on-write mutations in `Tensor::storage_mut`
-    /// clone the storage once a cache entry shares it, so stale data is never
-    /// observed.
+    /// cache entry is alive.  Every mutable accessor invalidates the entries
+    /// for its storage before mutating (see `invalidate_packed_b_for_storage`),
+    /// so a cached packed panel can never outlive a mutation of its source
+    /// while the pin keeps the slice address stable for cache hits.
     _pin: Arc<Storage>,
 }
 
@@ -884,6 +888,52 @@ const PACKED_B_MIN_BYTES: usize = 8 * 1024;
 fn packed_b_cache() -> &'static Mutex<Vec<PackedBEntry>> {
     static CACHE: OnceLock<Mutex<Vec<PackedBEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Number of live cache entries, read lock-free by mutable tensor accessors so
+/// mutations while the cache is empty never touch the cache mutex.
+static PACKED_B_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Drop every packed-panel cache entry derived from `storage_id` (the
+/// `Arc::as_ptr` identity of the tensor storage).  `Tensor` mutation paths call
+/// this before `Arc::make_mut`, so an in-place update (for example an optimiser
+/// step on a parameter whose panels were cached by a previous forward pass)
+/// cannot read stale packed data, while the pin held by this cache is dropped
+/// first so a mutation with no other owner proceeds without a copy.
+pub(crate) fn invalidate_packed_b_for_storage(storage_id: usize) {
+    if PACKED_B_ENTRIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut guard = packed_b_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let before = guard.len();
+    guard.retain(|e| e.storage_id != storage_id);
+    if guard.len() != before {
+        PACKED_B_ENTRIES.store(guard.len(), Ordering::Relaxed);
+    }
+}
+
+/// Non-inserting packed-panel cache lookup.  `b` is the row-major `[k, n]`
+/// buffer when `transposed` is false, or the row-major `[n, k]` buffer whose
+/// transpose is the logical `[k, n]` operand when `transposed` is true.  Only
+/// operands with `n % 16 == 0` and at least [`PACKED_B_MIN_BYTES`] bytes are
+/// cacheable; a hit refreshes the entry's LRU position.
+fn lookup_packed_b(b: &[f32], k: usize, n: usize, transposed: bool) -> Option<Arc<Vec<f32>>> {
+    if k == 0 || n == 0 || n % 16 != 0 {
+        return None;
+    }
+    let elems = k * n;
+    if elems * 4 < PACKED_B_MIN_BYTES || b.len() < elems {
+        return None;
+    }
+    let ptr = b.as_ptr() as usize;
+    let mut guard = packed_b_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|e| {
+        e.ptr == ptr && e.elems == elems && e.k == k && e.n == n && e.transposed == transposed
+    })?;
+    let entry = guard.remove(pos);
+    let packed = Arc::clone(&entry.packed);
+    guard.push(entry);
+    Some(packed)
 }
 
 /// Packed-B cache lookup.  With `transposed=false`, `b` is the row-major
@@ -906,6 +956,7 @@ fn get_packed_b(
         return None;
     }
     let ptr = b.as_ptr() as usize;
+    let storage_id = Arc::as_ptr(&storage) as usize;
     {
         let mut guard = packed_b_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|e| {
@@ -932,6 +983,7 @@ fn get_packed_b(
         return Some(existing);
     }
     guard.push(PackedBEntry {
+        storage_id,
         ptr,
         elems,
         k,
@@ -945,6 +997,7 @@ fn get_packed_b(
         let removed = guard.remove(0);
         total = total.saturating_sub(removed.packed.len() * 4);
     }
+    PACKED_B_ENTRIES.store(guard.len(), Ordering::Relaxed);
     Some(packed)
 }
 
@@ -970,10 +1023,15 @@ fn gemm_packed_opt(
     n_pad: usize,
     n_out: usize,
     bias: Option<&[f32]>,
+    act: Option<cpu::F32UnaryOp>,
 ) {
-    match bias {
-        Some(bv) => cpu::gemm_f32_packed_panels_bias(a, packed, c, m, k, n_pad, n_out, bv),
-        None => cpu::gemm_f32_packed_panels(a, packed, c, m, k, n_pad, n_out),
+    match (bias, act) {
+        (Some(bv), Some(op)) => {
+            cpu::gemm_f32_packed_panels_bias_act(a, packed, c, m, k, n_pad, n_out, bv, op)
+        }
+        (Some(bv), None) => cpu::gemm_f32_packed_panels_bias(a, packed, c, m, k, n_pad, n_out, bv),
+        (None, None) => cpu::gemm_f32_packed_panels(a, packed, c, m, k, n_pad, n_out),
+        (None, Some(_)) => unreachable!("fused activation epilogue requires a bias"),
     }
 }
 
@@ -985,10 +1043,13 @@ fn gemm_dense_opt(
     k: usize,
     n: usize,
     bias: Option<&[f32]>,
+    act: Option<cpu::F32UnaryOp>,
 ) {
-    match bias {
-        Some(bv) => cpu::gemm_f32_bias(a, b, c, m, k, n, bv),
-        None => cpu::gemm_f32(a, b, c, m, k, n),
+    match (bias, act) {
+        (Some(bv), Some(op)) => cpu::gemm_f32_bias_act(a, b, c, m, k, n, bv, op),
+        (Some(bv), None) => cpu::gemm_f32_bias(a, b, c, m, k, n, bv),
+        (None, None) => cpu::gemm_f32(a, b, c, m, k, n),
+        (None, Some(_)) => unreachable!("fused activation epilogue requires a bias"),
     }
 }
 
@@ -1004,6 +1065,19 @@ fn matmul_2d_dtype_bias(
     n: usize,
     out_dtype: DType,
     bias: Option<&[f32]>,
+) -> Tensor {
+    matmul_2d_dtype_bias_act(a, b, m, k, n, out_dtype, bias, None)
+}
+
+fn matmul_2d_dtype_bias_act(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    k: usize,
+    n: usize,
+    out_dtype: DType,
+    bias: Option<&[f32]>,
+    act: Option<cpu::F32UnaryOp>,
 ) -> Tensor {
     if out_dtype == DType::F32
         && a.dtype() == DType::F32
@@ -1039,13 +1113,19 @@ fn matmul_2d_dtype_bias(
                 let bslice = &bfull[b.offset..b.offset + k * n];
                 if let Some(packed) = get_packed_b(Arc::clone(&b.storage), bslice, k, n, false) {
                     if a_transposed {
-                        match bias {
-                            Some(bv) => cpu::gemm_f32_a_transposed_packed_bias(
+                        match (bias, act) {
+                            (Some(bv), Some(op)) => cpu::gemm_f32_a_transposed_packed_bias_act(
+                                afull, a.offset, &packed, out, m, k, n, bv, op,
+                            ),
+                            (Some(bv), None) => cpu::gemm_f32_a_transposed_packed_bias(
                                 afull, a.offset, &packed, out, m, k, n, bv,
                             ),
-                            None => cpu::gemm_f32_a_transposed_packed(
+                            (None, None) => cpu::gemm_f32_a_transposed_packed(
                                 afull, a.offset, &packed, out, m, k, n,
                             ),
+                            (None, Some(_)) => {
+                                unreachable!("fused activation epilogue requires a bias")
+                            }
                         }
                     } else if a_contig {
                         gemm_packed_opt(
@@ -1057,12 +1137,23 @@ fn matmul_2d_dtype_bias(
                             n,
                             n,
                             bias,
+                            act,
                         );
                     } else {
                         let ac = a.contiguous();
                         let av = ac.storage.as_f32_slice().expect("contiguous F32 storage");
                         let a_off = ac.offset;
-                        gemm_packed_opt(&av[a_off..a_off + m * k], &packed, out, m, k, n, n, bias);
+                        gemm_packed_opt(
+                            &av[a_off..a_off + m * k],
+                            &packed,
+                            out,
+                            m,
+                            k,
+                            n,
+                            n,
+                            bias,
+                            act,
+                        );
                     }
                     done = true;
                 }
@@ -1078,6 +1169,7 @@ fn matmul_2d_dtype_bias(
                         n,
                         n,
                         bias,
+                        act,
                     );
                     done = true;
                 }
@@ -1095,6 +1187,7 @@ fn matmul_2d_dtype_bias(
                         k,
                         n,
                         bias,
+                        act,
                     );
                 } else if a_contig {
                     let bc = b.contiguous();
@@ -1108,6 +1201,7 @@ fn matmul_2d_dtype_bias(
                         k,
                         n,
                         bias,
+                        act,
                     );
                 } else if b_contig {
                     let ac = a.contiguous();
@@ -1121,6 +1215,7 @@ fn matmul_2d_dtype_bias(
                         k,
                         n,
                         bias,
+                        act,
                     );
                 } else {
                     let ac = a.contiguous();
@@ -1137,6 +1232,7 @@ fn matmul_2d_dtype_bias(
                         k,
                         n,
                         bias,
+                        act,
                     );
                 }
             }
@@ -1144,7 +1240,7 @@ fn matmul_2d_dtype_bias(
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
     if out_dtype == DType::F64 && a.dtype() == DType::F64 && b.dtype() == DType::F64 {
-        debug_assert!(bias.is_none());
+        debug_assert!(bias.is_none() && act.is_none());
         let ac = a.contiguous();
         let bc = b.contiguous();
         let av = ac.to_vec_f64();
@@ -1153,8 +1249,67 @@ fn matmul_2d_dtype_bias(
         let storage = Storage::F64(AlignedVec::from_slice(&out));
         return Tensor::from_storage(storage, vec![m, n], vec![n, 1], 0, Device::Cpu);
     }
-    debug_assert!(bias.is_none());
+    debug_assert!(bias.is_none() && act.is_none());
     matmul_generic_2d(a, b, m, k, n, out_dtype)
+}
+
+/// Finish the packed-X linear fast path: run the kernel into a fresh
+/// uninitialised output buffer and wrap it with the broadcast batch shape.
+fn linear_packed_x_out(
+    packed_xt: &[f32],
+    wslice: &[f32],
+    x: &Tensor,
+    bias: Option<&Tensor>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Tensor {
+    // SAFETY: `linear_f32_packed_xt*` writes every one of the m*n elements
+    // before the storage is exposed.
+    let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
+    {
+        let out = storage.as_f32_slice_mut().expect("F32 output storage");
+        match bias {
+            Some(b) => {
+                let bslice = b.as_f32_slice().expect("contiguous F32 bias");
+                cpu::linear_f32_packed_xt_bias(packed_xt, wslice, out, m, k, n, bslice);
+            }
+            None => cpu::linear_f32_packed_xt(packed_xt, wslice, out, m, k, n),
+        }
+    }
+    let mut out_shape = x.shape[..x.ndim() - 1].to_vec();
+    out_shape.push(n);
+    let strides = contiguous_strides(&out_shape);
+    Tensor::from_storage(storage, out_shape, strides, 0, Device::Cpu)
+}
+
+/// Finish the packed-B linear fast path.
+fn linear_packed_b_out(
+    xslice: &[f32],
+    packed: &[f32],
+    x: &Tensor,
+    bias: Option<&Tensor>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Tensor {
+    // SAFETY: `gemm_f32_packed_panels*` writes every one of the m*n elements
+    // before the storage is exposed.
+    let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
+    {
+        let out = storage.as_f32_slice_mut().expect("F32 output storage");
+        match bias {
+            Some(b) => {
+                let bslice = b.as_f32_slice().expect("contiguous F32 bias");
+                cpu::gemm_f32_packed_panels_bias(xslice, packed, out, m, k, n, n, bslice);
+            }
+            None => cpu::gemm_f32_packed_panels(xslice, packed, out, m, k, n, n),
+        }
+    }
+    let mut out_shape = x.shape[..x.ndim() - 1].to_vec();
+    out_shape.push(n);
+    let strides = contiguous_strides(&out_shape);
+    Tensor::from_storage(storage, out_shape, strides, 0, Device::Cpu)
 }
 
 /// Fused affine/linear forward: `y = x @ weight^T + bias`, matching
@@ -1216,29 +1371,65 @@ pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tens
         let wfull = weight.storage.as_f32_slice().expect("F32 storage");
         let xslice = &xfull[x.offset..x.offset + m * k];
         let wslice = &wfull[weight.offset..weight.offset + k * n];
-        if let Some(packed) = get_packed_b(Arc::clone(&weight.storage), wslice, k, n, true) {
-            // SAFETY: `gemm_f32_packed_panels` writes every one of the m*n
-            // elements before the buffer is exposed.
-            let mut storage = Storage::F32(unsafe { AlignedVec::uninit(m * n) });
-            {
-                let out = storage.as_f32_slice_mut().expect("F32 output storage");
-                match bias {
-                    Some(b) => {
-                        let bslice = b.as_f32_slice().expect("contiguous F32 bias");
-                        cpu::gemm_f32_packed_panels_bias(xslice, &packed, out, m, k, n, n, bslice);
-                    }
-                    None => cpu::gemm_f32_packed_panels(xslice, &packed, out, m, k, n, n),
-                }
+        // Cache-augmented dispatch.  The packed-X layout is cached by storage
+        // identity and invalidated by the same mutation hooks as packed B.
+        // A cached activation transpose pays off when the same batch is fed
+        // repeatedly while weights change in place every step (training
+        // loops); a cached weight transpose pays off when one weight is
+        // applied to fresh inputs every call (inference).  Probe both caches
+        // without packing, then on a cold pair warm both entries once so the
+        // next call reveals which operand is actually being reused.
+        let x_cacheable = m >= 16 && m % 16 == 0 && k >= 4;
+        if x_cacheable {
+            if let Some(packed_xt) = lookup_packed_b(xslice, k, m, true) {
+                return Ok(linear_packed_x_out(
+                    packed_xt.as_slice(),
+                    wslice,
+                    x,
+                    bias,
+                    m,
+                    k,
+                    n,
+                ));
             }
-            let mut out_shape = x.shape[..x.ndim() - 1].to_vec();
-            out_shape.push(n);
-            let strides = contiguous_strides(&out_shape);
-            return Ok(Tensor::from_storage(
-                storage,
-                out_shape,
-                strides,
-                0,
-                Device::Cpu,
+        }
+        if let Some(packed) = lookup_packed_b(wslice, k, n, true) {
+            return Ok(linear_packed_b_out(
+                xslice,
+                packed.as_slice(),
+                x,
+                bias,
+                m,
+                k,
+                n,
+            ));
+        }
+        if x_cacheable {
+            // Cold activations and weights: populate both caches.  If the
+            // activation is too small to cache, the weight path below handles
+            // it.
+            let _ = get_packed_b(Arc::clone(&weight.storage), wslice, k, n, true);
+            if let Some(packed_xt) = get_packed_b(Arc::clone(&x.storage), xslice, k, m, true) {
+                return Ok(linear_packed_x_out(
+                    packed_xt.as_slice(),
+                    wslice,
+                    x,
+                    bias,
+                    m,
+                    k,
+                    n,
+                ));
+            }
+        }
+        if let Some(packed) = get_packed_b(Arc::clone(&weight.storage), wslice, k, n, true) {
+            return Ok(linear_packed_b_out(
+                xslice,
+                packed.as_slice(),
+                x,
+                bias,
+                m,
+                k,
+                n,
             ));
         }
     }
@@ -1283,6 +1474,73 @@ pub fn matmul_bias(a: &Tensor, b: &Tensor, bias: &Tensor) -> Result<Tensor> {
     }
     let y = matmul(a, b)?;
     add(&y, bias)
+}
+
+/// Apply a standalone elementwise activation tensor op, matching the exact
+/// unfused kernel (including dtype promotion and layout handling) bit-for-bit.
+fn apply_activation(a: &Tensor, act: cpu::F32UnaryOp) -> Result<Tensor> {
+    use crate::nn_ops;
+    match act {
+        cpu::F32UnaryOp::Neg => neg(a),
+        cpu::F32UnaryOp::Abs => abs(a),
+        cpu::F32UnaryOp::Sqrt => sqrt(a),
+        cpu::F32UnaryOp::Exp => nn_ops::exp(a),
+        cpu::F32UnaryOp::Log => nn_ops::log(a),
+        cpu::F32UnaryOp::Tanh => nn_ops::tanh(a),
+        cpu::F32UnaryOp::Sigmoid => nn_ops::sigmoid(a),
+        cpu::F32UnaryOp::Relu => nn_ops::relu(a),
+        cpu::F32UnaryOp::Gelu => nn_ops::gelu(a, false),
+        cpu::F32UnaryOp::Silu => nn_ops::silu(a),
+    }
+}
+
+/// Fused matrix multiply with broadcast bias and activation epilogue:
+/// `matmul_bias_act(a, b, bias, act) == act(matmul_bias(a, b, bias))`
+/// bit-for-bit.
+///
+/// The fast path handles CPU F32 2-D x 2-D products with a contiguous
+/// per-column bias of shape `[n]` or `[1, n]`: the bias add and activation
+/// both execute inside the GEMM microkernel epilogue after the full k
+/// reduction.  Every other dtype, rank, layout or bias shape falls back to
+/// the exact unfused `matmul_bias` followed by the matching standalone
+/// activation op, preserving errors, promotion and NaN semantics.
+pub fn matmul_bias_act(
+    a: &Tensor,
+    b: &Tensor,
+    bias: &Tensor,
+    act: cpu::F32UnaryOp,
+) -> Result<Tensor> {
+    if a.ndim() == 2
+        && b.ndim() == 2
+        && a.dtype() == DType::F32
+        && b.dtype() == DType::F32
+        && bias.dtype() == DType::F32
+        && a.device() == Device::Cpu
+        && b.device() == Device::Cpu
+        && bias.device() == Device::Cpu
+    {
+        let m = a.shape[0];
+        let k = a.shape[1];
+        let n = b.shape[1];
+        let per_column = (bias.ndim() == 1 && bias.shape[0] == n)
+            || (bias.ndim() == 2 && bias.shape[0] == 1 && bias.shape[1] == n);
+        if b.shape[0] == k && per_column {
+            if let Some(bs) = bias.as_f32_slice() {
+                return Ok(matmul_2d_dtype_bias_act(
+                    a,
+                    b,
+                    m,
+                    k,
+                    n,
+                    DType::F32,
+                    Some(bs),
+                    Some(act),
+                ));
+            }
+        }
+    }
+    let y = matmul_bias(a, b, bias)?;
+    apply_activation(&y, act)
 }
 
 /// General matrix multiplication following NumPy semantics:
@@ -1570,7 +1828,7 @@ pub fn dot(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// Sum of all elements as a scalar tensor.  Float dtypes preserve their type;
 /// integer/bool inputs produce int64.
 pub fn sum_all(a: &Tensor) -> Result<Tensor> {
-    let src = a.contiguous();
+    let src = a.compact_cow();
     let out_dtype = if a.dtype().is_float() {
         a.dtype()
     } else {
@@ -1644,6 +1902,46 @@ fn reduction_shape(shape: &[usize], axis: usize, keepdim: bool) -> Vec<usize> {
     out
 }
 
+/// AVX1 helper for a reduction across `axis_len` contiguous rows of
+/// `inner` columns: lanes are independent output columns, so each lane adds
+/// rows in the same order as the scalar f64 accumulator and produces
+/// bit-identical results.  Groups of four columns use 256-bit f64 adds; the
+/// final `<4` columns run the scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn reduce_inner_columns_f32_avx(
+    vals: *const f32,
+    outv: *mut f32,
+    axis_len: usize,
+    inner: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut i0 = 0usize;
+    while i0 + 4 <= inner {
+        let mut acc = _mm256_setzero_pd();
+        let mut p = 0usize;
+        while p < axis_len {
+            let x = _mm_loadu_ps(vals.add(p * inner + i0));
+            let xd = _mm256_cvtps_pd(x);
+            acc = _mm256_add_pd(acc, xd);
+            p += 1;
+        }
+        let y = _mm256_cvtpd_ps(acc);
+        _mm_storeu_ps(outv.add(i0), y);
+        i0 += 4;
+    }
+    while i0 < inner {
+        let mut acc = 0.0f64;
+        let mut p = 0usize;
+        while p < axis_len {
+            acc += *vals.add(p * inner + i0) as f64;
+            p += 1;
+        }
+        *outv.add(i0) = acc as f32;
+        i0 += 1;
+    }
+}
+
 /// Reduce a dense logical-order F32 buffer along one axis into `outv`,
 /// accumulating each output element in f64 in axis order (matching the
 /// generic typed loop's rounding).
@@ -1658,6 +1956,15 @@ fn reduce_axis_f32(vals: &[f32], outv: &mut [f32], axis_len: usize, outer: usize
             *slot = acc as f32;
         }
     } else if outer == 1 {
+        #[cfg(target_arch = "x86_64")]
+        if inner >= 4 && is_x86_feature_detected!("avx") {
+            // SAFETY: AVX1 detected; `vals` has axis_len*inner elements and
+            // `outv` has inner elements, both live for the synchronous call.
+            unsafe {
+                reduce_inner_columns_f32_avx(vals.as_ptr(), outv.as_mut_ptr(), axis_len, inner);
+            }
+            return;
+        }
         if inner <= 128 {
             let mut accs = [0.0f64; 128];
             let acc = &mut accs[..inner];
@@ -1683,6 +1990,22 @@ fn reduce_axis_f32(vals: &[f32], outv: &mut [f32], axis_len: usize, outer: usize
             }
         }
     } else {
+        #[cfg(target_arch = "x86_64")]
+        if inner >= 4 && is_x86_feature_detected!("avx") {
+            for o in 0..outer {
+                // SAFETY: each outer slice spans axis_len*inner contiguous
+                // values and writes its own distinct `inner` outputs.
+                unsafe {
+                    reduce_inner_columns_f32_avx(
+                        vals.as_ptr().add(o * axis_len * inner),
+                        outv.as_mut_ptr().add(o * inner),
+                        axis_len,
+                        inner,
+                    );
+                }
+            }
+            return;
+        }
         for o in 0..outer {
             for i in 0..inner {
                 let mut acc = 0.0f64;
@@ -1953,7 +2276,7 @@ pub fn max_all(a: &Tensor) -> Result<f64> {
             "max of empty tensor".to_string(),
         ));
     }
-    let src = a.contiguous();
+    let src = a.compact_cow();
     let mut best = src.storage.get_f64(0);
     for i in 1..src.numel() {
         let v = src.storage.get_f64(i);
@@ -1972,7 +2295,7 @@ pub fn min_all(a: &Tensor) -> Result<f64> {
             "min of empty tensor".to_string(),
         ));
     }
-    let src = a.contiguous();
+    let src = a.compact_cow();
     let mut best = src.storage.get_f64(0);
     for i in 1..src.numel() {
         let v = src.storage.get_f64(i);
@@ -2156,4 +2479,87 @@ pub fn eye(n: usize, m: Option<usize>, dtype: DType) -> Tensor {
         let _ = t.set_f64(&[i, i], 1.0);
     }
     t
+}
+
+#[cfg(test)]
+mod cache_policy_tests {
+    use super::*;
+
+    fn tensor(shape: &[usize], seed: u32) -> Tensor {
+        let n: usize = shape.iter().product();
+        let mut values = Vec::with_capacity(n);
+        let mut s = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        for _ in 0..n {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = ((s >> 8) as f32) / ((1u32 << 24) as f32);
+            values.push(unit * 2.0 - 1.0);
+        }
+        Tensor::from_slice_f32(shape, &values).unwrap()
+    }
+
+    fn naive_linear(x: &Tensor, w: &Tensor, bias: Option<&Tensor>) -> Vec<f32> {
+        let (m, k) = (x.shape[0], x.shape[1]);
+        let n = w.shape[0];
+        let xs = x.as_f32_slice().unwrap();
+        let ws = w.as_f32_slice().unwrap();
+        let bs = bias.map(|b| b.as_f32_slice().unwrap());
+        let mut out = vec![0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for p in 0..k {
+                    acc = acc + xs[i * k + p] * ws[j * k + p];
+                }
+                if let Some(bv) = bs {
+                    acc = acc + bv[j];
+                }
+                out[i * n + j] = acc;
+            }
+        }
+        out
+    }
+
+    fn has_packed(t: &Tensor, k: usize, n: usize, transposed: bool) -> bool {
+        let s = t.as_f32_slice().unwrap();
+        lookup_packed_b(s, k, n, transposed).is_some()
+    }
+
+    #[test]
+    fn linear_cache_policy_reuses_activation_when_weights_change_in_place() {
+        let x = tensor(&[32, 64], 1);
+        let mut w = tensor(&[64, 64], 2);
+        let b = tensor(&[64], 3);
+        // Cold call warms both the fixed-batch activation cache and the
+        // weight cache.
+        let y0 = linear(&x, &w, Some(&b)).unwrap();
+        assert_eq!(y0.to_vec_f32(), naive_linear(&x, &w, Some(&b)));
+        assert!(has_packed(&x, 64, 32, true), "activation cache warmed");
+        assert!(has_packed(&w, 64, 64, true), "weight cache warmed");
+        // In-place weight mutation invalidates only the weight entry, leaving
+        // the activation entry reusable.
+        {
+            let ws = w.as_f32_slice_mut().unwrap();
+            for (i, v) in ws.iter_mut().enumerate() {
+                *v = *v - 0.01 * (i as f32 + 1.0);
+            }
+        }
+        assert!(!has_packed(&w, 64, 64, true), "weight entry invalidated");
+        assert!(has_packed(&x, 64, 32, true), "activation entry kept");
+        let y1 = linear(&x, &w, Some(&b)).unwrap();
+        assert_eq!(y1.to_vec_f32(), naive_linear(&x, &w, Some(&b)));
+        // The packed-X hit path must not re-cache the mutated weight.
+        assert!(!has_packed(&w, 64, 64, true));
+        // Fresh activation storage with the same weight enters the cold path,
+        // warms the weight again, and then inference hits the weight cache.
+        let x2 = tensor(&[32, 64], 4);
+        let y2 = linear(&x2, &w, Some(&b)).unwrap();
+        assert_eq!(y2.to_vec_f32(), naive_linear(&x2, &w, Some(&b)));
+        assert!(has_packed(&w, 64, 64, true), "weight cache warmed again");
+        assert!(has_packed(&x2, 64, 32, true));
+        let x3 = tensor(&[32, 64], 5);
+        let y3 = linear(&x3, &w, Some(&b)).unwrap();
+        assert_eq!(y3.to_vec_f32(), naive_linear(&x3, &w, Some(&b)));
+        // Fresh x on the weight-hit path must not be inserted into the cache.
+        assert!(!has_packed(&x3, 64, 32, true));
+    }
 }

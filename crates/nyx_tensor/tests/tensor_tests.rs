@@ -271,6 +271,198 @@ fn reductions_and_axis() {
 }
 
 #[test]
+fn sum_axis_f32_matches_exact_f64_accumulation_bitwise() {
+    // Shapes exercise the AVX lane path (inner >= 4), scalar tails, outer > 1
+    // batches, and the inner == 1 path.  Alternating huge/small terms would
+    // lose low bits in an f32 accumulator, so bit equality against a scalar
+    // f64 reference checks both order and precision.
+    let cases: &[(usize, usize, usize)] = &[
+        (1, 1, 4),
+        (1, 5, 4),
+        (1, 7, 6),
+        (1, 9, 8),
+        (1, 3, 16),
+        (1, 4, 129),
+        (2, 5, 4),
+        (3, 4, 7),
+        (2, 6, 64),
+        (3, 5, 1),
+    ];
+    for &(outer, axis_len, inner) in cases {
+        let n = outer * axis_len * inner;
+        let data: Vec<f32> = (0..n)
+            .map(|i| {
+                let big = if (i / inner) % 3 == 0 {
+                    1.0e8f32
+                } else if (i / inner) % 3 == 1 {
+                    1.0f32
+                } else {
+                    -1.0e8f32
+                };
+                big + ((i * 37 % 101) as f32 - 50.0) * 0.015625
+            })
+            .collect();
+        let x = f32t(&[outer, axis_len, inner], &data);
+        let got = sum_axis(&x, 1, false).unwrap();
+        assert_eq!(got.shape(), &[outer, inner]);
+        let gv = got.to_vec_f32();
+        for o in 0..outer {
+            for i in 0..inner {
+                let mut acc = 0.0f64;
+                for k in 0..axis_len {
+                    acc += data[(o * axis_len + k) * inner + i] as f64;
+                }
+                let want = acc as f32;
+                assert_eq!(
+                    gv[o * inner + i].to_bits(),
+                    want.to_bits(),
+                    "sum_axis mismatch outer={outer} axis={axis_len} inner={inner} at ({o},{i}): got {} want {}",
+                    gv[o * inner + i],
+                    want
+                );
+            }
+        }
+    }
+    // Special values propagate through the vector path exactly like the
+    // scalar accumulator would.
+    let special = f32t(
+        &[1, 4, 8],
+        &[
+            1.0e30,
+            0.0,
+            -1.0e30,
+            f32::INFINITY,
+            0.5,
+            -0.0,
+            2.0,
+            1.0e-38,
+            -0.25,
+            3.0,
+            4.0,
+            5.0,
+            f32::INFINITY,
+            -1.0,
+            0.0,
+            1.0,
+            f32::NEG_INFINITY,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+            f32::INFINITY,
+            -1.0e30,
+            1.0e30,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+        ],
+    );
+    let got = sum_axis(&special, 1, false).unwrap();
+    let gv = got.to_vec_f32();
+    let sv = special.to_vec_f32();
+    for i in 0..8 {
+        let mut acc = 0.0f64;
+        for k in 0..4 {
+            acc += sv[k * 8 + i] as f64;
+        }
+        let want = acc as f32;
+        if want.is_nan() {
+            assert!(gv[i].is_nan(), "column {i} expected NaN");
+        } else {
+            assert_eq!(gv[i].to_bits(), want.to_bits(), "special column {i}");
+        }
+    }
+}
+
+#[test]
+fn embedding_parallel_gather_matches_reference_and_validates_bounds() {
+    let vocab = 320usize;
+    let dim = 96usize;
+    let n = 192usize; // 18,432 output elements exercises the parallel gather.
+    let mut vals = Vec::with_capacity(vocab * dim);
+    for i in 0..vocab * dim {
+        let v = if i % 29 == 0 {
+            f32::from_bits(0x7fc0_0000 | (i as u32 & 0x3f))
+        } else if i % 31 == 0 {
+            -0.0f32
+        } else {
+            ((i * 131 % 4099) as f32 - 2049.0) * 0.03125
+        };
+        vals.push(v);
+    }
+    let w = f32t(&[vocab, dim], &vals);
+    let ids: Vec<i64> = (0..n)
+        .map(|i| match i {
+            0 => 0,
+            1 => (vocab - 1) as i64,
+            2 => 0,
+            3 => (vocab - 1) as i64,
+            _ => ((i * 37 + 11) % vocab) as i64,
+        })
+        .collect();
+    let idx_i64 = Tensor::from_slice_i64(&[8, 24], &ids).unwrap();
+    let idx_i32 = Tensor::from_slice_with_dtype(
+        &[8, 24],
+        &ids.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        DType::I32,
+    )
+    .unwrap();
+    assert_eq!(idx_i32.dtype(), DType::I32);
+    let mut want = Vec::with_capacity(n * dim);
+    for &id in &ids {
+        let base = id as usize * dim;
+        want.extend_from_slice(&vals[base..base + dim]);
+    }
+    for idx in [&idx_i64, &idx_i32] {
+        let got = embedding(&w, idx).unwrap();
+        assert_eq!(got.shape(), &[8, 24, 96]);
+        let gv = got.to_vec_f32();
+        for (i, (&a, &b)) in gv.iter().zip(want.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "parallel gather element {i}");
+        }
+    }
+    // Non-contiguous indices also take the parallel gather; validation must
+    // reject out-of-range values (including the last element) before writing.
+    let idx_view = idx_i64.transpose(0, 1).unwrap();
+    let got_view = embedding(&w, &idx_view).unwrap();
+    let mut want_view_ids = Vec::with_capacity(n);
+    for col in 0..24 {
+        for row in 0..8 {
+            want_view_ids.push(ids[row * 24 + col]);
+        }
+    }
+    let mut want_view = Vec::with_capacity(n * dim);
+    for &id in &want_view_ids {
+        let base = id as usize * dim;
+        want_view.extend_from_slice(&vals[base..base + dim]);
+    }
+    let gvv = got_view.to_vec_f32();
+    for (i, (&a, &b)) in gvv.iter().zip(want_view.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "parallel gather view element {i}");
+    }
+    let mut bad = ids.clone();
+    bad[n - 1] = vocab as i64;
+    let bad_idx = Tensor::from_slice_i64(&[8, 24], &bad).unwrap();
+    let err = embedding(&w, &bad_idx).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!(
+            "embedding index {} out of range for vocab size {}",
+            vocab, vocab
+        )),
+        "unexpected error: {err}"
+    );
+    let mut bad_neg = ids.clone();
+    bad_neg[n - 1] = -1;
+    let bad_neg_idx = Tensor::from_slice_i64(&[8, 24], &bad_neg).unwrap();
+    assert!(embedding(&w, &bad_neg_idx).is_err());
+}
+
+#[test]
 fn softmax_and_log_softmax_are_stable() {
     let a = f32t(&[2, 3], &[1., 2., 3., 1000., 1000., 1000.]);
     let s = softmax(&a, -1).unwrap();
@@ -962,6 +1154,81 @@ fn linear_packed_cache_is_invalidated_when_weight_changes() {
     // The original weight still uses its cached panels and keeps its result.
     let first_again = linear(&x, &w, Some(&b)).unwrap();
     assert_tensors_bitwise_equal(&first_again, &first);
+}
+
+#[test]
+fn linear_packed_cache_invalidated_by_in_place_mutation_of_owner() {
+    // Large enough to hit the packed-B cache (>= 8 KiB, out_features % 16 == 0).
+    let mut w = f32t_lcg(&[32, 64], 80);
+    let b = f32t_lcg(&[32], 81);
+    let x = f32t_lcg(&[8, 64], 82);
+    let first = linear(&x, &w, Some(&b)).unwrap();
+    // The cache entry pins the weight storage, so this in-place mutable access
+    // must drop the entry before mutating so the next forward re-packs the new
+    // contents (and the in-place update still avoids a storage copy).
+    {
+        let s = w.as_f32_slice_mut().unwrap();
+        for v in s.iter_mut() {
+            *v = *v * 0.5 + 0.25;
+        }
+    }
+    let second = linear(&x, &w, Some(&b)).unwrap();
+    let want_second = linear_reference(&x, &w, Some(&b));
+    assert_tensors_bitwise_equal(&second, &want_second);
+    assert_ne!(first.to_vec_f32(), second.to_vec_f32());
+    // Repeated calls keep returning the updated result.
+    let third = linear(&x, &w, Some(&b)).unwrap();
+    assert_tensors_bitwise_equal(&third, &want_second);
+}
+
+#[test]
+fn linear_packed_x_reuse_matches_reference_and_handles_in_place_weight_updates() {
+    // Fixed batch m=32 (multiple of 16) with a cacheable weight.  The first
+    // call is cold; later calls exercise the cached activation transpose while
+    // the weight is replaced in place, then the cached-weight inference path.
+    let x = f32t_lcg(&[32, 64], 90);
+    let mut w = f32t_lcg(&[64, 64], 91);
+    let b = f32t_lcg(&[64], 92);
+    assert_tensors_bitwise_equal(
+        &linear(&x, &w, Some(&b)).unwrap(),
+        &linear_reference(&x, &w, Some(&b)),
+    );
+    for step in 0..4 {
+        {
+            let s = w.as_f32_slice_mut().unwrap();
+            for (i, v) in s.iter_mut().enumerate() {
+                *v = *v * 0.75 + (i as f32) * 1.0e-4 + step as f32 * 1.0e-3;
+            }
+        }
+        assert_tensors_bitwise_equal(
+            &linear(&x, &w, Some(&b)).unwrap(),
+            &linear_reference(&x, &w, Some(&b)),
+        );
+        assert_tensors_bitwise_equal(
+            &linear(&x, &w, None).unwrap(),
+            &linear_reference(&x, &w, None),
+        );
+    }
+    // Fresh activation batches with the same weight use the cached weight.
+    for seed in 0..3 {
+        let xf = f32t_lcg(&[16, 64], 100 + seed);
+        assert_tensors_bitwise_equal(
+            &linear(&xf, &w, Some(&b)).unwrap(),
+            &linear_reference(&xf, &w, Some(&b)),
+        );
+    }
+    // Multi-dimensional batch shape on the packed-X path: [2, 16, 64] -> m=32.
+    let x3 = f32t_lcg(&[2, 16, 64], 110);
+    let got3 = linear(&x3, &w, Some(&b)).unwrap();
+    assert_eq!(got3.shape(), &[2, 16, 64]);
+    assert_tensors_bitwise_equal(&got3, &linear_reference(&x3, &w, Some(&b)));
+    // Offset contiguous slice with m=16 takes the same packed-X path.
+    let xbig = f32t_lcg(&[20, 64], 111);
+    let xs = xbig.slice(&[(4, 20), (0, 64)]).unwrap();
+    assert_tensors_bitwise_equal(
+        &linear(&xs, &w, Some(&b)).unwrap(),
+        &linear_reference(&xs, &w, Some(&b)),
+    );
 }
 
 #[test]

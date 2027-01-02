@@ -230,6 +230,12 @@ pub fn graph_to_uir(graph: &Graph) -> Result<Module> {
                 rhs: operand(node.inputs[1])?,
                 bias: operand(node.inputs[2])?,
             },
+            Op::MatMulBiasAct { act } => Inst::MatMulBiasAct {
+                lhs: operand(node.inputs[0])?,
+                rhs: operand(node.inputs[1])?,
+                bias: operand(node.inputs[2])?,
+                act: map_unary(*act),
+            },
             Op::Reshape(shape) => Inst::Reshape {
                 value: operand(node.inputs[0])?,
                 shape: shape.clone(),
@@ -275,6 +281,11 @@ pub fn graph_to_uir(graph: &Graph) -> Result<Module> {
             Op::Softmax { axis } => Inst::Softmax {
                 value: operand(node.inputs[0])?,
                 axis: *axis,
+            },
+            Op::SoftmaxScaled { axis, scale } => Inst::SoftmaxScaled {
+                value: operand(node.inputs[0])?,
+                axis: *axis,
+                scale: *scale,
             },
             Op::LogSoftmax { axis } => Inst::LogSoftmax {
                 value: operand(node.inputs[0])?,

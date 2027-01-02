@@ -203,6 +203,10 @@ fn op_to_json(op: &Op) -> (String, Json) {
         }
         Op::MatMul => "matmul",
         Op::MatMulBias => "matmul_bias",
+        Op::MatMulBiasAct { act } => {
+            p.set("act", Json::str(act.name()));
+            "matmul_bias_act"
+        }
         Op::Reshape(shape) => {
             p.set("shape", shape_json(shape));
             "reshape"
@@ -246,6 +250,11 @@ fn op_to_json(op: &Op) -> (String, Json) {
         Op::Softmax { axis } => {
             p.set("axis", Json::int(*axis as i64));
             "softmax"
+        }
+        Op::SoftmaxScaled { axis, scale } => {
+            p.set("axis", Json::int(*axis as i64));
+            p.set("scale", json_f64(*scale));
+            "softmax_scaled"
         }
         Op::LogSoftmax { axis } => {
             p.set("axis", Json::int(*axis as i64));
@@ -292,6 +301,13 @@ fn op_from_json(name: &str, p: &Json) -> Result<Op> {
         "fused" => Op::FusedElem(expr_from_json(req(p, "expr", name)?)?),
         "matmul" => Op::MatMul,
         "matmul_bias" => Op::MatMulBias,
+        "matmul_bias_act" => {
+            let act_name = req_str(p, "act", name)?;
+            let act = ElemUnary::from_name(act_name).ok_or_else(|| {
+                AigError::Invalid(format!("unknown matmul_bias_act activation '{}'", act_name))
+            })?;
+            Op::MatMulBiasAct { act }
+        }
         "reshape" => Op::Reshape(usize_vec(req(p, "shape", name)?, "shape")?),
         "transpose" => {
             let dims = usize_vec(req(p, "dims", name)?, "dims")?;
@@ -324,6 +340,10 @@ fn op_from_json(name: &str, p: &Json) -> Result<Op> {
         "reduce_all_min" => Op::ReduceAll(ReduceOp::Min),
         "softmax" => Op::Softmax {
             axis: usize_of(req(p, "axis", name)?, "axis")?,
+        },
+        "softmax_scaled" => Op::SoftmaxScaled {
+            axis: usize_of(req(p, "axis", name)?, "axis")?,
+            scale: parse_f64(req(p, "scale", name)?)?,
         },
         "log_softmax" => Op::LogSoftmax {
             axis: usize_of(req(p, "axis", name)?, "axis")?,

@@ -1208,11 +1208,13 @@ fn compile_tensor_entry(func: &Function) -> Option<TensorPlan> {
                     | Inst::Broadcast { value, .. }
                     | Inst::Reduce { value, .. }
                     | Inst::Softmax { value, .. }
+                    | Inst::SoftmaxScaled { value, .. }
                     | Inst::LogSoftmax { value, .. } => TensorPlanOperands::Unary(*value),
                     Inst::TensorBin { lhs, rhs, .. } | Inst::MatMul { lhs, rhs } => {
                         TensorPlanOperands::Binary(*lhs, *rhs)
                     }
-                    Inst::MatMulBias { lhs, rhs, bias } => {
+                    Inst::MatMulBias { lhs, rhs, bias }
+                    | Inst::MatMulBiasAct { lhs, rhs, bias, .. } => {
                         TensorPlanOperands::Ternary(*lhs, *rhs, *bias)
                     }
                     Inst::Embedding { weight, indices } => {
@@ -4784,6 +4786,66 @@ fn run_fast_typed_core(
         }
     }
 }
+thread_local! {
+    /// Reusable dynamic-frame slot vectors for the reference executor.  A
+    /// vector is borrowed for one active frame and returned cleared on exit
+    /// (including error unwinding), so repeated calls and recursion reuse heap
+    /// capacity across invocations without sharing live values.
+    static FRAME_SLOT_POOL: RefCell<Vec<Vec<Option<Value>>>> = RefCell::new(Vec::new());
+}
+
+const FRAME_SLOT_POOL_MAX: usize = 64;
+
+/// RAII owner for one execution frame's value slots.  Derefs to the slot
+/// vector used by the fast-op loop and returns cleared capacity to the
+/// thread-local pool on drop.
+struct FrameSlots {
+    slots: Vec<Option<Value>>,
+}
+
+impl FrameSlots {
+    fn new(len: usize) -> FrameSlots {
+        let mut slots = FRAME_SLOT_POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        slots.clear();
+        slots.resize(len, None);
+        FrameSlots { slots }
+    }
+}
+
+impl std::ops::Deref for FrameSlots {
+    type Target = Vec<Option<Value>>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
+impl std::ops::DerefMut for FrameSlots {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots
+    }
+}
+
+impl Drop for FrameSlots {
+    fn drop(&mut self) {
+        self.slots.clear();
+        FRAME_SLOT_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < FRAME_SLOT_POOL_MAX {
+                pool.push(std::mem::take(&mut self.slots));
+            }
+        });
+    }
+}
+
+enum CallArgs<'a> {
+    Owned(Vec<Value>),
+    Borrowed(&'a [Value]),
+}
+
 /// Reference UIR interpreter.
 pub struct Interpreter<'a> {
     pub module: &'a Module,
@@ -4917,21 +4979,43 @@ impl<'a> Interpreter<'a> {
         {
             return outcome;
         }
-        self.call_depth(idx, args.to_vec(), 0)
+        self.call_depth_borrowed(idx, args, 0)
+    }
+
+    /// Call a function whose fast-typed scalar path the caller already
+    /// evaluated and rejected (avoids repeating the probe on the tiering path).
+    pub(crate) fn call_index_after_fast_typed(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+    ) -> Result<Value> {
+        self.call_depth_borrowed(idx, args, 0)
+    }
+
+    fn call_depth_borrowed(&mut self, idx: usize, args: &[Value], depth: usize) -> Result<Value> {
+        self.call_depth_args(idx, CallArgs::Borrowed(args), depth)
     }
 
     fn call_depth(&mut self, idx: usize, args: Vec<Value>, depth: usize) -> Result<Value> {
+        self.call_depth_args(idx, CallArgs::Owned(args), depth)
+    }
+
+    fn call_depth_args(&mut self, idx: usize, args: CallArgs<'_>, depth: usize) -> Result<Value> {
         if depth > self.max_depth {
             return Err(UirError::runtime("recursion depth limit exceeded"));
         }
         let module = self.module;
         let func = &module.funcs[idx];
-        if args.len() != func.params.len() {
+        let arg_slice: &[Value] = match &args {
+            CallArgs::Owned(values) => values,
+            CallArgs::Borrowed(values) => values,
+        };
+        if arg_slice.len() != func.params.len() {
             return Err(UirError::runtime(format!(
                 "function '{}' expects {} argument(s), got {}",
                 func.name,
                 func.params.len(),
-                args.len()
+                arg_slice.len()
             )));
         }
         let compiled = Arc::clone(&self.compiled);
@@ -4945,15 +5029,24 @@ impl<'a> Interpreter<'a> {
             return Err(UirError::runtime("missing phi incoming value"));
         }
         if plan.typed {
-            if let Some(outcome) = self.run_typed(func, plan, &args) {
+            if let Some(outcome) = self.run_typed(func, plan, arg_slice) {
                 return outcome;
             }
             // Argument types did not match the verified scalar signature; fall
             // through to the fully dynamic executor for reference semantics.
         }
-        let mut slots: Vec<Option<Value>> = vec![None; func.values.len()];
-        for (p, a) in func.params.iter().zip(args.into_iter()) {
-            slots[*p as usize] = Some(a);
+        let mut slots = FrameSlots::new(func.values.len());
+        match args {
+            CallArgs::Owned(values) => {
+                for (p, a) in func.params.iter().zip(values) {
+                    slots[*p as usize] = Some(a);
+                }
+            }
+            CallArgs::Borrowed(values) => {
+                for (p, a) in func.params.iter().zip(values.iter()) {
+                    slots[*p as usize] = Some(a.clone());
+                }
+            }
         }
         let mut block: usize = 0;
         let mut phi_buf: Vec<Value> = Vec::new();
@@ -5748,9 +5841,11 @@ impl<'a> Interpreter<'a> {
                 Ok(self.alloc_tensor(t))
             }
             Inst::TensorToScalar { value } => {
-                let t = get(*value)?;
-                let t = t.as_tensor()?;
-                let x = t.to_vec_f64().first().copied().unwrap_or(0.0);
+                let t = get_env(env, *value)?.as_tensor()?;
+                // The first logical element of any non-empty view lives at its
+                // storage offset, so read it directly without materialising a
+                // Vec<f64> just to take `.first()`.
+                let x = t.first_f64().unwrap_or(0.0);
                 Ok(match &func.values[cur as usize].ty {
                     Ty::Float32 => Value::Float32(x as f32),
                     Ty::Float64 => Value::Float64(x),
@@ -5798,6 +5893,7 @@ impl<'a> Interpreter<'a> {
                     | Inst::Broadcast { value, .. }
                     | Inst::Reduce { value, .. }
                     | Inst::Softmax { value, .. }
+                    | Inst::SoftmaxScaled { value, .. }
                     | Inst::LogSoftmax { value, .. } => {
                         let a = get_env(env, *value)?.as_tensor()?;
                         execute_tensor_inst(other, &[a], out_shape, out_dtype)?
@@ -5807,7 +5903,8 @@ impl<'a> Interpreter<'a> {
                         let b = get_env(env, *rhs)?.as_tensor()?;
                         execute_tensor_inst(other, &[a, b], out_shape, out_dtype)?
                     }
-                    Inst::MatMulBias { lhs, rhs, bias } => {
+                    Inst::MatMulBias { lhs, rhs, bias }
+                    | Inst::MatMulBiasAct { lhs, rhs, bias, .. } => {
                         let a = get_env(env, *lhs)?.as_tensor()?;
                         let b = get_env(env, *rhs)?.as_tensor()?;
                         let c = get_env(env, *bias)?.as_tensor()?;
@@ -6084,6 +6181,7 @@ pub fn is_tensor_inst(inst: &Inst) -> bool {
             | Inst::FusedElementwise { .. }
             | Inst::MatMul { .. }
             | Inst::MatMulBias { .. }
+            | Inst::MatMulBiasAct { .. }
             | Inst::Reshape { .. }
             | Inst::Transpose { .. }
             | Inst::Permute { .. }
@@ -6092,6 +6190,7 @@ pub fn is_tensor_inst(inst: &Inst) -> bool {
             | Inst::Concat { .. }
             | Inst::Reduce { .. }
             | Inst::Softmax { .. }
+            | Inst::SoftmaxScaled { .. }
             | Inst::LogSoftmax { .. }
             | Inst::LayerNorm { .. }
             | Inst::RmsNorm { .. }

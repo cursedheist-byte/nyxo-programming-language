@@ -1580,15 +1580,28 @@ impl ModuleEmitter {
                     }
                     (Ty::Float64, Ty::Int) => {
                         self.emit_load_float(f, *value, "xmm0");
-                        // cvttsd2si matches Rust `as i64` for in-range values;
-                        // out-of-range and NaN map to i64::MIN here (disclosed
-                        // subset difference; normal numeric programs agree).
-                        self.code.push_str("  cvttsd2si rax, xmm0\n");
+                        // Match Rust `as i64` semantics exactly:
+                        // - truncation in [-2^63, 2^63) via cvttsd2si;
+                        // - NaN -> 0;
+                        // - positive overflow (x > largest f64 below 2^63) -> i64::MAX;
+                        // - negative overflow/out-of-range -> cvttsd2si's i64::MIN.
+                        // The threshold is the largest f64 strictly below 2^63, so
+                        // `x <= threshold` (or unordered) keeps cvttsd2si's result,
+                        // while values above it saturate to i64::MAX. A final
+                        // ordered-self comparison maps NaN to 0.
+                        self.code.push_str(
+                            "  cvttsd2si rax, xmm0\n  mov rcx, 43DFFFFFFFFFFFFFh\n  movq xmm1, rcx\n  ucomisd xmm0, xmm1\n  mov rcx, 7FFFFFFFFFFFFFFFh\n  cmovbe rcx, rax\n  xor eax, eax\n  ucomisd xmm0, xmm0\n  cmovnp rax, rcx\n",
+                        );
                         self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float32, Ty::Int) => {
                         self.emit_load_float(f, *value, "xmm0");
-                        self.code.push_str("  cvttss2si rax, xmm0\n");
+                        // Match Rust `as i64` for f32: largest f32 below 2^63 is
+                        // 0x5effffff; NaN -> 0; positive overflow -> i64::MAX;
+                        // negative overflow -> cvttss2si's i64::MIN.
+                        self.code.push_str(
+                            "  cvttss2si rax, xmm0\n  mov ecx, 5EFFFFFFh\n  movd xmm1, ecx\n  ucomiss xmm0, xmm1\n  mov rcx, 7FFFFFFFFFFFFFFFh\n  cmovbe rcx, rax\n  xor eax, eax\n  ucomiss xmm0, xmm0\n  cmovnp rax, rcx\n",
+                        );
                         self.emit_store_gpr(v, "rax");
                     }
                     (Ty::Float64 | Ty::Float32, Ty::Bool) => {
@@ -1920,20 +1933,36 @@ impl ModuleEmitter {
                     Ty::Float64 => {
                         self.emit_load_float(f, args[0], "xmm0");
                         self.emit_load_float(f, args[1], "xmm1");
+                        // Match Rust `f64::min/max` (LLVM minnum) bit-for-bit:
+                        // if rhs is NaN return lhs verbatim; otherwise use
+                        // minsd/maxsd, which returns rhs when lhs is NaN and
+                        // returns rhs on equal values (including +/-0.0).
+                        self.code.push_str(
+                            "  movapd xmm2, xmm1\n  cmpunordsd xmm2, xmm1\n  movapd xmm3, xmm2\n  andpd xmm3, xmm0\n",
+                        );
                         let _ = writeln!(
                             self.code,
                             "  {} xmm0, xmm1",
                             if is_min { "minsd" } else { "maxsd" }
+                        );
+                        self.code.push_str(
+                            "  andnpd xmm2, xmm0\n  orpd xmm2, xmm3\n  movapd xmm0, xmm2\n",
                         );
                         self.emit_store_float(f, v, "xmm0");
                     }
                     Ty::Float32 => {
                         self.emit_load_float(f, args[0], "xmm0");
                         self.emit_load_float(f, args[1], "xmm1");
+                        self.code.push_str(
+                            "  movaps xmm2, xmm1\n  cmpunordss xmm2, xmm1\n  movaps xmm3, xmm2\n  andps xmm3, xmm0\n",
+                        );
                         let _ = writeln!(
                             self.code,
                             "  {} xmm0, xmm1",
                             if is_min { "minss" } else { "maxss" }
+                        );
+                        self.code.push_str(
+                            "  andnps xmm2, xmm0\n  orps xmm2, xmm3\n  movaps xmm0, xmm2\n",
                         );
                         self.emit_store_float(f, v, "xmm0");
                     }

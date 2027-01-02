@@ -320,11 +320,13 @@ impl JitEngine {
                 args.len()
             )));
         }
-        // Only numeric scalar arguments can be guarded/passed natively.
-        let signature = match arg_signature(&func.params, func, args) {
-            Ok(sig) => sig,
-            Err(_) => ArgSignature { bits: Vec::new() },
-        };
+        // Only numeric scalar arguments can be guarded/passed natively.  The
+        // signature is computed into a stack buffer for small argument lists so
+        // interpreted calls do not allocate a `Vec<u64>` per call; heap storage
+        // is only created when a new distinct signature is recorded, a native
+        // cache guard is compared, or hot compilation stores it.
+        let signature = small_arg_signature(&func.params, func, args);
+        let sig_bits = signature.bits();
 
         // Observed signature tracking and call counters.  Update the existing
         // profile in place to avoid allocating the function-name key on every
@@ -332,9 +334,14 @@ impl JitEngine {
         let (calls, already_failed) = match self.profiles.get_mut(function) {
             Some(p) => {
                 p.calls += 1;
-                if !signature.bits.is_empty() && !p.observed_signatures.contains(&signature) {
+                if !sig_bits.is_empty()
+                    && !p
+                        .observed_signatures
+                        .iter()
+                        .any(|s| s.bits.as_slice() == sig_bits)
+                {
                     if p.observed_signatures.len() < 16 {
-                        p.observed_signatures.push(signature.clone());
+                        p.observed_signatures.push(signature.to_arg_signature());
                     }
                 }
                 (p.calls, p.unsupported_reason.is_some())
@@ -342,8 +349,8 @@ impl JitEngine {
             None => {
                 let mut p = FunctionProfile::default();
                 p.calls = 1;
-                if !signature.bits.is_empty() {
-                    p.observed_signatures.push(signature.clone());
+                if !sig_bits.is_empty() {
+                    p.observed_signatures.push(signature.to_arg_signature());
                 }
                 let calls = p.calls;
                 let failed = p.unsupported_reason.is_some();
@@ -368,7 +375,7 @@ impl JitEngine {
             };
             if let Some(entry) = self.cache.get_mut(&cache_key) {
                 let guard_ok = match &entry.signature {
-                    Some(expected) => *expected == signature,
+                    Some(expected) => expected.bits.as_slice() == sig_bits,
                     None => true,
                 };
                 if !guard_ok {
@@ -394,14 +401,7 @@ impl JitEngine {
                 entry.uses += 1;
                 self.stats.cache_hits += 1;
                 let compiled_this_call = false;
-                return self.run_native(
-                    function,
-                    idx,
-                    args,
-                    &cache_key,
-                    compiled_this_call,
-                    &signature,
-                );
+                return self.run_native(function, idx, args, &cache_key, compiled_this_call);
             }
         }
 
@@ -420,13 +420,14 @@ impl JitEngine {
             format!("{}#{}#generic", function, self.engine_id)
         };
         // Hot: compile (or report why we cannot).
-        match self.compile_native(idx, &cache_key, &signature) {
+        let owned_signature = signature.to_arg_signature();
+        match self.compile_native(idx, &cache_key, &owned_signature) {
             Ok(()) => {
                 self.stats.compilations += 1;
                 if let Some(p) = self.profiles.get_mut(function) {
                     p.compiled += 1;
                 }
-                self.run_native(function, idx, args, &cache_key, true, &signature)
+                self.run_native(function, idx, args, &cache_key, true)
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -453,7 +454,9 @@ impl JitEngine {
             (outcome?, String::new())
         } else {
             let mut interp = self.new_interpreter();
-            let value = interp.call_index(idx, args)?;
+            // `try_run_fast_typed` already returned `None` above, so skip its
+            // duplicate check inside the interpreter entry wrapper.
+            let value = interp.call_index_after_fast_typed(idx, args)?;
             let output = std::mem::take(&mut interp.output);
             steps = interp.steps;
             (value, output)
@@ -481,7 +484,6 @@ impl JitEngine {
         args: &[Value],
         cache_key: &str,
         compiled_this_call: bool,
-        signature: &ArgSignature,
     ) -> Result<JitRun> {
         let ret_ty = self.module.funcs[idx].ret_ty.clone();
         // Build the ABI argument word array.
@@ -533,9 +535,6 @@ impl JitEngine {
             p.total_native_ns = p.total_native_ns.saturating_add(elapsed);
         }
         self.stats.native_calls += 1;
-        if !self.config.specialize_args {
-            let _ = signature;
-        }
         Ok(JitRun {
             value,
             decision: JitDecision::Native {
@@ -703,6 +702,7 @@ pub fn jit_unsupported_reason(module: &Module, idx: usize) -> Option<String> {
                 | Inst::FusedElementwise { .. }
                 | Inst::MatMul { .. }
                 | Inst::MatMulBias { .. }
+                | Inst::MatMulBiasAct { .. }
                 | Inst::Reshape { .. }
                 | Inst::Transpose { .. }
                 | Inst::Permute { .. }
@@ -711,6 +711,7 @@ pub fn jit_unsupported_reason(module: &Module, idx: usize) -> Option<String> {
                 | Inst::Concat { .. }
                 | Inst::Reduce { .. }
                 | Inst::Softmax { .. }
+                | Inst::SoftmaxScaled { .. }
                 | Inst::LogSoftmax { .. }
                 | Inst::LayerNorm { .. }
                 | Inst::RmsNorm { .. }
@@ -771,6 +772,58 @@ fn callee_supported(module: &Module, idx: usize) -> bool {
         }
     }
     true
+}
+
+/// Argument signature that avoids a heap allocation for small scalar argument
+/// lists.  `Empty` matches the historical `ArgSignature { bits: Vec::new() }`
+/// produced when any argument is not a native-subset scalar.
+enum SmallSig {
+    Empty,
+    Inline {
+        len: usize,
+        bits: [u64; INLINE_SIG_LEN],
+    },
+    Heap(Vec<u64>),
+}
+
+const INLINE_SIG_LEN: usize = 8;
+
+impl SmallSig {
+    #[inline]
+    fn bits(&self) -> &[u64] {
+        match self {
+            SmallSig::Empty => &[],
+            SmallSig::Inline { len, bits } => &bits[..*len],
+            SmallSig::Heap(bits) => bits,
+        }
+    }
+
+    fn to_arg_signature(&self) -> ArgSignature {
+        ArgSignature {
+            bits: self.bits().to_vec(),
+        }
+    }
+}
+
+fn small_arg_signature(params: &[ValueId], func: &Function, args: &[Value]) -> SmallSig {
+    if args.len() <= INLINE_SIG_LEN && args.len() == params.len() {
+        let mut bits = [0u64; INLINE_SIG_LEN];
+        for (i, (p, a)) in params.iter().zip(args.iter()).enumerate() {
+            match value_to_word(&func.values[*p as usize].ty, a) {
+                Ok(word) => bits[i] = word,
+                Err(_) => return SmallSig::Empty,
+            }
+        }
+        return SmallSig::Inline {
+            len: args.len(),
+            bits,
+        };
+    }
+    match arg_signature(params, func, args) {
+        Ok(sig) if sig.bits.is_empty() => SmallSig::Empty,
+        Ok(sig) => SmallSig::Heap(sig.bits),
+        Err(_) => SmallSig::Empty,
+    }
 }
 
 fn arg_signature(params: &[ValueId], func: &Function, args: &[Value]) -> Result<ArgSignature> {
